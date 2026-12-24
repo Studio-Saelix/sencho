@@ -13,6 +13,7 @@
  * it like any other scan that could not complete.
  */
 import path from 'path';
+import { isDeepStrictEqual } from 'util';
 import { withCapturedProject } from '../helpers/capturedProject';
 import { effectiveServicePlatform, nodePlatformFor } from './candidateImage';
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './DatabaseService';
@@ -301,8 +302,17 @@ async function capturedServicePlatforms(row: StackUpdateRecoveryGenerationRow): 
     liveStackDir,
     (dir) => RollbackGenerationStore.copyPresentFilesToDir(nodeId, stackName, contentPath, dir),
     uncapturedRelativePaths ?? [],
-    (project) => ComposeService.getInstance(nodeId)
-      .servicePlatforms(stackName, { project, invocation: invocation ?? null }),
+    async (project) => {
+      const read = () => ComposeService.getInstance(nodeId)
+        .servicePlatforms(stackName, { project, invocation: invocation ?? null });
+      const platforms = await read();
+      while (await project.linkAddedInputs()) {
+        if (!isDeepStrictEqual(await read(), platforms)) {
+          throw new Error('a project file added since the rollback point was captured changes it');
+        }
+      }
+      return platforms;
+    },
   );
 }
 

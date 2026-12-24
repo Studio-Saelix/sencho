@@ -12,6 +12,13 @@ export interface CapturedProject {
   dir: string;
   /** Refuse when a file Compose reads is the live copy of one the rollback replaces. */
   assertInputs(paths: readonly string[]): Promise<void>;
+  /**
+   * Link the inputs Compose looked for that the point does not hold and the
+   * live folder has, such as an `.env` added since. A rollback removes such a
+   * file or keeps it, depending on what else the point recorded. True when
+   * there was one, so a caller can see whether it makes a difference.
+   */
+  linkAddedInputs(): Promise<boolean>;
 }
 
 async function realPathOr(target: string, fallback: string): Promise<string> {
@@ -19,6 +26,16 @@ async function realPathOr(target: string, fallback: string): Promise<string> {
     return await fs.realpath(target);
   } catch {
     return fallback;
+  }
+}
+
+async function isPresent(target: string): Promise<boolean> {
+  try {
+    await fs.lstat(target);
+    return true;
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+    throw error;
   }
 }
 
@@ -80,12 +97,28 @@ export async function withCapturedProject<T>(
       }
       kept.add(await realPathOr(live, live));
     }
+    const inputs = new Set<string>();
     return await use({
       dir,
+      linkAddedInputs: async () => {
+        let added = false;
+        for (const copy of inputs) {
+          if (!copy.startsWith(dir + path.sep) || await isPresent(copy)) continue;
+          // Absent here and present live, so no folder above it is a link to a live one.
+          const live = path.join(stackDir, path.relative(dir, copy));
+          if (!await isPresent(live)) continue;
+          await fs.mkdir(path.dirname(copy), { recursive: true, mode: 0o700 });
+          await fs.symlink(live, copy);
+          kept.add(await realPathOr(live, live));
+          added = true;
+        }
+        return added;
+      },
       // An absolute path, or a link outside the stack that points back into it,
       // reaches the live folder, which still holds the version being replaced.
       assertInputs: async (paths) => {
         for (const input of paths) {
+          inputs.add(input);
           const real = await realPathOr(input, input);
           if (isPathWithinBase(real, stackDir) && !kept.has(real)) {
             throw new Error('a captured file reads the stack folder by a path that still holds the current version');

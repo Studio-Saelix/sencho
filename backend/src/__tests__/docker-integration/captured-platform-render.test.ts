@@ -200,6 +200,28 @@ describe.skipIf(!composeAvailable())('the platform a captured project runs on', 
       }
     });
 
+    it('that were added since count only where the rollback reads them', async () => {
+      write('compose.yaml', web('env_file: ../shared.env'));
+      const generation = await capture(() => write('.env', 'DOCKER_DEFAULT_PLATFORM=linux/386\n'));
+      // The point pins "no project env file", so the added one is not read.
+      expect(await judged(generation)).toEqual(PROVEN_DEFAULT);
+    });
+
+    it('that were added since beside an included file prove nothing when they change the platform', async () => {
+      const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
+      const { resolveRollbackInventory } = await import('../../services/rollbackInventory');
+      write('compose.yaml', 'include: [./sub/app.yml]\nservices:\n  api:\n    image: api:1\n    env_file: ../shared.env\n');
+      write('sub/app.yml', web('platform: ${VARIANT:-linux/amd64}'));
+      const generation = await capture(() => write('sub/.env', 'GREETING=hello\n'));
+      expect(await judged(generation)).toEqual(PROVEN_DEFAULT);
+      write('sub/.env', 'VARIANT=linux/386\n');
+      expect(await judged(generation)).toMatchObject({ unproven: expect.stringContaining('added since') });
+      // The rollback does keep the added file, and Compose would read it.
+      const live = (await resolveRollbackInventory(nodeId, stack)).entries.map((entry) => entry.relativePath);
+      await RollbackGenerationStore.restoreGeneration(nodeId, stack, generation, live);
+      expect(fs.existsSync(path.join(base, stack, 'sub', '.env'))).toBe(true);
+    });
+
     it('are never read from the live folder, so a path that insists on it proves nothing', async () => {
       write('base.yml', OTHER_PLATFORM);
       write('compose.yaml', `services:\n  web:\n    extends: { file: ${path.join(base, stack, 'base.yml')}, service: web }\n`);
