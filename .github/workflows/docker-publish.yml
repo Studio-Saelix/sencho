@@ -422,6 +422,45 @@ jobs:
             sbom.spdx.json
             security/vex/sencho.openvex.json
 
+      # The helper steps run after the app image's own attestations and release
+      # assets, so a failure here fails the job without holding those back.
+      - name: Generate recovery helper SBOMs
+        # Reuses the syft binary the CycloneDX step above put on PATH. One scan of
+        # the published digest writes both formats.
+        env:
+          HELPER_DIGEST: ${{ steps.helper.outputs.digest }}
+        run: |
+          set -euo pipefail
+          syft "saelix/sencho-recovery-helper@${HELPER_DIGEST}" \
+            -o cyclonedx-json=sencho-recovery-helper.sbom.cdx.json \
+            -o spdx-json=sencho-recovery-helper.sbom.spdx.json
+
+      - name: Attest recovery helper SBOMs and VEX with cosign (keyless)
+        # Same predicates, registries and signing identity as the app image, on
+        # the digest the app image pins. The helper has its own VEX document
+        # because its contents share no triage with the app image.
+        env:
+          HELPER_DIGEST: ${{ steps.helper.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for IMAGE_REF in \
+            "saelix/sencho-recovery-helper@${HELPER_DIGEST}" \
+            "ghcr.io/studio-saelix/sencho-recovery-helper@${HELPER_DIGEST}"
+          do
+            cosign attest --yes --predicate sencho-recovery-helper.sbom.cdx.json --type cyclonedx "${IMAGE_REF}"
+            cosign attest --yes --predicate sencho-recovery-helper.sbom.spdx.json --type spdxjson "${IMAGE_REF}"
+            cosign attest --yes --predicate security/vex/sencho-recovery-helper.openvex.json --type openvex "${IMAGE_REF}"
+          done
+
+      - name: Upload recovery helper SBOM and VEX to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5.3.3.0.5
+        with:
+          files: |
+            sencho-recovery-helper.sbom.cdx.json
+            sencho-recovery-helper.sbom.spdx.json
+            security/vex/sencho-recovery-helper.openvex.json
+
   sign_published_digests:
     name: Sign and attest published digests
     # Inert unless a maintainer dispatches the workflow with sign_only true.
@@ -488,7 +527,7 @@ jobs:
 
       - name: Check out the repo
         if: inputs.dry_run != true
-        # The dispatched ref supplies security/vex/sencho.openvex.json and the
+        # The dispatched ref supplies the VEX documents in security/vex and the
         # workflow itself. A dispatch on a ref the production environment does
         # not allow still fails later when its credentials are resolved.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -579,5 +618,44 @@ jobs:
             sbom.cdx.json \
             sbom.spdx.json \
             security/vex/sencho.openvex.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+      - name: Generate recovery helper SBOMs
+        if: inputs.dry_run != true
+        env:
+          HELPER_DIGEST: ${{ inputs.helper_digest }}
+        run: |
+          set -euo pipefail
+          syft "saelix/sencho-recovery-helper@${HELPER_DIGEST}" \
+            -o cyclonedx-json=sencho-recovery-helper.sbom.cdx.json \
+            -o spdx-json=sencho-recovery-helper.sbom.spdx.json
+
+      - name: Attest recovery helper SBOMs and VEX with cosign (keyless)
+        if: inputs.dry_run != true
+        env:
+          HELPER_DIGEST: ${{ inputs.helper_digest }}
+        run: |
+          set -euo pipefail
+          for IMAGE_REF in \
+            "saelix/sencho-recovery-helper@${HELPER_DIGEST}" \
+            "ghcr.io/studio-saelix/sencho-recovery-helper@${HELPER_DIGEST}"
+          do
+            cosign attest --yes --predicate sencho-recovery-helper.sbom.cdx.json --type cyclonedx "${IMAGE_REF}"
+            cosign attest --yes --predicate sencho-recovery-helper.sbom.spdx.json --type spdxjson "${IMAGE_REF}"
+            cosign attest --yes --predicate security/vex/sencho-recovery-helper.openvex.json --type openvex "${IMAGE_REF}"
+          done
+
+      - name: Upload recovery helper SBOM and VEX to GitHub Release
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            sencho-recovery-helper.sbom.cdx.json \
+            sencho-recovery-helper.sbom.spdx.json \
+            security/vex/sencho-recovery-helper.openvex.json \
             --repo "$GITHUB_REPOSITORY" \
             --clobber

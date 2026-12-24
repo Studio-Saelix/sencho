@@ -355,6 +355,8 @@ Every Sencho release image ships a set of verifiable supply-chain artifacts:
 - **SPDX 2.3 SBOM**: same inventory in SPDX format (`sbom.spdx.json`).
 - **OpenVEX document**: triage decisions for CVEs that appear in vendored third-party dependencies but are not reachable via Sencho's usage of those dependencies (`sencho.openvex.json`). These statements cover Sencho's own CI supply chain, not the scans Sencho runs on your images.
 
+The [recovery helper image](/operations/volume-recovery-points#the-helper-image) that runs volume recovery points is signed the same way and carries its own provenance, SBOMs and OpenVEX document (`sencho-recovery-helper.openvex.json`).
+
 For copy-paste verification commands, see [Verifying Images](/operations/verifying-images).
 
 ## Production hardening checklist
