@@ -445,10 +445,13 @@ describe('scheduled tasks', () => {
     expect(alertText(remoteAlert)).toContain(TEXT);
   });
 
-  it('leaves a task on a container alone when a Git stack has the same name', async () => {
+  it.each([1, Date.now() + 5000])('leaves a task on a container alone when a Git stack has the same name (log since %d)', async (at) => {
     gitSource('shop');
     const stop = task('Stop container', 'auto_stop', 'shop', localId, { error: OUTPUT });
     sql().prepare("UPDATE scheduled_tasks SET target_type = 'container'").run();
+    // Without an entry from before the run, the log cannot tell whether the task was edited.
+    sql().prepare('DELETE FROM audit_log').run();
+    audit('GET', '/api/stacks', localId, { at });
     const alert = notify('system', `Scheduled task "Stop container" (auto_stop) failed: ${OUTPUT}`, 'shop', { actor: 'system:scheduler' });
     await restartForTheFirstTime();
     expect([stop.error(), stop.last()]).toEqual([OUTPUT, OUTPUT]);

@@ -350,14 +350,13 @@ class TaskHistory {
     return at < this.auditSince || (this.lastEdit.get(task.id) ?? 0) >= at;
   }
 
-  /** The target of a task as it is now. A task on a container has none: a container can share the name of a stack. */
-  private currentTargets(task: Task): TaskTarget[] {
-    return task.target_type === 'container' ? [] : [{ action: task.action, target_id: task.target_id, node: task.node_id }];
-  }
-
-  /** The targets of a run, or `null` when nothing stored says what they were. */
+  /**
+   * The targets of a run, or `null` when nothing stored says what they were. A
+   * task on a container has none: a container can share the name of a stack.
+   */
   targetsOf(task: Task, startedAt: number, endedAt: number): TaskTarget[] | null {
-    if (!this.mayBeEditedSince(task, startedAt)) return this.currentTargets(task);
+    if (task.target_type === 'container') return [];
+    if (!this.mayBeEditedSince(task, startedAt)) return [{ action: task.action, target_id: task.target_id, node: task.node_id }];
     const named = (this.alertsByTaskName.get(task.name) ?? [])
       .filter(alert => alert.timestamp >= startedAt && alert.timestamp <= endedAt + ALERT_DELAY_MS)
       .map(alert => ({ action: alert.action, target_id: alert.stackName, node: 'any' as const }));
@@ -367,9 +366,9 @@ class TaskHistory {
   /** The targets an alert can be about: it names the stack and the action, and its task knows the node. */
   targetsOfAlert(alert: TaskAlert, name: string, action: string): TaskTarget[] {
     const owners = this.tasks.filter(t => t.name === name && t.action === action && t.target_id === alert.stack_name
-      && !this.mayBeEditedSince(t, alert.timestamp - ALERT_DELAY_MS));
+      && (t.target_type === 'container' || !this.mayBeEditedSince(t, alert.timestamp - ALERT_DELAY_MS)));
     return owners.length > 0
-      ? owners.flatMap(t => this.currentTargets(t))
+      ? owners.filter(t => t.target_type !== 'container').map(t => ({ action, target_id: t.target_id, node: t.node_id }))
       : [{ action, target_id: alert.stack_name, node: 'any' }];
   }
 }
