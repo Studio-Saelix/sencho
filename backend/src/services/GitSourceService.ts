@@ -2319,13 +2319,17 @@ export class GitSourceService {
     private async liveServiceFileKeys(stackName: string, nodeId: number): Promise<readonly ServiceFileKey[]> {
         const both = ['env_file', 'label_file'] as const;
         try {
-            const stackDir = path.join(NodeRegistry.getInstance().getComposeDir(nodeId), stackName);
+            const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
+            const stackDir = path.resolve(composeDir, stackName);
             const spec = DatabaseService.getInstance().getGitSource(stackName)?.applied_deploy_spec;
             const files = spec?.files.length ? spec.files : [PRIMARY_COMPOSE_FILENAME];
             const contextDir = spec?.contextDir ?? null;
             const envFiles = (await authoredComposeEnvFileArgs(stackName, nodeId)).filter((arg) => arg !== '--env-file');
             const discovery = ComposeInputDiscoveryService.getInstance();
-            await fsPromises.access(path.join(stackDir, files[0]));
+            const primary = path.resolve(stackDir, files[0]);
+            // Inline barriers at the access sink (CodeQL path-injection).
+            if (!stackDir.startsWith(composeDir + path.sep) || !primary.startsWith(composeDir + path.sep)) return both;
+            await fsPromises.access(primary);
             if (await discovery.composeFileVariableRefusal(stackDir, files, contextDir, envFiles) !== null) return both;
             const { refusal, fileKeys } = await discovery.checkStagedProject(stackDir, files, contextDir);
             return refusal === null ? fileKeys : both;
