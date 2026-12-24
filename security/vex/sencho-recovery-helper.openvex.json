@@ -3,10 +3,10 @@
   "@id": "https://github.com/studio-saelix/sencho/security/vex/sencho-recovery-helper.openvex.json",
   "author": "Studio Saelix",
   "role": "Vendor",
-  "timestamp": "2026-10-31T00:00:00Z",
+  "timestamp": "2026-12-24T00:00:00Z",
   "last_updated": "2026-12-24T00:00:00Z",
   "version": 2,
-  "tooling": "Written by hand from Trivy scans of the recovery helper image (docker/recovery-helper). The helper's dependency floors are carried in its Dockerfile, so a finding is normally fixed by raising a version rather than suppressed.",
+  "tooling": "Based on Trivy scans of the recovery helper image (docker/recovery-helper) and the Go vulnerability database. The helper's dependency floors are carried in its Dockerfile, so a finding is normally fixed by raising a version rather than suppressed.",
   "statements": [
     {
       "vulnerability": {
@@ -28,7 +28,7 @@
         }
       ],
       "status": "fixed",
-      "status_notes": "Fixed by building /restic and /sencho-recovery-probe with Go 1.27.5, the first 1.27 release with the fix. Helper images built with Go 1.27.4 carry this finding in both binaries. The two subcomponents are the same component, as Trivy and as the attested SBOMs spell it."
+      "status_notes": "Fixed by building /restic and /sencho-recovery-probe with Go 1.27.5, the first 1.27 release with the fix, and by building /restic with golang.org/x/net v0.64.0, the first release of that module with the fix. /restic needed both. Helper images built with Go 1.27.4 carry this finding in both binaries. The two subcomponents are the same component, as Trivy and as the attested SBOMs spell it."
     },
     {
       "vulnerability": {

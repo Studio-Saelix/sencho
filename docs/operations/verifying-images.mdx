@@ -149,7 +149,7 @@ cosign verify-attestation \
   "$HELPER" | jq -r '.payload' | base64 -d | jq
 ```
 
-The provenance command above works on `"$HELPER"` too. The same files are GitHub Release assets: `sencho-recovery-helper.sbom.cdx.json`, `sencho-recovery-helper.sbom.spdx.json` and `sencho-recovery-helper.openvex.json`.
+The provenance command above works on `"$HELPER"` too. The SBOMs and the VEX document are also GitHub Release assets: `sencho-recovery-helper.sbom.cdx.json`, `sencho-recovery-helper.sbom.spdx.json` and `sencho-recovery-helper.openvex.json`.
 
 To scan the helper with its own VEX document applied:
 
@@ -166,8 +166,10 @@ trivy image \
 
 The Sencho VEX document says nothing about the helper, and the helper's says nothing about Sencho.
 
+If you set `SENCHO_RECOVERY_HELPER_IMAGE` yourself, your node starts that helper instead. Cosign cannot verify a bare image id, so verify the registry digest before you load the image on an air-gapped host.
+
 <Note>
-Helper SBOM and VEX attestations and release assets are available from release 0.100.0. Earlier helper images are signed, but `cosign verify-attestation` fails on them because they have no attestations.
+Helper SBOM and VEX attestations and release assets are available from release 0.100.0. Earlier release helper images are signed and carry provenance, but `cosign verify-attestation` fails on them because they have no SBOM or VEX attestations. Preview and integration builds use their own helper images, which are not signed.
 </Note>
 
 ## Available tags

@@ -351,7 +351,7 @@ Every Sencho release image ships a set of verifiable supply-chain artifacts:
 
 - **Cosign signature** (keyless, GitHub OIDC): every tag is signed by digest and recorded in the Sigstore Rekor transparency log. No private key is stored anywhere.
 - **SLSA provenance attestation**: produced by BuildKit at build time, describes the exact source commit, build inputs, and build steps.
-- **CycloneDX 1.6 SBOM**: full package inventory in CycloneDX format, attached as a cosign attestation and downloadable as a GitHub Release asset (`sbom.cdx.json`).
+- **CycloneDX SBOM**: full package inventory in CycloneDX format, attached as a cosign attestation and downloadable as a GitHub Release asset (`sbom.cdx.json`).
 - **SPDX 2.3 SBOM**: same inventory in SPDX format (`sbom.spdx.json`).
 - **OpenVEX document**: triage decisions for CVEs that appear in vendored third-party dependencies but are not reachable via Sencho's usage of those dependencies (`sencho.openvex.json`). These statements cover Sencho's own CI supply chain, not the scans Sencho runs on your images.
 
