@@ -4,6 +4,16 @@ import { notifyPreferenceWrite, type PreferenceField } from '@/lib/preferences/p
 
 export type PaneMode = 'fixed' | 'resizable';
 
+/** The mode of every pane that has no saved choice. A saved 'fixed' always wins.
+ *  The backend preference schema mirrors this value. */
+export const DEFAULT_PANE_MODE: PaneMode = 'resizable';
+
+/** For a pane whose default width means "never sized": a size the user picked
+ *  must not be stored as that value. */
+export function chosenPaneWidth(width: number, defaultWidth: number): number {
+  return width === defaultWidth ? width + 1 : width;
+}
+
 export interface PaneWidthBounds {
   min: number;
   max: number;
@@ -48,12 +58,12 @@ export function createPaneLayoutPreference(definition: PaneLayoutDefinition) {
   }
 
   function currentMode(): PaneMode {
-    if (typeof window === 'undefined') return 'fixed';
+    if (typeof window === 'undefined') return DEFAULT_PANE_MODE;
     try {
       const raw = window.localStorage.getItem(definition.modeKey);
-      return isPaneMode(raw) ? raw : 'fixed';
+      return isPaneMode(raw) ? raw : DEFAULT_PANE_MODE;
     } catch {
-      return 'fixed';
+      return DEFAULT_PANE_MODE;
     }
   }
 
