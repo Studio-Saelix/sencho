@@ -85,6 +85,15 @@ export interface FsRootDeclaration {
   readonly: boolean;
 }
 
+/** One service's use of a named volume, with the host path the volume is declared to mount. */
+export interface DeclaredVolumeMount {
+  /** Resolved Docker volume name. */
+  name: string;
+  /** The declared `o=bind` device, or null when the declaration names none (an external volume, for one). */
+  bindDevice: string | null;
+  readOnly: boolean;
+}
+
 /** One stack's recovery roots, with how its model was read. */
 export interface FsRootListing {
   /**
@@ -95,6 +104,8 @@ export interface FsRootListing {
    */
   outcome: 'rendered' | 'absent' | 'unrenderable';
   roots: FsRootDeclaration[];
+  /** The named volumes the services mount. Empty unless the model was rendered. */
+  volumeMounts: DeclaredVolumeMount[];
 }
 
 export interface StackFileRoot {
@@ -566,8 +577,7 @@ export class StackFileRootsService {
 
   /**
    * The cached recovery roots of a stack, or null when none are cached. Never
-   * renders, so a node-wide read can use what other requests already paid for
-   * and fall back to the node-wide check for the rest.
+   * renders, so a node-wide read can use what other requests already paid for.
    */
   peekFsRoots(stackName: string): FsRootListing | null {
     const cached = fsRootsCache.get(this.cacheKey(stackName));
@@ -575,9 +585,39 @@ export class StackFileRootsService {
   }
 
   /**
+   * What is known of a stack's roots without a render: its source directory. The
+   * binds are unknown, so the outcome is the one a model that will not render has.
+   * A name `listFsRoots` refuses is refused here too, so both answer alike.
+   */
+  async sourceOnlyFsRoots(stackName: string): Promise<FsRootListing> {
+    if (!isValidStackName(stackName)) {
+      throw Object.assign(new Error('Invalid stack name'), { code: 'INVALID_STACK_NAME' });
+    }
+    return { outcome: 'unrenderable', roots: [await this.sourceDeclaration(stackName)], volumeMounts: [] };
+  }
+
+  private async sourceDeclaration(stackName: string): Promise<FsRootDeclaration> {
+    const probed = await probeBindRootAccess(path.join(FileSystemService.getInstance(this.nodeId).getBaseDir(), stackName));
+    return {
+      rootId: STACK_SOURCE_ROOT_ID,
+      role: 'stack_source',
+      senchoPath: probed.canonical,
+      declaredSources: [],
+      mounts: [],
+      label: 'Stack source',
+      accessible: probed.accessible,
+      isDirectory: probed.isDir,
+      dangerous: false,
+      managedSourceOverlap: false,
+      readonly: false,
+    };
+  }
+
+  /**
    * The directories a stack's recovery points may cover: the stack source and
    * every bind group, each with the explorer's own verdicts. Never a client
-   * path: the caller matches a server-minted `rootId` against this list.
+   * path: the caller matches a server-minted `rootId` against this list. The
+   * named volumes the services mount come with them, for the dependency check.
    *
    * `fresh` bypasses the cache, for a caller about to change data.
    */
@@ -592,24 +632,11 @@ export class StackFileRootsService {
     }
     const baseDir = FileSystemService.getInstance(this.nodeId).getBaseDir();
     const stackDir = path.join(baseDir, stackName);
-    const canonicalStackDir = await probeBindRootAccess(stackDir);
-    const source: FsRootDeclaration = {
-      rootId: STACK_SOURCE_ROOT_ID,
-      role: 'stack_source',
-      senchoPath: canonicalStackDir.canonical,
-      declaredSources: [],
-      mounts: [],
-      label: 'Stack source',
-      accessible: canonicalStackDir.accessible,
-      isDirectory: canonicalStackDir.isDir,
-      dangerous: false,
-      managedSourceOverlap: false,
-      readonly: false,
-    };
+    const source = await this.sourceDeclaration(stackName);
     const model = await renderStackModel(this.nodeId, stackName);
-    if (model === 'unrenderable') return { outcome: 'unrenderable', roots: [source] };
+    if (model === 'unrenderable') return { outcome: 'unrenderable', roots: [source], volumeMounts: [] };
     if (model === null) {
-      const listing: FsRootListing = { outcome: 'absent', roots: [source] };
+      const listing: FsRootListing = { outcome: 'absent', roots: [source], volumeMounts: [] };
       fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
       return listing;
     }
@@ -618,7 +645,7 @@ export class StackFileRootsService {
     for (const group of (await this.groupBinds(model, stackDir)).values()) {
       // A bind of the stack directory itself is the stack source root, declared
       // a second time: its declarations are aliases of that root.
-      if (group.canonical === stackDir || group.canonical === canonicalStackDir.canonical) {
+      if (group.canonical === stackDir || group.canonical === source.senchoPath) {
         source.declaredSources.push(...group.declaredSources);
         source.mounts.push(...group.mounts);
         continue;
@@ -639,7 +666,13 @@ export class StackFileRootsService {
       });
     }
     source.declaredSources.sort();
-    const listing: FsRootListing = { outcome: 'rendered', roots };
+    const volumeMounts: DeclaredVolumeMount[] = [];
+    for (const mount of model.services.flatMap((service) => service.storageMounts ?? [])) {
+      if (mount.type !== 'named' || !mount.source) continue;
+      const volume = model.volumes[mount.source];
+      volumeMounts.push({ name: volume?.name ?? mount.source, bindDevice: volume?.bindDevice ?? null, readOnly: mount.readOnly });
+    }
+    const listing: FsRootListing = { outcome: 'rendered', roots, volumeMounts };
     fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
     return listing;
   }

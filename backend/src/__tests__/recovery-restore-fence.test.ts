@@ -163,7 +163,7 @@ describe('the fence record', () => {
       member({ containerId: 'c2', restartPolicy: { Name: 'on-failure', MaximumRetryCount: 3 }, wasRunning: false }),
     ]);
     await fence.releaseRestoreFence(
-      intentId, fake.docker, fence.RestoreFenceStore.getInstance().listMembers(intentId), { restart: true },
+      intentId, fake.docker, { restart: true },
     );
 
     const c1 = fake.containers.get('c1');
@@ -183,9 +183,34 @@ describe('the fence record', () => {
     fake.failOn = (call) => (call === 'update:c1' ? new Error('daemon gone') : null);
     fence.RestoreFenceStore.getInstance().recordMembers(intentId, [member()]);
     await expect(fence.releaseRestoreFence(
-      intentId, fake.docker, fence.RestoreFenceStore.getInstance().listMembers(intentId), { restart: true },
+      intentId, fake.docker, { restart: true },
     )).rejects.toMatchObject({ errorClass: 'fence_unavailable' });
     expect(intents.RestoreIntentStore.getInstance().get(intentId)?.fenceState).toBe('release_failed');
+  });
+
+  it.each([['leaves out', 'build'], ['logs', '']])('%s why Docker does not start a container when a stack from Git used "%s" from outside', async (kind, inputs) => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const nodeId = NodeRegistryModule.NodeRegistry.getInstance().getDefaultNodeId();
+    DatabaseService.getInstance().setSystemState(`git_outside_inputs:${nodeId}:built`, inputs);
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const intentId = seedIntent('swapped');
+    const fake = fakeDocker({ containers: [container({ Id: 'c1' })] });
+    const getContainer = fake.docker.getContainer.bind(fake.docker);
+    let refused = false;
+    // Docker refuses the start, and then does not say which stack the container is of.
+    fake.docker.getContainer = ((id: string) => {
+      const found = getContainer(id);
+      const inspect = found.inspect.bind(found);
+      return Object.assign(found, {
+        start: () => { refused = true; return Promise.reject(Object.assign(new Error('unable to find user zorp'), { statusCode: 500 })); },
+        inspect: () => (refused ? Promise.reject(new Error('no answer')) : inspect()),
+      });
+    }) as typeof getContainer;
+    fence.RestoreFenceStore.getInstance().recordMembers(intentId, [member()]);
+    await expect(fence.releaseRestoreFence(intentId, fake.docker, { restart: true, nodeId })).rejects.toMatchObject({ errorClass: 'fence_unavailable' });
+    const text = JSON.stringify(logged.mock.calls);
+    expect(text.includes('zorp')).toBe(kind === 'logs');
+    expect(text.includes('Docker could not start the container')).toBe(kind === 'leaves out');
   });
 });
 
@@ -232,7 +257,7 @@ describe('what the fence closes', () => {
     store.recordMembers(intentId, [member()]);
     store.setFenceState(intentId, 'held');
     expect(locks.StackOpLockService.getInstance().tryAcquire(1, 'stack-dir', 'start', 'alice').acquired).toBe(false);
-    intents.RestoreIntentStore.getInstance().setFenceState(intentId, 'released');
+    fence.RestoreFenceStore.getInstance().setFenceState(intentId, 'released');
     intents.RestoreIntentStore.getInstance().advance(intentId, 'rolled_back');
     expect(locks.StackOpLockService.getInstance().tryAcquire(1, 'stack-dir', 'start', 'alice').acquired).toBe(true);
   });
@@ -501,7 +526,7 @@ describe('a start that races the fence', () => {
       member({ containerId: 'c2', containerName: 'two-1', restartPolicy: { Name: 'always' }, wasRunning: true }),
     ]);
     await fence.releaseRestoreFence(
-      intentId, fake.docker, fence.RestoreFenceStore.getInstance().listMembers(intentId), { restart: true },
+      intentId, fake.docker, { restart: true },
     );
     // A removed container has no policy to restore, so it cannot hold the volume
     // fenced; the others are still released.

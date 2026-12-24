@@ -1,4 +1,5 @@
 import net from 'net';
+import { isDebugEnabled } from '../utils/debug';
 import { sanitizeForLog } from '../utils/safeLog';
 
 /**
@@ -111,6 +112,12 @@ export class MeshForwarder {
             try { source.destroy(); } catch { /* ignore */ }
             return;
         }
+        // The host resolves the target before it attaches its own listeners,
+        // so handle source errors from the start. Node destroys the socket
+        // itself; the host checks for that once the target is known.
+        source.on('error', (err) => {
+            if (isDebugEnabled()) console.debug('[MeshForwarder:diag] source socket error:', sanitizeForLog(err.message));
+        });
         // Defer to the host for resolve + splice. MeshForwarder itself does
         // not look at the source bytes; routing lives on MeshService where
         // the alias map and the cross-node bridge dispatch are.

@@ -1,12 +1,15 @@
 import { EventEmitter } from 'events';
+import type { ClientRequest, IncomingMessage } from 'http';
 import WebSocket from 'ws';
 import { MAX_FRAME_SIZE_BYTES } from '../pilot/protocol';
 import { PilotTunnelBridge, type MeshTunnelHandle } from './PilotTunnelBridge';
 import { PilotTunnelManager } from './PilotTunnelManager';
-import { NodeRegistry } from './NodeRegistry';
+import { NodeRegistry, type ProxyTarget } from './NodeRegistry';
+import { normalizeNodeAddress } from '../helpers/nodeAddress';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { httpUrlToWs } from '../utils/wsUrl';
 import { isDebugEnabled } from '../utils/debug';
+import { logWsError } from '../utils/wsErrorLog';
 import { PilotMetrics } from './PilotMetrics';
 import type { MeshActivityType } from './MeshService';
 import { LicenseService } from './LicenseService';
@@ -235,6 +238,19 @@ export class MeshProxyTunnelDialer extends EventEmitter {
         try { bridge.close(1000, reason); } catch { /* ignore */ }
     }
 
+    /**
+     * Replace the bridge after the node's address or token changed: close the
+     * open one, wait for a dial already under way (it drops its connection when
+     * it finds the node changed), and dial the saved target. A failure cached
+     * for the old target does not hold the new one back.
+     */
+    public async redialBridge(nodeId: number, reason: string): Promise<MeshTunnelHandle | null> {
+        this.closeBridge(nodeId, reason);
+        await this.inflight.get(nodeId);
+        this.recentFailures.delete(nodeId);
+        return this.ensureBridge(nodeId);
+    }
+
     /** Stop the idle-check timer and tear down every open bridge. */
     public stop(): void {
         this.stopped = true;
@@ -320,6 +336,9 @@ export class MeshProxyTunnelDialer extends EventEmitter {
                 handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
                 maxPayload: MAX_FRAME_SIZE_BYTES,
             });
+            // Stays for the life of the socket: `awaitOpen` and the bridge
+            // only listen for the part of it they own.
+            ws.on('error', (err) => logWsError('MeshProxyDialer', err));
         } catch (err) {
             const failure = classifyDialError(err);
             this.recordFailure(nodeId, failure.code, failure.message);
@@ -329,11 +348,6 @@ export class MeshProxyTunnelDialer extends EventEmitter {
         try {
             await this.awaitOpen(ws);
         } catch (err) {
-            // `awaitOpen` removes the 'error' listener on reject; calling
-            // `close()` on a still-CONNECTING socket emits a tail 'error'
-            // ('WebSocket was closed before the connection was established')
-            // that would otherwise propagate as an unhandled exception.
-            ws.on('error', () => { /* swallow tail error */ });
             try { ws.close(); } catch { /* ignore */ }
             const failure = classifyDialError(err);
             this.recordFailure(nodeId, failure.code, failure.message);
@@ -356,6 +370,13 @@ export class MeshProxyTunnelDialer extends EventEmitter {
 
         if (this.stopped) {
             try { bridge.close(1001, 'dialer shutdown'); } catch { /* ignore */ }
+            return null;
+        }
+
+        // The node can move, get another token or be removed while its dial is
+        // opening. This connection then belongs to the old target.
+        if (!this.isCurrentTarget(nodeId, target)) {
+            try { bridge.close(1000, 'node changed'); } catch { /* ignore */ }
             return null;
         }
 
@@ -386,6 +407,13 @@ export class MeshProxyTunnelDialer extends EventEmitter {
         return bridge;
     }
 
+    private isCurrentTarget(nodeId: number, target: ProxyTarget): boolean {
+        const current = NodeRegistry.getInstance().getProxyTarget(nodeId);
+        return current !== null
+            && current.apiToken === target.apiToken
+            && normalizeNodeAddress(current.apiUrl) === normalizeNodeAddress(target.apiUrl);
+    }
+
     /** Loaded lazily on the first dial and cached once it parses; a failed parse is retried on the next dial, and changing a loaded configuration needs a restart. */
     private dialConfig: MeshProxyDialConfig | null = null;
 
@@ -396,21 +424,24 @@ export class MeshProxyTunnelDialer extends EventEmitter {
 
     private awaitOpen(ws: WebSocket): Promise<void> {
         return new Promise<void>((resolve, reject) => {
-            const cleanup = () => {
-                ws.removeAllListeners('open');
-                ws.removeAllListeners('error');
-                ws.removeAllListeners('unexpected-response');
-            };
-            ws.once('open', () => { cleanup(); resolve(); });
-            ws.once('error', (err) => { cleanup(); reject(err); });
-            ws.once('unexpected-response', (_req, res) => {
+            const onOpen = () => { cleanup(); resolve(); };
+            const onError = (err: Error) => { cleanup(); reject(err); };
+            const onUnexpectedResponse = (_req: ClientRequest, res: IncomingMessage) => {
                 cleanup();
                 const err = new Error(`upgrade failed: HTTP ${res.statusCode}`) as UpgradeFailure;
                 err.httpStatus = res.statusCode ?? 0;
                 err.httpHeaders = res.headers;
                 try { res.resume(); } catch { /* ignore */ }
                 reject(err);
-            });
+            };
+            const cleanup = () => {
+                ws.off('open', onOpen);
+                ws.off('error', onError);
+                ws.off('unexpected-response', onUnexpectedResponse);
+            };
+            ws.once('open', onOpen);
+            ws.once('error', onError);
+            ws.once('unexpected-response', onUnexpectedResponse);
         });
     }
 

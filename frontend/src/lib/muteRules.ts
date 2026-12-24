@@ -1,4 +1,5 @@
 import { apiFetch } from '@/lib/api';
+import { ownNodeTarget } from '@/lib/ownNode';
 import { toast } from '@/components/ui/toast-store';
 import { CATEGORY_LABELS } from '@/lib/notificationCategories';
 import type { NotificationCategory, NotificationItem } from '@/components/dashboard/types';
@@ -44,11 +45,19 @@ const DEFAULT_BODY = {
     levels: null as MuteRuleLevel[] | null,
 };
 
-export async function createMuteRule(draft: MuteRuleDraft): Promise<{ ok: boolean; error?: string }> {
+/**
+ * Create a mute rule on this instance, which owns the rules for the whole fleet.
+ * `ownNodeId` is `namedOwnNodeId(nodes)`: the endpoint refuses a request that
+ * resolves to a remote node, which one naming no node does with a remote default.
+ */
+export async function createMuteRule(
+    draft: MuteRuleDraft,
+    ownNodeId: number | null,
+): Promise<{ ok: boolean; error?: string }> {
     try {
         const res = await apiFetch('/notification-suppression-rules', {
             method: 'POST',
-            localOnly: true,
+            ...ownNodeTarget(ownNodeId),
             body: JSON.stringify({ ...DEFAULT_BODY, ...draft }),
         });
         if (res.ok) {
@@ -64,9 +73,10 @@ export async function createMuteRule(draft: MuteRuleDraft): Promise<{ ok: boolea
 
 export async function createMuteRuleWithToast(
     draft: MuteRuleDraft,
+    ownNodeId: number | null,
     successMessage = 'Mute rule created. Open Settings · Mute Rules to edit it.',
 ): Promise<boolean> {
-    const result = await createMuteRule(draft);
+    const result = await createMuteRule(draft, ownNodeId);
     if (result.ok) {
         toast.success(successMessage);
         return true;
@@ -188,11 +198,12 @@ export function muteDraftFromNotification(
 export async function createMuteFromNotification(
     notif: NotificationItem,
     mode: BellMuteMode,
+    ownNodeId: number | null,
 ): Promise<boolean> {
     const draft = muteDraftFromNotification(notif, mode);
     if (!draft) {
         toast.error('This notification cannot be muted with that shortcut.');
         return false;
     }
-    return createMuteRuleWithToast(draft);
+    return createMuteRuleWithToast(draft, ownNodeId);
 }

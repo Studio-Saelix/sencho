@@ -38,6 +38,7 @@ import { GitSourceService, sweepStaleTempDirs as sweepStaleGitTempDirs, sweepGit
 import { assertCreatesSettled, reclassifyInterruptedOperations, resolveInterruptedCreates } from '../services/gitops/createRecovery';
 import { loadMigrationManifests, migrateDirectGitStacks, migrateInlineBlueprints } from '../services/gitops/migrate';
 import { setGitOpsEventSink } from '../services/gitops/publish';
+import { GitOpsDecryptOverlay } from '../services/gitops/sops/overlay';
 import { SourceController } from '../services/gitops/SourceController';
 import { NotificationService } from '../services/NotificationService';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -127,10 +128,11 @@ export function reconcilePilotComposeDir(): boolean {
   return true;
 }
 
-function clearSelfContainerNotificationRouting(): void {
+/** Exported so the node it clears is directly testable. */
+export function clearSelfContainerNotificationRouting(): void {
   const identity = SelfIdentityService.getInstance().getIdentity();
   const changed = DatabaseService.getInstance().clearSelfContainerNotificationRouting(
-    NodeRegistry.getInstance().getDefaultNodeId(),
+    NodeRegistry.getInstance().getOwnRecordsNodeId(),
     {
       containerName: identity.containerName,
       composeProjectName: identity.composeProjectName,
@@ -138,6 +140,26 @@ function clearSelfContainerNotificationRouting(): void {
   );
   if (changed > 0) {
     console.log(`[Startup] Cleared stack routing from ${changed} Sencho self-container notification(s)`);
+  }
+}
+
+/**
+ * Remove the decrypt overlays a stopped process left.
+ *
+ * Must finish before any startup step that can deploy, roll back or recover a
+ * stack, because each of those builds its own overlay. A failure is logged and
+ * Sencho still starts; the next start tries again.
+ */
+export async function sweepLeftoverDecryptOverlays(): Promise<void> {
+  try {
+    const result = await GitOpsDecryptOverlay.getInstance().sweepLeftovers();
+    if (result.status === 'in_use') {
+      console.warn('[GitOpsSops] Another Sencho process on this data folder is using or removing decrypted files, so this start removed none. Any left over are removed at the next start.');
+    } else if (result.removed > 0) {
+      console.log(`[GitOpsSops] Removed ${result.removed} leftover decrypt folder(s)`);
+    }
+  } catch (err) {
+    console.warn('[GitOpsSops] Leftover decrypt folders could not be removed:', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -213,10 +235,12 @@ export function runRecoveryReconcile(): void {
 export function startRecoveryEngine(): void {
   if (DatabaseService.getInstance().getRecoverySchemaOutcome().kind !== 'current') return;
   try {
-    const localNode = DatabaseService.getInstance().getDefaultNode();
-    if (!localNode) return;
-    registerResticEngine(localNode.id);
-    void RecoveryEngineService.getInstance(localNode.id).runBootSequence().catch((err: unknown) => {
+    // This machine's own node, never the default one: an operator can make a
+    // remote node the default, and that node runs its own engine.
+    const localNodeId = NodeRegistry.getInstance().getLocalNodeId();
+    if (localNodeId === null) return;
+    registerResticEngine(localNodeId);
+    void RecoveryEngineService.getInstance(localNodeId).runBootSequence().catch((err: unknown) => {
       console.error('[Startup] Recovery engine boot failed:', err instanceof Error ? err.message : String(err));
     });
   } catch (err) {
@@ -313,6 +337,8 @@ export async function startServer(server: Server): Promise<void> {
   // costs nothing; the closure resolves the notification service lazily, so it
   // can be installed as soon as the database is up.
   setGitOpsEventSink((event) => NotificationService.getInstance().broadcastEvent(event));
+
+  await sweepLeftoverDecryptOverlays();
 
   // Deletion-intent reconciliation must finish before mutation-capable
   // background services or HTTP accept traffic that could recreate a stack
@@ -561,11 +587,6 @@ export async function startServer(server: Server): Promise<void> {
   sweepStaleGitTempDirs().catch((err) => {
     console.warn('[GitSource] Temp dir sweep failed:', (err as Error).message);
   });
-  import('../services/gitops/sops/overlay').then(({ GitOpsDecryptOverlay }) =>
-    GitOpsDecryptOverlay.getInstance().sweepStale().catch((err) => {
-      console.warn('[GitOpsSops] Overlay sweep failed:', err instanceof Error ? err.message : String(err));
-    }),
-  );
   sweepStaleTrivyTempDirs().catch((err) => {
     console.warn('[Trivy] Temp dir sweep failed:', (err as Error).message);
   });

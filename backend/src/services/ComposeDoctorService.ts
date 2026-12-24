@@ -38,6 +38,8 @@ import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { parseUnsetEnvVars, parseMissingRequiredVars, readEnvFileKeys } from '../helpers/envVarParse';
 import { resolveStackEnvSources, type StackEnvSources } from '../helpers/envFileResolution';
+import { shownModel } from './shownModel';
+import { showProxyRoutes } from '../helpers/outsideServiceFiles';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSelfStack } from '../helpers/selfStackGuard';
 import { classifyUnsetEnvVars, type LiteralDollarWarning } from '../helpers/unsetEnvClassification';
@@ -410,6 +412,7 @@ export class ComposeDoctorService {
     let model: EffectiveModel | null = null;
     let unsetEnvVars: string[] = [];
     let literalDollarWarnings: LiteralDollarWarning[] = [];
+    let envFileVariablesChecked = true;
     let missingEnvFiles: MissingEnvFile[] = [];
 
     // The env context is the resolved env sources plus the key names of every
@@ -436,12 +439,17 @@ export class ComposeDoctorService {
     const envContextAvailable = envContext !== null;
 
     try {
-      const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
+      const composeService = ComposeService.getInstance(nodeId);
+      const result = await composeService.renderConfig(stackName);
       if (result.rendered !== null) {
         // Unset-variable warnings come from stderr and do not depend on the
         // model parsing, so capture them before attempting the parse, so a parse
         // failure does not also suppress the env-unset findings.
-        const rawUnset = parseUnsetEnvVars(result.stderr);
+        // For a project from Git, the variables inside its env and label files
+        // are not among them: a name there can be part of a value.
+        envFileVariablesChecked = !result.warningsLeftOut;
+        const warnings = result.warningsLeftOut ? await composeService.composeFileWarnings(stackName) : result.stderr;
+        const rawUnset = parseUnsetEnvVars(warnings ?? '');
         if (envContext) {
           const classified = classifyUnsetEnvVars(rawUnset, envContext.sources, envContext.fileKeys);
           unsetEnvVars = classified.intentional;
@@ -453,7 +461,10 @@ export class ComposeDoctorService {
           literalDollarWarnings = rawUnset.length > 0 ? [{ likelySecret: false }] : [];
         }
         try {
-          model = parseEffectiveModel(JSON.parse(result.rendered), stackName);
+          const shown = await shownModel(nodeId, stackName, result.rendered);
+          const parsedModel = parseEffectiveModel(shown.full, stackName);
+          showProxyRoutes(parsedModel, shown);
+          model = parsedModel;
           renderable = true;
         } catch (parseErr) {
           // A V8 parse error can quote a short source excerpt of the rendered
@@ -518,6 +529,7 @@ export class ComposeDoctorService {
       hasAccessUrls,
       exposureAvailable,
       envContextAvailable,
+      envFileVariablesChecked,
       isSelfStack: selfStack,
       meshManaged,
       healthchecks,

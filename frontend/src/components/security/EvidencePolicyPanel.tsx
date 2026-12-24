@@ -15,6 +15,7 @@ import { useAuth } from '@/context/AuthContext';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/segmented-control';
+import { hitTarget } from '@/lib/hit-target';
 
 type Outcome = 'allow' | 'warn' | 'block';
 
@@ -264,7 +265,7 @@ export function EvidencePolicyPanel({ nodeId, nodeName }: { nodeId: number; node
           type="button"
           onClick={() => void retry()}
           disabled={retrying}
-          className="mt-2 text-xs underline underline-offset-2 disabled:cursor-default disabled:no-underline"
+          className={hitTarget('grow', 'mt-2 text-xs underline underline-offset-2 disabled:cursor-default disabled:no-underline')}
         >
           {retrying ? 'Retrying…' : 'Try again'}
         </button>

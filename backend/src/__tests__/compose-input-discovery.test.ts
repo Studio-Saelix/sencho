@@ -192,6 +192,13 @@ services:
         expect(result.refusals.some((r) => r.kind === 'special-file')).toBe(true);
     });
 
+    it.skipIf(process.platform === 'win32')('refuses an included pipe without waiting on it', async () => {
+        const clone = makeClone({ 'compose.yaml': 'include: [part.yaml]\nservices:\n  web:\n    image: nginx\n' });
+        execFileSync('mkfifo', [path.join(clone, 'part.yaml')]);
+        const result = await discovery().discoverFromClone({ cloneDir: clone, composePaths: ['compose.yaml'], contextDir: null, bounds: BOUNDS });
+        expect(result.refusals.map((r) => r.reason)).toContainEqual(expect.stringContaining('part.yaml is unreadable'));
+    });
+
     it('refuses paths inside submodules', async () => {
         const clone = makeClone({
             '.gitmodules': '[submodule "vendor"]\n\tpath = vendor/lib\n',

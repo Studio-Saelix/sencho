@@ -1,9 +1,10 @@
 /**
  * Provider-webhook endpoint pruning: detaching a Git source or deleting its
  * stack must remove that stack's git_provider_endpoints rows (which hold
- * encrypted secrets) and their git_provider_deliveries history. FK cascades
- * are declarative-only in this codebase, so the deletes are explicit; these
- * tests pin the prune on both removal paths plus the single-endpoint DELETE.
+ * encrypted secrets) and their git_provider_deliveries history. Endpoints have
+ * no foreign key to the Git source, so their delete is explicit; deliveries
+ * cascade from the endpoint and are also deleted explicitly. These tests pin
+ * the prune on both removal paths plus the single-endpoint DELETE.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';

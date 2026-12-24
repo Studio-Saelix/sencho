@@ -243,7 +243,7 @@ export function TopExploitRiskList({
                     onInspect(f.scan_id);
                   }
                 }}
-                className={`grid ${EXPLOIT_GRID} cursor-pointer items-center gap-2 px-4 py-2 transition-colors hover:bg-glass-highlight`}
+                className={`grid ${EXPLOIT_GRID} cursor-pointer items-center gap-2 px-4 py-2 transition-colors hover:bg-glass-highlight max-md:min-h-11`}
               >
                 <span
                   className="h-[7px] w-[7px] shrink-0 justify-self-center rounded-full"

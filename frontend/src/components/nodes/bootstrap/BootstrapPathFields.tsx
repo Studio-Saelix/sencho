@@ -79,7 +79,7 @@ export function BootstrapPathFields({
           aria-expanded={advancedOpen}
           aria-controls={advancedOpen ? advancedId : undefined}
           onClick={() => onAdvancedOpenChange(!advancedOpen)}
-          className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50"
+          className="max-md:min-h-11 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50"
         >
           <ChevronRight
             className={cn('h-3.5 w-3.5 shrink-0 text-stat-subtitle transition-transform', advancedOpen && 'rotate-90')}

@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RepoTree, type RepoEntry } from '../helpers/repoTree';
+import { RepoTree, staysInFolder, type RepoEntry } from '../helpers/repoTree';
 
 describe.skipIf(process.platform === 'win32')('RepoTree', () => {
     let base: string;
@@ -153,5 +153,14 @@ describe.skipIf(process.platform === 'win32')('RepoTree', () => {
             return handle;
         });
         await expect(tree.read(entry)).rejects.toThrow(/changed/);
+    });
+
+    it('tells whether a path stays in a folder, also when nothing is there', () => {
+        fs.symlinkSync('real', path.join(clone, 'alias'));
+        fs.symlinkSync('../next', path.join(clone, 'beside'));
+        fs.symlinkSync('loop', path.join(clone, 'loop'));
+        for (const rel of ['', 'real/app.env', 'alias/app.env', 'alias', 'nothing/here']) expect(staysInFolder(clone, rel), rel).toBe(true);
+        for (const rel of ['beside', 'beside/app.env', 'beside/nothing', 'loop', '../next/app.env']) expect(staysInFolder(clone, rel), rel).toBe(false);
+        expect(staysInFolder(path.join(base, 'nothing'), 'app.env')).toBe(true);
     });
 });

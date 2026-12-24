@@ -27,6 +27,7 @@ import {
   type DockerEndpointProvider,
 } from '../DockerEndpointProvider';
 import { FleetSyncService } from '../FleetSyncService';
+import { runtimeLabelReader } from '../shownRuntimeLabels';
 import {
   hasSocketProxyNameHint,
   isDockerSocketDirectoryMount,
@@ -533,7 +534,7 @@ function normalizeLabels(row: SocketInventoryContainerRow): {
 } {
   const labels: SocketInventoryLabel[] = [];
   let truncated = false;
-  for (const [key, value] of Object.entries(row.labels)) {
+  for (const [key, value] of Object.entries(row.shownLabels ?? row.labels)) {
     if (!key) continue;
     if (labels.length >= MAX_LABELS) {
       truncated = true;
@@ -1396,6 +1397,10 @@ export async function loadSocketInventory(
     throw new SocketInventoryUnavailableError(message);
   }
   const { rows, listedContainers, truncated } = listing;
+  const readShownLabels = runtimeLabelReader(nodeId);
+  await Promise.all(rows.map(async (row) => {
+    row.shownLabels = (await readShownLabels({ name: row.name, labels: row.labels, imageLabels: null, imageId: row.imageId })).labels;
+  }));
 
   const self = await readSelf(deps, errors);
   // Ask the active Docker client which socket it dials: with DOCKER_HOST unset

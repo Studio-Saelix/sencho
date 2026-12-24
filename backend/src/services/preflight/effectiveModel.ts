@@ -19,6 +19,7 @@ import { cloudflaredCommandHints, tailscaleForwardFlags, type TailscaleForwardFl
 import { proxyRoutesFromLabels, type ProxyRoute } from '../network/proxyRoutes';
 import { PROXY_API_FLAG_KEYS } from '../../helpers/socketProxyIdentity';
 import { SECRET_VOLUME_LABEL } from '../../helpers/secretVolume';
+import { volumeBindDevice } from '../../utils/volumeBindDevice';
 
 /** A host-published port range declared by a service (start==end for one port). */
 export interface EffPortSpec {
@@ -180,6 +181,8 @@ export interface EffResource {
   hasLabels?: boolean;
   /** True when `labels` declares the reserved secret volume label key. Present only when true; values are never retained. */
   hasSecretLabel?: boolean;
+  /** Host path a volume with `o=bind` mounts. Present only for such a volume. */
+  bindDevice?: string;
 }
 
 export interface EffectiveModel {
@@ -548,6 +551,7 @@ function volumesFromContainersOf(volumesFrom: unknown): string[] {
 
 function parseResourceEntry(key: string, entry: unknown): EffResource {
   const o = (entry ?? {}) as Record<string, unknown>;
+  const bindDevice = volumeBindDevice(str(o.driver), o.driver_opts);
   return {
     name: str(o.name) ?? key,
     external: o.external === true,
@@ -560,6 +564,7 @@ function parseResourceEntry(key: string, entry: unknown): EffResource {
     ipv6Enabled: o.enable_ipv6 === true,
     hasLabels: isNonEmptyObject(o.labels),
     ...(declaresSecretLabel(o.labels) ? { hasSecretLabel: true } : {}),
+    ...(bindDevice !== null ? { bindDevice } : {}),
   };
 }
 

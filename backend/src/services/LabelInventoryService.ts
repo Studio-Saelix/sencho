@@ -7,6 +7,9 @@ import { ComposeService } from './ComposeService';
 import DockerController from './DockerController';
 import { buildAuthoredProject, correlateLabel, isActingReason, type AuthoredProject } from './composeSource';
 import { redactLabelValue } from '../helpers/labelValueRedaction';
+import { outsideLabelFiles, type ShownModel } from '../helpers/outsideServiceFiles';
+import { shownModel as readShownModel } from './shownModel';
+import { runtimeLabelReader, type ShownLabels } from './shownRuntimeLabels';
 import { DeploySpecRefusedError, ProjectEnvFileRefusedError } from '../utils/authoredComposeArgs';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -50,6 +53,8 @@ export interface ContainerLabelRow {
   service: string | null;
   state: string;
   labels: LabelValue[];
+  /** Labels were left out, because they can come from a label file outside the repository. */
+  labelsLeftOut?: true;
 }
 
 export interface LabelIndexContainerRef {
@@ -90,6 +95,8 @@ export interface StackLabelReplica {
   changed: string[];
   /** Runtime labels could not be read for this replica; reconciliation is skipped. */
   inspectFailed?: boolean;
+  /** Labels were left out, because they can come from a label file outside the repository. */
+  labelsLeftOut?: true;
 }
 
 /**
@@ -121,6 +128,8 @@ export interface StackServiceLabelRow {
   replicas: StackLabelReplica[];
   /** Authored origin by label key, for labels declared in Compose. */
   authored?: Record<string, LabelAuthoredOrigin>;
+  /** The label files outside the repository that the service names. Their labels are not listed. */
+  outsideLabelFiles?: string[];
 }
 
 export interface StackLabelInventory {
@@ -298,9 +307,11 @@ export async function buildNodeLabelInventory(
   const { map: imageLabelMap, partial: imagePartial } = await buildImageLabelMap(docker, rows.map(r => r.imageId));
 
   let missingImage = false;
-  const containers: ContainerLabelRow[] = rows.map((row) => {
+  const readShownLabels = runtimeLabelReader(nodeId);
+  const containers: ContainerLabelRow[] = await Promise.all(rows.map(async (row) => {
     const imageLabels = row.imageId ? (imageLabelMap.get(row.imageId) ?? null) : null;
     if (!row.imageId) missingImage = true;
+    const shown = await readShownLabels({ name: row.name, labels: row.labels, imageLabels });
     return {
       id: row.id,
       name: row.name,
@@ -309,11 +320,12 @@ export async function buildNodeLabelInventory(
       state: row.state,
       // Nothing here comes from a rendered Compose model, so a presentation label is inert; the protective
       // infrastructure label is reported as the guard reads it, because the guard acts across projects.
-      labels: Object.entries(row.labels).map(([key, value]) =>
+      labels: Object.entries(shown.labels).map(([key, value]) =>
         toLabelValue(key, value, resolveLabelSource(key, value, imageLabels), revealSecrets, deployedCopyBehavior(key, value, 'node-wide')),
       ).sort((a, b) => a.key.localeCompare(b.key)),
+      ...(shown.leftOut ? { labelsLeftOut: true } : {}),
     };
-  });
+  }));
 
   return {
     nodeId,
@@ -416,6 +428,7 @@ export async function buildStackLabelInventory(
   let renderFailed = false;
   const declaredByService = new Map<string, Record<string, string>>();
   let sencho: SenchoLabelResolution = unrenderableSenchoLabels();
+  let shownModel: ShownModel | null = null;
 
   const compose = ComposeService.getInstance(nodeId);
   let result: Awaited<ReturnType<typeof compose.renderConfig>>;
@@ -436,7 +449,8 @@ export async function buildStackLabelInventory(
 
   if (result.rendered !== null) {
     try {
-      const parsed = JSON.parse(result.rendered) as { services?: Record<string, { labels?: unknown }> };
+      shownModel = await readShownModel(nodeId, stackName, result.rendered);
+      const parsed = shownModel.parsed as { services?: Record<string, { labels?: unknown }> };
       for (const [serviceName, svc] of Object.entries(parsed.services ?? {})) {
         declaredByService.set(serviceName, parseLabelsMap(svc.labels));
       }
@@ -483,6 +497,12 @@ export async function buildStackLabelInventory(
     replicasByService.set(svc, list);
   }
 
+  const readShownLabels = runtimeLabelReader(nodeId);
+  const shownById = new Map<string, ShownLabels>(await Promise.all(inspected.map(async (replica) => [
+    replica.id,
+    await readShownLabels({ name: replica.name, labels: replica.labels, imageLabels: imageLabelMap.get(replica.imageId) ?? null }),
+  ] as const)));
+
   const serviceNames = new Set<string>([
     ...declaredByService.keys(),
     ...replicasByService.keys(),
@@ -511,7 +531,8 @@ export async function buildStackLabelInventory(
       if (!rep.imageId) partial = true;
       // Without a declared model, only compose-system keys can be attributed with
       // confidence; everything else is unknown, and reconciliation is skipped.
-      const runtimeLabels = Object.entries(rep.labels)
+      const shown = shownById.get(rep.id) ?? { labels: {} };
+      const runtimeLabels = Object.entries(shown.labels)
         .map(([key, value]) => {
           const source: LabelSource = renderFailed && !key.startsWith(COMPOSE_SYSTEM_PREFIX)
             ? 'unknown'
@@ -528,19 +549,23 @@ export async function buildStackLabelInventory(
       const { onlyInCompose, onlyOnContainer, inBoth, changed } = renderFailed
         ? { onlyInCompose: [], onlyOnContainer: [], inBoth: [], changed: [] }
         : reconcileKeys(declared, runtimeMap);
+      // A key the project declares is its own; any other one can be left out.
+      const onlyOnContainerShown = onlyOnContainer.filter((key) => Object.hasOwn(shown.labels, key));
       return {
         id: rep.id,
         name: rep.name,
         state: rep.state,
         runtimeLabels,
         onlyInCompose,
-        onlyOnContainer,
+        onlyOnContainer: onlyOnContainerShown,
         inBoth,
         changed,
+        ...(shown.leftOut ? { labelsLeftOut: true as const } : {}),
       };
     });
+    const outsideFiles = shownModel ? outsideLabelFiles(shownModel, service) : [];
 
-    return { service, declaredLabels, replicas, ...(authored ? { authored } : {}) };
+    return { service, declaredLabels, replicas, ...(authored ? { authored } : {}), ...(outsideFiles.length > 0 ? { outsideLabelFiles: outsideFiles } : {}) };
   });
 
   return {

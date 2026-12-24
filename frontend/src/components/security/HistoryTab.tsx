@@ -19,6 +19,7 @@ import { HistoryScanRow } from './SecurityMobile';
 import { packageCoverage } from '@/lib/scanCoverage';
 import type { VulnerabilityScan, ScanDetailTab, VulnSeverity } from '@/types/security';
 import { cardActionLabel } from '@/lib/a11yLabels';
+import { hitTarget } from '@/lib/hit-target';
 
 const PAGE_SIZE = 100;
 const SEVERITY_RANK: Record<VulnSeverity, number> = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, UNKNOWN: 0 };
@@ -52,7 +53,7 @@ function SortHead({ label, k, sortKey, sortDir, onSort, align }: {
 }) {
   return (
     <TableHead className={cn('text-[11px] cursor-pointer select-none', align === 'right' && 'text-right')}>
-      <button type="button" onClick={() => onSort(k)} className={cn('inline-flex items-center gap-1 hover:text-stat-value', align === 'right' && 'flex-row-reverse')}>
+      <button type="button" onClick={() => onSort(k)} className={hitTarget('grow', cn('inline-flex items-center gap-1 hover:text-stat-value', align === 'right' && 'flex-row-reverse'))}>
         {label}
         {sortKey === k && (sortDir === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />)}
       </button>

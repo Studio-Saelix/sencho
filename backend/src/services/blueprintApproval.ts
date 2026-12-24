@@ -15,6 +15,7 @@ export type PreviewAction =
     | 'remove'
     | 'check_observe'
     | 'check_enforce'
+    | 'redeploy_unconfirmed'
     | 'await_state_review'
     | 'await_evict_confirm'
     | 'clear_stale_guard'
@@ -43,6 +44,7 @@ const PLACE_EXECUTOR = new Set<PreviewAction>([
     'update',
     'check_observe',
     'check_enforce',
+    'redeploy_unconfirmed',
     'await_state_review',
     'clear_reversed_evict',
 ]);
@@ -74,6 +76,26 @@ export function actionKind(action: PreviewAction): ActionKind {
 
 export function isExecutorAction(action: PreviewAction): boolean {
     return !INFORMATIONAL.has(action);
+}
+
+export function driftCheckAction(driftMode: DriftMode): PreviewAction {
+    return driftMode === 'enforce' ? 'check_enforce' : 'check_observe';
+}
+
+/**
+ * The plan as a reconciler tick may run it.
+ *
+ * `redeploy_unconfirmed` is an operator's Apply on a deployment nothing has
+ * confirmed. No approval given earlier covers writing to that node, so an
+ * unattended pass checks it instead, in the Blueprint's own drift mode.
+ */
+export function unattendedActions(
+    driftMode: DriftMode,
+    actions: ConfirmableActionRef[],
+): ConfirmableActionRef[] {
+    return actions.map((ref) => (
+        ref.action === 'redeploy_unconfirmed' ? { nodeId: ref.nodeId, action: driftCheckAction(driftMode) } : ref
+    ));
 }
 
 /** Outcome derived when this confirmable action appears in a confirmed plan. */

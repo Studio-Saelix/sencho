@@ -33,7 +33,7 @@ function StepRow({ step }: { step: BootstrapPlanStep }) {
       )}
       {step.file && (
         <details className="rounded-md border border-card-border bg-muted/30">
-          <summary className="cursor-pointer px-2 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-stat-subtitle">
+          <summary className="max-md:min-h-11 cursor-pointer px-2 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-stat-subtitle">
             {step.file.path} ({step.file.mode}) · view content
           </summary>
           <pre className="max-h-64 overflow-auto border-t border-card-border p-2 font-mono text-[11px] text-foreground/90">{step.file.content}</pre>

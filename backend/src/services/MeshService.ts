@@ -3473,6 +3473,9 @@ export class MeshService extends EventEmitter implements MeshForwarderHost {
             try { src.destroy(); } catch { /* ignore */ }
             return;
         }
+        // The source can go away during the lookup. Its `close` has already
+        // fired then, so nothing would ever release a connection opened now.
+        if (src.destroyed) return;
         const upstream = net.createConnection({ host: ip, port: target.port });
         upstream.setTimeout(PROBE_TIMEOUT_MS);
         const stream = this.registerActiveStream(target.alias);
@@ -3756,8 +3759,11 @@ export class MeshService extends EventEmitter implements MeshForwarderHost {
             pendingBytes += chunk.length;
         });
         src.on('end', () => tcpStream.end());
-        src.on('close', () => { cleanupRecord(); try { tcpStream.destroy(); } catch { /* ignore */ } });
-        src.on('error', () => { cleanupRecord(); try { tcpStream.destroy(); } catch { /* ignore */ } });
+        const onSourceGone = () => { cleanupRecord(); try { tcpStream.destroy(); } catch { /* ignore */ } };
+        src.on('close', onSourceGone);
+        src.on('error', onSourceGone);
+        // The source can go away during the dial, before these listeners exist.
+        if (src.destroyed) onSourceGone();
     }
 
     private registerActiveStream(alias: string, streamId?: number): ActiveStreamRecord {

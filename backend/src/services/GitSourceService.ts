@@ -95,7 +95,9 @@ import { getRegistryDeliveryContext, getRegistryDeliveryLockContext } from '../h
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
 import { RepoTree } from '../helpers/repoTree';
 import { runDockerCompose as spawnDockerCompose } from '../helpers/dockerComposeRunner';
+import { gitProjectReads, hostFileFailure, UNREAD_PROJECT, type ProjectReads } from '../helpers/gitComposeOutput';
 import { prepareComposeAdmission, type FsWorkLeaseLike } from '../helpers/composeArgvFence';
+import { getErrorMessage } from '../utils/errors';
 import {
     assertComposeInputsWithinExpansionLimits,
     assertComposeSourceWithinExpansionLimits,
@@ -726,6 +728,13 @@ function publicComposeValidationError(
  * diagnostic fails closed for every accepted format and every malformed one.
  */
 export const WITHHELD_DECRYPTED_DIAGNOSTIC = 'Compose validation failed. The diagnostic was withheld because this candidate includes decrypted secret files.';
+
+/**
+ * `WITHHELD_DECRYPTED_DIAGNOSTIC` for a staged project that does not follow the
+ * rules for compose files. A pull checks them before it decrypts anything, so
+ * its message has the reason.
+ */
+export const WITHHELD_STAGED_REFUSAL = `${WITHHELD_DECRYPTED_DIAGNOSTIC} Pull the source again to see the reason.`;
 
 /**
  * Extract just the hostname for log lines so we never echo a full
@@ -2066,7 +2075,8 @@ export class GitSourceService {
      * Validate the staged candidate with the same -f order, -p project name,
      * and --project-directory deploy will use, run inside the candidate dir.
      * --env-file comes from candidateValidationEnvFileArgs. Candidate
-     * validation gets a 30s budget.
+     * validation gets a 30s budget. `whenDecrypted` is the error to show when
+     * the candidate holds decrypted inputs, if there is one.
      */
     private async validateCandidate(
         stackName: string,
@@ -2075,7 +2085,7 @@ export class GitSourceService {
         contextDir: string | null,
         syncEnv: boolean,
         validationRoot?: string,
-    ): Promise<{ ok: boolean; error?: string }> {
+    ): Promise<{ ok: boolean; error?: string; whenDecrypted?: string }> {
         const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
         const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
         const candidateAbs = validationRoot ?? path.join(dataDir, 'git-managed', String(nodeId), stackName, candidateRelPath);
@@ -2113,7 +2123,14 @@ export class GitSourceService {
         } catch (err) {
             return { ok: false, error: (err as Error).message || 'Invalid project env file configuration.' };
         }
+        const envFiles = args.filter((_arg, i) => args[i - 1] === '--env-file');
         args.push('config', '--quiet');
+        // The staged files are checked before anything opens a file they name.
+        const discovery = ComposeInputDiscoveryService.getInstance();
+        const settingRefusal = await discovery.composeFileVariableRefusal(candidateAbs, localFiles, contextDir, envFiles);
+        if (settingRefusal !== null) return { ok: false, error: settingRefusal, whenDecrypted: settingRefusal };
+        const { refusal, hostFileKeys } = await discovery.checkStagedProject(candidateAbs, localFiles, contextDir);
+        if (refusal !== null) return { ok: false, error: refusal, whenDecrypted: WITHHELD_STAGED_REFUSAL };
         try {
             await assertComposeInputsWithinExpansionLimits({
                 cwd: candidateAbs,
@@ -2127,11 +2144,17 @@ export class GitSourceService {
         }
         const result = await this.runDockerCompose(args, candidateAbs, 30_000);
         if (result.code === 0) return { ok: true };
-        const timeoutHint = result.stderr.includes('Validation timed out') ? ' (docker compose config timed out after 30s)' : '';
-        return {
-            ok: false,
-            error: `${publicComposeValidationError(result.stderr, result.code, candidateAbs, dataDir)}${timeoutHint}`,
-        };
+        const timedOut = result.stderr.includes('Validation timed out');
+        const timeoutHint = timedOut ? ' (docker compose config timed out after 30s)' : '';
+        const messageOf = (run: typeof result) => publicComposeValidationError(run.stderr, run.code, candidateAbs, dataDir);
+        // A run that was not admitted never started Compose.
+        const error = hostFileKeys.length === 0 || result.notAdmitted
+            ? messageOf(result)
+            : timedOut ? 'Docker Compose did not finish its check of this project' : await hostFileFailure(hostFileKeys, async () => {
+                const rerun = await this.runDockerCompose([...args, '--no-env-resolution'], candidateAbs, 30_000);
+                return rerun.code === 0 ? null : messageOf(rerun);
+            });
+        return { ok: false, error: `${error}${timeoutHint}` };
     }
 
     /**
@@ -2139,7 +2162,8 @@ export class GitSourceService {
      * first. The overlay is removed before this returns, including when
      * compose config fails. Live and staged files stay ciphertext. A failure
      * is reported as WITHHELD_DECRYPTED_DIAGNOSTIC rather than Compose's own
-     * message, because the overlay held decrypted content for this attempt.
+     * message, because the overlay held decrypted content for this attempt. Only
+     * an error with a `whenDecrypted` text says more.
      */
     private async validateStagedCandidate(args: {
         stackName: string;
@@ -2161,7 +2185,11 @@ export class GitSourceService {
             args.syncEnv,
             root,
         );
-        if (!manifestInputsNeedOverlay({ inputs: args.inputs })) return validate();
+        const validateAsStaged = async () => {
+            const { ok, error } = await validate();
+            return error === undefined ? { ok } : { ok, error };
+        };
+        if (!manifestInputsNeedOverlay({ inputs: args.inputs })) return validateAsStaged();
         const overlay = await buildGitOpsDecryptOverlay({
             stackName: args.stackName,
             nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
@@ -2171,15 +2199,15 @@ export class GitSourceService {
             sourceRoot: args.sourceRoot,
             manifest: { inputs: args.inputs },
         });
-        if (!overlay) return validate();
+        if (!overlay) return validateAsStaged();
         // Reaching this point means the overlay decrypted at least one managed
         // input (buildGitOpsDecryptOverlay returns null when none qualifies and
         // throws when one cannot be decrypted), so a failing validation is
         // withheld wholesale rather than returned.
         try {
-            const result = await validate(overlay.overlayDir);
-            if (result.ok || !result.error) return result;
-            return { ok: false, error: WITHHELD_DECRYPTED_DIAGNOSTIC };
+            const { ok, error, whenDecrypted } = await validate(overlay.overlayDir);
+            if (ok || !error) return { ok };
+            return { ok: false, error: whenDecrypted ?? WITHHELD_DECRYPTED_DIAGNOSTIC };
         } catch {
             // A thrown validation error is withheld for the same reason: the
             // overlay held decrypted content for this attempt, and an error
@@ -2220,14 +2248,18 @@ export class GitSourceService {
      * and the runner is called in the same synchronous step, which spawns at
      * once. The lease is held until the run has answered. A refused
      * validation is a failed one, worded by the fence: the runner answers
-     * with an exit result, never a rejection.
+     * with an exit result, never a rejection. `notAdmitted` marks it.
      */
-    private async runDockerCompose(args: string[], cwd: string, timeoutMs: number) {
+    private async runDockerCompose(
+        args: string[],
+        cwd: string,
+        timeoutMs: number,
+    ): Promise<Awaited<ReturnType<typeof spawnDockerCompose>> & { notAdmitted?: boolean }> {
         let lease: FsWorkLeaseLike;
         try {
             lease = (await prepareComposeAdmission({ cwd, args })).admit();
         } catch (err) {
-            return { code: -1, stdout: '', stderr: (err as Error)?.message ?? String(err) };
+            return { code: -1, stdout: '', stderr: (err as Error)?.message ?? String(err), notAdmitted: true };
         }
         let run: ReturnType<typeof spawnDockerCompose>;
         try {
@@ -2241,6 +2273,68 @@ export class GitSourceService {
         } finally {
             lease.release();
         }
+    }
+
+    /**
+     * The files that the project in the stack folder names and Compose can quote.
+     * An env or label file inside the folder counts too: the repository need not
+     * hold it, an optional one for example. Everything is returned for a folder
+     * that cannot be read the way Compose reads it.
+     */
+    async liveProjectReads(stackName: string, nodeId: number): Promise<ProjectReads> {
+        const everything = UNREAD_PROJECT;
+        try {
+            const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
+            // The name as the compose folder lists it, not as the caller spells it.
+            const folder = (await fsPromises.readdir(composeDir)).find((name) => name === stackName);
+            if (folder === undefined) return everything;
+            const stackDir = path.resolve(composeDir, folder);
+            const spec = DatabaseService.getInstance().getGitSource(stackName)?.applied_deploy_spec;
+            const files = spec?.files.length ? spec.files : [PRIMARY_COMPOSE_FILENAME];
+            const contextDir = spec?.contextDir ?? null;
+            const envFiles = (await authoredComposeEnvFileArgs(stackName, nodeId)).filter((arg) => arg !== '--env-file');
+            const discovery = ComposeInputDiscoveryService.getInstance();
+            const primary = path.resolve(stackDir, files[0]);
+            // Inline barriers at the access sink (CodeQL path-injection).
+            if (!stackDir.startsWith(composeDir + path.sep) || !primary.startsWith(composeDir + path.sep)) return everything;
+            await fsPromises.access(primary);
+            if (await discovery.composeFileVariableRefusal(stackDir, files, contextDir, envFiles) !== null) return everything;
+            const { refusal, ...reads } = await discovery.checkStagedProject(stackDir, files, contextDir);
+            return refusal === null ? reads : everything;
+        } catch (err) {
+            console.warn(
+                '[GitSource] Could not list the files that the project of %s names: %s',
+                sanitizeForLog(stackName),
+                sanitizeForLog(getErrorMessage(err, 'unknown')),
+            );
+            return everything;
+        }
+    }
+
+    /**
+     * Check the stack folder with the invocation a rollback capture and a
+     * deploy use, when it names env or label files, so a project that Compose
+     * does not accept stops before them.
+     */
+    private async assertServiceFilesReadable(stackName: string, nodeId: number): Promise<void> {
+        if ((await this.liveProjectReads(stackName, nodeId)).fileKeys.length === 0) return;
+        await ComposeService.getInstance(nodeId).validateExactComposeInvocation(stackName);
+    }
+
+    /**
+     * `assertServiceFilesReadable` for the deploy of an applied project. A
+     * project with encrypted files deploys from a decrypt overlay, which shows
+     * no Compose output, so there is nothing to check for it.
+     */
+    async assertDeployFilesReadable(stackName: string, nodeId: number): Promise<void> {
+        // Notes what the containers will hold; no Compose command does for an overlay.
+        await gitProjectReads(stackName, nodeId);
+        const src = DatabaseService.getInstance().getGitSource(stackName);
+        const manifest = src
+            ? await GitProjectManifestService.getInstance().readManifest(stackName, src.repo_url, src.branch)
+            : null;
+        if (manifest !== null && !('corrupt' in manifest) && manifestInputsNeedOverlay(manifest)) return;
+        await this.assertServiceFilesReadable(stackName, nodeId);
     }
 
     private async deployContextWithOptionalOverlay(args: {
@@ -4823,6 +4917,7 @@ export class GitSourceService {
                     // candidate evidence is held there.
                     unattended: isAutomatedReconcileTrigger(envelope.trigger as ReconcileTrigger),
                 });
+                await this.assertDeployFilesReadable(stackName, nodeId);
                 const deployGate = await assertPolicyGateAllows(stackName, nodeId, deployPolicyOptions);
                 const autoDeploy = await (async () => {
                     const manifestRead = await (async () => {
@@ -6039,6 +6134,7 @@ export class GitSourceService {
         let recoveryId: string | undefined;
 
         try {
+            await this.assertServiceFilesReadable(stackName, nodeId);
             const candidate = await recoverySvc.captureCandidate({
                 nodeId,
                 stackName,
@@ -6292,6 +6388,7 @@ export class GitSourceService {
                 if (deployOpIntent === null) {
                     return { applied: true, deployed: false, deployIntentUnavailable: true, recoveryId };
                 }
+                await this.assertDeployFilesReadable(stackName, nodeId);
                 const applyPolicyOptions = buildSystemPolicyGateOptions(captureActor, {
                     bypass: args.bypassPolicy === true,
                     auditPath: `/api/stacks/${stackName}/git-source/apply`,
@@ -8055,7 +8152,7 @@ export class GitSourceService {
     ): void {
         try {
             DatabaseService.getInstance().addNotificationHistory(
-                NodeRegistry.getInstance().getDefaultNodeId(),
+                NodeRegistry.getInstance().getOwnRecordsNodeId(),
                 {
                     level,
                     category,
@@ -8276,6 +8373,14 @@ export class GitSourceService {
         const candidateAbs = path.resolve(managedRoot, pending.candidateRelPath);
         if (!candidateAbs.startsWith(managedRoot + path.sep)) {
             throw new GitSourceError('GIT_ERROR', 'Invalid candidate path');
+        }
+        const { refusal } = await ComposeInputDiscoveryService.getInstance().checkStagedProject(
+            candidateAbs,
+            gitSourceLocalComposeFiles(src.compose_paths),
+            src.context_dir,
+        );
+        if (refusal !== null) {
+            throw new GitSourceError('GIT_ERROR', `Candidate validation failed: ${refusal}`);
         }
         const stagingDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'sencho-regprep-'));
         try {

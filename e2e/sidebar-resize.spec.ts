@@ -1,8 +1,8 @@
 /**
  * Desktop shell: resizable stacks sidebar journeys.
  *
- * Covers the Fixed default (no separator, 256px pane), the Resizable opt-in
- * with drag + keyboard resize, one preference write per drag (release is the
+ * Covers the Resizable default, a saved Fixed choice surviving (no separator,
+ * 256px pane), switching to Resizable with drag + keyboard resize, one preference write per drag (release is the
  * persistence boundary), viewport clamping without persisting the clamped
  * width, the targeted sidebar reset (mode + width only; other appearance
  * values survive), account scoping, and the mobile layout showing no handle.
@@ -69,8 +69,8 @@ test.describe('Resizable stacks sidebar', () => {
     prefUser = await seedPrefUser(SUITE_USER, TEST_PASSWORD, 'viewer');
     admin = await adminApiContext();
     // The tests run serially and share one account, so a retried run can
-    // leave a stale Resizable row from a previous pass; reset the domain so
-    // the Fixed-default test always starts from the suite baseline.
+    // leave a stale Resizable row from a previous pass; save a Fixed choice so
+    // the first test always starts from the suite baseline.
     await putDomain(prefUser.request, prefUser.userId, 'appearance', APPEARANCE_DOC);
   });
 
@@ -78,7 +78,7 @@ test.describe('Resizable stacks sidebar', () => {
     await disposePrefUser(prefUser, admin);
   });
 
-  test('Fixed is the default: no separator and the pane is absent', async ({ browser }) => {
+  test('a saved Fixed choice is kept: no separator and the pane is absent', async ({ browser }) => {
     const context = await browser.newContext();
     const page = await context.newPage();
     await loginAs(page, SUITE_USER, TEST_PASSWORD, { viewerSafe: true });
@@ -88,7 +88,7 @@ test.describe('Resizable stacks sidebar', () => {
     await context.close();
   });
 
-  test('opting in through Settings shows the separator and one PUT lands', async ({ browser }) => {
+  test('switching from Fixed through Settings shows the separator and one PUT lands', async ({ browser }) => {
     const context = await browser.newContext();
     const page = await context.newPage();
     await loginAs(page, SUITE_USER, TEST_PASSWORD, { viewerSafe: true });
@@ -272,7 +272,7 @@ test.describe('Resizable stacks sidebar', () => {
     await context.close();
   });
 
-  test('targeted reset restores Fixed + default width and leaves theme/density untouched', async ({ browser }) => {
+  test('targeted reset restores Resizable + default width and leaves theme/density untouched', async ({ browser }) => {
     const context = await browser.newContext();
     const page = await context.newPage();
     await loginAs(page, SUITE_USER, TEST_PASSWORD, { viewerSafe: true });
@@ -292,11 +292,11 @@ test.describe('Resizable stacks sidebar', () => {
     await page.getByRole('button', { name: 'Reset sidebar layout' }).click();
 
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'oled');
-    await expect(separator(page)).toHaveCount(0);
-    await expect(pane(page)).toHaveCount(0);
+    await expect(separator(page)).toBeVisible();
+    await expect(pane(page)).toHaveAttribute('style', /width: 256px/);
 
     await expectStoredAppearance(page.request, prefUser!.userId, {
-      sidebarMode: 'fixed', sidebarWidth: 256, theme: 'oled', density: 'compact',
+      sidebarMode: 'resizable', sidebarWidth: 256, theme: 'oled', density: 'compact',
     });
 
     await context.close();
@@ -309,8 +309,8 @@ test.describe('Resizable stacks sidebar', () => {
     await waitForShellReady(page);
 
     // Contrast the two storage states: a fresh account has no appearance row
-    // (defaults apply), and the suite account's row is re-seeded below with a
-    // non-default Resizable layout so the contrast is observable. Neither
+    // (Resizable at the default width), and the suite account's row is re-seeded
+    // below with a non-default width so the contrast is observable. Neither
     // account's values reach the other's shell.
     const second = await seedPrefUser('sidebar-resize-e2e-2', TEST_PASSWORD, 'viewer');
     try {
@@ -326,8 +326,8 @@ test.describe('Resizable stacks sidebar', () => {
       const pageB = await contextB.newPage();
       await loginAs(pageB, 'sidebar-resize-e2e-2', TEST_PASSWORD, { viewerSafe: true });
       await waitForShellReady(pageB);
-      await expect(separator(pageB)).toHaveCount(0);
-      await expect(pane(pageB)).toHaveCount(0);
+      await expect(separator(pageB)).toBeVisible();
+      await expect(pane(pageB)).toHaveAttribute('style', /width: 256px/);
       await contextB.close();
 
       // The suite account's row still carries its own values afterwards.
@@ -338,6 +338,47 @@ test.describe('Resizable stacks sidebar', () => {
       await disposePrefUser(second, adminCtx);
     }
     await context.close();
+  });
+
+  test('dragging the stack list scrollbar scrolls the list and keeps the width', async ({ browser }) => {
+    const stackNames = Array.from({ length: 12 }, (_, i) => `sidebar-scroll-e2e-${i}`);
+    // A short viewport so a dozen stacks overflow the list.
+    const context = await browser.newContext({ viewport: { width: 1280, height: 500 } });
+    try {
+      for (const stackName of stackNames) {
+        await admin!.delete(`/api/stacks/${stackName}`);
+        const created = await admin!.post('/api/stacks', { data: { stackName } });
+        expect(created.ok()).toBe(true);
+      }
+      await putDomain(prefUser!.request, prefUser!.userId, 'appearance',
+        { ...APPEARANCE_DOC, sidebarMode: 'resizable', sidebarWidth: 256 });
+      const page = await context.newPage();
+      await loginAs(page, SUITE_USER, TEST_PASSWORD, { viewerSafe: true });
+      await waitForShellReady(page);
+
+      const list = pane(page).locator('[data-radix-scroll-area-viewport]');
+      await expect.poll(() => list.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0);
+      await list.hover();
+      const scrollbar = pane(page).locator('[data-orientation="vertical"]');
+      const bar = await scrollbar.boundingBox();
+      const thumb = await scrollbar.locator('> div').boundingBox();
+      expect(bar).not.toBeNull();
+      expect(thumb).not.toBeNull();
+
+      // Grab the thumb by its right side, the part nearest the sidebar divider.
+      const x = bar!.x + bar!.width - 2;
+      const y = thumb!.y + thumb!.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 6, y + 60, { steps: 4 });
+      await page.mouse.up();
+
+      await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      await expect(pane(page)).toHaveAttribute('style', /width: 256px/);
+    } finally {
+      await context.close();
+      for (const stackName of stackNames) await admin!.delete(`/api/stacks/${stackName}`);
+    }
   });
 
   test('mobile viewport shows no handle and unchanged layout', async ({ browser }) => {

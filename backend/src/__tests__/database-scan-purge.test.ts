@@ -1,13 +1,12 @@
 /**
  * Coverage for the orphan-scan purge helpers on the real DatabaseService:
  *   - getDistinctScanImageRefs (node-scoped, deduplicated)
- *   - deleteScansByImageRef (removes the scan AND its children explicitly,
- *     since SQLite FK cascade is not enabled on the connection)
+ *   - deleteScansByImageRef (removes the scan AND its child findings)
  *   - deleteStackScans (purges the stack:<name> misconfig scan only)
  *
- * Uses the real DatabaseService against a temp DB so the no-cascade delete path
- * is exercised exactly as in production, not against an in-memory mirror that
- * might enable foreign_keys and mask a missing child delete.
+ * Uses the real DatabaseService against a temp DB, as in production. The
+ * connection enforces foreign keys, so the findings would also go by cascade:
+ * these tests check that no finding is left, not which of the two removed it.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
@@ -85,7 +84,7 @@ describe('getDistinctScanImageRefs', () => {
 });
 
 describe('deleteScansByImageRef', () => {
-  it('removes the scan and ALL of its child findings (no FK cascade reliance)', () => {
+  it('removes the scan and ALL of its child findings', () => {
     const scanId = seedScan('nginx:1');
     db().insertVulnerabilityDetails(scanId, [
       { vulnerability_id: 'CVE-1', pkg_name: 'libssl', installed_version: '1.0', fixed_version: '1.1', severity: 'CRITICAL', title: null, description: null, primary_url: null },

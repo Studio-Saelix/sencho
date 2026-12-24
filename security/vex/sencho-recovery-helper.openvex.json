@@ -3,9 +3,120 @@
   "@id": "https://github.com/studio-saelix/sencho/security/vex/sencho-recovery-helper.openvex.json",
   "author": "Studio Saelix",
   "role": "Vendor",
-  "timestamp": "2026-10-31T00:00:00Z",
-  "last_updated": "2026-10-31T00:00:00Z",
-  "version": 1,
-  "tooling": "The recovery helper image (docker/recovery-helper) is scanned with the same HIGH/CRITICAL policy as the Sencho image. Its dependency floors are carried in the helper Dockerfile, so a finding is normally fixed rather than suppressed, and the image currently ships with no HIGH or CRITICAL finding.",
-  "statements": []
+  "timestamp": "2026-12-24T00:00:00Z",
+  "last_updated": "2026-12-24T00:00:00Z",
+  "version": 2,
+  "tooling": "Based on Trivy scans of the recovery helper image (docker/recovery-helper) and the Go vulnerability database. The helper's dependency floors are carried in its Dockerfile, so a finding is normally fixed by raising a version rather than suppressed.",
+  "statements": [
+    {
+      "vulnerability": {
+        "@id": "https://pkg.go.dev/vuln/GO-2026-7051",
+        "name": "CVE-2026-97044",
+        "description": "Excessive CPU consumption in IDNA processing in net/http"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/sencho-recovery-helper",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/stdlib@v1.27.5"
+            },
+            {
+              "@id": "pkg:golang/stdlib@1.27.5"
+            }
+          ]
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "Fixed by building /restic and /sencho-recovery-probe with Go 1.27.5, the first 1.27 release with the fix, and by building /restic with golang.org/x/net v0.64.0, the first release of that module with the fix. /restic needed both. Helper images built with Go 1.27.4 carry this finding in both binaries. The two subcomponents are the same component, as Trivy and as the attested SBOMs spell it."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://pkg.go.dev/vuln/GO-2026-7037",
+        "name": "CVE-2026-97048",
+        "description": "Excessive allocations in media type parsing in net/http, net/http/httputil, and mime/multipart"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/sencho-recovery-helper",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/stdlib@v1.27.5"
+            },
+            {
+              "@id": "pkg:golang/stdlib@1.27.5"
+            }
+          ]
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "Fixed by building /restic and /sencho-recovery-probe with Go 1.27.5, the first 1.27 release with the fix. Helper images built with Go 1.27.4 carry this finding in both binaries. The two subcomponents are the same component, as Trivy and as the attested SBOMs spell it."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://pkg.go.dev/vuln/GO-2026-7039",
+        "name": "CVE-2026-97049",
+        "description": "Small field names can pin large Content-Disposition headers in memory in mime/multipart"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/sencho-recovery-helper",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/stdlib@v1.27.5"
+            },
+            {
+              "@id": "pkg:golang/stdlib@1.27.5"
+            }
+          ]
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "Fixed by building /restic and /sencho-recovery-probe with Go 1.27.5, the first 1.27 release with the fix. Helper images built with Go 1.27.4 carry this finding in both binaries. The two subcomponents are the same component, as Trivy and as the attested SBOMs spell it."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://pkg.go.dev/vuln/GO-2026-7038",
+        "name": "CVE-2026-97050",
+        "description": "Excessive memory consumption from unused JSON errors in decoding in encoding/json"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/sencho-recovery-helper",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/stdlib@v1.27.5"
+            },
+            {
+              "@id": "pkg:golang/stdlib@1.27.5"
+            }
+          ]
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "Fixed by building /restic and /sencho-recovery-probe with Go 1.27.5, the first 1.27 release with the fix. Helper images built with Go 1.27.4 carry this finding in both binaries. The two subcomponents are the same component, as Trivy and as the attested SBOMs spell it."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://pkg.go.dev/vuln/GO-2026-7049",
+        "name": "CVE-2026-97053",
+        "description": "HTTPS proxy HTTP/2 connection pooled under target authority in net/http"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/sencho-recovery-helper",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/stdlib@v1.27.5"
+            },
+            {
+              "@id": "pkg:golang/stdlib@1.27.5"
+            }
+          ]
+        }
+      ],
+      "status": "fixed",
+      "status_notes": "Fixed by building /restic and /sencho-recovery-probe with Go 1.27.5, the first 1.27 release with the fix. Helper images built with Go 1.27.4 carry this finding in both binaries. The two subcomponents are the same component, as Trivy and as the attested SBOMs spell it."
+    }
+  ]
 }

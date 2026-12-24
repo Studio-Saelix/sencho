@@ -2,9 +2,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { EventEmitter } from 'events';
 import fsSync from 'fs';
 import fs from 'fs/promises';
+import net from 'net';
 import path from 'path';
 import * as YAML from 'yaml';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { collectUnhandledErrors } from './helpers/collectUnhandledErrors';
+import { MeshForwarder } from '../services/MeshForwarder';
 import { getSenchoIpFromSubnet, MeshError, type MeshTarget, type MeshTcpStreamLike } from '../services/MeshService';
 
 let tmpDir: string;
@@ -2071,6 +2074,94 @@ describe('MeshService.openCrossNode without reverseDialer', () => {
         expect(dialSpy).toHaveBeenCalledTimes(1);
         expect(fakeSrc.destroy).not.toHaveBeenCalled();
         fakeStream.emit('close');
+    });
+});
+
+describe('MeshService with a source socket error while the target is resolved', () => {
+    const unhandled = collectUnhandledErrors();
+    const ALIAS = 'echo.audit-mesh.local.sencho';
+    let forwarder: MeshForwarder;
+    let port: number;
+
+    /** Listen through the real forwarder and route the port to `nodeId`. */
+    async function route(nodeId: number): Promise<void> {
+        const svc = MeshService.getInstance();
+        const probe = net.createServer().listen(0, '127.0.0.1');
+        await new Promise((resolve) => probe.once('listening', resolve));
+        port = (probe.address() as net.AddressInfo).port;
+        await new Promise((resolve) => probe.close(resolve));
+        const internals = svc as unknown as { selfCentralNodeId: number; aliasByPort: Map<number, unknown> };
+        internals.selfCentralNodeId = 14;
+        internals.aliasByPort.set(port, {
+            host: ALIAS, nodeId, nodeName: 'node', stackName: 'audit-mesh', serviceName: 'echo', port,
+        });
+        forwarder = new MeshForwarder(svc, () => '127.0.0.1');
+        await forwarder.listen(port);
+    }
+
+    /** Connect, wait for the dispatch to start resolving, then reset. */
+    async function connectAndReset(resolving: Promise<void>): Promise<void> {
+        const client = net.connect(port, '127.0.0.1');
+        client.on('error', () => undefined);
+        await resolving;
+        client.resetAndDestroy();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+
+    afterEach(async () => { await forwarder.shutdown(); });
+
+    it('handles the error and opens no connection to a same-node target', async () => {
+        await route(14);
+        let upstreamConnections = 0;
+        const container = net.createServer(() => { upstreamConnections += 1; }).listen(0, '127.0.0.1');
+        await new Promise((resolve) => container.once('listening', resolve));
+        const svc = MeshService.getInstance();
+        const entry = (svc as unknown as { aliasByPort: Map<number, { port: number }> }).aliasByPort.get(port)!;
+        entry.port = (container.address() as net.AddressInfo).port;
+        let answer: (ip: string) => void = () => undefined;
+        const resolving = new Promise<void>((started) => {
+            vi.spyOn(svc, 'resolveContainerIp').mockImplementation(() => {
+                started();
+                return new Promise((resolve) => { answer = resolve; });
+            });
+        });
+
+        await connectAndReset(resolving);
+        answer('127.0.0.1');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+
+        expect(unhandled).toEqual([]);
+        expect(upstreamConnections).toBe(0);
+        expect((svc as unknown as { activeStreams: Map<number, unknown> }).activeStreams.size).toBe(0);
+        await new Promise((resolve) => container.close(resolve));
+    });
+
+    it('handles the error and closes the stream to a cross-node target', async () => {
+        await route(15);
+        const svc = MeshService.getInstance();
+        const stream = Object.assign(new EventEmitter(), {
+            streamId: 70, write: vi.fn(() => true), end: vi.fn(), destroy: vi.fn(),
+        });
+        let answer: (opened: typeof stream) => void = () => undefined;
+        const resolving = new Promise<void>((started) => {
+            vi.spyOn(
+                svc as unknown as { dialMeshTcpStream: (t: MeshTarget) => Promise<typeof stream> },
+                'dialMeshTcpStream',
+            ).mockImplementation(() => {
+                started();
+                return new Promise((resolve) => { answer = resolve; });
+            });
+        });
+
+        await connectAndReset(resolving);
+        answer(stream);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+
+        expect(unhandled).toEqual([]);
+        expect(stream.destroy).toHaveBeenCalled();
+        expect((svc as unknown as { activeStreams: Map<number, unknown> }).activeStreams.size).toBe(0);
+        // A late refusal from the peer still has a listener.
+        expect(() => stream.emit('error', new Error('unreachable'))).not.toThrow();
     });
 });
 

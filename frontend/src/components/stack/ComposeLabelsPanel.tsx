@@ -27,6 +27,8 @@ import {
   withReadBehaviors,
   type LabelAuthoredOrigin,
   type LabelSource,
+  LABELS_LEFT_OUT_COPY,
+  outsideLabelFilesCopy,
   type LabelValue,
   type NodeLabelEvaluation,
   type StackLabelInventory,
@@ -34,6 +36,7 @@ import {
 import { SourceLocationLink } from '@/components/ui/source-location-link';
 import type { AuthoredLocation } from '@/lib/authoredLocation';
 import { SENCHO_LABELS_V1_CAPABILITY, SENCHO_LABEL_DETECTION_CAPABILITY, SENCHO_LABEL_POLICY_CAPABILITY } from '@/lib/capabilities';
+import { hitTarget } from '@/lib/hit-target';
 
 const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
 const CARD_CLASS = 'rounded-lg border border-muted px-3 py-2.5';
@@ -161,7 +164,7 @@ function LabelRow({
         <span className="text-[11px] text-stat-subtitle">{NOTIFY_ROUTE_MATCH_COPY}</span>
       )}
       {label.redacted && isAdmin && onReveal && (
-        <button type="button" onClick={onReveal} className="font-mono text-[10px] uppercase text-brand hover:underline">
+        <button type="button" onClick={onReveal} className={hitTarget('grow', 'font-mono text-[10px] uppercase text-brand hover:underline')}>
           Reveal
         </button>
       )}
@@ -506,6 +509,9 @@ export default function ComposeLabelsPanel({
       {serviceViews.map(({ svc, declaredVisible, replicas, noRunning, hasContent }) => (
         <div key={svc.service} className={CARD_CLASS} data-testid="compose-label-service">
           <p className={LABEL_CLASS}>{svc.service}</p>
+          {svc.outsideLabelFiles && svc.outsideLabelFiles.length > 0 && (
+            <p className="mt-2 text-xs text-stat-subtitle break-words" data-testid="outside-label-files">{outsideLabelFilesCopy(svc.outsideLabelFiles)}</p>
+          )}
 
           {declaredVisible.length > 0 && (
             <div className="mt-3">
@@ -548,8 +554,9 @@ export default function ComposeLabelsPanel({
                       <LabelRow key={`rt-${label.key}`} label={label} labelEvaluation={labelEvaluation} onReveal={isAdmin && !revealSecrets ? handleReveal : undefined} />
                     ))
                   ) : (
-                    !filtersActive && <p className="text-xs text-stat-subtitle">No runtime labels on this container.</p>
+                    !filtersActive && !rep.labelsLeftOut && <p className="text-xs text-stat-subtitle">No runtime labels on this container.</p>
                   )}
+                  {rep.labelsLeftOut && <p className="mt-1 text-xs text-stat-subtitle">{LABELS_LEFT_OUT_COPY}</p>}
                 </>
               )}
             </div>

@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { renderHook, act } from '@testing-library/react';
+import { createElement } from 'react';
+import { renderHook, act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { useStackActions } from './useStackActions';
 import { useActiveNodeReapplyEligibility } from './useActiveNodeReapplyEligibility';
 import type { useEditorViewState } from './useEditorViewState';
@@ -18,7 +20,10 @@ vi.mock('@/lib/api', () => ({
 vi.mock('@/components/ui/toast-store', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), loading: vi.fn(() => 'loading-id'), dismiss: vi.fn() },
 }));
+vi.mock('../../Terminal', () => ({ default: () => null }));
+vi.mock('../../StructuredLogViewer', () => ({ default: () => null }));
 
+import { StackIdentityHeader } from '../editor-view-blocks';
 import { apiFetch } from '@/lib/api';
 import type { ServiceUrlEntry } from '@/lib/serviceUrlResolve';
 import { sha256Hex } from '@/lib/sha256';
@@ -2227,6 +2232,148 @@ describe('useStackActions.bypassPolicyAndRetry', () => {
     const { result } = setup({ overlay: { policyBlock: null as never } });
     await result.current.bypassPolicyAndRetry();
     expect(apiFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('Rollback from the stack menu', () => {
+  const blockBody = {
+    error: 'Policy "block-high" blocked rollback: 1 image(s)',
+    code: 'ROLLBACK_PROHIBITED',
+    policy: { id: 1, name: 'block-high', maxSeverity: 'HIGH' },
+    violations: [{ imageRef: 'nginx:1.14', severity: 'CRITICAL', criticalCount: 1, highCount: 0, scanId: 1 }],
+  };
+
+  // The real menu wired to the real handler, so what is asserted is the request
+  // a click produces and not how the two are connected.
+  async function clickMenuRollback(rollbackStack: () => Promise<void>) {
+    const noop = vi.fn();
+    render(createElement(StackIdentityHeader, {
+      stackName: 'web',
+      activeNode: DEFAULT_ACTIVE_NODE as never,
+      safeContainers: [],
+      runtimeMode: 'running',
+      can: () => true,
+      trivy: { available: false },
+      backupInfo: { exists: true, timestamp: null },
+      loadingAction: null,
+      stackMisconfigScanning: false,
+      deployStack: noop,
+      restartStack: noop,
+      stopStack: noop,
+      updateStack: noop,
+      rollbackStack,
+      scanStackConfig: noop,
+      requestDeleteStack: noop,
+      requestTakeDownStack: noop,
+      showTakeDown: false,
+      actionsReady: true,
+    }));
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    await user.click(screen.getByRole('menuitem', { name: /Rollback/ }));
+  }
+
+  const rollbackCalls = () => vi.mocked(apiFetch).mock.calls
+    .filter(([url]) => String(url).includes('/rollback'))
+    .map(([url, options]) => ({ url: String(url), nodeId: (options as { nodeId?: number | null }).nodeId }));
+
+  beforeEach(() => {
+    vi.mocked(apiFetch).mockReset();
+  });
+
+  it('requests a plain rollback', async () => {
+    vi.mocked(apiFetch).mockImplementation(async () => new Response('[]', { status: 200 }));
+    const { result } = setup();
+    await clickMenuRollback(result.current.rollbackStack);
+    await waitFor(() => expect(rollbackCalls()).toEqual([{ url: '/stacks/web.yml/rollback', nodeId: 1 }]));
+  });
+
+  it('asks for confirmation when a policy blocks it, then retries the rollback on the same node', async () => {
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => (
+      String(url) === '/stacks/web.yml/rollback'
+        ? new Response(JSON.stringify(blockBody), { status: 409 })
+        : new Response('[]', { status: 200 })
+    ));
+    const { result, overlayState } = setup();
+    vi.mocked(overlayState.setPolicyBlock).mockImplementation((next) => {
+      Object.assign(overlayState, { policyBlock: next });
+    });
+
+    await clickMenuRollback(result.current.rollbackStack);
+    await waitFor(() => expect(overlayState.policyBlock).toMatchObject({
+      stackName: 'web', stackFile: 'web.yml', action: 'rollback', nodeId: 1,
+    }));
+    expect(rollbackCalls()).toHaveLength(1);
+
+    await act(async () => { await result.current.bypassPolicyAndRetry(); });
+    expect(rollbackCalls()).toEqual([
+      { url: '/stacks/web.yml/rollback', nodeId: 1 },
+      { url: '/stacks/web.yml/rollback?ignorePolicy=true', nodeId: 1 },
+    ]);
+    const urls = vi.mocked(apiFetch).mock.calls.map(([url]) => String(url));
+    expect(urls.some(url => /\/(deploy|update)\b/.test(url))).toBe(false);
+    expect(overlayState.policyBlock).toBeNull();
+  });
+
+  it('retries the stack named in the confirmation after another stack was opened', async () => {
+    vi.mocked(apiFetch).mockImplementation(async () => new Response('restored: true', { status: 200 }));
+    const { result, editorState } = setup({
+      stackList: { selectedFile: 'api.yml', files: ['api.yml', 'web.yml'] },
+      overlay: {
+        policyBlock: { stackName: 'web', stackFile: 'web.yml', action: 'rollback', payload: blockBody, nodeId: 1 } as never,
+      },
+    });
+    await act(async () => { await result.current.bypassPolicyAndRetry(); });
+    expect(rollbackCalls()).toEqual([{ url: '/stacks/web.yml/rollback?ignorePolicy=true', nodeId: 1 }]);
+    // The open editor belongs to the other stack, so its buffers stay as they are.
+    expect(editorState.setContent).not.toHaveBeenCalled();
+    expect(editorState.setOriginalContent).not.toHaveBeenCalled();
+    expect(editorState.setBackupInfo).not.toHaveBeenCalled();
+  });
+
+  const restoredContent = 'services:\n  web:\n    image: nginx:1.27\n';
+  const restoredBackup = { exists: true, timestamp: 1700000000000 };
+
+  function restoredStackResponse(url: string): Response {
+    if (url.endsWith('/backup')) return okJson(restoredBackup);
+    if (url === '/stacks/web.yml') return new Response(restoredContent, { status: 200 });
+    return okJson([]);
+  }
+
+  it('shows the restored content and backup details when the stack is still open', async () => {
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => restoredStackResponse(String(url)));
+    const { result, editorState } = setup({ activeNode: { id: 7, name: 'Remote', type: 'remote' } as ActiveNode });
+    await act(async () => { await result.current.rollbackStack(); });
+
+    expect(editorState.setContent).toHaveBeenCalledWith(restoredContent);
+    expect(editorState.setOriginalContent).toHaveBeenCalledWith(restoredContent);
+    expect(editorState.setBackupInfo).toHaveBeenCalledWith(restoredBackup);
+    expect(apiFetch).toHaveBeenCalledWith('/stacks/web.yml', expect.objectContaining({ nodeId: 7 }));
+    expect(apiFetch).toHaveBeenCalledWith('/stacks/web.yml/backup', expect.objectContaining({ nodeId: 7 }));
+  });
+
+  it('leaves the editor alone when a stack of the same name is open on another node', async () => {
+    let finishRollback: () => void = () => {};
+    vi.mocked(apiFetch).mockImplementation((url: string) => (
+      String(url).includes('/rollback')
+        ? new Promise<Response>((resolve) => { finishRollback = () => resolve(okJson({})); })
+        : Promise.resolve(restoredStackResponse(String(url)))
+    ));
+    const { result, rerender, activeNodeHolder, editorState, stackListState } = setup();
+    const rollback = result.current.rollbackStack();
+    expect(rollbackCalls()).toEqual([{ url: '/stacks/web.yml/rollback', nodeId: 1 }]);
+
+    activeNodeHolder.current = { id: 2, name: 'Remote', type: 'remote' } as ActiveNode;
+    rerender();
+    await act(async () => {
+      finishRollback();
+      await rollback;
+    });
+
+    expect(stackListState.recordActionSuccess).toHaveBeenCalledWith('web.yml');
+    expect(editorState.setContent).not.toHaveBeenCalled();
+    expect(editorState.setOriginalContent).not.toHaveBeenCalled();
+    expect(editorState.setBackupInfo).not.toHaveBeenCalled();
   });
 });
 

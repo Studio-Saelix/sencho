@@ -29,6 +29,7 @@ import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import { isRecoveryVolumeProtectedError } from '../helpers/recoveryVolumeGuard';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { ComposeExpansionRefusal } from '../helpers/composeExpansionGuard';
+import { forgetOutsideInputs } from '../helpers/gitComposeOutput';
 import { isPathWithinBase, isValidStackName } from '../utils/validation';
 import {
   BLUEPRINT_MARKER_FILENAME,
@@ -36,6 +37,7 @@ import {
 } from '../helpers/blueprintMarker';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
+import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
 import { scrapeRollbackTagsLenient } from './recoveryServicesJson';
 import { StorageIdentityStore } from './recovery/storageIdentity';
 
@@ -44,6 +46,18 @@ import { StorageIdentityStore } from './recovery/storageIdentity';
  * Stack-scoped intents are limited to `<composeDir>/<stackName>/`;
  * node-wide intents (null stack) use the whole compose root.
  */
+type BoundContainer = Awaited<ReturnType<DockerController['listContainersBoundToStackDir']>>[number];
+
+/** What to check before removing a container found through the decrypt folder. */
+function decryptFolderCaution(bound: BoundContainer[], stackName: string): string {
+  if (!bound.some((c) => c.decrypt)) return '';
+  const unverified = bound.some((c) => c.decrypt === 'unverified')
+    ? ' Sencho could not inspect the decrypt folder they were started from.'
+    : '';
+  return `${unverified} Containers listed by id were started from encrypted Git inputs: before removing any, `
+    + `check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}".`;
+}
+
 export function overrideDeletionContainmentBase(
   composeDir: string,
   stackName: string | null,
@@ -268,7 +282,7 @@ export class DeployedStackDeletionService {
     const stackDirAbsent = dirProbe.kind === 'absent';
     if (stackDirAbsent) {
       const refusal = await this.absentDirectoryRuntimeRefusal(nodeId, stackName);
-      if (refusal) return { ok: false, code: 'compose_down_failed', error: refusal };
+      if (refusal) return { ok: false, ...refusal };
     }
     let skipPhysical = false;
     if (requiredBlueprintId != null) {
@@ -409,7 +423,7 @@ export class DeployedStackDeletionService {
       // a volume to; the cleanup would guess the folder name and could remove a
       // differently started project's volume.
       if (intent.prune_volumes_requested === 1 && !stackDirAbsent) {
-        const cleanupCause = (reason: string | undefined, unreadableStack: string | undefined): string => {
+        const cleanupCause = (reason: string | undefined, unreadableStack: string | undefined, detail: string | undefined): string => {
           switch (reason) {
             case 'identity-unreadable': return 'its Compose identity could not be read';
             case 'ambiguous-project': return 'more than one stack claims its Compose project';
@@ -419,7 +433,7 @@ export class DeployedStackDeletionService {
                 ? `the stack folder "${unreadableStack}" cannot be read; fix or remove it and retry`
                 : 'another unreadable stack may claim its Compose project';
             case 'roster-unreadable': return 'the stack roster could not be read';
-            case 'container-outside-stack': return 'a running container of its Compose project was started from a folder that no longer exists';
+            case 'container-outside-stack': return detail ?? 'a running container of its Compose project was started from a folder that no longer exists';
             case 'volume-before-stack': return 'a volume of its Compose project was created before this stack folder and may belong to another stack';
             case 'volume-list-unreadable': return 'the volumes on this node could not be listed';
             case 'daemon-refused': return 'the daemon refused a volume removal';
@@ -429,11 +443,13 @@ export class DeployedStackDeletionService {
         let remaining: string[] = [];
         let reason: string | undefined;
         let unreadableStack: string | undefined;
+        let detail: string | undefined;
         try {
           const cleanup = await DockerController.getInstance(nodeId).pruneVolumesForDeletedStack(stackName);
           remaining = cleanup.remaining;
           reason = cleanup.reason;
           unreadableStack = cleanup.unreadableStack;
+          detail = cleanup.detail;
         } catch (pruneErr) {
           remaining = ['unknown'];
           reason = undefined;
@@ -450,7 +466,7 @@ export class DeployedStackDeletionService {
           return {
             ok: false,
             code: 'volume_cleanup_failed',
-            error: `The stack "${stackName}" has volumes that could not be removed because ${cleanupCause(reason, unreadableStack)}. Its files were kept so the volumes stay attributable; delete it again after fixing the cause.`,
+            error: `The stack "${stackName}" has volumes that could not be removed because ${cleanupCause(reason, unreadableStack, detail)}. Its files were kept so the volumes stay attributable; delete it again after fixing the cause.`,
             keptVolumes: remaining,
           };
         }
@@ -488,8 +504,8 @@ export class DeployedStackDeletionService {
   private async absentDirectoryRuntimeRefusal(
     nodeId: number,
     stackName: string,
-  ): Promise<string | null> {
-    let bound: Array<{ Name: string; State: string }>;
+  ): Promise<{ code: 'compose_down_failed' | 'project_claim_conflict'; error: string } | null> {
+    let bound: BoundContainer[];
     try {
       bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
     } catch (lookupErr) {
@@ -498,12 +514,20 @@ export class DeployedStackDeletionService {
         sanitizeForLog(stackName),
         sanitizeForLog(getErrorMessage(lookupErr, 'unknown')),
       );
-      return `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`;
+      return {
+        code: 'compose_down_failed',
+        error: `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`,
+      };
     }
     if (bound.length === 0) return null;
     const names = bound.slice(0, 5).map((c) => c.Name).join(', ');
     const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
-    return `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.`;
+    return {
+      // Containers found only through the decrypt folder are a claim on the
+      // project like the others this delete refuses for.
+      code: bound.every((c) => c.decrypt) ? 'project_claim_conflict' : 'compose_down_failed',
+      error: `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.${decryptFolderCaution(bound, stackName)}`,
+    };
   }
 
   /**
@@ -518,7 +542,7 @@ export class DeployedStackDeletionService {
     stackName: string,
     refusal: ComposeExpansionRefusal,
   ): Promise<string | null> {
-    let bound: Array<{ Name: string; State: string }>;
+    let bound: BoundContainer[];
     try {
       bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
     } catch (lookupErr) {
@@ -534,7 +558,7 @@ export class DeployedStackDeletionService {
     const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
     return `${refusal.message} ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack ` +
       `(${names}${more}) would be left behind without it, so nothing was deleted. ` +
-      'Fix the refused input and delete again, or remove those containers first.';
+      `Fix the refused input and delete again, or remove those containers first.${decryptFolderCaution(bound, stackName)}`;
   }
 
   /** Ready transaction, secondary DB/RBAC cleanup, mesh opt-out, sweep, invalidate. */
@@ -607,6 +631,28 @@ export class DeployedStackDeletionService {
     }
   }
 
+  /**
+   * Decrypted files must not outlive the stack. Never fatal to the deletion: the
+   * next start removes what is left.
+   */
+  private async removeDecryptLeftovers(nodeId: number, stackName: string): Promise<void> {
+    try {
+      const result = await GitOpsDecryptOverlay.getInstance().destroyStackLeftovers(nodeId, stackName);
+      if (result.status === 'in_use') {
+        console.warn(
+          '[DeployedStackDeletion] Decrypt folders of %s were kept because decrypted files are in use on this data folder. They are removed when that work ends or at the next start.',
+          sanitizeForLog(stackName),
+        );
+      }
+    } catch (error) {
+      console.warn(
+        '[DeployedStackDeletion] Could not remove the decrypt folders of %s: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+    }
+  }
+
   private async finalizeLogicalDeletion(
     input: DeleteDeployedStackInput,
     intentId: string,
@@ -622,11 +668,14 @@ export class DeployedStackDeletionService {
       };
     }
 
+    await this.removeDecryptLeftovers(nodeId, stackName);
+
     try {
       db.clearStackUpdateStatus(nodeId, stackName);
       db.clearStackScanAttempts(nodeId, stackName);
       db.deleteRoleAssignmentsByStack(nodeId, stackName);
       db.deleteGitSource(stackName);
+      forgetOutsideInputs(stackName, nodeId);
       db.deleteGitProviderEndpointsForStack(stackName);
       // R6: the managed-project area must not outlive the stack; failures are
       // logged inside, never fatal to the deletion.
@@ -830,11 +879,11 @@ export class DeployedStackDeletionService {
       for (const target of store.listActiveTargetsForNode(nodeId)) {
         const application = store.getApplication(target.application_id);
         if (!application) {
-          // No foreign key backs this column and the database runs without
-          // cascade, so an orphaned target is possible, and this is the only
-          // path that would ever look at one. Collapsing it into the Direct
-          // case below would make a referential fault read as the normal
-          // outcome. The tombstone still retires the row either way.
+          // No foreign key backs this column, so an orphaned target is
+          // possible, and this is the only path that would ever look at one.
+          // Collapsing it into the Direct case below would make a referential
+          // fault read as the normal outcome. The tombstone still retires the
+          // row either way.
           console.error(
             '[DeployedStackDeletion] Orphaned GitOps target on node %s: application %s is missing.',
             sanitizeForLog(nodeId),
@@ -925,7 +974,7 @@ export class DeployedStackDeletionService {
           console.warn(
             '[DeployedStackDeletion] Startup kept prepared deletion for %s: %s',
             sanitizeForLog(stackName),
-            sanitizeForLog(runtimeRefusal),
+            sanitizeForLog(runtimeRefusal.error),
           );
           continue;
         }
@@ -937,6 +986,7 @@ export class DeployedStackDeletionService {
           );
           continue;
         }
+        await this.removeDecryptLeftovers(nodeId, stackName);
         try {
           await MeshService.getInstance().optOutStack(nodeId, stackName, 'system:startup');
         } catch (meshErr) {
@@ -993,6 +1043,7 @@ export class DeployedStackDeletionService {
 
     for (const intent of db.listReadyCleanupPending()) {
       if (intent.node_id != null && intent.stack_name) {
+        await this.removeDecryptLeftovers(intent.node_id, intent.stack_name);
         try {
           await MeshService.getInstance().optOutStack(intent.node_id, intent.stack_name, 'system:startup');
         } catch (meshErr) {

@@ -15,6 +15,7 @@
 import net from 'net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { collectUnhandledErrors } from './helpers/collectUnhandledErrors';
 import {
     AGENT_REVERSE_ID_BASE,
     BinaryFrameType,
@@ -272,5 +273,26 @@ describe('TcpStreamSwitchboard.onTcpOpen (forward path)', () => {
         } finally {
             server.close();
         }
+    });
+});
+
+describe('TcpStreamSwitchboard tcp_open that cannot be dialed', () => {
+    const unhandled = collectUnhandledErrors();
+
+    it.each([
+        ['an invalid port', async () => ({ ok: true as const, host: '127.0.0.1', port: 70_000 })],
+        ['a failing lookup', async () => { throw new Error('lookup failed'); }],
+    ])('is refused and releases its stream (%s)', async (_label, resolve) => {
+        const { switchboard, sent } = makeSwitchboard({ resolve });
+
+        switchboard.handleJsonFrame({ t: 'tcp_open', s: 1, stack: 'web', service: 'app', port: 70_000 });
+        await new Promise((done) => setTimeout(done, 50));
+
+        expect(unhandled).toEqual([]);
+        expect(sent.map((item) => decodeJsonFrame(String(item.raw)))).toEqual([
+            { t: 'tcp_open_ack', s: 1, ok: false, err: 'agent_error' },
+        ]);
+        expect((switchboard as unknown as { tcpStreams: Map<number, unknown> }).tcpStreams.size).toBe(0);
+        switchboard.cleanup('test');
     });
 });

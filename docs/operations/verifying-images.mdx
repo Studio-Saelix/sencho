@@ -125,6 +125,53 @@ A clean result means no unresolved HIGH or CRITICAL CVEs in the operating system
 Trivy 0.36.0 or later is required for `--vex` flag support.
 </Note>
 
+## Verify the recovery helper image
+
+[Volume recovery points](/operations/volume-recovery-points#the-helper-image) run in a separate small image, published as `saelix/sencho-recovery-helper` and `ghcr.io/studio-saelix/sencho-recovery-helper` with the same release tags as Sencho. It carries its own signature, CycloneDX and SPDX SBOMs, and OpenVEX document on both registries, signed by the same identity.
+
+Each Sencho image starts one helper, by digest. Read that reference from the Sencho release you run, then verify it:
+
+```bash
+HELPER=$(docker run --rm --entrypoint printenv saelix/sencho:<tag> SENCHO_RECOVERY_HELPER_IMAGE)
+
+cosign verify "$HELPER" \
+  --certificate-identity-regexp "https://github.com/Studio-Saelix/sencho/.*" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Retrieve an attestation with `--type cyclonedx`, `--type spdxjson` or `--type openvex`:
+
+```bash
+cosign verify-attestation \
+  --type cyclonedx \
+  --certificate-identity-regexp "https://github.com/Studio-Saelix/sencho/.*" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$HELPER" | jq -r '.payload' | base64 -d | jq
+```
+
+The provenance command above works on `"$HELPER"` too. The SBOMs and the VEX document are also GitHub Release assets: `sencho-recovery-helper.sbom.cdx.json`, `sencho-recovery-helper.sbom.spdx.json` and `sencho-recovery-helper.openvex.json`.
+
+To scan the helper with its own VEX document applied:
+
+```bash
+curl -Lo sencho-recovery-helper.openvex.json \
+  https://github.com/studio-saelix/sencho/releases/latest/download/sencho-recovery-helper.openvex.json
+
+trivy image \
+  --vex sencho-recovery-helper.openvex.json \
+  --severity HIGH,CRITICAL \
+  --exit-code 1 \
+  "$HELPER"
+```
+
+The Sencho VEX document says nothing about the helper, and the helper's says nothing about Sencho.
+
+If you set `SENCHO_RECOVERY_HELPER_IMAGE` yourself, your node starts that helper instead. Cosign cannot verify a bare image id, so verify the registry digest before you load the image on an air-gapped host.
+
+<Note>
+Helper SBOM and VEX attestations and release assets are available from release 0.100.0. Earlier release helper images are signed and carry provenance, but `cosign verify-attestation` fails on them because they have no SBOM or VEX attestations. Preview and integration builds use their own helper images, which are not signed.
+</Note>
+
 ## Available tags
 
 ### Release tags

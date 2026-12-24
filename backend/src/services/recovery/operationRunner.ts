@@ -47,7 +47,7 @@ import {
   readFsRootEnvironment,
   resolveFsRootDependents,
 } from './fsRoots';
-import { hostRootEngineDeps, requiresNodeWideCheck, storageAdapterFor } from './storageAdapters';
+import { hostRootEngineDeps, storageAccessTargetFor, storageAdapterFor } from './storageAdapters';
 import { StackOpLockService } from '../StackOpLockService';
 import {
   describeVolumeLocator,
@@ -287,6 +287,8 @@ async function collectRestoreTargetOwners(
 export class RecoveryEngineService {
   private static instances = new Map<number, RecoveryEngineService>();
   private static engineFactory: EngineFactory | null = null;
+  /** The restores being settled now, by intent id. Intents are shared by every node instance, so this is too. */
+  private static readonly settling = new Set<string>();
 
   private readonly operations = RecoveryOperationStore.getInstance();
   private readonly points = RecoveryPointStore.getInstance();
@@ -738,16 +740,7 @@ export class RecoveryEngineService {
       render: true,
       docker,
     });
-    // A stack whose model cannot be rendered may own this volume, so the check
-    // runs without a stack (the action globally, or a role on the node) rather
-    // than against a narrower set.
-    const storageKeyForCheck = resolution.kind === 'unrenderable' ? null : described.storageKey;
-    if (!input.authorize({
-      storageKey: storageKeyForCheck,
-      dependents: existingDependents(resolution.dependents, knownStackNames),
-      hasHistoricalPoints: this.hasHistoricalPoints(described.storageKey),
-      knownStackNames,
-    })) {
+    if (!input.authorize(this.captureAccessContext(described.storageKey, resolution, knownStackNames))) {
       throw new RecoveryError('permission_denied');
     }
     if (!described.eligible) throw new RecoveryError('invalid_request');
@@ -892,13 +885,8 @@ export class RecoveryEngineService {
     });
     // A directory whose host path is unknown has no record yet; it is checked
     // against the stacks that declare it now, under a key no row can carry.
-    const keyForCheck = requiresNodeWideCheck(resolution) ? null : (naturalKey ?? `unmapped:${candidate.senchoPath}`);
-    if (!input.authorize({
-      storageKey: keyForCheck,
-      dependents: existingDependents(resolution.dependents, knownStackNames),
-      hasHistoricalPoints: this.hasHistoricalPoints(keyForCheck),
-      knownStackNames,
-    })) {
+    const keyForCheck = naturalKey ?? `unmapped:${candidate.senchoPath}`;
+    if (!input.authorize(this.captureAccessContext(keyForCheck, resolution, knownStackNames))) {
       throw new RecoveryError('permission_denied');
     }
     if (candidate.status === 'mapping_unreadable') {
@@ -952,12 +940,7 @@ export class RecoveryEngineService {
     }
     const locator = alias ? alias.locator : hostPath;
     if (alias && alias.locator !== hostPath) {
-      if (!input.authorize({
-        storageKey: keyForCheck === null ? null : alias.storageKey,
-        dependents: existingDependents(resolution.dependents, knownStackNames),
-        hasHistoricalPoints: this.hasHistoricalPoints(alias.storageKey),
-        knownStackNames,
-      })) {
+      if (!input.authorize(this.captureAccessContext(alias.storageKey, resolution, knownStackNames))) {
         throw new RecoveryError('permission_denied');
       }
     }
@@ -1508,7 +1491,6 @@ export class RecoveryEngineService {
   }): Promise<AdmissionResult> {
     this.requireReady();
     const repository = this.requireActiveRepository();
-    const deps = await this.overwriteDeps(input);
 
     // A replay is answered before the observation: by then the first attempt has
     // fenced the workloads and recorded an intent, and re-observing would refuse
@@ -1523,6 +1505,11 @@ export class RecoveryEngineService {
     });
     if (replay) return { operation: replay, replayed: true, intentId: this.intents.getByOperation(replay.id)?.id };
 
+    // The preview and the start share one set of admission checks.
+    await this.requireStorageAccessForIntent(input.pointId, input);
+    // Built after the check, whose render takes time: the stacks it lists are the
+    // ones this restore locks and checks again before the swap.
+    const deps = await this.overwriteDeps(input);
     const admitted = await prepareOverwriteAdmission(deps, {
       pointId: input.pointId,
       confirmationToken: input.confirmationToken,
@@ -1587,6 +1574,7 @@ export class RecoveryEngineService {
             expectedGenerationToken: admitted.liveGenerationToken,
             fenceMembers: admitted.fenceMembers,
             dependentStacks: admitted.stacks,
+            lockOnlyStacks: admitted.lockOnlyStacks,
           });
         },
       );
@@ -1642,6 +1630,15 @@ export class RecoveryEngineService {
     if (operation && (operation.state === 'queued' || operation.state === 'running')) {
       throw new RecoveryError('lock_held');
     }
+    // A settle moves data and then lets the containers go, so each restore is settled
+    // by one call at a time. Nothing is awaited between this check and the claim.
+    const { settling } = RecoveryEngineService;
+    if (settling.has(intent.id)) {
+      throw new RecoveryError('lock_held', {
+        detail: 'This restore is already being settled. Wait for that to end, then read the restore again.',
+      });
+    }
+    settling.add(intent.id);
     try {
       return await resolveOverwriteIntent(await this.overwriteDeps(input), {
         intentId: input.intentId,
@@ -1657,6 +1654,7 @@ export class RecoveryEngineService {
       } catch (err) {
         console.warn('[Recovery] Could not settle the operation of restore %s:', sanitizeForLog(input.intentId), errorMessageForLog(err));
       }
+      settling.delete(intent.id);
     }
   }
 
@@ -1846,6 +1844,7 @@ export class RecoveryEngineService {
     const point = this.points.get(pointId);
     const storage = point ? StorageIdentityStore.getInstance().getById(point.storageId) : null;
     await this.requireStorageAccess(storage, (context) => {
+      if (context.detached) return authorize.authorizeDetached?.() ?? false;
       if (context.storageKey === null) return authorize.authorizeGlobal();
       // A storage identity that once held points and has no current dependent is
       // detached: every access needs global `system:settings`, exactly as its
@@ -1890,8 +1889,25 @@ export class RecoveryEngineService {
   }
 
   /** Whether this storage key has any point, in any generation. */
-  private hasHistoricalPoints(storageKey: string | null): boolean {
-    return storageKey !== null && this.points.listForStorageKey(storageKey).length > 0;
+  private hasHistoricalPoints(storageKey: string): boolean {
+    return this.points.listForStorageKey(storageKey).length > 0;
+  }
+
+  /** What a capture is authorized on: the decision every other change to the storage gets. */
+  private captureAccessContext(
+    storageKey: string,
+    resolution: DependentResolution,
+    knownStackNames: readonly string[],
+  ): StorageAuthorizationContext {
+    const hasHistoricalPoints = this.hasHistoricalPoints(storageKey);
+    const target = storageAccessTargetFor({ storageKey, resolution, knownStackNames, hasHistoricalPoints });
+    return {
+      storageKey: target ? storageKey : null,
+      dependents: existingDependents(resolution.dependents, knownStackNames),
+      hasHistoricalPoints,
+      knownStackNames,
+      detached: target?.detached,
+    };
   }
 
   /**
@@ -1932,15 +1948,17 @@ export class RecoveryEngineService {
     }
     const knownStackNames = await knownStacksFor(this.nodeId);
     const resolution = await this.resolveStorageDependents(storage, knownStackNames);
+    const hasHistoricalPoints = this.hasHistoricalPoints(storage.storageKey);
+    const target = storageAccessTargetFor({ storageKey: storage.storageKey, resolution, knownStackNames, hasHistoricalPoints });
     // An unrenderable model makes the full dependent set unknown, and so does a
     // container no stack owns that depends on a host directory; the check then
     // runs without a stack, which the caller does for a null storage key.
-    const storageKeyForCheck = requiresNodeWideCheck(resolution) ? null : storage.storageKey;
     const context: StorageAuthorizationContext = {
-      storageKey: storageKeyForCheck,
+      storageKey: target ? storage.storageKey : null,
       dependents: this.currentDependents(storage, resolution.dependents, knownStackNames),
-      hasHistoricalPoints: this.hasHistoricalPoints(storage.storageKey),
+      hasHistoricalPoints,
       knownStackNames,
+      detached: target?.detached,
     };
     if (!authorize(context)) throw new RecoveryError('permission_denied');
   }

@@ -14,6 +14,7 @@ import { Input } from '../ui/input';
 import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
 import { useAuth } from '@/context/AuthContext';
+import { hitTarget } from '@/lib/hit-target';
 
 // Mirrors backend IMPORT_COMPOSE_FILENAMES: non-canonical basenames land as compose.yaml.
 const CANONICAL_COMPOSE_FILENAMES = new Set([
@@ -154,7 +155,7 @@ export function ImportStackPanel({ onClose, onImported }: ImportStackPanelProps)
               href="https://docs.sencho.io/getting-started/configuration"
               target="_blank"
               rel="noreferrer"
-              className="text-brand hover:underline"
+              className={hitTarget('extend', 'text-brand hover:underline')}
             >
               Learn more
             </a>
@@ -254,7 +255,7 @@ function CandidateCard({
       <button
         type="button"
         onClick={onToggle}
-        className="flex w-full items-center gap-2 px-3 py-2.5 text-left"
+        className="flex w-full items-center gap-2 px-3 py-2.5 text-left max-md:min-h-11"
         aria-expanded={expanded}
       >
         {expanded ? (

@@ -17,6 +17,7 @@ import {
     intentFingerprint,
     outcomeForConfirmableAction,
     parseApprovedBlastJson,
+    unattendedActions,
 } from './blueprintApproval';
 import {
     applyClearReversedEvict,
@@ -29,6 +30,7 @@ import {
     decodeGitOpsRequiredTargetsJson,
 } from './gitops/json';
 import { GitOpsStore } from './gitops/store';
+import { isSameCheckedDeployment } from './gitops/keptDeployments';
 import { isGitManagedBlueprint } from './gitops/gitManaged';
 import { materializeAndFreezeGitManagedArtifactSet } from './gitops/gitManagedMaterialization';
 import { dispatchPreparedGitManagedGeneration } from './gitops/gitManagedHandoff';
@@ -115,18 +117,28 @@ export function summarizeConfirmedOutcomes(outcomes: ConfirmedActionOutcome[]): 
 }
 
 export function messageForConfirmedOutcomes(summary: ConfirmedOutcomeSummary): string {
-    if (summary.failed > 0) return 'Rollout confirmed with node failures';
-    if (summary.pending > 0) return 'Rollout confirmed; some actions are still in progress';
+    const skipped = summary.skipped > 0;
+    if (summary.failed > 0) {
+        return `Rollout confirmed with node failures${skipped ? '; some actions or checks were not completed' : ''}`;
+    }
+    if (summary.pending > 0) {
+        return `Rollout confirmed; some actions are still in progress${skipped ? ' and others were not completed' : ''}`;
+    }
+    if (skipped) return 'Rollout confirmed; some actions or checks were not completed';
     return 'Rollout confirmed';
 }
 
 /** Apply finished a confirmed snapshot, but live approval is no longer current. */
 export function messageForSnapshotFinishedWithStaleApproval(summary: ConfirmedOutcomeSummary): string {
+    const skipped = summary.skipped > 0;
     if (summary.failed > 0) {
-        return 'Confirmed snapshot finished with node failures; approval is no longer current';
+        return `Confirmed snapshot finished with node failures${skipped ? ' and actions or checks not completed' : ''}; approval is no longer current`;
     }
     if (summary.pending > 0) {
-        return 'Confirmed snapshot finished with actions still in progress; approval is no longer current';
+        return `Confirmed snapshot finished with actions still in progress${skipped ? ' and others not completed' : ''}; approval is no longer current`;
+    }
+    if (skipped) {
+        return 'Confirmed snapshot finished with actions or checks not completed; approval is no longer current';
     }
     return 'Confirmed snapshot finished; approval is no longer current';
 }
@@ -376,6 +388,7 @@ export class BlueprintReconciler {
         }
         const preview = await buildBlueprintPreview(blueprint.id);
         if (!preview) return;
+        const planned = unattendedActions(blueprint.drift_mode, preview.executorActions);
 
         const parsed = parseApprovedBlastJson(blueprint.approved_blast_json);
         const legacyApprovalEffective = blueprint.approval_status === 'approved'
@@ -392,11 +405,11 @@ export class BlueprintReconciler {
         // action), the operator's own approval still drives the checks,
         // repairs, and retries it authorized rather than suspending the tick.
         let authorized: ConfirmableActionRef[];
-        const policyAuthorized = this.policyPlacementAuthorizedActions(blueprint, preview.executorActions);
+        const policyAuthorized = this.policyPlacementAuthorizedActions(blueprint, planned);
         if (policyAuthorized) {
             authorized = policyAuthorized;
         } else if (legacyApprovalEffective) {
-            const gitopsGate = this.authorizeAgainstGitOpsPlacement(blueprint, parsed.entries, preview.executorActions);
+            const gitopsGate = this.authorizeAgainstGitOpsPlacement(blueprint, parsed.entries, planned);
             if (!gitopsGate.ok) {
                 // Clear so the tick does not keep retrying a refused live placement.
                 diagnosticLog('reconcile skipped: GitOps placement gate refused; clearing stale approval', {
@@ -622,6 +635,11 @@ export class BlueprintReconciler {
             case 'clear_stale_guard':
                 applyClearStaleGuard(blueprint.id, node.id);
                 return { ...base, status: 'ok' };
+            case 'redeploy_unconfirmed': {
+                const obstacle = await svc.keptRedeployObstacle(blueprint, node);
+                if (obstacle) return { ...base, status: 'skipped', error: `Not redeployed: ${obstacle}` };
+                return mapDeployOutcome(base, await svc.deployToNode(blueprint, node));
+            }
             case 'create':
             case 'update': {
                 const result = await svc.deployToNode(blueprint, node);
@@ -633,7 +651,16 @@ export class BlueprintReconciler {
             }
             case 'check_observe':
             case 'check_enforce': {
+                const db = DatabaseService.getInstance();
+                const before = db.getDeployment(blueprint.id, node.id);
                 const driftResult = await svc.checkForDrift(blueprint, node);
+                const block = driftResult.kind === 'drifted' && blueprint.drift_mode === 'enforce'
+                    ? await this.effectiveRepairBlock(blueprint, node, driftResult.repairBlock)
+                    : undefined;
+                // After the last wait on the node and before the first write.
+                if (!isSameCheckedDeployment(before, db.getDeployment(blueprint.id, node.id))) {
+                    return { ...base, status: 'skipped', error: 'Check not completed: the deployment changed while it was being checked' };
+                }
                 if (driftResult.kind === 'matched') {
                     this.clearSettledDriftState(blueprint.id, node.id);
                     return { ...base, status: 'ok' };
@@ -650,19 +677,27 @@ export class BlueprintReconciler {
                     if (driftResult.repairBlock && blueprint.drift_mode === 'enforce') {
                         this.recordRepairHold(blueprint, node, driftResult.repairBlock);
                     }
-                    return { ...base, status: 'ok' };
+                    if (driftResult.clearsDrift) this.clearSettledDriftState(blueprint.id, node.id);
+                    // Not `ok`: an Apply that asked for this check must not hear
+                    // that all of it was done.
+                    const undone = driftResult.imageOnly
+                        ? 'Marker and containers passed their check, but the image was not compared'
+                        : 'Check not completed';
+                    return { ...base, status: 'skipped', error: `${undone}: ${driftResult.reason}` };
                 }
+                // An Apply reaches this check for a deployment that awaits one
+                // only when it could not redeploy it, so it must not read as done.
+                const checked: ConfirmedActionOutcome = driftResult.awaitingApply
+                    ? { ...base, status: 'skipped', error: `Not redeployed: ${driftResult.repairBlock?.detail ?? driftResult.reason}` }
+                    : { ...base, status: 'ok' };
                 // One write per tick, and which one depends on whether a repair
                 // would have been attempted. Writing the drift and then the hold
                 // would flip the row between the two states every tick, so
                 // neither write would ever be suppressed and every tick would
                 // append history and fire an alert.
-                if (blueprint.drift_mode === 'enforce') {
-                    const block = await this.effectiveRepairBlock(blueprint, node, driftResult.repairBlock);
-                    if (block) {
-                        this.recordRepairHold(blueprint, node, block);
-                        return { ...base, status: 'ok' };
-                    }
+                if (block) {
+                    this.recordRepairHold(blueprint, node, block);
+                    return checked;
                 }
                 const reason = driftResult.reason;
                 // The drift episode began when the row first read a drift state,
@@ -684,7 +719,7 @@ export class BlueprintReconciler {
                 // stateful or unclassifiable workload is never auto-repaired,
                 // and that is decided at the mutation site, inside handleDrift.
                 await this.handleDrift(blueprint, node, reason, driftResult.cause, !episode.inEpisode);
-                return { ...base, status: 'ok' };
+                return checked;
             }
             default:
                 return { ...base, status: 'skipped', error: `Unsupported action ${action}` };

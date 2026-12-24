@@ -1,5 +1,6 @@
 /**
- * Path lookup and reads for a cloned repository tree.
+ * Path lookup and reads for a cloned repository tree, and for a stack folder
+ * that a pull filled.
  *
  * A declared path is normalized, then resolved one component at a time against
  * the tree. A relative link that stays inside the tree is followed; an absolute
@@ -50,7 +51,7 @@ function readFlags(): number {
 
 /** Callers report a neutral reason; the cause is kept here. The OS message names absolute paths, the code does not. */
 function logFailure(action: string, e: unknown): void {
-    console.error(`[RepoTree] Could not ${action} the clone:`, (e as NodeJS.ErrnoException).code ?? 'unknown error');
+    console.error(`[RepoTree] Could not ${action}:`, (e as NodeJS.ErrnoException).code ?? 'unknown error');
 }
 
 function isSameFile(a: fs.Stats, b: fs.Stats): boolean {
@@ -102,9 +103,15 @@ export class RepoTree {
             return { kind: 'found', abs: current, stat: fs.lstatSync(current) };
         } catch (e) {
             if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing' };
-            logFailure('look up a path of', e);
+            logFailure('look up a path', e);
             return { kind: 'unreadable' };
         }
+    }
+
+    /** Whether a path leads to an entry of the tree, or to nothing. */
+    keeps(relPath: string): boolean {
+        const { kind } = this.lookup(relPath, { followLast: true });
+        return kind === 'found' || kind === 'missing';
     }
 
     /**
@@ -121,7 +128,7 @@ export class RepoTree {
             const now = this.lookup(relPath, { followLast: false });
             return now.kind === 'found' && now.stat.ino === found.stat.ino ? entries : null;
         } catch (e) {
-            logFailure('list a folder of', e);
+            logFailure('list a folder', e);
             return null;
         }
     }
@@ -167,5 +174,20 @@ export class RepoTree {
         if (!opened.isFile() || now.kind !== 'found' || !isSameFile(entry.stat, opened) || !isSameFile(now.stat, opened)) {
             throw new Error('The repository tree changed while it was being read');
         }
+    }
+}
+
+/**
+ * `RepoTree.keeps` for a folder that need not exist: a path in such a folder
+ * leads nowhere. A pull writes no links, but the operator or a container can
+ * put one in a stack folder.
+ */
+export function staysInFolder(dir: string, relPath: string): boolean {
+    try {
+        return new RepoTree(dir).keeps(relPath);
+    } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
+        logFailure('open a folder', e);
+        return false;
     }
 }

@@ -5,6 +5,7 @@ import type { StatusTone } from '@/lib/statusTone';
 import { BootstrapPathSummary } from './BootstrapPathSummary';
 import { FirstTrustPrompt } from './FirstTrustPrompt';
 import type { BootstrapCheck, BootstrapInspection, BootstrapStatus } from './types';
+import { hitTarget } from '@/lib/hit-target';
 
 const STATUS_TONE: Record<BootstrapStatus, StatusTone> = {
   pass: 'success',
@@ -133,7 +134,7 @@ export function BootstrapPreflightStep({
             {!replacing ? (
               <button
                 type="button"
-                className="mt-2 text-xs font-medium text-brand underline-offset-2 hover:underline"
+                className={hitTarget('grow', 'mt-2 text-xs font-medium text-brand underline-offset-2 hover:underline')}
                 onClick={onReplaceRequest}
               >
                 Replace the pinned key

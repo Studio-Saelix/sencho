@@ -127,8 +127,8 @@ function recordKeyIdentity(service: HubOperatorKeyService): void {
 }
 
 /** Per-node state for one hub key, from what each node last reported. */
-function nodeRetirementStates(kid: string) {
-  return retirementStatesForKey(DatabaseService.getInstance().getNodes(), kid, readRetirementDeliveryEvidence());
+function nodeRetirementStates(key: HubKeyPublic) {
+  return retirementStatesForKey(DatabaseService.getInstance().getNodes(), key, readRetirementDeliveryEvidence());
 }
 
 /** Longest a request waits to learn whether proxy nodes advertise retirement delivery. */
@@ -281,7 +281,7 @@ operatorTrustRouter.get('/hub-keys', (req: Request, res: Response): void => {
       ...publicKeyView(key, activeKid),
       // For a retired key: whether each node still accepts it. Reported state
       // only, never a pass for a node that has not said.
-      ...(key.retiredAt !== null ? { nodes: nodeRetirementStates(key.kid) } : {}),
+      ...(key.retiredAt !== null ? { nodes: nodeRetirementStates(key) } : {}),
     })),
   });
 });
@@ -293,15 +293,14 @@ operatorTrustRouter.get('/hub-keys', (req: Request, res: Response): void => {
 operatorTrustRouter.get('/hub-key/:kid/enforcement', async (req: Request, res: Response): Promise<void> => {
   if (!guard(req, res)) return;
   const kid = String(req.params.kid);
-  const known = KID_PATTERN.test(kid)
-    && HubOperatorKeyService.getInstance().listAllPublicKeys().some((key) => key.kid === kid);
-  if (!known) {
+  const key = HubOperatorKeyService.getInstance().listAllPublicKeys().find((candidate) => candidate.kid === kid);
+  if (!key) {
     res.status(404).json({ error: 'Unknown hub operator key id.', code: 'UNKNOWN_HUB_KEY' });
     return;
   }
   await refreshProxyCapabilities();
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ kid, nodesNotEnforcing: nodesNotEnforcing(nodeRetirementStates(kid)) });
+  res.json({ kid, nodesNotEnforcing: nodesNotEnforcing(nodeRetirementStates(key)) });
 });
 
 /**
@@ -370,7 +369,7 @@ operatorTrustRouter.post('/hub-key/:kid/retire', async (req: Request, res: Respo
       && target.retiredAt === null
       && service.getActiveKeyId() !== kid
       && service.listPublicKeys().length > 1;
-    const notEnforcing = nodesNotEnforcing(nodeRetirementStates(kid));
+    const notEnforcing = target ? nodesNotEnforcing(nodeRetirementStates(target)) : [];
     if (willRetire && notEnforcing.length > 0 && parsed.data.acknowledgeUnenforcedNodes !== true) {
       res.status(409).json({
         error: 'Some nodes may still accept this key after it is retired. Review them, then retire with acknowledgement.',

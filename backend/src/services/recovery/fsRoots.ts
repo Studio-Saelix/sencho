@@ -7,12 +7,15 @@ import SelfIdentityService from '../SelfIdentityService';
 import {
   StackFileRootsService,
   isDangerousHostPath,
+  type DeclaredVolumeMount,
   type FsRootDeclaration,
   type FsRootListing,
   type RootMount,
 } from '../StackFileRootsService';
+import { linkSpellings } from '../../helpers/linkSpellings';
 import { resolveHostBindPath, type BindPathMapping } from '../../utils/composePathMapping';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
+import { volumeBindDevice } from '../../utils/volumeBindDevice';
 import { ProvenHostRoot, UnprovenHostPath } from './hostRoots';
 import { recoveryDb } from './recoveryDb';
 import { RecoveryError } from './redaction';
@@ -101,6 +104,8 @@ export type FsRootCandidate = FsRootCandidateBase & (
 export interface FsRootCandidates {
   outcome: FsRootListing['outcome'];
   candidates: FsRootCandidate[];
+  /** The named volumes the stack's services mount. */
+  volumeMounts: readonly DeclaredVolumeMount[];
 }
 
 export { fsTargetKey, isFsTargetKey, parseFsTargetPaths, type FsTargetPaths } from './fsTargets';
@@ -147,6 +152,23 @@ export function normalizeAbsolute(value: string): string | null {
   // `normalize` already folds repeated slashes, so at most one trails.
   const normalized = path.posix.normalize(value);
   return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+}
+
+/**
+ * The device each named volume on the node binds, or null for a volume that
+ * binds none (see `volumeBindDevice`). `unreadable` when Docker would not list
+ * the volumes: any of them could then be a directory on the host.
+ */
+export type VolumeBindSources = ReadonlyMap<string, string | null> | 'unreadable';
+
+export async function readVolumeBindSources(docker: Pick<Docker, 'listVolumes'>): Promise<VolumeBindSources> {
+  try {
+    const { Volumes: volumes } = await docker.listVolumes();
+    return new Map((volumes ?? []).map((volume) => [volume.Name, volumeBindDevice(volume.Driver, volume.Options)]));
+  } catch (err) {
+    console.warn('[Recovery] Could not list the volumes of this node:', errorMessageForLog(err));
+    return 'unreadable';
+  }
 }
 
 // --- Path relations ----------------------------------------------------------
@@ -420,7 +442,7 @@ export async function listStackFsRootCandidates(input: {
     ownMounts: input.environment.ownMounts,
     dockerRoot: input.environment.dockerRoot,
   });
-  return { outcome: listing.outcome, candidates };
+  return { outcome: listing.outcome, candidates, volumeMounts: listing.volumeMounts };
 }
 
 // --- The identity proof -------------------------------------------------------
@@ -767,79 +789,185 @@ interface ListedContainer {
   Names?: string[];
   State?: string;
   Labels?: Record<string, string>;
-  Mounts?: Array<{ Type?: string; Source?: string; Destination?: string; RW?: boolean }>;
+  Mounts?: ContainerMount[];
 }
 
-/** How one container's mounts reach a root. */
+/** One mount of a container, as Docker lists it. */
+export interface ContainerMount {
+  Type?: string;
+  Name?: string;
+  Source?: string;
+  Destination?: string;
+  RW?: boolean;
+}
+
+/**
+ * How one container's mounts reach a root. `depends: false` alone does not mean
+ * the container is clear of it: read `unproven` as well.
+ */
 export interface ContainerRootMatch {
   depends: boolean;
   /** A read-only ancestor: it can see the data but not change it. */
   observes: boolean;
   /**
-   * A bind whose relationship to the root could not be proven, because an
-   * identity it rests on could not be read, and nothing proven to depend on it.
-   * Every caller treats it as a possible dependent: a start is refused, an
-   * overwrite is refused, the dependency set and the in-use observation count it.
+   * The container cannot be shown to stay clear of the root: a mount's
+   * relationship to it could not be proven, because an identity it rests on or
+   * the volume behind it could not be read, and nothing is proven to depend on
+   * it; or a volume reaches it (`throughVolume`). Every caller treats it as a
+   * possible dependent: a start is refused, an overwrite is refused, the
+   * dependency set and the in-use observation count it.
    */
   unproven: boolean;
+  /** A named volume with `o=bind` depends on the root, whatever the container binds directly. */
+  throughVolume: boolean;
+  /** A named volume could not be compared with the root: Docker does not list it, or its device cannot be placed. */
+  unknownVolume: boolean;
 }
 
 /**
- * Match one container's bind mounts against a root. A bind source is a host
- * path: it is compared with the host path and the declared aliases, and it is
- * also mapped into Sencho's namespace and canonicalized there when Sencho can
- * reach it, so a symlinked spelling of the root is still recognised.
+ * The host path a mount reads: a bind's source, or the directory a named volume
+ * mounts. Null when it reads none, undefined for a volume that cannot be placed:
+ * one Docker did not list, or whose device is relative or has a `..` segment,
+ * which the daemon resolves through links Sencho does not follow.
+ */
+function mountHostPath(mount: ContainerMount, volumeBinds: VolumeBindSources): string | null | undefined {
+  if (mount.Type === 'bind') return mount.Source ?? null;
+  if (mount.Type !== 'volume') return null;
+  const device = volumeBinds === 'unreadable' ? undefined : volumeBinds.get(mount.Name ?? '');
+  if (typeof device !== 'string') return device;
+  return device.startsWith('/') && !device.split('/').includes('..') ? device : undefined;
+}
+
+/** Whether a mount reads a host path, or a volume that could be one. */
+export function readsHostPath(mount: ContainerMount, volumeBinds: VolumeBindSources): boolean {
+  return mountHostPath(mount, volumeBinds) !== null;
+}
+
+/**
+ * Match one container's mounts against a root. A bind source, and the directory
+ * a named volume mounts, is a host path: it is compared with the host path and
+ * the declared aliases. It is also mapped into Sencho's namespace when Sencho
+ * can reach it, and every path its links lead through is compared there, as for
+ * file work: a link into the root is still recognised while a restore has moved
+ * what it names aside.
  */
 export async function matchContainerToRoot(
   container: Pick<ListedContainer, 'Mounts'>,
   root: FsRootLocation,
   ownMounts: OwnMounts,
+  volumeBinds: VolumeBindSources,
 ): Promise<ContainerRootMatch> {
   let depends = false;
+  let throughVolume = false;
+  let unknownVolume = false;
   let observes = false;
   let unproven = false;
   let rootIdentity: DirectoryIdentity | undefined;
   for (const mount of container.Mounts ?? []) {
-    if (mount.Type !== 'bind' || typeof mount.Source !== 'string') continue;
+    const source = mountHostPath(mount, volumeBinds);
+    if (source === null) continue;
+    if (source === undefined) {
+      unknownVolume = true;
+      continue;
+    }
     const writable = mount.RW !== false;
-    const relations: ProvenPathRelation[] = [root.hostPath, ...root.aliases].map((spelling) => relatePath(mount.Source as string, spelling));
-    const senchoView = hostToSenchoPath(mount.Source, ownMounts);
+    const relations: ProvenPathRelation[] = [root.hostPath, ...root.aliases].map((spelling) => relatePath(source, spelling));
+    const senchoView = hostToSenchoPath(source, ownMounts);
     if (senchoView !== null) {
       if (rootIdentity === undefined) rootIdentity = await identityOf(root.senchoPath);
-      relations.push(await relateWithIdentity(await canonicalOrSelf(senchoView), root.senchoPath, rootIdentity));
+      for (const spelling of await linkSpellings(senchoView)) {
+        // A chain too long to follow is not a path, so it cannot be placed.
+        relations.push(path.isAbsolute(spelling) ? await relateWithIdentity(spelling, root.senchoPath, rootIdentity) : 'unknown');
+      }
     }
     for (const relation of relations) {
       if (relation === 'unknown') unproven = true;
-      else if (dependsOnRoot(relation, writable)) depends = true;
-      else if (relation === 'ancestor') observes = true;
+      else if (dependsOnRoot(relation, writable)) {
+        if (mount.Type === 'volume') throughVolume = true;
+        else depends = true;
+      } else if (relation === 'ancestor') observes = true;
     }
   }
-  return { depends, observes: observes && !depends && !unproven, unproven: unproven && !depends };
+  const unplaced = unproven || unknownVolume;
+  return {
+    depends,
+    observes: observes && !depends && !unplaced && !throughVolume,
+    unproven: throughVolume || (unplaced && !depends),
+    throughVolume,
+    unknownVolume,
+  };
 }
 
 /** The dependent resolution of a host directory, with what only it can say. */
 export type FsDependentResolution = DependentResolution & {
   /** Containers that can read the root through a read-only ancestor, for the overwrite preview. */
   observers: string[];
-  /** A container no known stack owns depends on the root: the caller is held to the node-wide check. */
+  /**
+   * The caller is held to the node-wide check: a container no known stack owns
+   * depends on the root, or a container or a stack uses a named volume that
+   * cannot be compared with it.
+   */
   unownedContainer: boolean;
+  /** Docker did not list the volumes, so any of them could reach the root. */
+  volumesUnlisted: boolean;
+  /**
+   * Stacks that declare a named volume that cannot be compared with the root.
+   * They are no dependents, so none is recorded for the storage; an overwrite
+   * closes them with the dependents, because a deploy could reach the root.
+   */
+  uncomparedStacks: string[];
 };
+
+/** Each stack's candidates by name; null when reading them failed. */
+export type FsRootsByStack = ReadonlyMap<string, FsRootCandidates | null>;
+
+/**
+ * The declared roots of several stacks, at most four at a time: the bound the
+ * volume resolution renders under, because a read may shell out to Compose.
+ * `cached_only` never renders: a stack with nothing cached is answered with its
+ * source directory alone, as one whose model does not render is.
+ */
+export async function listFsRootsByStack(input: {
+  nodeId: number;
+  stackNames: readonly string[];
+  read: 'fresh' | 'cached_or_render' | 'cached_only';
+  environment: FsRootEnvironment;
+}): Promise<FsRootsByStack> {
+  const { nodeId, read, environment } = input;
+  const service = StackFileRootsService.getInstance(nodeId);
+  const entries = await mapLimited(input.stackNames, RENDER_CONCURRENCY, async (stackName): Promise<[string, FsRootCandidates | null]> => {
+    try {
+      if (read !== 'cached_only') {
+        return [stackName, await listStackFsRootCandidates({ nodeId, stackName, fresh: read === 'fresh', environment })];
+      }
+      const listing = service.peekFsRoots(stackName) ?? await service.sourceOnlyFsRoots(stackName);
+      return [stackName, { outcome: listing.outcome, candidates: await candidatesFromListing({ stackName, listing, ...environment }), volumeMounts: listing.volumeMounts }];
+    } catch (err) {
+      console.warn('[Recovery] Could not list the roots of stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
+      return [stackName, null];
+    }
+  });
+  return new Map(entries);
+}
 
 const IN_USE_STATES: ReadonlySet<string> = new Set(['running', 'paused', 'restarting']);
 
 /**
  * Every stack and container that depends on a root, by the rule in
  * `dependsOnRoot`. Sources: the recorded dependents of the storage, the
- * containers that bind it now, and every known stack's declared roots (fresh
- * with `render`, from the 15-second roots cache without). Sencho's own container
+ * containers that reach it now, by a bind or through a named volume, and every
+ * known stack's declared roots and named volumes (fresh with `render`, from the
+ * 15-second roots cache without). Sencho's own container
  * is never a dependent: it mounts the compose base, which is an ancestor of every
  * stack source.
  *
  * `onlyStacks` limits the declared-roots pass to the named stacks (a listing
  * for one stack); the recorded rows and the containers are still read.
- * `cachedOnly` reads only roots already in the cache and never renders: a stack
- * whose roots are not cached makes the answer unknown, so the caller falls back
- * to the node-wide check rather than trusting a stale recorded set.
+ * `listings` hands in roots the caller already read (`listFsRootsByStack`), for a
+ * request that asks about several directories.
+ *
+ * A stack whose binds are not known makes the answer unknown, but its own source
+ * directory is known without a render and still counts as its use of the root.
  */
 export async function resolveFsRootDependents(input: {
   nodeId: number;
@@ -848,8 +976,8 @@ export async function resolveFsRootDependents(input: {
   root: FsRootLocation;
   render: boolean;
   onlyStacks?: readonly string[];
-  cachedOnly?: boolean;
-  docker: Pick<Docker, 'listContainers'>;
+  listings?: FsRootsByStack;
+  docker: Pick<Docker, 'listContainers' | 'listVolumes'>;
   environment: FsRootEnvironment;
 }): Promise<FsDependentResolution> {
   const found = new Map<string, StorageDependent>();
@@ -871,6 +999,9 @@ export async function resolveFsRootDependents(input: {
   const ownMounts = input.environment.ownMounts === 'unreadable' ? null : input.environment.ownMounts;
   const self = SelfIdentityService.getInstance();
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
+  // After the containers, so a volume one of them mounts is in the list.
+  const volumeBinds = await readVolumeBindSources(input.docker);
+  const volumesUnlisted = volumeBinds === 'unreadable';
   const projectToStack = await DockerController.resolveProjectNameMap(
     [...input.knownStackNames],
     FileSystemService.getInstance(input.nodeId).getBaseDir(),
@@ -881,16 +1012,17 @@ export async function resolveFsRootDependents(input: {
   const observers: string[] = [];
   for (const container of containers) {
     if (self.isOwnContainer(container.Id)) continue;
-    const match = await matchContainerToRoot(container, input.root, ownMounts);
+    const match = await matchContainerToRoot(container, input.root, ownMounts, volumeBinds);
     if (match.observes) {
       observers.push((container.Names?.[0] ?? container.Id).replace(/^\//, ''));
       continue;
     }
-    // A bind that cannot be proven clear of the root counts as one that binds it
+    // A mount that cannot be proven clear of the root counts as one that binds it
     // for every access check: its stack joins the dependents, or an unowned
     // container holds the caller to the node-wide check. It is never a current
     // dependent, because that would make a detached root read as attached and
-    // relax who may read its points.
+    // relax who may read its points. A volume that cannot be compared says
+    // nothing about its stack, so the stack is not recorded for it.
     if (!match.depends && !match.unproven) continue;
     mountedByContainer = true;
     const project = container.Labels?.['com.docker.compose.project'];
@@ -898,48 +1030,29 @@ export async function resolveFsRootDependents(input: {
     // fallback can attribute an explicit-named stack's alias to another project.
     const stack = project ? projectToStack.get(project) ?? null : null;
     const service = container.Labels?.['com.docker.compose.service'] ?? null;
-    if (!stack) unownedContainer = true;
-    else if (match.depends) add(stack, service);
+    if (match.depends && stack) add(stack, service);
+    else if (match.unknownVolume || !stack) unownedContainer = true;
     else record(stack, service, found);
   }
 
   const stacks = (input.onlyStacks ?? input.knownStackNames).filter((name) => input.knownStackNames.includes(name));
   const rootIdentity = await identityOf(input.root.senchoPath);
-  // Each stack's roots are read at most four at a time, the same bound the
-  // volume resolution renders under: a fresh read shells out to Compose.
-  const listings = await mapLimited(stacks, RENDER_CONCURRENCY, async (stackName): Promise<FsRootCandidates | null> => {
-    try {
-      if (input.cachedOnly) {
-        const cached = StackFileRootsService.getInstance(input.nodeId).peekFsRoots(stackName);
-        if (!cached) return null;
-        return {
-          outcome: cached.outcome,
-          candidates: await candidatesFromListing({
-            stackName,
-            listing: cached,
-            composeBaseDir: input.environment.composeBaseDir,
-            ownMounts: input.environment.ownMounts,
-            dockerRoot: input.environment.dockerRoot,
-          }),
-        };
-      }
-      return await listStackFsRootCandidates({
-        nodeId: input.nodeId,
-        stackName,
-        fresh: input.render,
-        environment: input.environment,
-      });
-    } catch (err) {
-      console.warn('[Recovery] Could not list the roots of stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
-      return null;
-    }
+  const listings = input.listings ?? await listFsRootsByStack({
+    nodeId: input.nodeId,
+    stackNames: stacks,
+    read: input.render ? 'fresh' : 'cached_or_render',
+    environment: input.environment,
   });
-  for (let index = 0; index < stacks.length; index += 1) {
-    const stackName = stacks[index];
-    const listed = listings[index];
+  let unread: string | null = null;
+  const uncomparedStacks = new Set<string>();
+  for (const stackName of stacks) {
+    const listed = listings.get(stackName);
     // Nothing cached, a failed read, or a model that would not render: the
-    // set is unknown.
-    if (!listed || listed.outcome === 'unrenderable') return unrenderable(stackName);
+    // set is unknown. The other stacks are still read, so what is known does
+    // not depend on the order of the stacks. An unrenderable listing still
+    // holds the stack's source directory, which is matched below.
+    if (!listed || listed.outcome === 'unrenderable') unread ??= stackName;
+    if (!listed) continue;
     for (const candidate of listed.candidates) {
       const relation = await relateWithIdentity(candidate.senchoPath, input.root.senchoPath, rootIdentity);
       // A declaration that cannot be proven clear of the root joins the access
@@ -951,28 +1064,32 @@ export async function resolveFsRootDependents(input: {
         break;
       }
     }
+    // A volume the stack mounts can be the directory too, with or without a
+    // container: by the options it declares, and by those of the volume that
+    // exists under that name, which is the one a deploy would reuse.
+    for (const mount of listed.volumeMounts) {
+      const existing = volumesUnlisted || volumeBinds.has(mount.name) ? [volumeBinds] : [];
+      for (const binds of [new Map([[mount.name, mount.bindDevice]]), ...existing]) {
+        const mounts = [{ Type: 'volume', Name: mount.name, RW: !mount.readOnly }];
+        const match = await matchContainerToRoot({ Mounts: mounts }, input.root, ownMounts, binds);
+        if (match.unknownVolume) {
+          unownedContainer = true;
+          uncomparedStacks.add(stackName);
+        } else if (match.unproven) record(stackName, null, found);
+      }
+    }
   }
 
-  return {
-    kind: 'resolved',
+  const known = {
     dependents: [...found.values()],
     current: [...current.values()],
     mountedByContainer,
     observers: observers.sort(),
     unownedContainer,
+    volumesUnlisted,
+    uncomparedStacks: [...uncomparedStacks],
   };
-
-  function unrenderable(stackName: string): FsDependentResolution {
-    return {
-      kind: 'unrenderable',
-      stackName,
-      dependents: [...found.values()],
-      current: [...current.values()],
-      mountedByContainer,
-      observers: observers.sort(),
-      unownedContainer,
-    };
-  }
+  return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }
 
 /**
@@ -982,19 +1099,20 @@ export async function resolveFsRootDependents(input: {
  * and the operator page says so.
  */
 export async function observeFsRootInUse(input: {
-  docker: Pick<Docker, 'listContainers'>;
+  docker: Pick<Docker, 'listContainers' | 'listVolumes'>;
   root: FsRootLocation;
   ownMounts: OwnMounts;
 }): Promise<InUseObservation> {
   const self = SelfIdentityService.getInstance();
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
+  const volumeBinds = await readVolumeBindSources(input.docker);
   const live: string[] = [];
   for (const container of containers) {
     if (self.isOwnContainer(container.Id)) continue;
     const state = String(container.State ?? '').toLowerCase();
     if (!IN_USE_STATES.has(state)) continue;
     // A live container that cannot be proven clear of the root may be writing it.
-    const match = await matchContainerToRoot(container, input.root, input.ownMounts);
+    const match = await matchContainerToRoot(container, input.root, input.ownMounts, volumeBinds);
     if (match.depends || match.unproven) live.push(container.Id);
   }
   return { inUse: live.length > 0, liveContainers: live };

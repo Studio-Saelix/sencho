@@ -177,6 +177,24 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
             tree: { files: { 'compose.yaml': 'include:\n  - parts/part.yaml\nservices:\n  web:\n    image: nginx\n' }, links: { parts: 'OTHER' } },
         },
         {
+            name: 'an env_file of an include through a linked folder',
+            tree: {
+                files: { 'compose.yaml': 'include:\n  - path: part.yaml\n    env_file: settings/app.env\n', 'part.yaml': 'services:\n  part:\n    image: nginx\n' },
+                links: { settings: 'OTHER' },
+            },
+            expected: '[redacted] goes through a symbolic link that leaves the repository (include env_file in compose.yaml)',
+        },
+        {
+            name: 'an include path through a linked folder that ends in a slash',
+            tree: { files: { 'compose.yaml': 'include:\n  - parts/part.yaml/\nservices:\n  web:\n    image: nginx\n' }, links: { parts: 'OTHER' } },
+            expected: 'include path parts/part.yaml/ in compose.yaml does not end in a file name',
+        },
+        {
+            name: 'an include path that is a linked folder and ends in a slash',
+            tree: { files: { 'compose.yaml': 'include:\n  - parts/\nservices:\n  web:\n    image: nginx\n' }, links: { parts: 'OTHER' } },
+            expected: 'include path parts/ in compose.yaml does not end in a file name',
+        },
+        {
             name: 'an include that is itself a link',
             tree: { files: { 'compose.yaml': 'include:\n  - part.yaml\nservices:\n  web:\n    image: nginx\n' }, links: { 'part.yaml': 'OTHER/part.yaml' } },
             expected: 'part.yaml is a symbolic link',

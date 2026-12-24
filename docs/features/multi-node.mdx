@@ -37,7 +37,7 @@ When you add a remote node, the Mode picker offers two options. The form tells y
 | **Direction** | Remote dials the control plane (outbound only) | Control plane dials the remote (inbound to remote) |
 | **Network requirement** | Outbound HTTPS to the control instance | Inbound TCP port reachable from the control instance |
 | **What you run on the remote host** | A generated Compose file that runs the standard Sencho image in Pilot mode, brought up with `docker compose up -d` | A Sencho install reachable on a routable URL |
-| **Token model** | One-shot enrollment token, 15-minute expiry | Long-lived bearer token, rotates on regeneration |
+| **Token model** | One-shot enrollment token, 15-minute expiry | Long-lived bearer token, valid for 365 days |
 | **Best for** | Hosts behind NAT, dynamic IPs, restrictive ingress, edge boxes | Servers you already expose on a stable URL with TLS termination |
 
 If you are not sure, start with **Pilot Agent**. It is the default because it works in more network shapes and the enrollment is a single Compose file.
@@ -110,7 +110,7 @@ On the **remote** Sencho instance (the server you want to add), open **Settings 
 </Frame>
 
 <Note>
-  The token is a long-lived credential that grants full control over that Sencho instance. Treat it like a password. Generating a new token invalidates the previous one.
+  The token is a long-lived credential that grants full control over that Sencho instance. Treat it like a password. It is valid for 365 days. Generating another token does not cancel the ones you generated before; see [Token security](#token-security) for how to retire a token.
 </Note>
 
 ### Step 2. Add the node on your control instance
@@ -259,7 +259,7 @@ This means:
 
 ## Editing and deleting nodes
 
-Click the pencil icon on any row to edit its name, URL, token, or compose directory. The API Token field opens blank for security: leave it blank to keep the current token, or paste a new one to rotate it. For a Pilot Agent row, the Edit modal also surfaces the **Regenerate enrollment token** card described earlier.
+Click the pencil icon on any row to edit its name, URL, token, or compose directory. The API Token field opens blank for security: leave it blank to keep the current token, or paste a new one to replace it. Replacing the saved token does not cancel the old one on the remote; see [Token security](#token-security). When you change the URL, Sencho asks for the API token again, because a saved token is only used with the address it was entered for. Writing the same address differently, such as with a trailing slash, does not ask. For a Pilot Agent row, the Edit modal also surfaces the **Regenerate enrollment token** card described earlier.
 
 Click the trash icon to remove a remote node. The local row hides this icon when it is the only local node. When multiple local nodes exist from an older version, the extra rows expose Delete so you can clean them up. Deleting a local node removes its schedules, labels, dossiers, findings, and other node-scoped data; containers and compose files on the host are not affected.
 
@@ -269,9 +269,23 @@ Click the trash icon to remove a remote node. The local row hides this icon when
 
 Bearer tokens grant full control over the remote Sencho instance, and through it the authority of that node's Docker daemon. See [Docker socket authority](/reference/security#docker-socket-authority). Treat them like passwords:
 
-- **Rotate immediately** if a token is compromised: open the remote instance's **Settings → Infrastructure → Nodes** and click **Generate Token** to mint a new one. The previous token is invalidated instantly.
+- **Act immediately** if a token is compromised. Generating a new token is not enough, because the old one keeps working. Follow [Retire a compromised token](#retire-a-compromised-token).
 - Tokens are **encrypted at rest** in the local SQLite database.
 - Tokens cannot be used to open interactive terminals (Host Console or container exec). Interactive shell access requires a signed-in browser session. From the control plane you can open Host Console on a compatible Distributed API Proxy remote; Pilot Agent remotes do not offer Host Console.
+
+#### Retire a compromised token
+
+A node token, the credential **Generate Token** creates, cannot be revoked on its own. It works until it expires, 365 days after you generated it, or until the signing secret of the instance that issued it is rotated. To retire a node token:
+
+1. Open the remote instance's own UI in your browser and sign in as an administrator. Rotating on the control instance changes the control instance's own secret, not the remote's.
+2. Go to **Settings → Recovery**, click **Rotate signing secret**, type `ROTATE`, and confirm. Every node token that instance has issued stops working, and everyone signed in there is signed out.
+3. Restart Sencho on that instance. A connection opened with an old token before the rotation, such as a Sencho Mesh stream, otherwise keeps working until it closes.
+4. Sign in to the remote instance again, open **Settings → Infrastructure → Nodes**, and click **Generate Token**.
+5. On every control instance that manages this remote with a node token, click the pencil icon on its row, paste the new token into the **API Token** field, and save. Until you do, the remote refuses requests from that control instance.
+
+Rotation also affects nodes that connect to the instance you rotate. If it manages Pilot Agent nodes of its own, they go offline until you [re-enroll them](#re-enrollment). Its API tokens keep working, and so do the tokens it saved for its own Distributed API Proxy nodes, because those were issued by the nodes. See [Signing-secret rotation](/reference/settings#signing-secret-rotation) for the full list. Restoring a backup made before the rotation brings the old secret back, and the old tokens with it.
+
+If the node row holds an API token (it starts with `sen_sk_`) instead of a node token, no rotation is needed. Revoke that token in **Settings → API Tokens** on the remote instance, restart Sencho there to close any connection the token already opened, then save a new credential on the node row. Rotating the signing secret does not revoke an API token.
 
 ### Remote replies are cleaned at the hub
 
@@ -361,13 +375,21 @@ Sencho takes the opposite approach: infrastructure-level encryption (VPN, revers
 
 <AccordionGroup>
   <Accordion title="A remote node shows Offline">
-    Click **Test connection** on the row to re-probe and read the toast. The most common causes are: a wrong URL (missing scheme, missing port, trailing slash typo), a token that was rotated on the remote (any new **Generate Token** invalidates the previous one, so re-issue and update the saved row), and a firewall or reverse proxy that is not forwarding to port 1852 on the remote. Distributed API Proxy mode requires the control instance to reach the remote on the URL you saved; Pilot Agent mode requires the remote to reach the control instance on outbound HTTPS.
+    Click **Test connection** on the row to re-probe and read the toast. The most common causes are: a wrong URL (host, port or scheme), a saved token that the remote no longer accepts (the toast reads `Authentication failed - check the API token.`; see **Test Connection fails with 401 Unauthorized** below), and a firewall or reverse proxy that is not forwarding to port 1852 on the remote. Distributed API Proxy mode requires the control instance to reach the remote on the URL you saved; Pilot Agent mode requires the remote to reach the control instance on outbound HTTPS.
   </Accordion>
   <Accordion title="A pilot agent stays on `tunnel (waiting)`">
     The agent has not dialled home yet. Three things can cause this. First, the enrollment token expired (15 minutes from generation): open **Edit node**, click **Regenerate enrollment token**, save the new `compose.yaml`, and run `docker compose up -d` again on the remote host. Second, the `sencho-agent` container exited or never started; `docker ps -a` on the remote will show the exit code. Third, outbound HTTPS to the control instance is blocked, so check the remote's egress firewall or proxy.
   </Accordion>
   <Accordion title="Test Connection fails with 401 Unauthorized">
-    The bearer token saved for the row no longer matches what the remote will accept. This usually means somebody clicked **Generate Token** on the remote (which invalidates the previous token) or the row was saved with a typo. Generate a fresh token on the remote, click the pencil icon on the row in the control instance, paste the new token into the API Token field, and save.
+    The toast reads `Failed to connect: Authentication failed - check the API token.` The remote did not accept the token saved for the row. The possible causes are:
+
+    - The token was copied incompletely, or it was generated on a different Sencho instance.
+    - The node token expired, 365 days after it was generated.
+    - The remote's signing secret changed: an administrator rotated it, or the remote was rebuilt with a new data directory or restored from a backup that holds a different secret.
+    - The row holds an API token that was revoked or expired, or whose owner's account was deleted.
+    - A reverse proxy in front of the remote asks for its own sign-in and answers `401` itself.
+
+    Somebody clicking **Generate Token** on the remote is not a cause, because earlier tokens keep working. To fix a token the remote does not accept, generate a new one on the remote, click the pencil icon on the row in the control instance, paste it into the API Token field, and save.
   </Accordion>
   <Accordion title="A paid feature is blocked when I switch to a remote node">
     The control instance's license tier is authoritative for proxied requests, so a Community control plane gates Admiral features on every remote, even if the remote itself has its own Admiral license. Activate an Admiral license on the control instance to lift the gate fleet-wide. The reverse case (Admiral control plane, Community remote) works automatically because the control plane's tier is what the remote trusts.

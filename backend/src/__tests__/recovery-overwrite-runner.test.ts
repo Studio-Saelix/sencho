@@ -389,6 +389,74 @@ describe('a staged overwrite that succeeds', () => {
   });
 });
 
+describe('a staged overwrite whose workload Docker does not start again', () => {
+  it.each(['after the swap', 'after a rollback'])('leaves out why when a stack from Git built from outside the repository: %s', async (when) => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const key = 'git_outside_inputs:1:built';
+    DatabaseService.getInstance().setSystemState(key, 'build');
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] } as never);
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [member] });
+    if (when === 'after a rollback') failStartedAtReadAfterFence(fake, 'c1');
+    const docker = fake.docker as unknown as { getContainer: (id: string) => { inspect: () => Promise<unknown> } };
+    const getContainer = docker.getContainer.bind(docker);
+    let refused = false;
+    docker.getContainer = (id: string) => {
+      const found = getContainer(id);
+      return {
+        ...found,
+        start: () => { refused = true; return Promise.reject(Object.assign(new Error('unable to find user zorp'), { statusCode: 500 })); },
+        inspect: () => (refused ? Promise.reject(new Error('no answer')) : found.inspect()),
+      };
+    };
+    try {
+      await run({ fake, helper: successHelper(), engine: scriptedEngine(), seeded });
+    } finally {
+      DatabaseService.getInstance().deleteSystemState(key);
+    }
+    expect(refused).toBe(true);
+    const text = logged.mock.calls.map((args) => format(...args)).join('\n');
+    expect(text).toContain('Docker could not start the container');
+    expect(text).not.toContain('zorp');
+  });
+});
+
+describe('a staged overwrite of a container another unsettled restore holds', () => {
+  it.each([
+    ['commits', { state: 'succeeded' }, 'committed'],
+    ['rolls back', { state: 'failed', errorClass: 'node_error' }, 'rolled_back'],
+  ] as const)('leaves it to that restore and starts only its own when it %s', async (how, outcome, phase) => {
+    const shared = container({ Id: 'c1', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const own = container({ Id: 'c2', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [shared, own] });
+    const store = fence.RestoreFenceStore.getInstance();
+    const other = seed({ createdAt: '', members: [shared], directory: { path: '/srv/other', generationToken: 'token' } });
+    await fence.applyRestoreFence(other.intentId, fake.docker, store.listMembers(other.intentId));
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [shared, own] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const engine = scriptedEngine(how === 'commits' ? {} : {
+      restores: [
+        async () => ({ ok: true as const, evidence: { filesRestored: 4, bytesRestored: 400, verified: true } }),
+        async () => ({ ok: false as const, errorClass: 'node_error' as const }),
+      ],
+    });
+
+    const { outcomes } = await run({ fake, helper: successHelper(), engine, seeded });
+
+    expect(outcomes).toEqual([outcome]);
+    expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)).toMatchObject({ phase, fenceState: 'released', outcomeClass: null });
+    expect(fake.containers.get('c1')).toMatchObject({ State: 'exited', HostConfig: { RestartPolicy: { Name: 'no' } } });
+    expect(fake.calls).not.toContain('start:c1');
+    expect(fake.containers.get('c2')).toMatchObject({ State: 'running', HostConfig: { RestartPolicy: { Name: 'always' } } });
+    expect(warn.mock.calls.some((call) => String(call[0]).includes('stays stopped') && call.includes(other.intentId))).toBe(true);
+
+    // The last restore to let it go gives it back as it was before either of them.
+    await fence.releaseRestoreFence(other.intentId, fake.docker, { restart: true });
+    expect(fake.containers.get('c1')).toMatchObject({ State: 'running', HostConfig: { RestartPolicy: { Name: 'always' } } });
+  });
+});
+
 describe('a staged overwrite that fails before anything live moves', () => {
   it('fails at staging with the target untouched and no container stopped', async () => {
     const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
@@ -1608,6 +1676,35 @@ describe('a stack that declares the volume without a container', () => {
     expect(fake.calls.some((call) => call.startsWith('stop:') || call.startsWith('update:'))).toBe(false);
   });
 
+  it('rolls back before the swap when a stack created during the restore declares the volume', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService.prototype, 'renderConfig').mockImplementation(async (stackName) => ({
+      rendered: JSON.stringify({ name: stackName, services: {}, volumes: { data: { name: VOLUME } } }), stderr: '', code: 0, timedOut: false,
+    }));
+    const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [member] });
+    recordDependentStacks(seeded.intentId, [STACK]);
+    const created = path.join(process.env.COMPOSE_DIR as string, 'stack-new');
+    const engine = scriptedEngine({
+      createPoint: async () => {
+        fs.mkdirSync(created, { recursive: true });
+        fs.writeFileSync(path.join(created, 'compose.yaml'), 'services: {}\n');
+        return { ok: true as const, evidence: { ...DEFAULT_CAPTURE } };
+      },
+    });
+    try {
+      const { outcomes } = await run({ fake, helper: successHelper(), engine, seeded });
+
+      expect(outcomes).toEqual([{ state: 'failed', errorClass: 'dependents_changed' }]);
+      expect(engine.createPointCalls).toBe(1);
+      expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)?.phase).toBe('rolled_back');
+      expect(fake.containers.get('c1')?.State).toBe('running');
+    } finally {
+      fs.rmSync(created, { recursive: true, force: true });
+    }
+  });
+
   it('re-checks the same rule before the commit, and rolls back when a stack appeared meanwhile', async () => {
     const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
     const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });
@@ -1988,6 +2085,49 @@ describe('the fence window between the first recheck and the stop', () => {
     expect(fence.RestoreFenceStore.getInstance().liveIntentForVolume(VOLUME)).toBeNull();
   });
 
+  it.each([
+    ['a start does not answer in time', 'fence_unavailable'],
+    ['the containers cannot be listed', 'internal'],
+    ['a new container appears', 'dependents_changed'],
+  ])('gives back a container another restore left to it, and touches no other, when %s', async (how, errorClass) => {
+    const shared = container({ Id: 'c1', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const own = container({ Id: 'c2', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [shared, own, container({ Id: 'x', State: 'exited' })] });
+    const store = fence.RestoreFenceStore.getInstance();
+    // An unsettled restore of a directory stopped c1 first, so this one finds it stopped at admission.
+    const earlier = seed({ createdAt: '', members: [shared], directory: { path: '/srv/other', generationToken: 'token' } });
+    await fence.applyRestoreFence(earlier.intentId, fake.docker, store.listMembers(earlier.intentId));
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [shared, own] });
+    const { hold, start } = await holdAStartInFlight(fake);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const unanswered = how === 'a start does not answer in time';
+    if (unanswered) fence.setStartDrainTimeoutForTests(1_000);
+    try {
+      const finished = run({ fake, helper: successHelper(), engine: scriptedEngine(), seeded });
+      await untilFenceHeld(seeded.intentId);
+      await fence.releaseRestoreFence(earlier.intentId, fake.docker, { restart: true });
+      expect(fake.containers.get('c1')?.State).toBe('exited');
+      // The operator stops c2 in the same window.
+      fake.containers.get('c2')!.State = 'exited';
+      if (how === 'the containers cannot be listed') failNextContainerList(fake);
+      if (how === 'a new container appears') {
+        fake.containers.set('c3', container({ Id: 'c3', Mounts: [{ Type: 'volume', Name: VOLUME }] }));
+      }
+      if (!unanswered) hold.open();
+      const { outcomes } = await finished;
+      expect(outcomes).toEqual([{ state: 'failed', errorClass }]);
+    } finally {
+      fence.setStartDrainTimeoutForTests(120_000);
+      hold.open();
+      await start;
+    }
+    expect(fake.containers.get('c1')).toMatchObject({ State: 'running', HostConfig: { RestartPolicy: { Name: 'always' } } });
+    expect(fake.containers.get('c2')?.State).toBe('exited');
+    expect(fake.calls.filter((call) => call.endsWith(':c2'))).toEqual([]);
+    expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)).toMatchObject({ phase: 'rolled_back', fenceState: 'released' });
+    expect(store.liveFencedVolumeNames()).toEqual([]);
+  });
+
   it('refuses the fence, before stopping anything, when a start does not answer in time', async () => {
     const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
     const other = container({ Id: 'x', State: 'exited' });
@@ -2033,6 +2173,28 @@ describe('the fence window between the first recheck and the stop', () => {
     const intent = intents.RestoreIntentStore.getInstance().get(seeded.intentId);
     expect(intent?.phase).toBe('rolled_back');
     expect(intent?.fenceState).toBe('none');
+  });
+});
+
+describe('a deploy running while a restore takes its target', () => {
+  it('refuses the fence, before stopping anything, while one that can reach the target does not finish', async () => {
+    const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [member] });
+    const { prepareComposeStart } = await import('../services/recovery/composeStartFence');
+    // Its files could not be told when it started, so it is not proven clear of the target.
+    const ended = (await prepareComposeStart({ cwd: tmpDir, args: ['compose', 'up', '-d'] }, null)).admit();
+    fence.setStartDrainTimeoutForTests(30);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { outcomes } = await run({ fake, helper: successHelper(), engine: scriptedEngine(), seeded });
+      expect(outcomes).toEqual([{ state: 'failed', errorClass: 'fence_unavailable' }]);
+    } finally {
+      fence.setStartDrainTimeoutForTests(120_000);
+      ended();
+    }
+    expect(fake.calls.filter((call) => call.endsWith(':c1'))).toEqual([]);
+    expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)).toMatchObject({ phase: 'rolled_back', fenceState: 'none' });
   });
 });
 

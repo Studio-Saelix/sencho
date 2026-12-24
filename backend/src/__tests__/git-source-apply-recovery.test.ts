@@ -68,10 +68,12 @@ vi.mock('../services/StackUpdateRecoveryService', () => ({
 }));
 
 const mockDeployStack = vi.fn();
+const mockValidateExact = vi.fn();
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
       deployStack: mockDeployStack,
+      validateExactComposeInvocation: mockValidateExact,
     }),
   },
 }));
@@ -112,6 +114,7 @@ vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
     getInstance: () => ({
       getDefaultNodeId: () => 1,
+      getOwnRecordsNodeId: () => 1,
     }),
   },
 }));
@@ -170,6 +173,8 @@ vi.mock('../services/DatabaseService', () => ({
       updateGitSourcePendingPlan: mockUpdateGitSourcePendingPlan,
       setGitSourceLastPlan: mockSetGitSourceLastPlan,
       addNotificationHistory: mockAddNotificationHistory,
+      getSystemState: vi.fn().mockReturnValue(null),
+      setSystemState: vi.fn(),
       getStackProjectEnvFiles: vi.fn().mockReturnValue([]),
       getDb: () => ({
         prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }),
@@ -211,6 +216,7 @@ vi.mock('fs', async () => {
 describe('git-source apply recovery (R1)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockValidateExact.mockReset().mockResolvedValue(undefined);
     setEvaluateRegistryReadinessForTests(async (input) => buildPreflightEvidence({
       artifactSetId: input.artifactSetId,
       targets: input.requiredNodeIds.map((nodeId) => ({
@@ -357,6 +363,20 @@ describe('git-source apply recovery (R1)', () => {
     expect(result.deployError).toContain('carries the Docker connection');
     expect(mockCompensate).not.toHaveBeenCalled();
     expect(mockAbandon).not.toHaveBeenCalled();
+  });
+
+  it('does not deploy the applied files when Compose does not accept them', async () => {
+    const { UNREADABLE_PROJECT } = await import('../helpers/gitComposeOutput');
+    // The check before the capture passes; the one before the deploy fails.
+    mockValidateExact.mockResolvedValueOnce(undefined).mockRejectedValue(new Error(UNREADABLE_PROJECT));
+    const { GitSourceService } = await import('../services/GitSourceService');
+    const svc = GitSourceService.getInstance();
+    stubApplyPath(svc as never);
+
+    const result = await svc.apply('app', 'abc1234deadbeef', { deploy: true, actor: 'tester', requirePlanFingerprint: false });
+
+    expect(result).toMatchObject({ applied: true, deployed: false, deployError: UNREADABLE_PROJECT });
+    expect(mockDeployStack).not.toHaveBeenCalled();
   });
 
   it('hands the caller\'s decision callback to the deploy gate, so a manual apply can report it', async () => {

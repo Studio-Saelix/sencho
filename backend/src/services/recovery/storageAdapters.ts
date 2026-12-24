@@ -18,6 +18,7 @@ import {
   type DependentResolution,
   type InUseObservation,
 } from './volumeSources';
+import { existingDependents, type StorageAccessTarget } from './authorization';
 import { RecoveryError } from './redaction';
 import type { ResticHostRootDeps } from './restic/ResticEngine';
 import type { RecoveryHelperRunner } from './restic/helperRunner';
@@ -55,9 +56,46 @@ export interface StorageAdapter {
  * would not render makes the dependent set unknown, and a container no stack
  * owns depends on a host directory.
  */
-export function requiresNodeWideCheck(resolution: DependentResolution): boolean {
+function requiresNodeWideCheck(resolution: DependentResolution): boolean {
   if (resolution.kind === 'unrenderable') return true;
   return resolution.unownedContainer === true;
+}
+
+/**
+ * What an access to a stored storage is decided on, or null for the node-wide
+ * check. Capture, restore, verify, overwrite, resolve, lock release, the point
+ * history and the listing of a directory ask this, and so do the read and the
+ * cancel of a directory's operation. Those two decide a volume's operation from
+ * its recorded stacks and the ones its overwrite stopped, without Docker
+ * (`authorizeOperation` in the recovery routes); a volume in the storage listing
+ * is resolved without a render, so its set is never unknown and
+ * `authorizeStorageAccess` alone decides it.
+ *
+ * A storage with points that no stack is found using now is detached, and that
+ * is asked before the node-wide check: a container no stack owns, a directory
+ * Sencho cannot place and a model that would not render do not name a stack that
+ * uses it, except that a stack always uses its own source directory, rendered or
+ * not. The current dependents decide, as they do for reading a point's contents,
+ * so both give one answer. A stack found using it keeps the node-wide check when
+ * the full set is unknown, and so does a storage that has never held a point.
+ */
+export function storageAccessTargetFor(input: {
+  storageKey: string;
+  resolution: DependentResolution;
+  knownStackNames: readonly string[];
+  hasHistoricalPoints: boolean;
+}): StorageAccessTarget | null {
+  const { storageKey, resolution, knownStackNames, hasHistoricalPoints } = input;
+  const nodeWide = requiresNodeWideCheck(resolution);
+  const detached = nodeWide && hasHistoricalPoints && resolution.current.length === 0;
+  if (nodeWide && !detached) return null;
+  return {
+    storageKey,
+    liveDependents: existingDependents(resolution.dependents, knownStackNames),
+    hasHistoricalPoints,
+    knownStackNames,
+    detached,
+  };
 }
 
 class NamedVolumeAdapter implements StorageAdapter {

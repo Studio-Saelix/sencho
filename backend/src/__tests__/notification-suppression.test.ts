@@ -49,7 +49,8 @@ vi.mock('../services/DatabaseService', () => ({
 vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
     getInstance: () => ({
-      getDefaultNodeId: () => 1,
+      getOwnRecordsNodeId: () => 1,
+      getOwnRouteNodeIds: () => [1],
       getComposeDir: () => '/app/compose',
     }),
   },
