@@ -5441,25 +5441,30 @@ class DockerController {
       ? files.filter((file) => path.basename(file) !== '-').map((file) => path.dirname(file))
       : [workingDir];
     if (folders.some((folder) => DockerController.sameFolder(folder, stackDir))) return true;
-    return (await this.stackComposeFiles(stackName)).some((file) =>
-      DockerController.sameFolder(workingDir, path.dirname(file))
-      && (files.length === 0
-        || (DockerController.sameFolder(path.dirname(files[0]), path.dirname(file)) && path.basename(files[0]) === path.basename(file))));
+    return (await this.stackComposeFiles(stackName)).some((file) => {
+      const written = DockerController.pathInStackAsWritten(file, stackDir);
+      if (written !== null && files.length > 0
+        && DockerController.pathInStackAsWritten(files[0], stackDir) === written
+        && DockerController.pathInStackAsWritten(workingDir, stackDir) === path.dirname(written)) return true;
+      return DockerController.isInStackFolder(file, stackDir)
+        && DockerController.sameFolder(workingDir, path.dirname(file))
+        && (files.length === 0
+          || (DockerController.sameFolder(path.dirname(files[0]), path.dirname(file)) && path.basename(files[0]) === path.basename(file)));
+    });
   }
 
   /**
    * The Compose files outside the stack folder's own level that this stack is
    * deployed from: the one its `COMPOSE_FILE` selects first now, and those
-   * earlier deploys recorded, whose containers may still run. A file that is
-   * really outside the stack folder does not count: selecting it does not make
-   * the project that already runs from it this stack's.
+   * earlier deploys recorded, whose containers may still run. A file that a
+   * link in the stack folder leads to outside it is the stack's only under the
+   * path through that link, which Compose records as written: selecting the
+   * file does not make a project that runs from its real folder this stack's.
    */
   private async stackComposeFiles(stackName: string): Promise<string[]> {
     const selected = await readSelectedComposeFile(stackName, this.nodeId, this.composeBaseDir());
     const recorded = DatabaseService.getInstance().getStackComposeFiles(this.nodeId, stackName);
-    const stackDir = path.join(this.composeBaseDir(), stackName);
-    return (selected === null ? recorded : [selected, ...recorded])
-      .filter((file) => DockerController.isInStackFolder(file, stackDir));
+    return selected === null ? recorded : [selected, ...recorded];
   }
 
   /**
@@ -5471,7 +5476,8 @@ class DockerController {
     const baseDir = this.composeBaseDir();
     const selected = await readSelectedComposeFile(stackName, this.nodeId, baseDir);
     const stackDir = path.join(baseDir, stackName);
-    if (selected === null || !DockerController.isInStackFolder(selected, stackDir)) return;
+    if (selected === null) return;
+    if (DockerController.pathInStackAsWritten(selected, stackDir) === null && !DockerController.isInStackFolder(selected, stackDir)) return;
     if (DockerController.sameFolder(path.dirname(selected), stackDir)) return;
     DatabaseService.getInstance().recordStackComposeFile(this.nodeId, stackName, selected);
   }
@@ -5485,6 +5491,20 @@ class DockerController {
       .filter(Boolean)
       .map((file) => DockerController.resolvePathLabel(file, workingDir))
       .filter((file): file is string => file !== null);
+  }
+
+  /**
+   * A path relative to the stack folder, or null when it is not below it. Links
+   * inside the stack folder are not followed; the stack folder itself may be
+   * named by its path or by its real location.
+   */
+  private static pathInStackAsWritten(target: string, stackDir: string): string | null {
+    for (const dir of [stackDir, DockerController.realPathOrNull(stackDir)]) {
+      if (dir === null) continue;
+      const relative = path.relative(dir, target);
+      if (relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return relative;
+    }
+    return null;
   }
 
   /** True when a file's folder is the stack folder or below it once links are followed. */

@@ -173,17 +173,52 @@ describe('DockerController - what a stack is deployed from', () => {
     expect(await controller.upProjectClaim('copy', 'shared')).toMatchObject({ safe: false });
   });
 
-  it('does not count a selected file outside the stack folder, named directly or through a link', async () => {
+  it('counts a selected file by the path through a link in the stack folder, also after the setting changes', async () => {
+    const shared = path.join(composeDirRef.current, 'shared-files');
+    await fs.mkdir(shared);
+    await fs.writeFile(path.join(shared, 'a.yaml'), COPY);
+    await fs.symlink('../shared-files', at('linked'));
+    const own = container(at('linked'), at('linked', 'a.yaml'));
+    const outside = container(shared, path.join(shared, 'a.yaml'));
+    const otherFile = container(at('linked'), at('linked', 'b.yaml'));
+    const otherFolder = container(at('nested'), at('linked', 'a.yaml'));
+    const expectAnswers = async () => {
+      for (const [name, one, safe] of [['own', own, true], ['outside', outside, false], ['other file', otherFile, false], ['other folder', otherFolder, false]] as const) {
+        mockDocker.listContainers.mockResolvedValue([one]);
+        for (const [action, answer] of Object.entries(await answers())) expect(answer, `${name} ${action}`).toMatchObject({ safe });
+      }
+    };
+
+    await write('copy', '.env', 'COMPOSE_FILE=linked/a.yaml\n');
+    await expectAnswers();
+    await DockerController.getInstance(1).recordStackComposeFile('copy');
+    await write('copy', '.env', 'COMPOSE_FILE=compose.yaml\n');
+    await expectAnswers();
+
+    recordedFilesRef.current = [];
+    mockDocker.listContainers.mockResolvedValue([own]);
+    expect(await DockerController.getInstance(1).upProjectClaim('copy', 'shared')).toMatchObject({ safe: false });
+  });
+
+  it('does not count another file in the folder of the selected one', async () => {
+    await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+    mockDocker.listContainers.mockResolvedValue([container(at('nested'), at('nested', 'other.yaml'))]);
+    for (const [action, answer] of Object.entries(await answers())) expect(answer, action).toMatchObject({ safe: false });
+  });
+
+  it('does not count a project that runs from outside the stack folder, whether its file is selected directly or through a link', async () => {
     const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'selected-outside-')));
     try {
       await fs.writeFile(path.join(outside, 'compose.yaml'), COPY);
       await fs.symlink(outside, at('linked'));
+      await fs.mkdir(at('filelink'));
+      await fs.symlink(path.join(outside, 'compose.yaml'), at('filelink', 'compose.yaml'));
       mockDocker.listContainers.mockResolvedValue([container(outside, path.join(outside, 'compose.yaml'))]);
-      for (const selected of [path.join(outside, 'compose.yaml'), 'linked/compose.yaml']) {
+      for (const selected of [path.join(outside, 'compose.yaml'), 'linked/compose.yaml', 'filelink/compose.yaml']) {
         await write('copy', '.env', `COMPOSE_FILE=${selected}\n`);
         await DockerController.getInstance(1).recordStackComposeFile('copy');
-        expect(recordedFilesRef.current).toEqual([]);
-        recordedFilesRef.current = [path.join(outside, 'compose.yaml')];
+        expect(recordedFilesRef.current).toEqual(path.isAbsolute(selected) ? [] : [await fs.realpath(at()) + path.sep + selected]);
+        recordedFilesRef.current.push(path.join(outside, 'compose.yaml'));
         for (const [action, answer] of Object.entries(await answers())) {
           expect(answer, `${selected} ${action}`).toMatchObject({ safe: false });
         }

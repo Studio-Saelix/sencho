@@ -758,6 +758,54 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(volumeExists(stack)).toBe(false);
   });
 
+  it('acts on a stack whose COMPOSE_FILE goes through a folder link, and not on a project run from the shared folder', async () => {
+    const stack = newProject('claimlinked');
+    const stackDir = path.join(composeDir, stack);
+    const shared = path.join(composeDir, `${stack}-files`);
+    fs.mkdirSync(stackDir);
+    fs.mkdirSync(shared);
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), withSide(compose('plain')));
+    fs.writeFileSync(path.join(shared, 'a.yaml'), `name: ${stack}\n${withSide(compose('shared'))}`);
+    fs.symlinkSync(`../${stack}-files`, path.join(stackDir, 'lnk'));
+    const select = (file: string) => fs.writeFileSync(path.join(stackDir, '.env'), `COMPOSE_FILE=${file}\n`);
+    const ok = async (method: 'post' | 'delete', url: string) => {
+      const res = await call(method, url);
+      expect(res.status, `${method} ${url}: ${JSON.stringify(res.body)}`).toBe(200);
+    };
+    const values = () => ids(stack).map((id) => docker('inspect', '-f', '{{.Config.Env}}', id)).join();
+    try {
+      select('lnk/a.yaml');
+      for (const action of ['deploy', 'deploy', 'update', 'services/web/update', 'down', 'deploy']) await ok('post', `${stack}/${action}`);
+      expect(values()).toContain('VALUE=shared');
+      select('compose.yaml');
+      await ok('post', `${stack}/deploy`);
+      expect(values()).toContain('VALUE=plain');
+      select('lnk/a.yaml');
+      await ok('post', `${stack}/deploy`);
+      select('compose.yaml');
+      await ok('delete', `${stack}?pruneVolumes=true`);
+      expect(ids(stack)).toEqual([]);
+      expect(volumeExists(stack)).toBe(false);
+
+      // The same file, run from its own folder by hand.
+      fs.mkdirSync(stackDir);
+      fs.writeFileSync(path.join(stackDir, 'compose.yaml'), withSide(compose('plain')));
+      fs.symlinkSync(`../${stack}-files`, path.join(stackDir, 'lnk'));
+      docker('compose', '-f', path.join(shared, 'a.yaml'), 'up', '-d');
+      const theirs = ids(stack).sort();
+      for (const file of ['lnk/a.yaml', path.join(shared, 'a.yaml')]) {
+        select(file);
+        await expectRefused(stack, /from another folder/);
+        for (const url of ['update', 'down', 'services/web/update']) expect((await call('post', `${stack}/${url}`)).status, url).toBe(409);
+      }
+      expect(ids(stack).sort()).toEqual(theirs);
+      expect(volumeExists(stack)).toBe(true);
+    } finally {
+      // A stack left without its shared file could own any project, which refuses the later cases.
+      for (const dir of [stackDir, shared]) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('deletes the volumes of a stack and keeps and names those of a project that is down', async () => {
     const stack = newProject('claimvolumes');
     const stackDir = path.join(composeDir, stack);
