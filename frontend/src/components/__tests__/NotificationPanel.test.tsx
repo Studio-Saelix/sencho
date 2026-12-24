@@ -7,6 +7,7 @@ import type { Node } from '@/context/NodeContext';
 import * as AuthContext from '@/context/AuthContext';
 
 vi.mock('@/context/AuthContext');
+vi.mock('@/context/NodeContext', () => ({ useNodes: () => ({ nodes: [] }) }));
 vi.mock('@/lib/muteRules', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/muteRules')>()),
   createMuteFromNotification: vi.fn().mockResolvedValue(true),
@@ -92,7 +93,7 @@ describe('NotificationPanel row actions', () => {
     await user.click(screen.getByRole('button', { name: /^Mute options: / }));
     await user.click(await screen.findByRole('menuitem', { name: 'Mute this stack' }));
 
-    expect(createMuteFromNotification).toHaveBeenCalledWith(expect.objectContaining({ stack_name: 'web' }), 'stack');
+    expect(createMuteFromNotification).toHaveBeenCalledWith(expect.objectContaining({ stack_name: 'web' }), 'stack', null);
     expect(h.onNavigate).not.toHaveBeenCalled();
     expect(h.onOpenChange).not.toHaveBeenCalled();
   });

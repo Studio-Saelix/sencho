@@ -15,6 +15,7 @@ import {
 } from './preferencesDocuments';
 import { SIDEBAR_WIDTH_DEFAULT, applySidebarModeValue, applySidebarWidthValue } from '@/hooks/use-sidebar-layout';
 import { ANATOMY_WIDTH_DEFAULT, applyAnatomyModeValue, applyAnatomyWidthValue } from '@/hooks/use-anatomy-layout';
+import { DEFAULT_PANE_MODE } from '@/hooks/use-pane-layout-preference';
 
 export function resetPreferenceDomain(domain: PreferenceDomain): void {
   setHydratingDomains(new Set([domain]));
@@ -40,21 +41,21 @@ export function resetPreferenceDomain(domain: PreferenceDomain): void {
 }
 
 /**
- * Targeted sidebar-layout reset (not a domain reset): restore Fixed + default
- * width while leaving every other appearance field untouched. Applies the
+ * Targeted sidebar-layout reset (not a domain reset): restore the default mode
+ * and width while leaving every other appearance field untouched. Applies the
  * defaults locally, then queues one dirty-field PUT of just the two sidebar
  * fields. Deliberately no tombstone: a DELETE would wipe the whole appearance
  * document on the server and on every other device.
  */
 export function resetSidebarLayout(): void {
-  applySidebarModeValue('fixed');
+  applySidebarModeValue(DEFAULT_PANE_MODE);
   applySidebarWidthValue(SIDEBAR_WIDTH_DEFAULT);
   const fields: readonly PreferenceField[] = ['sidebarMode', 'sidebarWidth'];
   notifyPreferenceWrite('appearance', fields);
 }
 
 export function resetAnatomyLayout(): void {
-  applyAnatomyModeValue('fixed');
+  applyAnatomyModeValue(DEFAULT_PANE_MODE);
   applyAnatomyWidthValue(ANATOMY_WIDTH_DEFAULT);
   const fields: readonly PreferenceField[] = ['anatomyMode', 'anatomyWidth'];
   notifyPreferenceWrite('appearance', fields);

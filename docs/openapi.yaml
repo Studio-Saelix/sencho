@@ -5781,7 +5781,15 @@ paths:
       operationId: updateNode
       tags: [Nodes]
       summary: Update node
-      description: Updates node configuration. Node type is immutable after creation. Requires `node:manage` permission.
+      description: |
+        Updates node configuration. Node type is immutable after creation. Requires `node:manage` permission.
+
+        A saved API token is only used with the address it was entered for. Send `api_token` together with a new
+        `api_url`; without it the request answers `400` with code `NODE_TOKEN_REQUIRED` and changes nothing. The same
+        address written differently (letter case, a written-out default port, a trailing slash) needs no token.
+
+        A remote node in proxy mode always needs an address, so an empty `api_url` answers `400`. Switching to Pilot
+        Agent mode needs none.
       parameters:
         - $ref: "#/components/parameters/idPath"
       requestBody:
@@ -5799,8 +5807,10 @@ paths:
                   type: boolean
                 api_url:
                   type: string
+                  description: The node's address. A new address needs `api_token` in the same request.
                 api_token:
                   type: string
+                  description: Omit or leave empty to keep the saved token.
       responses:
         "200":
           description: Node updated.
@@ -5815,11 +5825,19 @@ paths:
                   warning:
                     type: string
         "400":
-          description: Validation error.
+          description: Validation error, an empty `api_url` in proxy mode, or a new `api_url` without its `api_token`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                    enum: [NODE_TOKEN_REQUIRED]
+                    description: Present when a new `api_url` was sent without `api_token`.
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
@@ -9100,7 +9118,9 @@ paths:
         here or before the swap the fence is released and the workloads that were running restart,
         unless the release itself fails: the operation then ends `completion_unknown`, the restore
         records `fence_unavailable` with its fence still held, and a retry or the next start
-        finishes the release. The operation is asynchronous: read it with `GET /api/recovery/operations/{id}`,
+        finishes the release. A container that another unsettled restore still holds is not started
+        when this one ends: it keeps the restart policy `no` and is left to that restore, whether this
+        one succeeds or rolls back. The operation is asynchronous: read it with `GET /api/recovery/operations/{id}`,
         whose `result.restore` carries the intent id, phase, fence state and outcome class. A
         state that cannot be proven ends `completion_unknown` and is settled with
         `POST /api/recovery/restores/{intentId}/resolve`. When Sencho restarts mid-restore, startup
@@ -9117,8 +9137,8 @@ paths:
         data is committed but the originals could not be removed, or the fence could not be
         released) or `completion_unknown`, with the class in `errorClass`: `pre_restore_failed`
         (the point was not proven complete, stopped and unchanged while it was read),
-        `fence_unavailable` (a container
-        start was still unanswered, with nothing stopped, or a container could not be fenced and
+        `fence_unavailable` (a container start, a file operation on the directory, or a deploy
+        that can reach the data had not finished, with nothing stopped, or a container could not be fenced and
         the rollback restarted what had stopped), `dependents_changed` (a container set that
         changed after admission, including a container that appeared, was removed, or was running
         again, a stack that started declaring the volume or, when a directory is restored, a named
@@ -9226,7 +9246,14 @@ paths:
         nothing. When the journal proves the swap committed, it removes the hidden directory
         that holds the originals and settles the restore `committed`; if that removal fails,
         the fence is still released but the restore stays open with `cleanup_failed`. In every
-        other case it leaves the restore `completion_unknown`. A restore that never stopped a
+        other case it leaves the restore `completion_unknown`. While the restore is
+        still open, a `release_fence` that did not finish releasing the containers can be sent again;
+        once it has begun, neither `retry` nor a start of Sencho rolls the data back.
+        A container that another unsettled restore still holds is not started by either action, and
+        keeps the restart policy `no`: it is left to that restore, and this one does not wait for it.
+        The last restore to let it go restores its policy, and starts it if it was running. When one
+        of them was accepted with `release_fence` it can stay stopped, because that starts nothing.
+        A restore that never stopped a
         workload has no fence to release (`400 invalid_request`, `reason: no_fence`), and one
         whose fence is already released cannot be accepted again (`reason: fence_released`).
         `release_fence` on a restore that already settled answers a plain `400 invalid_request`,

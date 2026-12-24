@@ -8081,7 +8081,7 @@ export class GitSourceService {
     ): void {
         try {
             DatabaseService.getInstance().addNotificationHistory(
-                NodeRegistry.getInstance().getDefaultNodeId(),
+                NodeRegistry.getInstance().getOwnRecordsNodeId(),
                 {
                     level,
                     category,

@@ -33,6 +33,7 @@ const logChipSrc = read('frontend/src/hooks/use-log-chip-color-mode.ts');
 const sidebarLayoutSrc = read('frontend/src/hooks/use-sidebar-layout.ts');
 const anatomyLayoutSrc = read('frontend/src/hooks/use-anatomy-layout.ts');
 const fleetTabLayoutSrc = read('frontend/src/hooks/use-fleet-tab-layout.ts');
+const paneLayoutSrc = read('frontend/src/hooks/use-pane-layout-preference.ts');
 const navRegistrySrc = read('frontend/src/lib/navigation/appNavRegistry.ts');
 
 let failed = false;
@@ -46,6 +47,12 @@ function extractArrayLiteral(src, name) {
   if (!m) return null;
   const values = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
   return values.length > 0 ? values : null;
+}
+
+/** Extract the value of a `const NAME = 'a'` string literal, typed or not. */
+function extractStringConst(src, name) {
+  const m = src.match(new RegExp(`\\bconst ${name}\\b[^=]*=\\s*'([^']+)'`));
+  return m ? [m[1]] : null;
 }
 
 /** Extract the quoted members of a `Set(['a','b'])` literal. */
@@ -147,6 +154,7 @@ compare('densities', bDensities, fDensity);
 compare('log chip color modes', bLogChip, fLogChip);
 compare('sidebar modes', bSidebarModes, fSidebarModes);
 compare('anatomy modes', bAnatomyModes, fAnatomyModes);
+compare('default pane mode', extractStringConst(routeSrc, 'DEFAULT_PANE_MODE'), extractStringConst(paneLayoutSrc, 'DEFAULT_PANE_MODE'));
 compare('fleet tab layouts', bFleetTabLayouts, fFleetTabLayouts);
 compare('nav modes', bNavModes, fNavModes);
 compare('nav aligns', bAligns, fAligns);

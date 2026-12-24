@@ -316,7 +316,7 @@ describe('StackUpdateRecoveryService', () => {
   describe('a Docker endpoint guard refusal of the restore up', () => {
     const genId = '77777777-7777-4777-8777-777777777777';
 
-    async function refuseRestoreUp(opts: { contentPath: string | null; revert?: 'clean' | 'fails'; refusedBeforeRestore?: boolean; fence?: boolean }) {
+    async function refuseRestoreUp(opts: { contentPath: string | null; revert?: 'clean' | 'fails'; refusedBeforeRestore?: boolean; fence?: boolean; claim?: boolean }) {
       const { DockerEndpointProtectedError } = await import('../helpers/dockerEndpointError');
       const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
       const { resolveComposeProjectContext, resolveComposeProjectContextForGeneration } = await import('../services/composeProjectContext');
@@ -382,6 +382,10 @@ describe('StackUpdateRecoveryService', () => {
         async () => {
           leaseEvents.push('up');
           if (opts.fence) throw new DataRestoreFenceError('/srv/data', 'browse', 'directory');
+          if (opts.claim) {
+            const { ComposeProjectClaimError } = await import('../services/ComposeService');
+            throw new ComposeProjectClaimError('Sencho cannot run this operation on "my-stack" because the Compose project has a container running from another folder (/srv/other).');
+          }
           throw new DockerEndpointProtectedError({ reason: 'provider', service: 'socket-proxy', message: 'carries the Docker connection' });
         },
       );
@@ -490,6 +494,22 @@ describe('StackUpdateRecoveryService', () => {
       await expect(outcome).rejects.toMatchObject({ code: 'data_restore', failureClass: 'pre_mutation' });
       expect(update).not.toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('pre_mutation');
+    });
+
+    it('rethrows a project claim refusal of the up as pre_mutation, unmarked, when the restored files were reverted cleanly', async () => {
+      const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'clean', claim: true });
+
+      await expect(outcome).rejects.toMatchObject({ code: 'project_claim_conflict', failureClass: 'pre_mutation' });
+      expect(update).not.toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
+      expect(failed).toHaveBeenCalledWith('pre_mutation');
+    });
+
+    it('holds a project claim refusal as post_mutation and marks recovery_required when the revert fails', async () => {
+      const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails', claim: true });
+
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
+      expect(failed).toHaveBeenCalledWith('post_mutation');
     });
 
     it('holds a fence refusal as post_mutation and marks recovery_required when the revert fails', async () => {

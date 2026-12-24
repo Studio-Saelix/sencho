@@ -41,6 +41,7 @@ import { isArchiveStorableName } from '../services/cloudBackupArchive';
 import { getExistingSealingKey } from '../helpers/registryEnvelopeSeal';
 import { SealedSecretDeliveryService, type SealingKeyReport } from '../services/sealedSecrets/SealedSecretDeliveryService';
 import { isSealedSecretError } from '../services/sealedSecrets/errors';
+import { normalizeNodeAddress, NODE_TOKEN_REQUIRED_CODE, NODE_TOKEN_REQUIRED_MESSAGE } from '../helpers/nodeAddress';
 import { nodeCredentialProblem, isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 
 const NODE_SCOPE_MESSAGE = 'API tokens cannot manage nodes.';
@@ -62,6 +63,7 @@ const registrationProbeCache = new Map<string, { at: number; identity: string | 
  * (or written by a sidecar tool) cannot publish such an archive.
  */
 const NODE_NAME_STORAGE_MESSAGE = 'Node name must be valid Unicode text without NUL characters';
+const API_URL_REQUIRED_MESSAGE = 'API URL is required for proxy-mode remote nodes';
 const REMOTE_META_CACHE_TTL = 3 * 60 * 1000;
 const DEFAULT_COMPOSE_DIR = '/app/compose';
 const DEFAULT_PILOT_COMPOSE_DIR = '/opt/docker/sencho';
@@ -411,7 +413,7 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
 
     if (type === 'remote' && resolvedMode === 'proxy') {
       if (!api_url || typeof api_url !== 'string') {
-        return res.status(400).json({ error: 'API URL is required for proxy-mode remote nodes' });
+        return res.status(400).json({ error: API_URL_REQUIRED_MESSAGE });
       }
       const urlCheck = isValidRemoteUrl(api_url);
       if (!urlCheck.valid) {
@@ -473,7 +475,7 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
       type,
       compose_dir: pilotComposeDir ?? (compose_dir || DEFAULT_COMPOSE_DIR),
       is_default: is_default || false,
-      api_url: resolvedMode === 'pilot_agent' ? '' : (api_url || ''),
+      api_url: resolvedMode === 'pilot_agent' || !api_url ? '' : (normalizeNodeAddress(api_url) ?? api_url),
       api_token: resolvedMode === 'pilot_agent' ? '' : (api_token || ''),
       mode: resolvedMode,
     });
@@ -998,7 +1000,18 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Node type must be "local" or "remote"' });
     }
 
+    // A node in proxy mode is only reachable at its address.
+    const nextMode = updates.mode ?? existingNode.mode;
+    const lacksAddress = updates.api_url === ''
+      || (existingNode.mode === 'pilot_agent' && !(updates.api_url ?? existingNode.api_url));
+    if (existingNode.type === 'remote' && nextMode !== 'pilot_agent' && lacksAddress) {
+      return res.status(400).json({ error: API_URL_REQUIRED_MESSAGE });
+    }
+
     if (updates.api_url !== undefined && updates.api_url !== '') {
+      if (typeof updates.api_url !== 'string') {
+        return res.status(400).json({ error: 'API URL must be text' });
+      }
       const urlCheck = isValidRemoteUrl(updates.api_url);
       if (!urlCheck.valid) {
         return res.status(400).json({ error: urlCheck.reason });
@@ -1016,28 +1029,45 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
       }
     }
 
+    // A saved token belongs to the address it was entered for, so a new address
+    // is saved only together with its own token. Read the node again here: it can
+    // change during the lookup above, and nothing may be awaited between this
+    // check and the save.
+    const nodeBefore = DatabaseService.getInstance().getNode(id) ?? existingNode;
+    const savedUrl = nodeBefore.api_url ?? '';
+    if (updates.api_url && updates.api_url !== savedUrl) {
+      const plainUrl = normalizeNodeAddress(updates.api_url);
+      if (plainUrl !== normalizeNodeAddress(savedUrl) && updates.api_token === undefined) {
+        return res.status(400).json({ error: NODE_TOKEN_REQUIRED_MESSAGE, code: NODE_TOKEN_REQUIRED_CODE });
+      }
+      updates.api_url = plainUrl ?? updates.api_url;
+    }
+
     DatabaseService.getInstance().updateNode(id, updates);
 
     NodeRegistry.getInstance().evictConnection(id);
     NodeRegistry.getInstance().notifyNodeUpdated(id);
     console.log(`[Nodes] Updated node ${id} ("${sanitizeForLog(existingNode.name)}")`);
 
-    // Trigger 2: if the api_token was rotated on a mesh-enabled proxy-mode
-    // remote, close the existing callback bridge and re-dial. The next
-    // ensureBridge mints a JWT with the fresh token fingerprint so the
-    // remote's tunnel auth gate accepts the upgrade. Gate on actual value
-    // change so a Save that only edits name / compose_dir does not cycle
+    // Trigger 2: if the address or the api_token of a proxy-mode remote changed,
+    // its mesh bridge still runs to the old target: replace it. Gate on actual
+    // value change so a Save that only edits name / compose_dir does not cycle
     // the bridge (the frontend sends the full formData on every Save).
+    const addressChanged =
+      typeof updates.api_url === 'string' &&
+      normalizeNodeAddress(updates.api_url) !== normalizeNodeAddress(savedUrl);
     const tokenChanged =
       typeof updates.api_token === 'string' &&
-      updates.api_token !== existingNode.api_token;
-    if (tokenChanged) {
-      const meshEnabled = DatabaseService.getInstance().getNodeMeshEnabled(id);
-      if (existingNode.type === 'remote' && existingNode.mode === 'proxy' && meshEnabled) {
-        MeshProxyTunnelDialer.getInstance().closeBridge(id, 'peer token rotated');
-        void MeshProxyTunnelDialer.getInstance().ensureBridge(id).catch((err) => {
-          console.warn(`[Mesh] proactive re-bootstrap on token rotation failed for node ${id}: ${(err as Error).message}`);
+      updates.api_token !== nodeBefore.api_token;
+    if ((addressChanged || tokenChanged) && nodeBefore.type === 'remote' && nodeBefore.mode === 'proxy') {
+      const reason = addressChanged ? 'node address changed' : 'peer token rotated';
+      const dialer = MeshProxyTunnelDialer.getInstance();
+      if (nextMode !== 'pilot_agent' && DatabaseService.getInstance().getNodeMeshEnabled(id)) {
+        void dialer.redialBridge(id, reason).catch((err) => {
+          console.warn(`[Mesh] re-dial failed for node ${id} (${reason}): ${(err as Error).message}`);
         });
+      } else {
+        dialer.closeBridge(id, reason);
       }
     }
 
@@ -1147,7 +1177,7 @@ nodesRouter.post('/:id/cordon', (req: Request, res: Response) => {
       return { node, moved };
     })();
     if (isDebugEnabled()) console.log('[Federation:diag] cordoned node=%s reasonLen=%s', sanitizeForLog(id), sanitizeForLog(reason?.length ?? 0));
-    res.set('cache-control', 'no-store').json({ ...updated, gitopsRevisions: projectCommittedRevisions(moved, 'node cordon') });
+    res.set('cache-control', 'no-store').json({ ...toPublicNode(updated!), gitopsRevisions: projectCommittedRevisions(moved, 'node cordon') });
   } catch (error: unknown) {
     console.error('Failed to cordon node:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to cordon node' });
@@ -1178,7 +1208,7 @@ nodesRouter.post('/:id/uncordon', (req: Request, res: Response) => {
         : [];
       return { node, moved };
     })();
-    res.set('cache-control', 'no-store').json({ ...updated, gitopsRevisions: projectCommittedRevisions(moved, 'node uncordon') });
+    res.set('cache-control', 'no-store').json({ ...toPublicNode(updated!), gitopsRevisions: projectCommittedRevisions(moved, 'node uncordon') });
   } catch (error: unknown) {
     console.error('Failed to uncordon node:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to uncordon node' });

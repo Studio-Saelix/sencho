@@ -7,7 +7,9 @@ import { IdentityRow } from '@/components/gitops/GitOpsIdentityRow';
 import { ShortId } from '@/components/gitops/GitOpsShortId';
 import { GitOpsTargetCard } from '@/components/gitops/GitOpsTargetCard';
 import { absentFault, liveSourceFacet } from '@/lib/gitopsState';
+import { nameList } from '@/lib/nameList';
 import {
+    type ApplyBlueprintResult,
     type BlueprintPreview,
     previewBlueprint,
     applyBlueprint,
@@ -43,6 +45,23 @@ function isBlueprintPreview(value: unknown): value is BlueprintPreview {
 }
 
 /**
+ * Whether the plan redeploys a node on the strength of this confirm alone. A
+ * policy only ever authorizes a check there, so its approval must not be said
+ * to cover the redeploy.
+ */
+function redeploysUnconfirmed(preview: BlueprintPreview): boolean {
+    return preview.changes.some(c => c.action === 'redeploy_unconfirmed');
+}
+
+/** The nodes an Apply left undone, every one counted, with the first one's reason. */
+function skippedNote(outcomes: ApplyBlueprintResult['outcomes']): string {
+    const skipped = (outcomes ?? []).filter(o => o.status === 'skipped');
+    const explained = skipped.find(o => o.error);
+    const names = skipped.length > 1 ? `. Not completed on ${nameList(skipped.map(o => o.nodeName))}` : '';
+    return `${names}${explained ? `. ${explained.nodeName}: ${explained.error}` : ''}`;
+}
+
+/**
  * The authority that made the plan effective, named as such. The legacy
  * combined approval stays separate from the decomposed authority chips; it is
  * only called combined rather than legacy when the Blueprint has no live
@@ -54,7 +73,9 @@ function approvalLabel(preview: BlueprintPreview): string {
     const value = preview.effectiveApproval === 'reapproval_required'
         ? 'reapproval required'
         : preview.effectiveApproval;
-    if (preview.approvalAuthority === 'configured_policy') return `placement policy: ${value}`;
+    if (preview.approvalAuthority === 'configured_policy') {
+        return `placement policy: ${value}${redeploysUnconfirmed(preview) ? ' except redeploys' : ''}`;
+    }
     // A hold names why the plan is waiting. Calling that wait a legacy combined
     // approval would point at an authority that is not the one holding it.
     if (preview.approvalHoldReason) return value;
@@ -161,11 +182,14 @@ export function RolloutPreviewDialog({
                 gitopsFingerprint: preview.gitopsFingerprint,
                 actions: preview.confirmableActions,
             });
-            const { failed = 0, pending = 0 } = result.outcomeSummary ?? {};
+            const { failed = 0, pending = 0, skipped = 0 } = result.outcomeSummary ?? {};
+            const note = skippedNote(result.outcomes);
             if (failed > 0) {
-                toast.warning(result.message || 'Rollout confirmed with node failures');
+                toast.warning(`${result.message || 'Rollout confirmed with node failures'}${note}`);
             } else if (result.effectiveApproval !== 'approved') {
-                toast.warning(result.message || 'Confirmed snapshot finished; approval is no longer current');
+                toast.warning(`${result.message || 'Confirmed snapshot finished; approval is no longer current'}${note}`);
+            } else if (skipped > 0) {
+                toast.warning(`${result.message || 'Rollout confirmed; some actions or checks were not completed'}${note}`);
             } else if (pending > 0) {
                 toast.info(result.message || 'Rollout confirmed; some actions are still in progress');
             } else {
@@ -209,7 +233,9 @@ export function RolloutPreviewDialog({
                                     // confirmation, which a policy approval had already made false: it
                                     // authorizes the reconciler on its own. What confirming adds is that
                                     // the decision becomes yours, so that is what this says.
-                                    ? 'The placement policy already approves this plan. Confirming records your own approval for the same outcomes, which takes the decision over from the policy.'
+                                    ? redeploysUnconfirmed(preview)
+                                        ? 'The placement policy does not cover redeploying the nodes listed as redeploy_unconfirmed. Confirming approves that redeploy and records your own approval for the rest of this plan, which takes the decision over from the policy.'
+                                        : 'The placement policy already approves this plan. Confirming records your own approval for the same outcomes, which takes the decision over from the policy.'
                                     : 'Enabled blueprints still need this confirmation before the reconciler mutates the fleet.'}
                         </p>
                         <div className="flex flex-wrap gap-3 text-xs font-mono uppercase tracking-[0.15em]">

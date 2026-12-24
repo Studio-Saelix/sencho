@@ -9,6 +9,7 @@ const ANATOMY_RESIZE_CONFIG: ResizablePaneConfig = {
   separatorSize: 24,
   boundsFootprint: 24,
   keyboardStep: 8,
+  evenSplitAtDefault: true,
   label: 'Resize Anatomy panel',
   testId: 'anatomy-resize',
   paneClassName: 'h-full min-w-0 overflow-hidden max-lg:!w-full',

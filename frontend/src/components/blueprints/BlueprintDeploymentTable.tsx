@@ -99,6 +99,7 @@ export function BlueprintDeploymentTable({
                         const lastSeen = dep.last_drift_at ?? dep.last_deployed_at ?? dep.last_checked_at;
                         const isStateful = classification === 'stateful' || classification === 'unknown';
                         const failure = summarizeFailure(dep.last_error);
+                        const applyNeeded = dep.status === 'active' && dep.awaitingApply === true;
                         return (
                             <TableRow key={dep.id}>
                                 <TableCell className="font-medium align-top">
@@ -122,7 +123,7 @@ export function BlueprintDeploymentTable({
                                 </TableCell>
                                 <TableCell className="align-top">
                                     <div className="flex items-center gap-2">
-                                        <span className={`inline-block w-2 h-2 rounded-full ${statusDotClass(dep.status)}`} aria-hidden />
+                                        <span className={`inline-block w-2 h-2 rounded-full ${applyNeeded ? 'bg-warning' : statusDotClass(dep.status)}`} aria-hidden />
                                         <span className="text-xs">{DEPLOYMENT_STATUS_LABEL[dep.status]}</span>
                                     </div>
                                 </TableCell>
@@ -138,6 +139,8 @@ export function BlueprintDeploymentTable({
                                         <FailureNote failure={failure} />
                                     ) : dep.drift_summary ? (
                                         <span className="break-words font-mono text-[10px] leading-relaxed">{dep.drift_summary}</span>
+                                    ) : applyNeeded ? (
+                                        <span className="break-words">Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.</span>
                                     ) : dep.status === 'failed' ? (
                                         <span className="text-muted-foreground">No error output recorded</span>
                                     ) : (
