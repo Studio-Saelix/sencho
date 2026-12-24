@@ -40,6 +40,7 @@ import {
   isAnatomyMode, sanitizeAnatomyWidth,
   type AnatomyMode,
 } from '@/hooks/use-anatomy-layout';
+import { DEFAULT_PANE_MODE } from '@/hooks/use-pane-layout-preference';
 import {
   currentFleetTabLayout, applyFleetTabLayoutValue, isFleetTabLayout, DEFAULT_FLEET_TAB_LAYOUT, FLEET_TAB_LAYOUT_KEY,
   type FleetTabLayout,
@@ -176,9 +177,9 @@ export function hydrateAppearanceDocument(raw: unknown): void {
   applyLogChipColorMode(isLogChipColorModeExport(p.logChipColorMode) ? p.logChipColorMode : 'unified');
   // A document missing pane-layout fields degrades to the defaults instead of
   // leaving stale browser-local values behind.
-  applySidebarModeValue(isSidebarMode(p.sidebarMode) ? p.sidebarMode : 'fixed');
+  applySidebarModeValue(isSidebarMode(p.sidebarMode) ? p.sidebarMode : DEFAULT_PANE_MODE);
   applySidebarWidthValue(sanitizeSidebarWidth(p.sidebarWidth));
-  applyAnatomyModeValue(isAnatomyMode(p.anatomyMode) ? p.anatomyMode : 'fixed');
+  applyAnatomyModeValue(isAnatomyMode(p.anatomyMode) ? p.anatomyMode : DEFAULT_PANE_MODE);
   applyAnatomyWidthValue(sanitizeAnatomyWidth(p.anatomyWidth));
   applyFleetTabLayoutValue(isFleetTabLayout(p.fleetTabLayout) ? p.fleetTabLayout : DEFAULT_FLEET_TAB_LAYOUT);
 }
@@ -205,9 +206,9 @@ export function defaultAppearanceDocument(): AppearanceDocument {
     reducedEffects: d.reducedEffects,
     reducedMotion: d.reducedMotion,
     readability: d.readability,
-    sidebarMode: 'fixed',
+    sidebarMode: DEFAULT_PANE_MODE,
     sidebarWidth: SIDEBAR_WIDTH_DEFAULT,
-    anatomyMode: 'fixed',
+    anatomyMode: DEFAULT_PANE_MODE,
     anatomyWidth: ANATOMY_WIDTH_DEFAULT,
     fleetTabLayout: DEFAULT_FLEET_TAB_LAYOUT,
   };

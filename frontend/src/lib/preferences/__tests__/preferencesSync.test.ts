@@ -490,14 +490,14 @@ describe('preference sync layer', () => {
       }
       return jsonResponse(200, { preferences: {} });
     });
-    localStorage.setItem('sencho.appearance.sidebarMode', 'resizable');
+    localStorage.setItem('sencho.appearance.sidebarMode', 'fixed');
     localStorage.setItem('sencho.appearance.sidebarWidth', '400');
     localStorage.setItem('sencho.appearance.theme', 'dim');
 
     resetSidebarLayout();
 
     // Local defaults land immediately, unrelated appearance fields untouched.
-    expect(localStorage.getItem('sencho.appearance.sidebarMode')).toBe('fixed');
+    expect(localStorage.getItem('sencho.appearance.sidebarMode')).toBe('resizable');
     expect(localStorage.getItem('sencho.appearance.sidebarWidth')).toBe('256');
     expect(localStorage.getItem('sencho.appearance.theme')).toBe('dim');
     await flushPendingWrites();
@@ -505,7 +505,7 @@ describe('preference sync layer', () => {
     const mutations = recordedCalls().filter((c) => c.method === 'PUT' || c.method === 'POST' || c.method === 'DELETE');
     expect(mutations).toHaveLength(1);
     expect(mutations[0].path).toBe('/user-preferences/appearance/migrate');
-    expect(mutations[0].body).toMatchObject({ sidebarMode: 'fixed', sidebarWidth: 256 });
+    expect(mutations[0].body).toMatchObject({ sidebarMode: 'resizable', sidebarWidth: 256 });
     expect(inspectQueue('appearance').settling).toBe(false);
   });
 
@@ -517,7 +517,7 @@ describe('preference sync layer', () => {
       return jsonResponse(200, { preferences: {} });
     });
     adoptKnownRevision('appearance', 4);
-    localStorage.setItem('sencho.appearance.sidebarMode', 'resizable');
+    localStorage.setItem('sencho.appearance.sidebarMode', 'fixed');
     localStorage.setItem('sencho.appearance.sidebarWidth', '400');
 
     resetSidebarLayout();
@@ -527,7 +527,7 @@ describe('preference sync layer', () => {
     const puts = recordedCalls().filter((c) => c.method === 'PUT');
     expect(puts).toHaveLength(1);
     expect(puts[0].path).toBe('/user-preferences/appearance');
-    expect(puts[0].body).toMatchObject({ expectedRevision: 4, sidebarMode: 'fixed', sidebarWidth: 256 });
+    expect(puts[0].body).toMatchObject({ expectedRevision: 4, sidebarMode: 'resizable', sidebarWidth: 256 });
     expect(recordedCalls().filter((c) => c.method === 'DELETE')).toHaveLength(0);
     await vi.waitFor(() => expect(inspectQueue('appearance').settling).toBe(false));
   });
@@ -540,20 +540,20 @@ describe('preference sync layer', () => {
       return jsonResponse(200, { preferences: {} });
     });
     adoptKnownRevision('appearance', 4);
-    localStorage.setItem('sencho.appearance.anatomyMode', 'resizable');
+    localStorage.setItem('sencho.appearance.anatomyMode', 'fixed');
     localStorage.setItem('sencho.appearance.anatomyWidth', '800');
     localStorage.setItem('sencho.appearance.sidebarWidth', '400');
 
     resetAnatomyLayout();
 
-    expect(localStorage.getItem('sencho.appearance.anatomyMode')).toBe('fixed');
+    expect(localStorage.getItem('sencho.appearance.anatomyMode')).toBe('resizable');
     expect(localStorage.getItem('sencho.appearance.anatomyWidth')).toBe('640');
     expect(localStorage.getItem('sencho.appearance.sidebarWidth')).toBe('400');
     await flushPendingWrites();
     await vi.waitFor(() => expect(recordedCalls().some((c) => c.method === 'PUT')).toBe(true));
     const puts = recordedCalls().filter((c) => c.method === 'PUT');
     expect(puts).toHaveLength(1);
-    expect(puts[0].body).toMatchObject({ expectedRevision: 4, anatomyMode: 'fixed', anatomyWidth: 640 });
+    expect(puts[0].body).toMatchObject({ expectedRevision: 4, anatomyMode: 'resizable', anatomyWidth: 640 });
   });
 
   it('an edit landing while a PUT is in flight follows it on the revision that PUT returned, so no 409 occurs', async () => {
