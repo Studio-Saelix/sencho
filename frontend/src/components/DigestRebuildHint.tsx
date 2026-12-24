@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { DIGEST_REBUILD_HINT } from '@/lib/updatePreviewActionability';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 interface DigestRebuildHintProps {
   children: ReactNode;
@@ -18,11 +19,11 @@ export function DigestRebuildHint({ children, className }: DigestRebuildHintProp
       <PopoverTrigger asChild>
         <button
           type="button"
-          className={cn(
+          className={hitTarget('extend', cn(
             'inline cursor-help text-left rounded-sm',
             'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
             className,
-          )}
+          ))}
           data-testid="digest-rebuild-hint"
         >
           {children}

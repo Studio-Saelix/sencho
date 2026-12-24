@@ -14,6 +14,7 @@ import { AuthCanvas } from '@/components/auth/AuthCanvas';
 import { AuthStepHeader } from '@/components/auth/AuthStepHeader';
 import { OtpDigitField } from '@/components/auth/OtpDigitField';
 import { ErrorRail } from '@/components/auth/ErrorRail';
+import { hitTarget } from '@/lib/hit-target';
 
 type FieldState = 'idle' | 'loading' | 'error' | 'success';
 
@@ -119,7 +120,7 @@ export function MfaChallenge({ className, ...props }: React.ComponentPropsWithou
             <button
               type="button"
               onClick={cancelMfa}
-              className="uppercase tracking-[0.18em] text-stat-subtitle/80 transition-colors hover:text-destructive"
+              className={hitTarget('grow', 'uppercase tracking-[0.18em] text-stat-subtitle/80 transition-colors hover:text-destructive')}
             >
               Cancel · Sign out
             </button>
@@ -229,7 +230,7 @@ function ModeToggle({
       type="button"
       onClick={onToggle}
       disabled={disabled}
-      className="self-start font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle transition-colors hover:text-brand disabled:opacity-50"
+      className={hitTarget('grow', 'self-start font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle transition-colors hover:text-brand disabled:opacity-50')}
     >
       {useBackup ? '[ Use authenticator ]' : '[ Use backup code ]'}
     </button>

@@ -215,7 +215,7 @@ export function GitSourceFields({
       onClick={() => !disabled && onApplyModeChange(mode)}
       disabled={disabled}
       className={cn(
-        'w-full text-left rounded-md border px-3 py-2 transition-colors',
+        'w-full text-left rounded-md border px-3 py-2 transition-colors max-md:min-h-11',
         applyMode === mode
           ? 'border-brand/60 bg-brand/5'
           : 'border-glass-border hover:border-card-border-hover',

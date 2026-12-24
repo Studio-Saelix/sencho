@@ -184,7 +184,7 @@ export function NetworkingTopologyPanel({
                       {selectedContainer.stack ? (
                         <button
                           type="button"
-                          className="font-mono text-brand hover:underline"
+                          className={hitTarget('extend', 'font-mono text-brand hover:underline')}
                           onClick={() => onOpenStack(selectedContainer.stack!)}
                         >
                           {selectedContainer.stack}
