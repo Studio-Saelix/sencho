@@ -934,6 +934,88 @@ export class ComposeService {
     await this.assertRenderedUpProjectClaimSafe(stackName, render, overlayDir);
   }
 
+  /**
+   * The claim check of a deploy. The live files of an overlay deploy hold
+   * ciphertext, so a name they do not give is not looked for in their render:
+   * the check of what its own up would run decides.
+   */
+  private async assertDeployProjectClaimSafe(
+    stackName: string,
+    ctx: DeployInvocationContext | undefined,
+    render?: SharedRender,
+  ): Promise<void> {
+    if (!ctx?.overlayDir) {
+      await this.assertUpProjectClaimSafe(stackName, render);
+      return;
+    }
+    const authored = await this.authoredProjectName(stackName);
+    if (authored) await this.assertProjectClaimForUp(stackName, authored);
+    await this.assertOverlayUpProjectClaimSafe(
+      stackName,
+      ctx.overlayDir,
+      Object.keys(ctx.digestPins ?? {}).length > 0,
+    );
+  }
+
+  /**
+   * The services whose image an `up` would pull or build before it touches a
+   * container: no local image, or a pull policy that fetches or builds every
+   * time. An image that cannot be inspected counts as present, and so does
+   * every image of a model that does not render: the `up` then acquires what
+   * it needs itself.
+   */
+  private async servicesToAcquire(
+    stackName: string,
+    render: SharedRender,
+  ): Promise<{ pull: string[]; pullOrBuild: string[]; build: () => Promise<string[]> }> {
+    const project = await this.renderedProjectName(stackName, render);
+    const { rendered } = await render();
+    if (project === null || rendered === null) return { pull: [], pullOrBuild: [], build: async () => [] };
+    const model = JSON.parse(rendered) as {
+      services?: Record<string, { image?: string; build?: unknown; pull_policy?: string } | null>;
+    };
+    const services = Object.entries(model.services ?? {});
+    const missing = async (name: string, image: string | undefined): Promise<boolean> => {
+      // Compose names a built image `<project>-<service>`, or with an
+      // underscore in compatibility mode.
+      const refs = image ? [image] : [`${project}-${name}`, `${project}_${name}`];
+      const found = await Promise.all(refs.map((ref) => this.imageIsLocal(ref)));
+      return !found.includes(true);
+    };
+    const pull: string[] = [];
+    // With both an image and a build, an up builds what it cannot pull.
+    const pullOrBuild: string[] = [];
+    for (const [name, service] of services) {
+      if (!service?.image || service.pull_policy === 'never' || service.pull_policy === 'build') continue;
+      if (service.pull_policy === 'always' || await missing(name, service.image)) {
+        (service.build ? pullOrBuild : pull).push(name);
+      }
+    }
+    return {
+      pull,
+      pullOrBuild,
+      // Asked after the pulls, for the images that are still missing.
+      build: async () => {
+        const build: string[] = [];
+        for (const [name, service] of services) {
+          if (!service?.build) continue;
+          if (service.pull_policy === 'build' || await missing(name, service.image)) build.push(name);
+        }
+        return build;
+      },
+    };
+  }
+
+  /** False only when the daemon says it has no such image. */
+  private async imageIsLocal(ref: string): Promise<boolean> {
+    try {
+      await DockerController.getInstance(this.nodeId).getDocker().getImage(ref).inspect();
+      return true;
+    } catch (error) {
+      return (error as { statusCode?: number })?.statusCode !== 404;
+    }
+  }
+
   /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
   private async isPublicProjectName(stackName: string, project: string): Promise<boolean> {
     if (project === normalizeComposeProjectName(stackName)) return true;
@@ -2752,20 +2834,8 @@ export class ComposeService {
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
     // An `up` matches containers by project label, so a project another folder
     // also claims would have its container replaced by this one. Refuse before
-    // any network, image, or container is touched. The live files of an overlay
-    // deploy hold ciphertext, so a name they do not give is not looked for in
-    // their render: the check of what its own up would run decides.
-    if (ctx?.overlayDir) {
-      const authored = await this.authoredProjectName(stackName);
-      if (authored) await this.assertProjectClaimForUp(stackName, authored);
-      await this.assertOverlayUpProjectClaimSafe(
-        stackName,
-        ctx.overlayDir,
-        Object.keys(ctx.digestPins ?? {}).length > 0,
-      );
-    } else {
-      await this.assertUpProjectClaimSafe(stackName, render);
-    }
+    // any network, image, or container is touched.
+    await this.assertDeployProjectClaimSafe(stackName, ctx, render);
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -2886,6 +2956,31 @@ export class ComposeService {
             }
             if (verification.verifyPulled) await verification.verifyPulled();
           }
+          // The images the up would still pull or build itself are fetched
+          // here, so the claim check below runs after the slow part and not
+          // before it. The up's own flags are unchanged.
+          const acquire = await this.servicesToAcquire(stackName, render);
+          const upAt = args.lastIndexOf('up');
+          const runAction = async (action: string[]): Promise<void> => this.execute(
+            'docker', [...args.slice(0, upAt), ...action],
+            stackDir, ws, true, env, getComposeStallTimeoutMs(),
+          );
+          // An up with `--pull never` must not have an image fetched for it.
+          if (!args.includes('--pull', upAt)) {
+            if (acquire.pull.length > 0) {
+              sendOutput('=== Pulling registry images ===\n');
+              await runAction(['pull', ...acquire.pull]);
+            }
+            if (acquire.pullOrBuild.length > 0) {
+              sendOutput('=== Pulling images that can also be built ===\n');
+              await runAction(['pull', '--ignore-pull-failures', ...acquire.pullOrBuild]);
+            }
+          }
+          const buildServices = await acquire.build();
+          if (buildServices.length > 0) {
+            sendOutput('=== Building images ===\n');
+            await runAction(['build', ...buildServices]);
+          }
           // The up's own files are admitted against a data restore's directory
           // fences here, after the pulls and the verification and before the
           // first irreversible step (orphan removal, retiring the gates), and
@@ -2908,6 +3003,10 @@ export class ComposeService {
             if (isDataRestoreFenceError(e)) throw e;
             console.warn('Failed to look up legacy containers for %s: %s', sanitizeForLog(stackName), errorMessageForLog(e));
           }
+          // A project can have started under this name while the images were
+          // pulled or built, so the claim is checked again before the first
+          // step that changes anything.
+          await this.assertDeployProjectClaimSafe(stackName, ctx);
           // Nothing has been refused past this point: the previous rollback point
           // is superseded here and not earlier, once the deploy is committed to
           // running.
@@ -4033,6 +4132,11 @@ export class ComposeService {
         throw new Error(`Legacy orphan classification failed: ${classified.error}`);
       }
 
+      // A project can have started under this name while the images were built
+      // and pulled, so the claim is checked again before the handoff. A refusal
+      // abandons the candidate and keeps the previous rollback point.
+      await this.assertUpProjectClaimSafe(stackName);
+
       if (!recoverySvc.handoff(candidate.id, this.nodeId, stackName)) {
         await recoverySvc.abandon(candidate.id);
         recoveryId = null;
@@ -4326,6 +4430,8 @@ export class ComposeService {
       // The policy was evaluated before the pull, so it is confirmed once more
       // against a fresh render immediately before the container is recreated.
       if (beforeUp) await beforeUp();
+      // A project can also have started under this name in the meantime.
+      await this.assertUpProjectClaimSafe(stackName);
       // The pull or build this update needs already ran above. A `pull_policy:
       // always` service would otherwise fetch again here, after the gate checked
       // the image that pull or build produced.

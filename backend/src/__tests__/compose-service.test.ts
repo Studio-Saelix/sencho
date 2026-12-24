@@ -1784,6 +1784,59 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
+  describe('when another project starts under the name while images are fetched', () => {
+    const model = JSON.stringify({
+      name: 'shop',
+      services: { built: { build: { context: '.' } }, both: { image: 'mine:1', build: { context: '.' } }, pulled: { image: 'nginx:1' }, here: { image: 'alpine:3' } },
+    });
+    const commands = () => mockSpawn.mock.calls.map(([, args]) => (args as string[]).join(' '));
+    const foreign = { safe: false, reason: 'the Compose project has a running container (web-1) from another folder (/srv/other)' };
+
+    beforeEach(() => {
+      setupAutoCloseSpawn();
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      vi.spyOn(ComposeService.prototype, 'renderConfig')
+        .mockResolvedValue({ rendered: model, stderr: '', code: 0, timedOut: false } as Awaited<ReturnType<ComposeService['renderConfig']>>);
+      const local = new Set(['alpine:3']);
+      vi.spyOn(ComposeService.prototype as unknown as { imageIsLocal: (ref: string) => Promise<boolean> }, 'imageIsLocal')
+        .mockImplementation(async (ref) => local.has(ref));
+      // The other project is there from the first pull or build on.
+      mockUpProjectClaim.mockImplementation(async () => (
+        commands().some((line) => / (pull|build) /.test(`${line} `)) ? foreign : { safe: true }
+      ));
+    });
+
+    afterEach(() => {
+      vi.mocked(ComposeService.prototype.renderConfig).mockRestore();
+      vi.mocked((ComposeService.prototype as unknown as { imageIsLocal: () => Promise<boolean> }).imageIsLocal).mockRestore();
+    });
+
+    it.each([
+      ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true), ['pull pulled', 'pull --ignore-pull-failures both', 'build built both']],
+      ['update', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true), ['pull']],
+      ['service update', (svc: ComposeService) => svc.updateService('my-stack', 'built', true), ['build --pull built']],
+    ])('refuses the up of a %s and keeps the earlier rollback point', async (label, run, fetched) => {
+      await expect(run(ComposeService.getInstance(1))).rejects.toMatchObject({ code: 'project_claim_conflict' });
+
+      expect(commands().map((line) => line.replace(/^compose /, ''))).toEqual(fetched);
+      expect(mockHandoff).not.toHaveBeenCalled();
+      expect(mockRemoveContainers).not.toHaveBeenCalled();
+      expect(mockSupersedeForContainerOp).not.toHaveBeenCalled();
+      if (label !== 'service update') expect(mockAbandon).toHaveBeenCalledWith('recovery-1');
+    });
+
+    it('fetches nothing for a deploy whose up may not pull', async () => {
+      mockUpProjectClaim.mockResolvedValue({ safe: true });
+      const deploy = ComposeService.getInstance(1).deployStack('my-stack', undefined, false, undefined, {
+        pullServices: [], pullRefs: [],
+      } as never);
+      await vi.advanceTimersByTimeAsync(3100);
+      await deploy;
+      expect(commands().some((line) => line.includes(' pull '))).toBe(false);
+      expect(commands()).toContain('compose build built both');
+    });
+  });
+
   describe('when Sencho cannot work out the project name', () => {
     const outcome = (rendered: string | null) => ({ rendered, stderr: '', code: rendered ? 0 : 1, timedOut: false });
     const ups: Array<[string, (svc: ComposeService) => Promise<unknown>]> = [
@@ -2363,8 +2416,9 @@ describe('ComposeService - deployStack', () => {
     expect(mockSupersedeForContainerOp).toHaveBeenCalledWith(1, 'my-stack', expect.stringContaining('redeployed'));
     // Still before Compose can replace a container, whichever route the
     // arguments took to get there.
+    const up = mockSpawn.mock.calls.findIndex(([, args]) => (args as string[]).includes('up'));
     expect(mockSupersedeForContainerOp.mock.invocationCallOrder[0])
-      .toBeLessThan(mockSpawn.mock.invocationCallOrder[0]);
+      .toBeLessThan(mockSpawn.mock.invocationCallOrder[up]);
   });
 
   it('blocks deploy before backup when missing external networks need a prompt', async () => {
