@@ -195,12 +195,12 @@ function isFailedTarget(target: GitOpsTargetCurrentRow): boolean {
  * to have finished. The applied pointer alone is not enough. It keeps the
  * version before a deploy that failed, was interrupted, or was answered after
  * the request had been replaced, and the node may have finished that deploy.
+ * The row's failure and interruption are not read: they outlive the restore
+ * that put the target back, and the history already orders them.
  */
 function isKnownToRun(target: GitOpsTargetCurrentRow, generationId: string): boolean {
   return target.applied_generation_id === generationId
     && target.active_operation_stage === null
-    && target.interruption_stage === null
-    && target.failure_stage === null
     && (target.recovery_phase === null || target.recovery_phase === 'complete')
     && GitOpsStore.getInstance().lastTargetOperationFinished(target.application_id, target.node_id);
 }

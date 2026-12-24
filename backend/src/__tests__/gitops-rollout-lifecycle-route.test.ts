@@ -1001,7 +1001,8 @@ describe('POST /api/gitops/applications/:id/rollout/rollback', () => {
       const seeded = seedGitManagedBlueprint({ nodeCount: 2 });
       await authorizeRollout(seeded);
       const transitions = (await import('../services/gitops/transitions')).GitOpsTransitions.getInstance();
-      let at = Date.now();
+      // In the past, so what the route records next comes after these.
+      let at = Date.now() - 1000;
       const envelope = () => ({ operationId: randomUUID(), actor: 'tester', trigger: 'test', at: at += 1 });
       const request_ = { applicationId: seeded.applicationId, intentRevisionId: seeded.intentId, rolloutCandidateId: seeded.candidateId };
       const start = (nodeId: number) => { transitions.blueprintDeployStarted({ ...request_, nodeId, envelope: envelope() }); };
@@ -1048,6 +1049,10 @@ describe('POST /api/gitops/applications/:id/rollout/rollback', () => {
       const single = await rollBack(one, { kind: 'target', nodeId: one.nodeIds[1] });
       expect(single.status, JSON.stringify(single.body)).toBe(200);
       expect(single.body).toMatchObject({ ok: true, results: [{ nodeId: one.nodeIds[1], status: 'restored' }], skipped: [] });
+      // The restore finished, so the target is known to run it now, whatever its row still says about the deploy.
+      const again = await rollBack(one, { kind: 'target', nodeId: one.nodeIds[1] });
+      expect(again.status, JSON.stringify(again.body)).toBe(409);
+      expect(again.body.code).toBe('TARGET_ALREADY_CURRENT');
 
       const all = await seedAcknowledged(then);
       const res = await rollBack(all, { kind: 'all_changed' });

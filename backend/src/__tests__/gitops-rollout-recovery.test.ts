@@ -256,9 +256,7 @@ describe('resolveRollbackTargets', () => {
   });
 
   it.each([
-    ['its last deploy failed', { failure_stage: 'blueprint_deploy' }],
     ['a deploy is still running', { active_operation_stage: 'blueprint_deploy_started' }],
-    ['its last deploy was interrupted', { interruption_stage: 'blueprint_deploy_started' }],
     ['a restore of it failed', { recovery_phase: 'failed' }],
   ] as const)('does not take a target as current when %s', (_why, state) => {
     const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
