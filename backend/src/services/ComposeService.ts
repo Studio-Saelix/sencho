@@ -61,8 +61,6 @@ import {
   type DeployInvocationContext,
 } from './network/missingExternalNetworksError';
 import { digestPinsOverlayYaml, type DigestPinsMap } from './gitops/digestPins';
-import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
-import { normalizedPullPolicy, pullPolicyRefreshDue } from './candidateImage';
 import {
   admitComposeProcess,
   prepareComposeAdmission,
@@ -274,6 +272,7 @@ export function getComposeCommandTimeoutMs(): number {
 // by default because a working pull can be briefly silent while a large layer
 // extracts; operators on slow links or heavy local builds can raise it.
 const DEFAULT_COMPOSE_STALL_TIMEOUT_MS = 10 * 60 * 1000;
+const COMPOSE_ENVIRONMENT_TIMEOUT_MS = 20_000;
 
 /** An empty env input: naming it replaces Compose's discovery of the default `.env`. */
 const EMPTY_ENV_FILE = '/dev/null';
@@ -302,47 +301,19 @@ type RenderOutcome = {
  */
 export type SharedRender = () => Promise<RenderOutcome>;
 
-/** The parts of a rendered service that decide which images an `up` needs. */
-interface AcquireService {
-  image?: string;
-  platform?: string;
-  pull_policy?: string;
-  build?: { platforms?: string[] };
-  pre_start?: Array<{ image?: string } | null>;
-  volumes?: Array<{ type?: string; source?: string } | null>;
-}
-
-interface AcquireModel {
-  name?: string;
-  services?: Record<string, AcquireService | null>;
-  secrets?: unknown;
-}
-
-type AcquireServiceEntry = AcquireService & { name: string; policy: string };
-
-/** Runs one `docker` command of the acquisition under a heading in the deploy output. */
-type AcquireRun = (heading: string, args: string[]) => Promise<void>;
-
-function hookImages(service: AcquireService): string[] {
-  return (service.pre_start ?? []).flatMap((hook) => hook?.image ?? []);
-}
-
 /**
- * The builds of a rendered model without their lists of several platforms.
- * `compose build` builds every listed platform, which a node may not be able to
- * run, while an `up` builds only the one it starts.
+ * A service that only an image step has. Its volume does not exist, so an `up`
+ * with this file stops where Compose looks for external volumes: after every
+ * image is fetched or built, and before any container is touched. It is a
+ * volume because on a Swarm node Compose goes on when a network is missing.
  */
-function singlePlatformBuildModel(model: AcquireModel): string {
-  const services = Object.entries(model.services ?? {}).flatMap(([name, service]) => {
-    if (!service?.build) return [];
-    const { platforms, ...build } = service.build;
-    return [[name, {
-      image: service.image,
-      platform: service.platform,
-      build: { ...build, ...(platforms?.length === 1 ? { platforms } : {}) },
-    }]];
+function imageStepOverride(marker: string): string {
+  return JSON.stringify({
+    services: {
+      [marker]: { image: `sencho.invalid/${marker}`, pull_policy: 'never', network_mode: 'none', volumes: [`${marker}:/${marker}`] },
+    },
+    volumes: { [marker]: { name: marker, external: true } },
   });
-  return JSON.stringify({ name: model.name, services: Object.fromEntries(services), secrets: model.secrets });
 }
 
 /**
@@ -1003,137 +974,66 @@ export class ComposeService {
   }
 
   /**
-   * Pull and build what an `up` of this model would, as steps of their own, so
-   * the claim check that follows runs after the slow part. Returns the flags the
-   * `up` then needs: `--pull missing` overrides every pull policy, so an image
-   * that is here is neither fetched nor built again. An `up` that already says
-   * what it may pull keeps its flags.
-   *
-   * An image that cannot be inspected counts as present, and a model that does
-   * not render acquires nothing: the `up` then does what is left itself.
+   * Fetch and build what an `up` would, as a step of its own, so the claim check
+   * that follows runs after the slow part. Compose decides what that is: the step
+   * is the same `up` with `imageStepOverride` as one more file. Returns the flags
+   * that keep the real `up` from fetching or building anything itself.
    */
   private async acquireImagesForUp(
     stackName: string,
-    render: SharedRender,
     upArgs: readonly string[],
     stackDir: string,
-    run: AcquireRun,
+    ws: WebSocket | undefined,
+    env: Record<string, string | undefined>,
   ): Promise<string[]> {
-    const project = await this.renderedProjectName(stackName, render);
-    const { rendered } = await render();
-    if (project === null || rendered === null) return [];
-    const model = JSON.parse(rendered) as AcquireModel;
-    const services = Object.entries(model.services ?? {}).flatMap(([name, service]) => (
-      service ? [{ ...service, name, policy: normalizedPullPolicy(service.pull_policy) }] : []));
     const upAt = upArgs.lastIndexOf('up');
     const prefix = upArgs.slice(0, upAt);
-    const mayPull = !upArgs.includes('--pull', upAt);
-
-    await this.pullImagesForUp(services, prefix, mayPull, run);
-    await this.buildImagesForUp(model, services, project, prefix, stackDir, run);
-    if (!mayPull) return [];
-    // `missing` would also fetch for a service that must never pull. Its image is
-    // not here, so the up fails, as it does without the flag.
-    for (const service of services.filter(({ policy }) => policy === 'never')) {
-      for (const image of [...(service.image ? [service.image] : []), ...hookImages(service)]) {
-        if ((await this.localImage(image)).missing) return ['--pull', 'never'];
-      }
-    }
-    return ['--pull', 'missing'];
-  }
-
-  /** The pulls of `acquireImagesForUp`. Volume images are fetched whatever the `up` says it may pull, as it does. */
-  private async pullImagesForUp(
-    services: readonly AcquireServiceEntry[],
-    prefix: readonly string[],
-    mayPull: boolean,
-    run: AcquireRun,
-  ): Promise<void> {
-    const isBuilt = (image: string): boolean => services.some((service) => service.build && service.image === image);
-    const due = async (policy: string, image: string, platform?: string): Promise<boolean> => {
-      if (policy === 'never') return false;
-      const local = await this.localImage(image, platform);
-      return local.missing || (!['', 'missing', 'if_not_present', 'build'].includes(policy)
-        && pullPolicyRefreshDue(policy, local.lastTagTime));
-    };
-    const pull: string[] = [];
-    // An up builds what it cannot pull when any service has a build for the image.
-    const pullOrBuild: string[] = [];
-    const images = new Set<string>();
-    for (const service of services) {
-      for (const volume of service.volumes ?? []) {
-        if (volume?.type !== 'image' || !volume.source || isBuilt(volume.source)) continue;
-        if ((await this.localImage(volume.source)).missing) images.add(volume.source);
-      }
-      if (!mayPull) continue;
-      if (service.image && service.policy !== 'build' && await due(service.policy, service.image, service.platform)) {
-        (isBuilt(service.image) ? pullOrBuild : pull).push(service.name);
-      }
-      for (const image of hookImages(service)) {
-        if (!isBuilt(image) && await due(service.policy, image)) images.add(image);
-      }
-    }
-    if (pull.length > 0) await run('Pulling registry images', [...prefix, 'pull', ...pull]);
-    if (pullOrBuild.length > 0) {
-      await run('Pulling images that can also be built', [...prefix, 'pull', '--ignore-pull-failures', ...pullOrBuild]);
-    }
-    for (const image of images) await run('Pulling an image a hook or a volume uses', ['pull', image]);
-  }
-
-  /** The builds of `acquireImagesForUp`: what the pulls left missing, and what is built every time. */
-  private async buildImagesForUp(
-    model: AcquireModel,
-    services: readonly AcquireServiceEntry[],
-    project: string,
-    prefix: readonly string[],
-    stackDir: string,
-    run: AcquireRun,
-  ): Promise<void> {
-    const build: AcquireServiceEntry[] = [];
-    for (const service of services) {
-      if (!service.build) continue;
-      // Compose names a built image `<project>-<service>`, or with an
-      // underscore in compatibility mode.
-      const refs = service.image ? [service.image] : [`${project}-${service.name}`, `${project}_${service.name}`];
-      const local = await Promise.all(refs.map((ref) => this.localImage(ref, service.platform)));
-      if (service.policy === 'build' || local.every((image) => image.missing)) build.push(service);
-    }
-    if (build.length === 0) return;
-    const action = ['build', ...build.map((service) => service.name)];
-    if (!build.some((service) => (service.build?.platforms?.length ?? 0) > 1)) {
-      await run('Building images', [...prefix, ...action]);
-      return;
-    }
-    // Under the prefix startup sweeps: build arguments can hold decrypted values.
-    const snapshot = await this.materializeTeardownSnapshot(
-      singlePlatformBuildModel(model),
-      path.join(os.tmpdir(), DIGEST_PIN_TEMP_PREFIX),
-    );
+    const pullFlags = upArgs.includes('--pull', upAt) ? ['--pull', 'never'] : [];
+    const marker = `sencho-image-step-${randomUUID()}`;
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), DIGEST_PIN_TEMP_PREFIX));
     try {
-      await run('Building images', ['compose', '--project-directory', stackDir, '-p', project, '-f', snapshot.file, ...action]);
+      const file = path.join(dir, 'image-step.json');
+      await fs.promises.writeFile(file, imageStepOverride(marker), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      const selected = prefix.includes('-f') ? null : await this.selectedComposeFiles(prefix, stackDir, ws, env);
+      if (!selected) {
+        await this.ensureExplicitComposeFiles(stackName, prefix, true);
+        prefix.push('-f', file);
+      }
+      await this.execute(
+        'docker', [...prefix, 'up', '--no-start', '--no-recreate', ...pullFlags], stackDir, ws, true,
+        selected ? { ...env, COMPOSE_FILE: `${selected.files}${selected.separator}${file}`, COMPOSE_PATH_SEPARATOR: selected.separator } : env,
+        getComposeStallTimeoutMs(), undefined, undefined, `external volume "${marker}" not found`,
+      );
     } finally {
-      await fs.promises.rm(snapshot.dir, { recursive: true, force: true }).catch(() => undefined);
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+    return [...(pullFlags.length > 0 ? [] : ['--pull', 'never']), '--no-build'];
   }
 
   /**
-   * What the node holds for an image reference. It is missing when the daemon
-   * says so, or when the copy is for another platform than the one asked for,
-   * which an up fetches or builds again.
+   * The files COMPOSE_FILE selects for a command without `-f`, as Compose reads
+   * it, or null when it is not set. A `-f` list cannot stand in for it: Compose
+   * then leaves out the `.env` of the stack when the first file is elsewhere.
    */
-  private async localImage(ref: string, platform?: string): Promise<{ missing: boolean; lastTagTime: number | null }> {
+  private async selectedComposeFiles(
+    prefix: readonly string[],
+    stackDir: string,
+    ws: WebSocket | undefined,
+    env: Record<string, string | undefined>,
+  ): Promise<{ files: string; separator: string } | null> {
+    let environment: string;
     try {
-      const info = await DockerController.getInstance(this.nodeId).getDocker().getImage(ref).inspect();
-      const wanted = platform ? platformCacheKey(platform) : null;
-      const held = imagePlatformLabel(info);
-      const lastTagTime = Date.parse((info as { Metadata?: { LastTagTime?: string } }).Metadata?.LastTagTime ?? '');
-      return {
-        missing: wanted !== null && held !== null && wanted !== held,
-        lastTagTime: Number.isFinite(lastTagTime) ? lastTagTime : null,
-      };
+      environment = await this.captureCompose([...prefix.slice(1), 'config', '--environment'], stackDir, COMPOSE_ENVIRONMENT_TIMEOUT_MS, env);
     } catch (error) {
-      return { missing: (error as { statusCode?: number })?.statusCode === 404, lastTagTime: null };
+      if (isDataRestoreFenceError(error)) throw error;
+      const message = decryptedComposeOutputWithheld()
+        ? WITHHELD_DECRYPTED_COMPOSE_OUTPUT
+        : redactSensitiveText(getErrorMessage(error, 'docker compose config failed'));
+      if (ws?.readyState === WebSocket.OPEN) ws.send(`${message}\n`);
+      throw new Error(message);
     }
+    const files = /^COMPOSE_FILE=(.+)$/m.exec(environment)?.[1];
+    return files ? { files, separator: /^COMPOSE_PATH_SEPARATOR=(.+)$/m.exec(environment)?.[1] ?? path.delimiter } : null;
   }
 
   /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
@@ -1933,6 +1833,11 @@ export class ComposeService {
      * when the child exits.
      */
     admitted?: FsWorkLeaseLike,
+    /**
+     * Text of the failure this command is meant to end with. A non-zero exit
+     * after it counts as success, and its line is not shown.
+     */
+    expectedFailure?: string,
   ): Promise<void> {
     const deliveryAbortSignal = getRegistryDeliveryContext()?.abortSignal;
     const effectiveAbortSignal = abortSignal ?? deliveryAbortSignal;
@@ -1969,6 +1874,8 @@ export class ComposeService {
       });
 
       let errorLog = '';
+      let outputTail = '';
+      let endedAsExpected = false;
       let settled = false;
       let exited = false;
       let pendingTerminationError: Error | null = null;
@@ -2075,7 +1982,12 @@ export class ComposeService {
       }
 
       const onData = (data: Buffer) => {
-        const text = data.toString();
+        let text = data.toString();
+        if (expectedFailure) {
+          outputTail = (outputTail + text).slice(-4096);
+          endedAsExpected ||= outputTail.includes(expectedFailure);
+          text = text.split('\n').filter((line) => !line.includes(expectedFailure)).join('\n');
+        }
         if (withholdOutput) {
           // Compose echoes interpolated values back, so the chunk is dropped
           // rather than filtered; the stall backstop still counts it as output.
@@ -2093,6 +2005,10 @@ export class ComposeService {
       child.on('close', (code: number | null) => {
         exited = true;
         finish(() => {
+          if (endedAsExpected && !pendingTerminationError) {
+            resolve();
+            return;
+          }
           sendOutput(`Command exited with code ${code}\n`);
           if (pendingTerminationError) {
             if (throwOnError) reject(pendingTerminationError);
@@ -3078,11 +2994,9 @@ export class ComposeService {
           }
           // The images the up would still pull or build itself are fetched
           // here, so the claim check below runs after the slow part and not
-          // before it, and the up does not repeat it.
-          args.push(...await this.acquireImagesForUp(stackName, render, args, stackDir, async (heading, action) => {
-            sendOutput(`=== ${heading} ===\n`);
-            await this.execute('docker', action, stackDir, ws, true, env, getComposeStallTimeoutMs());
-          }));
+          // before it.
+          sendOutput('=== Preparing images ===\n');
+          args.push(...await this.acquireImagesForUp(stackName, args, stackDir, ws, env));
           // The up's own files are admitted against a data restore's directory
           // fences here, after the pulls and the verification and before the
           // first irreversible step (orphan removal, retiring the gates), and
@@ -4602,11 +4516,8 @@ export class ComposeService {
    * exclusively with owner-only permissions, so no other local user can read or
    * replace it.
    */
-  private async materializeTeardownSnapshot(
-    rendered: string,
-    dirPrefix = path.join(this.teardownSnapshotRoot(), 'sencho-teardown-'),
-  ): Promise<{ dir: string; file: string }> {
-    const dir = await fs.promises.mkdtemp(dirPrefix);
+  private async materializeTeardownSnapshot(rendered: string): Promise<{ dir: string; file: string }> {
+    const dir = await fs.promises.mkdtemp(path.join(this.teardownSnapshotRoot(), 'sencho-teardown-'));
     try {
       const file = path.join(dir, 'compose.snapshot.yaml');
       await fs.promises.writeFile(file, rendered, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
@@ -4921,14 +4832,19 @@ export class ComposeService {
     );
   }
 
-  private async captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
+  private async captureCompose(
+    args: string[],
+    cwd: string,
+    timeoutMs?: number,
+    env: Record<string, string | undefined> = process.env,
+  ): Promise<string> {
     const admission = await prepareComposeAdmission({ cwd, args: ['compose', ...args] });
     return new Promise((resolve, reject) => {
       const child = spawnUnderLease(admission, () => spawn('docker', ['compose', ...args], {
         cwd,
         env: {
-          ...process.env,
-          PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+          ...env,
+          PATH: env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         },
       }));
       let stdout = '';

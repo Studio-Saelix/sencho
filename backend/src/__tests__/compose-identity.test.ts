@@ -262,4 +262,14 @@ describe('readComposeProjectIdentity - env file selection', () => {
     await expect(readComposeProjectIdentity(TEST_STACK, 1, dir))
       .resolves.toEqual({ project: null, unknown: true });
   });
+
+  it('reads no folder outside the compose folder, however the stack is named', async () => {
+    const dir = await fixture(TEST_STACK, { 'compose.yaml': COMPOSE });
+    const elsewhere = await fixture('outside', { 'compose.yaml': COMPOSE });
+
+    for (const stack of [path.join('..', path.basename(elsewhere), 'outside'), '..', '.']) {
+      await expect(readComposeProjectIdentity(stack, 1, dir), stack)
+        .resolves.toEqual({ project: null, unknown: true });
+    }
+  });
 });

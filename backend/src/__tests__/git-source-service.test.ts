@@ -11697,16 +11697,18 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             expect(apply.deployError).toBeUndefined();
             // The execution boundary received a decrypted project: Compose ran
             // from the overlay, and the env file it would read there is plaintext.
-            expect(executed).toHaveLength(1);
-            const call = executed[0];
-            expect(call.cwd.startsWith(path.resolve(gitSecretsAreaBase()) + path.sep)).toBe(true);
-            expect(call.args[0]).toBe('compose');
-            expect(call.args).toContain('up');
-            // No --env-file is authored for this single-file stack, so Compose
-            // reads the project-directory `.env` that `call.env` captured.
-            expect(call.args).not.toContain('--env-file');
-            expect(call.env).toContain('PORT=8080');
-            expect(call.env).not.toContain('ENC[AES256_GCM');
+            // That holds for the up that fetches the images and for the one after it.
+            expect(executed.map((call) => call.args.includes('--no-start'))).toEqual([true, false]);
+            for (const call of executed) {
+                expect(call.cwd.startsWith(path.resolve(gitSecretsAreaBase()) + path.sep)).toBe(true);
+                expect(call.args[0]).toBe('compose');
+                expect(call.args).toContain('up');
+                // No --env-file is authored for this single-file stack, so Compose
+                // reads the project-directory `.env` that `call.env` captured.
+                expect(call.args).not.toContain('--env-file');
+                expect(call.env).toContain('PORT=8080');
+                expect(call.env).not.toContain('ENC[AES256_GCM');
+            }
             await expectStoredEnvCiphertext(stackName);
             // Neither the validation overlay nor the deploy overlay survived.
             expect(await overlayEntries(stackName)).toEqual([]);
@@ -11747,9 +11749,11 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             // Reaching the execution boundary at all is the gate passing on the
             // decrypted model, because Compose is never asked to render the
             // ciphertext for it.
-            expect(executed).toHaveLength(1);
-            expect(executed[0].env).toContain('PORT=8080');
-            expect(executed[0].env).not.toContain('ENC[AES256_GCM');
+            expect(executed.map((call) => call.args.includes('--no-start'))).toEqual([true, false]);
+            for (const call of executed) {
+                expect(call.env).toContain('PORT=8080');
+                expect(call.env).not.toContain('ENC[AES256_GCM');
+            }
             await expectStoredEnvCiphertext(stackName);
             expect(await overlayEntries(stackName)).toEqual([]);
         } finally {
@@ -11808,7 +11812,7 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             expect(apply.deployError).toBeUndefined();
             expect(created).toEqual(['sencho_audit_bridge']);
             expect(created.some((name) => name.includes('ENC['))).toBe(false);
-            expect(executed).toHaveLength(1);
+            expect(executed.map((call) => call.args.includes('--no-start'))).toEqual([true, false]);
             await expectStoredEnvCiphertext(stackName);
             expect(await overlayEntries(stackName)).toEqual([]);
         } finally {

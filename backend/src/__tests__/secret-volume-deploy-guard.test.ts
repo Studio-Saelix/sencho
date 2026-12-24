@@ -248,7 +248,8 @@ describe('ComposeService secret volume guard', () => {
   let listVolumes: ReturnType<typeof vi.fn>;
   let listContainers: ReturnType<typeof vi.fn>;
 
-  const configSpawns = () => dockerSpawns.filter((args) => args.includes('config'));
+  /** The renders; `config --environment` only reads the variables. */
+  const configSpawns = () => dockerSpawns.filter((args) => args.includes('config') && !args.includes('--environment'));
   const mutations = () => dockerSpawns.filter((args) => !args.includes('config'));
   /** Events before the first Compose mutation, or all of them when none ran. */
   const beforeMutation = () => {
@@ -329,12 +330,13 @@ describe('ComposeService secret volume guard', () => {
     h.fakeDocker = (args) => {
       dockerSpawns.push(args);
       if (args.includes('config')) {
-        events.push('config');
+        events.push(args.includes('--environment') ? 'environment' : 'config');
         const rendered = renderFor(args);
         return makeRenderProc(rendered === null ? '' : JSON.stringify(rendered), rendered === null ? 1 : 0);
       }
       events.push(`mutation:${args.find((arg) => ['up', 'down', 'pull', 'build'].includes(arg)) ?? args.join(' ')}`);
-      return makeRenderProc('', args.includes('up') ? upExit : 0);
+      // The image step of a deploy goes well here: the up after it is under test.
+      return makeRenderProc('', args.includes('up') && !args.includes('--no-start') ? upExit : 0);
     };
     listVolumes = vi.fn(async () => {
       events.push('listVolumes');
@@ -1715,13 +1717,13 @@ describe('ComposeService secret volume guard', () => {
     const ANON = 'c'.repeat(64);
     /** The exact lifecycle action each entry point hands to Compose. */
     const EXPECTED_UP: Record<string, string[]> = {
-      deployStack: ['up', '-d', '--remove-orphans', '--pull', 'missing'],
+      deployStack: ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build'],
       updateStack: ['up', '-d', '--remove-orphans', '--pull', 'never'],
       updateService: ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', 'web'],
       recreateServiceFromLocal: ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', 'web'],
       composeUpWithRecoveryOverride: ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build'],
     };
-    const upSpawn = () => mutations().find((args) => args.includes('up'));
+    const upSpawn = () => mutations().find((args) => args.includes('up') && !args.includes('--no-start'));
 
     function retainedHook(options: { service?: string; named?: boolean } = {}) {
       const service = options.service ?? 'web';

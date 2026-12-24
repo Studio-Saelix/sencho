@@ -118,6 +118,10 @@ function composeMutations(): string[] {
   return spawned.map((c) => c.args.join(' ')).filter((a) => /\b(pull|up)\b/.test(a));
 }
 
+/** Whether a command is the up that replaces containers, and not the one that only fetches the images. */
+const isRealUp = (args: readonly string[]): boolean => args.includes('up') && !args.includes('--no-start');
+const realUps = (execute: { mock: { calls: unknown[][] } }): unknown[][] => execute.mock.calls.filter((call) => isRealUp(call[1] as string[]));
+
 function db() {
   return m.DatabaseService.getInstance();
 }
@@ -318,7 +322,7 @@ describe('an atomic deploy refused before Compose is handed its up leaves the pr
     expect(m.isDataRestoreFenceError(error), String(error)).toBe(true);
     expect(errorLog.mock.calls.some((call) => String(call[0]).includes('Docker Compose Error'))).toBe(false);
     // The up is stubbed at `execute`, so "never handed the up" is asserted there.
-    expect(execute).not.toHaveBeenCalled();
+    expect(realUps(execute)).toEqual([]);
     expect(removed).not.toHaveBeenCalled();
     expect(begin).not.toHaveBeenCalled();
     expectPreviousPointUntouched();
@@ -342,13 +346,13 @@ describe('an atomic deploy refused before Compose is handed its up leaves the pr
       return realHandoff(...args);
     });
     vi.spyOn(svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
-      .mockImplementation(async (_c, args) => { events.push(args.includes('up') ? 'up' : 'pull'); });
+      .mockImplementation(async (_c, args) => { events.push(isRealUp(args) ? 'up' : args.includes('up') ? 'images' : 'pull'); });
     await svc.deployStack(STACK, undefined, true, undefined, {
       pullServices: ['web'],
       pullRefs: [],
       verifyPulled: async () => { events.push('verified'); },
     });
-    expect(events).toEqual(['pull', 'verified', 'admit', 'handoff', 'up']);
+    expect(events).toEqual(['pull', 'verified', 'images', 'admit', 'handoff', 'up']);
     expect(rowOf(CANDIDATE)?.status).toBe('active');
     expect(rowOf(CANDIDATE)?.is_current).toBe(1);
     expect(rowOf(PREVIOUS)?.status).toBe('superseded');
@@ -365,7 +369,7 @@ describe('a deploy whose handoff cannot complete after its up was admitted', () 
     const error = await refusal(svc.deployStack(STACK, undefined, true));
     expect(String(error)).toContain('Failed to hand off recovery generation');
     expect(abandon).toHaveBeenCalledWith(CANDIDATE);
-    expect(execute).not.toHaveBeenCalled();
+    expect(realUps(execute)).toEqual([]);
     expect(compensate).not.toHaveBeenCalled();
     // Not a fence refusal, so the deploy is recorded as a failed one that moved nothing.
     expect(begin).toHaveBeenCalledTimes(1);
@@ -380,7 +384,7 @@ describe('a deploy whose handoff cannot complete after its up was admitted', () 
     vi.spyOn(recovery, 'markReconciling').mockReturnValue(false);
     const error = await refusal(svc.deployStack(STACK, undefined, true));
     expect(String((error as { originalError?: unknown })?.originalError ?? error)).toContain('Failed to mark recovery generation as reconciling');
-    expect(execute).not.toHaveBeenCalled();
+    expect(realUps(execute)).toEqual([]);
     expect(compensate).toHaveBeenCalledTimes(1);
     expect(m.fsWorkInFlightCountForTests()).toBe(0);
   });
@@ -654,7 +658,7 @@ describe('a Blueprint apply that took a recovery point and stops before Compose 
     run.compensate.mockImplementation((id) => m.StackUpdateRecoveryService.getInstance().revertToGenerationContent(id));
     vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockResolvedValue(undefined);
     vi.spyOn(run.svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
-      .mockImplementation(async (_c, args) => { if (args.includes('up')) throw new Error('up failed'); });
+      .mockImplementation(async (_c, args) => { if (isRealUp(args)) throw new Error('up failed'); });
     expect(String(await refusal(run.apply()))).toContain('up failed');
     expect(run.compensate).toHaveBeenCalledWith(point, expect.any(Function));
     expect(takenPoints()).toHaveLength(1);
@@ -711,7 +715,7 @@ describe('a Blueprint apply that took a recovery point and stops before Compose 
   it('hands its point off once nothing can refuse the up, and restores from it when the up fails', async () => {
     const run = await blueprintApply();
     vi.spyOn(run.svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
-      .mockImplementation(async (_c, args) => { if (args.includes('up')) throw new Error('up failed'); });
+      .mockImplementation(async (_c, args) => { if (isRealUp(args)) throw new Error('up failed'); });
     expect(String(await refusal(run.apply()))).toContain('up failed');
     expect(run.compensate).toHaveBeenCalledTimes(1);
     expect(rowOf(PREVIOUS)?.status).toBe('superseded');

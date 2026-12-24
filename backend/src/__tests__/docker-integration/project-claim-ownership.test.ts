@@ -506,6 +506,114 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     docker('image', 'rm', '-f', other);
   });
 
+  /** How often `image` was pulled while `run` went on. */
+  const pullsDuring = async (image: string, run: () => Promise<void>): Promise<number> => {
+    const since = (Date.now() / 1000).toFixed(3);
+    await run();
+    return docker('events', '--since', since, '--until', (Date.now() / 1000).toFixed(3),
+      '--filter', 'type=image', '--filter', 'event=pull', '--format', '{{.Actor.ID}}').split('\n').filter((ref) => ref === image).length;
+  };
+
+  it('fetches nothing for a service that never pulls when its platform is not here', async () => {
+    const stack = newProject('claimnever');
+    const other = 'busybox:1.33';
+    docker('image', 'rm', '-f', other);
+    docker('pull', '-q', other);
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'),
+      compose('mine').replace(`image: ${IMAGE}`, `image: ${other}\n    platform: linux/386\n    pull_policy: never`));
+    const pulled = await pullsDuring(other, async () => {
+      expect((await call('post', `${stack}/deploy`)).status).toBe(500);
+    });
+    expect(pulled).toBe(0);
+    docker('image', 'rm', '-f', other);
+  });
+
+  it('uses the image that is here for the platform a service asks for, on every deploy', async () => {
+    const stack = newProject('claimheld');
+    const [source, image] = ['busybox:1.32', `localhost:1/${stack}:1`];
+    docker('pull', '-q', source);
+    docker('pull', '-q', '--platform', 'linux/386', source);
+    docker('tag', source, image);
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'),
+      compose('mine').replace(`image: ${IMAGE}`, `image: ${image}\n    platform: linux/386`));
+    const pulled = await pullsDuring(image, async () => {
+      for (let i = 0; i < 2; i += 1) {
+        const deployed = await call('post', `${stack}/deploy`);
+        expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+      }
+    });
+    expect(pulled).toBe(0);
+    docker('rm', '-f', only(stack));
+    docker('image', 'rm', '-f', image, source);
+  });
+
+  it.each([
+    ['one platform', ''],
+    ['several platforms', '      platforms: ["linux/amd64", "linux/arm64", "linux/s390x"]\n'],
+  ])('gives a build for %s the secret of the selected env file', async (_label, platforms) => {
+    const stack = newProject('claimsecret');
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'prod.env'), 'BUILD_VALUE=selected\n');
+    fs.writeFileSync(path.join(composeDir, stack, '.env'), 'BUILD_VALUE=other\n');
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), `${compose('mine').replace(`    image: ${IMAGE}\n`, [
+      '    build:\n', '      context: .\n', platforms, '      no_cache: true\n', '      secrets: [value]\n',
+      '      dockerfile_inline: |\n', `        FROM ${IMAGE}\n`, '        RUN --mount=type=secret,id=value cat /run/secrets/value > /built\n',
+    ].join(''))}secrets:\n  value:\n    environment: BUILD_VALUE\n`);
+    DatabaseService.getInstance().setStackProjectEnvFiles(nodeId, stack, ['prod.env']);
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(docker('exec', only(stack), 'cat', '/built')).toBe('selected');
+    docker('rm', '-f', only(stack));
+    docker('image', 'rm', '-f', `${stack}-web`);
+  });
+
+  it('keeps a running service and its image when a new service is built on top of it', async () => {
+    const stack = newProject('claimbase');
+    const file = path.join(composeDir, stack, 'compose.yaml');
+    const base = (text: string) => compose('mine').replace('  web:', '  base:').replace(`    image: ${IMAGE}\n`,
+      `    build:\n      context: .\n      dockerfile_inline: "FROM ${IMAGE}\\nRUN echo ${text} > /built"\n`);
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, base('first'));
+    expect((await call('post', `${stack}/deploy`)).status).toBe(200);
+    const container = only(stack);
+    const image = () => docker('image', 'inspect', '-f', '{{.Id}}', `${stack}-base`);
+    const before = image();
+
+    fs.writeFileSync(file, base('second').replace('services:\n', [
+      'services:', '  app:', '    init: true', '    command: ["sleep", "600"]', '    build:', '      context: .',
+      '      additional_contexts: { b: "service:base" }', '      dockerfile_inline: "FROM b\\nRUN echo app >> /built"', '',
+    ].join('\n')));
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+
+    expect(image()).toBe(before);
+    expect(ids(stack)).toHaveLength(2);
+    expect(ids(stack)).toContain(container);
+    expect(docker('exec', container, 'cat', '/built')).toBe('first');
+    docker('rm', '-f', ...ids(stack));
+    docker('image', 'rm', '-f', `${stack}-base`, `${stack}-app`);
+  });
+
+  it('builds what the files COMPOSE_FILE selects ask for', async () => {
+    const stack = newProject('claimselect');
+    const dir = path.join(composeDir, stack);
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.env'), `COMPOSE_FILE=sub/base.yaml:compose.yaml\nCOMPOSE_PROJECT_NAME=${stack}\nWHICH=stack\n`);
+    fs.writeFileSync(path.join(dir, 'sub', '.env'), 'WHICH=sub\n');
+    fs.writeFileSync(path.join(dir, 'sub', 'base.yaml'), compose('mine'));
+    fs.writeFileSync(path.join(dir, 'compose.yaml'), [
+      'services:', '  web:', `    image: localhost:1/${stack}:1`, '    build:', '      context: .',
+      `      dockerfile_inline: "FROM ${IMAGE}\\nRUN echo \${WHICH} > /built"`, '',
+    ].join('\n'));
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(docker('exec', only(stack), 'cat', '/built')).toBe('stack');
+    docker('rm', '-f', only(stack));
+    docker('image', 'rm', '-f', `localhost:1/${stack}:1`);
+  });
+
   it.each(EXTRA_IMAGES)('deploys a service whose %s uses an image that is not here', async (_what, extra, lines) => {
     const stack = newProject('claimextra');
     fs.mkdirSync(path.join(composeDir, stack));

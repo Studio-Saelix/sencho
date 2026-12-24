@@ -5691,6 +5691,15 @@ describe('DockerController - teardown project claim', () => {
         confirm: [{ id: 'job', name: 'shop_web_run_1a2b', service: null, folder: '/test/compose/original', oneOff: true }],
       });
       expect(await controller.teardownProjectClaim('shop', 'shop', { confirmed })).toEqual({ safe: true, accepted: ['job'] });
+
+      // Another container's id confirms nothing, and one answer has to cover them all.
+      expect(await controller.teardownProjectClaim('shop', 'shop', { confirmed: new Set(['other']) }))
+        .toMatchObject({ safe: false, containerIds: ['job'], confirm: [{ id: 'job' }] });
+      const [job] = await mockDocker.listContainers();
+      mockDocker.listContainers.mockResolvedValue([job, { ...job, Id: 'other', Names: ['/shop_web_run_3c4d'] }]);
+      const partial = await controller.teardownProjectClaim('shop', 'shop', { confirmed });
+      expect(partial).toMatchObject({ safe: false, containerIds: ['other'], confirm: [{ id: 'job' }, { id: 'other' }] });
+      expect(partial).not.toHaveProperty('accepted');
     },
   );
 

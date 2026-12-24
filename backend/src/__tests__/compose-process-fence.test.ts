@@ -346,10 +346,11 @@ describe('a Compose process is admitted by the files it opens, and held until it
       vi.spyOn(svc as unknown as { retireStaleServiceRecoveries: () => Promise<void> }, 'retireStaleServiceRecoveries').mockResolvedValue(undefined);
       vi.useFakeTimers({ toFake: ['setTimeout'] });
       const deployed = svc.deployStack('app', undefined, false);
-      await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
+      expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['up', '--no-start']));
       // The up ran under the lease admitted before the orphan check.
-      expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['up', '-d']));
-      expect(execute.mock.calls[0][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
+      expect(execute.mock.calls[1][1]).toEqual(expect.arrayContaining(['up', '-d']));
+      expect(execute.mock.calls[1][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
       vi.runAllTimers();
       vi.useRealTimers();
       await deployed;
