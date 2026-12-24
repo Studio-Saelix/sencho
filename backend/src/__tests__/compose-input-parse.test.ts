@@ -1595,7 +1595,7 @@ describe('placeInStack', () => {
     });
 
     it.each<[string, string | null, string | null]>([
-        ['', null, ''], ['.', null, ''], ['./app/', null, 'app'], ['app/..', null, ''], ['..', null, null], ['app/../..', null, null],
+        ['', null, ''], ['.', null, ''], ['./app/', null, 'app'], ['app////', null, 'app'], ['app/..', null, ''], ['..', null, null], ['app/../..', null, null],
         ['.', 'deploy', 'deploy'], ['..', 'deploy', ''], ['../app', 'deploy', 'app'], ['../..', 'deploy', null], ['../../app', 'deploy', null],
     ])('places the path "%s" from the folder %s', (text, base, place) => {
         expect(placeInStack(text, base)).toBe(place);

@@ -813,7 +813,7 @@ export function placeInStack(text: string, base: string | null = null, roots: re
     if (/[$\\]/.test(rest) || isHostAbsolutePath(rest)) return null;
     if (NAMED.test(rest)) return rest.includes('..') || (rest.includes('://') && !FETCHED.test(rest)) ? null : '';
     const placed = resolveWithinBase(root === undefined ? base : null, rest);
-    return placed === '.' ? '' : placed?.replace(/\/+$/, '') ?? null;
+    return placed === '.' ? '' : placed?.replace(/\/$/, '') ?? null;
 }
 
 /** Note what a build can read outside the stack folder. The builder prints lines of it. */
