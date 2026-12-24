@@ -2295,7 +2295,10 @@ export class GitSourceService {
         const both = ['env_file', 'label_file'] as const;
         try {
             const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
-            const stackDir = path.resolve(composeDir, stackName);
+            // The name as the compose folder lists it, not as the caller spells it.
+            const folder = (await fsPromises.readdir(composeDir)).find((name) => name === stackName);
+            if (folder === undefined) return both;
+            const stackDir = path.resolve(composeDir, folder);
             const spec = DatabaseService.getInstance().getGitSource(stackName)?.applied_deploy_spec;
             const files = spec?.files.length ? spec.files : [PRIMARY_COMPOSE_FILENAME];
             const contextDir = spec?.contextDir ?? null;

@@ -1618,15 +1618,23 @@ class SelfUpdateService {
   /**
    * What to say when Compose fails for Sencho's own project, or undefined when
    * its message can be shown: it can quote an env or label file, and for a
-   * project from Git Sencho does not repeat such a file.
+   * project from Git Sencho does not repeat such a file. That project is on the
+   * local node, which is not always the default one. When it cannot be looked
+   * up, the message is left out.
    */
   private async composeFailureText(): Promise<string | undefined> {
     const { project, workingDir } = this.composeContext!;
-    const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
-    for (const stackName of new Set([path.basename(workingDir), ...(project ? [project] : [])])) {
-      if ((await gitServiceFileKeys(stackName, nodeId)).length > 0) return OWN_PROJECT_FAILURE;
+    try {
+      const nodeId = NodeRegistry.getInstance().getLocalNodeId();
+      if (nodeId === null) return OWN_PROJECT_FAILURE;
+      for (const stackName of new Set([path.basename(workingDir), ...(project ? [project] : [])])) {
+        if ((await gitServiceFileKeys(stackName, nodeId)).length > 0) return OWN_PROJECT_FAILURE;
+      }
+      return undefined;
+    } catch (error) {
+      console.warn('[SelfUpdate] Could not look up the project that runs Sencho:', getErrorMessage(error, 'unknown'));
+      return OWN_PROJECT_FAILURE;
     }
-    return undefined;
   }
 
   /**

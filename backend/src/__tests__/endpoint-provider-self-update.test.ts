@@ -10,10 +10,11 @@ import path from 'path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DockerEndpointProvider } from '../services/DockerEndpointProvider';
 
-const { mockExecFile, mockExecFileAsync, mockFileKeys, mockResolveProvider } = vi.hoisted(() => ({
+const { mockExecFile, mockExecFileAsync, mockFileKeys, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
   mockExecFile: vi.fn(),
   mockExecFileAsync: vi.fn(),
   mockFileKeys: vi.fn(),
+  mockLocalNodeId: vi.fn(),
   mockResolveProvider: vi.fn(),
 }));
 
@@ -22,7 +23,7 @@ vi.mock('util', () => ({ promisify: () => mockExecFileAsync }));
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: { getInstance: () => ({ getGlobalSettings: () => ({ prune_on_update: '1' }) }) },
 }));
-vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 1 }) } }));
+vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 2, getLocalNodeId: mockLocalNodeId }) } }));
 vi.mock('../helpers/gitComposeOutput', async (original) => ({
   ...(await original<typeof import('../helpers/gitComposeOutput')>()),
   gitServiceFileKeys: mockFileKeys,
@@ -81,6 +82,7 @@ beforeEach(() => {
   fs.rmSync(handoffDir, { recursive: true, force: true });
   mockResolveProvider.mockResolvedValue(resolved());
   mockFileKeys.mockResolvedValue([]);
+  mockLocalNodeId.mockReturnValue(1);
 });
 
 describe('getEndpointProviderOption', () => {
@@ -347,6 +349,18 @@ describe('triggerComposeReapply with the Docker endpoint', () => {
     await instance.triggerComposeReapply(kind === 'endpoint' ? { endpointProvider: request } : {});
     expect(instance.getLastError()).toContain(OWN_PROJECT_FAILURE);
     expect(instance.getLastError()).not.toContain('line-of-the-file');
+  });
+
+  it.each<[string, () => void]>([
+    ['is on the local node while a remote node is the default', () => mockFileKeys.mockImplementation(async (_stack: string, nodeId: number) => (nodeId === 1 ? ['env_file'] : []))],
+    ['has no local node to be looked up on', () => mockLocalNodeId.mockReturnValue(null)],
+    ['cannot be looked up', () => mockFileKeys.mockRejectedValue(new Error('no database'))],
+  ])('leaves out what Compose says of the project of Sencho when it %s', async (_label, arrange) => {
+    arrange();
+    mockExecFileAsync.mockRejectedValue(Object.assign(new Error('exit 1'), { stderr: 'zorp <<line-of-the-file>>' }));
+    const instance = service();
+    await instance.triggerComposeReapply({});
+    expect(instance.getLastError()).toBe(OWN_PROJECT_FAILURE);
   });
 
   it('hands both helpers the text to say in place of what Compose writes', async () => {
