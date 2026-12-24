@@ -42,7 +42,9 @@ When the policy needs something Sencho cannot do, it says so rather than reporti
 
 A roll back restores only the generation that target was running immediately before this rollout began. It never substitutes a different "last known good" version, because that is a different question from what the node was actually running.
 
-When you authorize the version a target already runs and the rollout replaces nothing on it, a failed health check leaves nothing to put back. The target stays as it is and reads **recovery failed** and **roll back pending**. The rollout is held, and **Resume rollout** does not move past that target. If the node holds a recovery generation of an earlier version, restore it with [Roll back rollout](/features/git-managed-blueprints#roll-back-a-rollout). If the rollout did replace something on the target, or the node held no recovery generation, Sencho restores the project as it was just before the rollout, which is the same version.
+When you authorize the version a target already runs and the target holds a recovery generation of an earlier version, a failed health check leaves nothing to put back, also when the rollout replaced a container. The target stays as it is and reads **recovery failed** and **roll back pending**. The rollout is held, and **Resume rollout** does not move past that target. Restore the earlier version with [Roll back rollout](/features/git-managed-blueprints#roll-back-a-rollout). If the node held no recovery generation, or someone had edited the project's Compose file on it, Sencho restores the project as it was just before the rollout, which is the same version.
+
+A target is also not rolled back automatically when one of its services kept restarting, or was down because of an operation that did not finish, at the moment the rollout began. The node cannot say that the captured state is a working version, so it refuses, the target reads **recovery failed**, and the new version keeps running. To go back anyway, use **Rollback** on that stack. It restores the captured project and leaves that service stopped.
 
 ## When a policy holds the rollout
 

@@ -31,6 +31,7 @@ import {
   collectRollbackTags,
   parseServicesJsonStrict,
   scrapeRollbackTagsLenient,
+  UNSETTLED_STATES,
   type StackRecoveryReplicaCapture,
   type StackRecoveryServiceCapture,
 } from './recoveryServicesJson';
@@ -65,8 +66,10 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
+import { uncertainBackupError } from '../helpers/uncertainBackupError';
 import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker, type BlueprintMarker } from '../helpers/blueprintMarker';
 import { PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
+import { COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
 
 export type { StackRecoveryReplicaCapture, StackRecoveryServiceCapture } from './recoveryServicesJson';
 export { parseServicesJsonStrict } from './recoveryServicesJson';
@@ -92,9 +95,6 @@ function isComposeOneOff(labels: Record<string, string> | undefined): boolean {
 function replicaSlot(info: { Id: string; Labels?: Record<string, string> }): string {
   return info.Labels?.['com.docker.compose.container-number'] ?? info.Id;
 }
-
-/** States of a container that does not run although nobody stopped it. */
-const UNSETTLED_STATES: ReadonlySet<string> = new Set(['created', 'restarting', 'removing']);
 
 function isHeldRecoveryImageMissing(error: unknown): boolean {
   const message = getErrorMessage(error, '');
@@ -382,135 +382,21 @@ export class StackUpdateRecoveryService {
    * back to.
    */
   public async markFilesReplaced(id: string): Promise<void> {
-    await this.writeMark(id, 'files-replaced');
-  }
-
-  /**
-   * Record that the operation owning this candidate applies the version the
-   * stack already has and replaces no file, so a candidate it leaves behind is
-   * kept only if Compose replaced a container it captured, and the next apply of
-   * the same version goes on with it.
-   */
-  public async markReapplied(id: string): Promise<void> {
-    await this.writeMark(id, 'reapplied');
-  }
-
-  private async writeMark(id: string, mark: GenerationMark): Promise<void> {
     const row = this.get(id);
     if (!row?.content_path) throw new Error('The recovery generation holds no captured files');
-    await RollbackGenerationStore.writeMark(row.node_id, row.stack_name, row.content_path, mark);
+    await RollbackGenerationStore.writeMark(row.node_id, row.stack_name, row.content_path, 'files-replaced');
   }
 
   /**
-   * Settle the candidate of an apply that replaced no file, once its up is over.
-   * What ran before it is still in place while every container the candidate
-   * captured still exists, so the candidate is dropped and the earlier point
-   * stays current. Once one was replaced or removed, or when that cannot be
-   * read, the candidate is the way back to it and becomes the current point.
-   * `afterFailure` also counts a captured container that no longer runs.
-   * Returns whether it was kept.
+   * Drop the capture of an operation that needs it no more. One whose restore is
+   * still open holds what puts the files back, so it is left: the start of
+   * Sencho puts them back, and a later sweep drops it.
    */
-  public async keepIfContainersReplaced(id: string, opts: { afterFailure?: boolean } = {}): Promise<boolean> {
+  public async dropCandidate(id: string): Promise<boolean> {
     const row = this.get(id);
-    if (!row) throw new Error('The recovery generation no longer exists');
-    let replaced = true;
-    try {
-      const now = await this.capturedContainers(row);
-      replaced = now === 'replaced' || (opts.afterFailure === true && now === 'stopped');
-    } catch (error) {
-      console.warn(
-        '[StackUpdateRecovery] Could not check the containers of %s, so its new recovery point is kept: %s',
-        sanitizeForLog(row.stack_name),
-        sanitizeForLog(getErrorMessage(error, 'unknown')),
-      );
-    }
-    if (replaced) this.keepReapplied(row);
-    else await this.abandon(row.id);
-    return replaced;
-  }
-
-  private keepReapplied(row: StackUpdateRecoveryGenerationRow): void {
-    if (!this.handoff(row.id, row.node_id, row.stack_name) || !this.markReconciling(row.id)) {
-      throw new Error('The recovery generation could not be handed off');
-    }
-  }
-
-  /**
-   * What became of the containers the generation captured. `replaced`: one is
-   * gone, or has a successor in its place, which Compose creates before it stops
-   * the old one. `stopped`: all exist, and one that ran does not any more. A
-   * container that was not running although nobody had stopped it is no loss.
-   */
-  private async capturedContainers(
-    row: StackUpdateRecoveryGenerationRow,
-  ): Promise<'replaced' | 'stopped' | 'unchanged'> {
-    const captured = parseServicesJsonStrict(row.services_json);
-    if (!captured.ok) return 'replaced';
-    const listed = await DockerController.getInstance(row.node_id).getDocker().listContainers({ all: true });
-    const byId = new Map(listed.map((info) => [info.Id, info]));
-    let stopped = false;
-    for (const service of captured.services) {
-      const known = new Set(service.replicas.map((replica) => replica.containerId));
-      for (const replica of service.replicas) {
-        if (!replica.containerId || replica.unsettled) continue;
-        const own = byId.get(replica.containerId);
-        if (!own) return 'replaced';
-        if (replica.state !== 'running') continue;
-        const hasSuccessor = listed.some((info) => (
-          !known.has(info.Id)
-          && info.Labels?.['com.docker.compose.project'] === row.stack_name
-          && info.Labels?.['com.docker.compose.service'] === service.serviceName
-          && !isComposeOneOff(info.Labels)
-          && replicaSlot(info) === replicaSlot(own)
-        ));
-        if (hasSuccessor) return 'replaced';
-        if (own.State !== 'running' && own.State !== 'restarting') stopped = true;
-      }
-    }
-    return stopped ? 'stopped' : 'unchanged';
-  }
-
-  /**
-   * The candidate a repeat apply left when it was cut short, while nothing has
-   * settled it. It was captured before that apply started Compose, which may
-   * have stopped containers since, also after Sencho was back. So it, and not
-   * what Docker shows now, says how the version ran, and the apply that is sent
-   * again goes on with it instead of taking another. Refuses while a restore of
-   * the stack is still open, as a capture does.
-   */
-  public async getLeftoverReapplied(
-    nodeId: number,
-    stackName: string,
-  ): Promise<StackUpdateRecoveryGenerationRow | null> {
-    const leftover = await this.findLeftoverReapplied(nodeId, stackName);
-    if (!leftover?.content_path) return null;
-    if (!await RollbackGenerationStore.verifyGenerationContent(nodeId, stackName, leftover.content_path)) return null;
-    await this.assertNoBlockingRestoreIntent(nodeId, stackName);
-    return leftover;
-  }
-
-  private async findLeftoverReapplied(
-    nodeId: number,
-    stackName: string,
-  ): Promise<StackUpdateRecoveryGenerationRow | null> {
-    // Every operation that captures holds the stack's lock, so a candidate
-    // another one finds has been left behind.
-    for (const row of DatabaseService.getInstance().listStackUpdateRecoveryForStack(nodeId, stackName)) {
-      if (row.status === 'candidate' && row.phase === 'acquired'
-        && await this.hasMark(row, 'reapplied') && !await this.isOvertaken(row)) return row;
-    }
-    return null;
-  }
-
-  /**
-   * Whether the candidate of a repeat apply must not become the current point:
-   * the stack has a newer one, or its point was restored since, or that restore
-   * did not finish. The restore replaced the containers.
-   */
-  private async isOvertaken(row: StackUpdateRecoveryGenerationRow): Promise<boolean> {
-    return this.hasNewerPoint(row)
-      || this.lastPoint(row.node_id, row.stack_name)?.status === 'restored_current'
-      || await this.getHalfRestoredCurrent(row.node_id, row.stack_name) !== null;
+    if (row?.content_path
+      && await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, row.content_path)) return false;
+    return this.abandon(id);
   }
 
   /**
@@ -518,40 +404,25 @@ export class StackUpdateRecoveryService {
    * the stack's files may hold the only copy of them, so it becomes the current
    * point and a rollback offers them; the live files are neither read nor
    * written. It is dropped only when the stack has a newer point, which it must
-   * not supersede. One whose operation replaced no file becomes the current
-   * point once a container it captured was replaced. Until then it is left for
-   * the apply that is sent again: Docker may still be stopping containers for
-   * the one that was cut short. It is dropped when its operation is long over
-   * and all it saw running still runs. Returns whether it was dropped. A
-   * candidate whose stack is busy, or that could not be settled, is left for the
-   * next sweep.
+   * not supersede. Any other candidate is dropped. Returns whether it was
+   * dropped. A candidate whose stack is busy, or that could not be settled, is
+   * left for the next sweep.
    */
   private async settleLeftoverCandidate(
     row: StackUpdateRecoveryGenerationRow,
     opts: { onlyMarked?: boolean } = {},
   ): Promise<boolean> {
     try {
-      const contentPath = row.content_path;
-      const reapplied = await this.hasMark(row, 'reapplied');
-      if (!contentPath || (!reapplied && !await this.hasMark(row, 'files-replaced'))) {
-        return opts.onlyMarked ? false : await this.abandon(row.id);
+      if (!await this.hasMark(row, 'files-replaced')) {
+        return opts.onlyMarked ? false : await this.dropCandidate(row.id);
       }
       const { StackOpLockService } = await import('./StackOpLockService');
       const settled = await StackOpLockService.getInstance().runExclusive(
         row.node_id, row.stack_name, 'rollback', 'system',
         async () => {
           if (this.get(row.id)?.status !== 'candidate') return false;
-          if (reapplied ? await this.isOvertaken(row) : this.hasNewerPoint(row)) {
-            // An open restore still needs what this generation holds.
-            if (await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, contentPath)) return false;
-            return this.abandon(row.id);
-          }
-          if (reapplied) {
-            const now = await this.capturedContainers(row);
-            if (now === 'replaced') this.keepReapplied(row);
-            const operationOver = (row.operation_lease_expires_at ?? 0) <= Date.now();
-            return now === 'unchanged' && operationOver && this.abandon(row.id);
-          }
+          // An open restore still needs what this generation holds.
+          if (this.hasNewerPoint(row)) return this.dropCandidate(row.id);
           if (!this.handoff(row.id, row.node_id, row.stack_name)) {
             throw new Error('The recovery generation could not be handed off');
           }
@@ -604,41 +475,55 @@ export class StackUpdateRecoveryService {
       || (current.phase === 'reconciling' && apply.sameComposeFile);
     if (!stillDescribesIt) return null;
     // Only an apply that marked its point is known to have stopped this way.
-    if (!await this.hasMark(current, 'files-replaced') && !await this.hasMark(current, 'reapplied')) return null;
+    if (!await this.hasMark(current, 'files-replaced')) return null;
     await this.assertNoBlockingRestoreIntent(nodeId, stackName);
     return current;
   }
 
   /**
-   * The current point, when a restore of it was cut short or failed. What runs
-   * since is a mix of two versions, or nothing, so an apply of the version the
-   * node already had takes no point of it: this one stays the way back. Null
-   * when what it holds is no longer complete.
+   * Close a restore of the current point that was cut short or failed, once an
+   * apply of the version the node had before it has gone through. That does not
+   * prove that its containers run. The point stays the current one.
    */
-  public async getHalfRestoredCurrent(
-    nodeId: number,
-    stackName: string,
-  ): Promise<StackUpdateRecoveryGenerationRow | null> {
+  public settleHalfRestored(nodeId: number, stackName: string): void {
     const current = this.getCurrent(nodeId, stackName);
-    if (current?.status !== 'recovery_required' || current.phase !== 'immediate_verified' || !current.content_path) return null;
-    const complete = await RollbackGenerationStore.verifyGenerationContent(nodeId, stackName, current.content_path);
-    return complete ? current : null;
+    if (current?.status !== 'recovery_required' || current.phase !== 'immediate_verified') return;
+    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(current.id, { status: 'active' });
   }
 
   /**
-   * Close the restore that `getHalfRestoredCurrent` found unfinished: an apply of
-   * the version the node had has gone through since. That does not prove that its
-   * containers run. The point stays the current one either way.
+   * Whether a restore of this generation would undo a change made to the stack's
+   * files since it was captured. The root compose file is left out: the apply
+   * that asks has written it. A file that cannot be compared counts as changed.
    */
-  public settleHalfRestored(id: string): void {
-    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, { status: 'active' });
-  }
-
-  /** Take up a candidate `getLeftoverReapplied` returned, for the apply that now starts Compose. */
-  public resumeReapplied(id: string): void {
-    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, {
-      operation_lease_expires_at: Date.now() + getComposeCommandTimeoutMs() + RECOVERY_TTL_BUFFER_MS,
-    });
+  public async hasFilesChangedSinceCapture(id: string): Promise<boolean> {
+    try {
+      const row = this.get(id);
+      if (!row?.content_path) return true;
+      const { node_id: nodeId, stack_name: stackName } = row;
+      const manifest = await RollbackGenerationStore.readVerifiedGeneration(nodeId, stackName, row.content_path);
+      const captured = new Map(manifest.entries.map((entry) => [
+        entry.relativePath, entry.state === 'present' ? entry.contentSha256 : null,
+      ]));
+      // A restore also removes the files the project has gained.
+      const { resolveRollbackInventory } = await import('./rollbackInventory');
+      const live = await resolveRollbackInventory(nodeId, stackName);
+      const paths = new Set([
+        ...captured.keys(), ...live.entries.map((entry) => entry.relativePath), ...live.ownedUncapturedRelativePaths,
+      ]);
+      for (const name of COMPOSE_ROOT_FILENAMES) paths.delete(name);
+      for (const rel of paths) {
+        if (await RollbackGenerationStore.liveFileSha256(nodeId, stackName, rel) !== (captured.get(rel) ?? null)) return true;
+      }
+      return false;
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not compare the files of recovery point %s, so they count as changed: %s',
+        sanitizeForLog(id),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return true;
+    }
   }
 
   /** Take up a point `getUnfinishedCurrent` returned, for the apply that now starts Compose. */
@@ -774,6 +659,9 @@ export class StackUpdateRecoveryService {
     }
     const docker = DockerController.getInstance(nodeId).getDocker();
     const services: StackRecoveryServiceCapture[] = [];
+    // While a Compose run has not finished, a service that is down may be down
+    // because of it, and Docker does not say who stopped a container.
+    const runOpen = DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName);
     const createdTags: string[] = [];
     const platformByImageId = new Map<string, string | null>();
     let overridePath: string | null = null;
@@ -794,7 +682,6 @@ export class StackUpdateRecoveryService {
 
         const replicas: StackRecoveryReplicaCapture[] = [];
         const statesBySlot = new Map<string, Set<string>>();
-        const slots: string[] = [];
         for (const info of listed) {
           const labels = (info.Labels ?? {}) as Record<string, string>;
           if (isComposeOneOff(labels)) continue;
@@ -832,7 +719,6 @@ export class StackUpdateRecoveryService {
               rollbackTag: null,
             });
             const slot = replicaSlot(info);
-            slots.push(slot);
             statesBySlot.set(slot, (statesBySlot.get(slot) ?? new Set()).add(status ?? ''));
           } catch (error) {
             if ((error as { statusCode?: number })?.statusCode === 404) continue;
@@ -840,10 +726,9 @@ export class StackUpdateRecoveryService {
           }
         }
 
-        replicas.forEach((replica, index) => {
-          const states = statesBySlot.get(slots[index])!;
-          if (!states.has('running') && [...states].some((state) => UNSETTLED_STATES.has(state))) replica.unsettled = true;
-        });
+        const unsettled = runOpen && replicas.length === 0
+          || [...statesBySlot.values()].some((states) => !states.has('running')
+            && (runOpen || [...states].some((state) => UNSETTLED_STATES.has(state))));
 
         const runningCount = replicas.filter((r) => r.state === 'running').length;
         services.push({
@@ -853,6 +738,7 @@ export class StackUpdateRecoveryService {
           declaredImageRef,
           referenceKind,
           replicas,
+          ...(unsettled ? { unsettled: true as const } : {}),
         });
       }
 
@@ -976,9 +862,8 @@ export class StackUpdateRecoveryService {
    * an apply is unfinished, and from a rollback until the next apply; the last
    * recovery point tells which. A version nothing on the node proves is not
    * named: a rollback to it is then refused rather than answered with another
-   * version. Nor is one whose services are not as they ran, because the rollback
-   * would leave stopped what nobody had stopped. That does not outdate the
-   * marker.
+   * version. Nor is one while a service is unsettled, because the rollback would
+   * leave stopped what nobody had stopped. That does not outdate the marker.
    */
   private async bindingOnNode(
     stackName: string,
@@ -998,36 +883,13 @@ export class StackUpdateRecoveryService {
       }
       const binding = await this.bindingBesideMarker(marker, known, last);
       return {
-        binding: await this.areAsTheyRan(nodeId, stackName, services) ? binding : { ...EMPTY_GITOPS_RECOVERY_CAPTURE },
+        binding: services.some((service) => service.unsettled) ? { ...EMPTY_GITOPS_RECOVERY_CAPTURE } : binding,
         markerOutdated: binding.gitops_generation_id !== (marker.generationId ?? null),
       };
     } catch (error) {
       this.warnUnbound(stackName, error);
       return { binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, markerOutdated: true };
     }
-  }
-
-  /**
-   * Whether what these services do now is what the version did, or what someone
-   * decided since. It is neither while a replica does not run although nobody
-   * stopped it, or once a container that ran before an apply that was cut short
-   * does not run any more. A container that only exited counts as stopped by
-   * someone: Docker does not say who did it.
-   */
-  private async areAsTheyRan(
-    nodeId: number,
-    stackName: string,
-    services: StackRecoveryServiceCapture[],
-  ): Promise<boolean> {
-    const replicas = services.flatMap((service) => service.replicas);
-    if (replicas.some((replica) => replica.unsettled)) return false;
-    const leftover = await this.findLeftoverReapplied(nodeId, stackName);
-    if (!leftover) return true;
-    const before = parseServicesJsonStrict(leftover.services_json);
-    const running = new Set(replicas.filter((replica) => replica.state === 'running').map((replica) => replica.containerId));
-    return before.ok && before.services.every((service) => service.replicas.every((replica) => (
-      replica.state !== 'running' || running.has(replica.containerId)
-    )));
   }
 
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
@@ -1109,6 +971,15 @@ export class StackUpdateRecoveryService {
     }
   }
 
+  /** Whether a Blueprint manages the stack; a marker that cannot be read counts as one. */
+  private async isBlueprintStack(nodeId: number, stackName: string): Promise<boolean> {
+    try {
+      return await this.readBlueprintMarker(nodeId, stackName) !== null;
+    } catch {
+      return true;
+    }
+  }
+
   /** Whether the stack's compose file is still the one this point captured. */
   private async hasCapturedComposeFile(row: StackUpdateRecoveryGenerationRow): Promise<boolean> {
     if (!row.content_path) return false;
@@ -1124,6 +995,10 @@ export class StackUpdateRecoveryService {
    * Capture the live authored project as the current recovery generation.
    * Shares captureCandidate with deploy/update (files, holds, override), then
    * hands off immediately without compose or a runtime probe.
+   *
+   * Refused where it would replace the point of an earlier version by one of an
+   * uncertain state: on a Blueprint stack while a Compose run has not finished,
+   * and wherever the new point names no version and the current one does.
    */
   public async captureCurrentBackup(input: Omit<CaptureStackUpdateInput, 'operationKind'>): Promise<StackUpdateRecoveryGenerationRow> {
     const current = this.getCurrent(input.nodeId, input.stackName);
@@ -1141,11 +1016,17 @@ export class StackUpdateRecoveryService {
       }
     }
 
+    if (DatabaseService.getInstance().isComposeRunOpen(input.nodeId, input.stackName)
+      && await this.isBlueprintStack(input.nodeId, input.stackName)) {
+      throw uncertainBackupError(input.stackName);
+    }
+
     const row = await this.captureCandidate({
       ...input,
       operationKind: 'manual_backup',
     });
     try {
+      if (current?.gitops_generation_id && !row.gitops_generation_id) throw uncertainBackupError(input.stackName);
       if (!this.markAcquired(row.id)) {
         throw new Error('Could not acquire the backup generation');
       }
@@ -1652,6 +1533,10 @@ export class StackUpdateRecoveryService {
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
   ): Promise<CompensationOutcome> {
+    const db = DatabaseService.getInstance();
+    // A candidate only undoes the apply that captured it: whatever comes of
+    // that, it does not become the current point.
+    const isUndoOnly = row.status === 'candidate';
     // Finish any leftover restore transaction for this generation before a new
     // restore can overwrite pre-restore/ with an already-restored tree.
     if (row.content_path) {
@@ -1661,10 +1546,8 @@ export class StackUpdateRecoveryService {
           row.stack_name,
           row.content_path,
         );
-        if (reverted) {
-          DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(generationId, {
-            status: 'recovery_required',
-          });
+        if (reverted && !isUndoOnly) {
+          db.updateStackUpdateRecoveryGeneration(generationId, { status: 'recovery_required' });
         }
       } catch (e) {
         console.warn(
@@ -1676,7 +1559,6 @@ export class StackUpdateRecoveryService {
     }
     await this.assertNoBlockingRestoreIntent(row.node_id, row.stack_name);
 
-    const db = DatabaseService.getInstance();
     const transactionMeta = await captureGitSidePreimage(row.stack_name);
     const generationContentPath =
       expectsGenerationContent(row) && row.content_path ? row.content_path : null;
@@ -1808,12 +1690,20 @@ export class StackUpdateRecoveryService {
           generationContentPath,
         );
       }
-      db.updateStackUpdateRecoveryGeneration(generationId, {
-        status: 'restored_current',
-        phase: 'immediate_verified',
-        is_current: 1,
-        artifact_expires_at: null,
-      });
+      if (!isUndoOnly) {
+        db.updateStackUpdateRecoveryGeneration(generationId, {
+          status: 'restored_current',
+          phase: 'immediate_verified',
+          is_current: 1,
+          artifact_expires_at: null,
+        });
+      }
+      // The probe saw every service run that ran at the capture. One that was
+      // down then is down again, which settles the stack only if the point
+      // names a version, as it does not while someone may miss that service.
+      if (row.gitops_generation_id || servicesParsed.services.every((svc) => svc.scale > 0 && !svc.unsettled)) {
+        db.closeComposeRun(row.node_id, row.stack_name);
+      }
       const reservation = gitopsRecovery?.succeeded(
         restoredManifest ?? null,
         composeResult?.mutatedByCompose ? 'bound' : 'unbound',
@@ -1881,9 +1771,7 @@ export class StackUpdateRecoveryService {
         sanitizeForLog(generationId),
         sanitizeForLog(getErrorMessage(error, 'unknown')),
       );
-      db.updateStackUpdateRecoveryGeneration(generationId, {
-        status: 'recovery_required',
-      });
+      if (!isUndoOnly) db.updateStackUpdateRecoveryGeneration(generationId, { status: 'recovery_required' });
       if (
         code === 'GENERATION_CONTENT_MISSING'
         || code === 'HELD_IMAGE_MISSING'

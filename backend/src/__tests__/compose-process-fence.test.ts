@@ -70,6 +70,7 @@ vi.mock('../services/NodeRegistry', () => ({
 
 vi.mock('../utils/debug', () => ({ isDebugEnabled: () => false }));
 
+const composeRun = vi.hoisted(() => ({ open: false }));
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: {
     getInstance: () => ({
@@ -78,6 +79,8 @@ vi.mock('../services/DatabaseService', () => ({
       isMeshStackEnabled: () => mockState.meshEnabled,
       getRegistries: () => [],
       getGlobalSettings: () => ({}),
+      openComposeRun: () => { const wasOpen = composeRun.open; composeRun.open = true; return wasOpen; },
+      closeComposeRun: () => { composeRun.open = false; },
     }),
   },
 }));
@@ -464,6 +467,23 @@ describe('a Compose process is admitted by the files it opens, and held until it
       await expect(run).rejects.toThrow(/OPERATION_ABORTED/);
       expect(spawned).toHaveLength(0);
       expect(fsWorkInFlightCountForTests()).toBe(0);
+    });
+
+    it('refuses a stop fenced at its last step with no spawn, and leaves the record of a begun Compose run as it was', async () => {
+      const svc = ComposeService.getInstance(NODE);
+      const inner = svc as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      vi.spyOn(inner, 'assertStackActionProjectClaimSafe').mockResolvedValue(undefined);
+      vi.spyOn(inner, 'supersedeGatesForContainerOp').mockImplementation(async () => { holdFence(); });
+      for (const open of [false, true]) {
+        fences.length = 0;
+        spawned.length = 0;
+        composeRun.open = open;
+        const error = await refusal(svc.runCommand('app', 'stop'));
+        expect(isDataRestoreFenceError(error), String(error)).toBe(true);
+        expect(spawned.filter((child) => child.args.includes('stop'))).toHaveLength(0);
+        expect(composeRun.open).toBe(open);
+      }
+      composeRun.open = false;
     });
 
     it('answers a down --volumes whose volume render is fenced with the fence, not "volumes could not be verified"', async () => {

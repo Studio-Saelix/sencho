@@ -41,7 +41,7 @@ import {
 } from '../license-headers';
 import type { PolicyEnforcementOptions } from '../PolicyEnforcement';
 import { parseRemotePolicyEvidence, type AllowedPolicyEvidence } from '../allowedPolicyEvidence';
-import { stoppedServicesOf } from '../recoveryServicesJson';
+import { stoppedServicesOf, unsettledPointReason } from '../recoveryServicesJson';
 import type { GitOpsApplicationRow, GitOpsTargetCurrentRow } from './types';
 import { GitOpsStore } from './store';
 import { decodeGitOpsRequiredTargetsJson } from './json';
@@ -387,7 +387,8 @@ function restoreLocal(args: {
         return {
           ok: false as const,
           code: 'RECOVERY_POINT_MISMATCH',
-          error: 'The recovery point on this node restores a different generation than the one selected.',
+          error: (current.gitops_generation_id ? null : unsettledPointReason(current.services_json))
+            ?? 'The recovery point on this node restores a different generation than the one selected.',
         };
       }
       let policyEvidence: AllowedPolicyEvidence | undefined;

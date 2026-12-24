@@ -77,7 +77,8 @@ import { UpdateGuardService, SingleServiceUpdateReadinessError } from '../servic
 import { HealthGateService } from '../services/HealthGateService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
-import { stoppedServicesOf } from '../services/recoveryServicesJson';
+import { stoppedServicesOf, unsettledPointReason } from '../services/recoveryServicesJson';
+import { UNCERTAIN_BACKUP_CODE } from '../helpers/uncertainBackupError';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import { requirePermission, checkPermission } from '../middleware/permissions';
 import { requireAdmin, requireUserSession } from '../middleware/tierGates';
@@ -3730,7 +3731,8 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     if (expectedGitopsGenerationId !== null && currentGen
       && currentGen.gitops_generation_id !== expectedGitopsGenerationId) {
       res.status(409).json({
-        error: 'The current recovery point does not restore the requested application generation.',
+        error: (currentGen.gitops_generation_id ? null : unsettledPointReason(currentGen.services_json))
+          ?? 'The current recovery point does not restore the requested application generation.',
         code: 'RECOVERY_POINT_MISMATCH',
       });
       return;
@@ -4072,6 +4074,10 @@ stacksRouter.post('/:stackName/backup', async (req: Request, res: Response) => {
     markCommunitySupportMilestone(res, 'recovery');
     res.json({ success: true });
   } catch (error: unknown) {
+    if ((error as { code?: string }).code === UNCERTAIN_BACKUP_CODE) {
+      res.status(409).json({ error: getErrorMessage(error, 'No backup was taken'), code: UNCERTAIN_BACKUP_CODE });
+      return;
+    }
     console.error('[Stacks] Backup failed: %s', sanitizeForLog(stackName), error);
     res.status(500).json({ error: getErrorMessage(error, 'Failed to back up stack files') });
   } finally {

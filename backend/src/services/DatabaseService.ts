@@ -1836,6 +1836,11 @@ export type CommunitySupportStatePatch = Partial<Pick<
     | 'self_reported_at'
 >>;
 
+/** `system_state` key of the record that a Compose run on a stack has begun. */
+function composeRunKey(nodeId: number, stackName: string): string {
+    return `compose_run_open:${nodeId}:${stackName}`;
+}
+
 export class DatabaseService {
     private static instance: DatabaseService;
     private db: Database.Database;
@@ -7107,6 +7112,27 @@ stmt.run('gitops_schema_version', '1');
         ).run(nodeId, stackName);
     }
 
+    /**
+     * Record that a Compose run which touches this stack's containers begins.
+     * The record outlives the process, so one that is still open says that a run
+     * was cut short, failed, or left a service that never started: a service
+     * that is down may then be down because of it. Returns whether an earlier
+     * run had left it open.
+     */
+    public openComposeRun(nodeId: number, stackName: string): boolean {
+        const wasOpen = this.isComposeRunOpen(nodeId, stackName);
+        if (!wasOpen) this.setSystemState(composeRunKey(nodeId, stackName), String(Date.now()));
+        return wasOpen;
+    }
+
+    public isComposeRunOpen(nodeId: number, stackName: string): boolean {
+        return this.getSystemState(composeRunKey(nodeId, stackName)) !== null;
+    }
+
+    public closeComposeRun(nodeId: number, stackName: string): void {
+        this.db.prepare('DELETE FROM system_state WHERE key = ?').run(composeRunKey(nodeId, stackName));
+    }
+
     public insertCleanupPending(row: StackUpdateCleanupPendingRow): void {
         this.db.prepare(
             `INSERT INTO stack_update_cleanup_pending (
@@ -7174,6 +7200,7 @@ stmt.run('gitops_schema_version', '1');
                 "UPDATE stack_update_cleanup_pending SET status = 'ready', updated_at = ? WHERE id = ? AND status = 'prepared'"
             ).run(Date.now(), intentId);
             this.deleteStackUpdateRecoveryGenerations(nodeId, stackName);
+            this.closeComposeRun(nodeId, stackName);
             this.deleteServiceUpdateRecoveries(nodeId, stackName);
             this.deleteStackDecryptOverlays(nodeId, stackName);
             return true;

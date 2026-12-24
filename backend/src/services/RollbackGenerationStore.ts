@@ -34,14 +34,13 @@ const PRE_RESTORE_DIR = 'pre-restore';
 const RESTORE_INTENT_FILE = 'restore-intent.json';
 
 /**
- * What an operation records in the generation it captured before it goes on, so
- * that a later start can settle it when the process stops in between:
- * `files-replaced` says the operation replaces the captured files, so the
- * generation may hold the only copy of them; `reapplied` says it applies the
- * version the stack already has and replaces none. `marker-outdated` says the
- * Blueprint marker on the node did not name the version that was captured.
+ * What is recorded in a captured generation. `files-replaced`: the operation
+ * that captured it replaces the captured files, so if the process stops before
+ * the operation settles, the generation may hold the only copy of them.
+ * `marker-outdated`: the Blueprint marker on the node did not name the version
+ * that was captured.
  */
-export type GenerationMark = 'files-replaced' | 'reapplied' | 'marker-outdated';
+export type GenerationMark = 'files-replaced' | 'marker-outdated';
 
 /**
  * Declaration-set brackets of restore transactions that have rewritten the
@@ -1166,6 +1165,31 @@ export class RollbackGenerationStore {
         throw Object.assign(new Error('Symlink escapes stack root'), { code: 'SYMLINK_ESCAPE' });
       }
       return roots;
+    }
+  }
+
+  /** Checksum of a stack file as it is now, comparable with a captured entry's; null when it is absent. */
+  static async liveFileSha256(nodeId: number, stackName: string, rel: string): Promise<string | null> {
+    assertSafeStackName(stackName);
+    const { lexical: stackRoot, real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
+    const candidate = path.resolve(stackRoot, posixRel(rel));
+    if (!candidate.startsWith(stackRoot + path.sep)) {
+      throw Object.assign(new Error('Path escapes stack root'), { code: 'INVALID_PATH' });
+    }
+    try {
+      const real = await fsPromises.realpath(candidate);
+      if (!real.startsWith(realStackRoot + path.sep)) {
+        throw Object.assign(new Error('Path escapes stack root'), { code: 'INVALID_PATH' });
+      }
+      const fh = await fsPromises.open(real, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      try {
+        return sha256Of((await readSnapshotBytes(fh, rel)).bytes);
+      } finally {
+        await fh.close();
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
     }
   }
 

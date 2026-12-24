@@ -258,6 +258,13 @@ function isSameVersion(onDisk: BlueprintMarker | null, applied: BlueprintMarker)
         && onDisk.applicationId === applied.applicationId;
 }
 
+/** Say in the failure of an apply that nothing was put back, and what the operator can do. */
+function noteFilesLeftAsFound(error: unknown): void {
+    if (!(error instanceof Error)) return;
+    error.message += '\nThe files of the stack were changed since its recovery point was taken, so they were left as they are and nothing was put back. '
+        + "Use the stack's Rollback to go back to that point.";
+}
+
 /**
  * BlueprintService is the orchestration layer between the reconciler and the
  * concrete deploy/withdraw primitives. It owns:
@@ -1709,9 +1716,6 @@ export class BlueprintService {
                 let tookUpUnfinished = false;
                 // Set for an apply that has no file to change.
                 let reapplies = false;
-                // The current point, when this apply keeps it and takes none.
-                let keptPointId: string | null = null;
-                let upStarted = false;
                 let handOffRecovery: (() => void) | undefined;
                 if (options.captureRecovery === true && !createdStack) {
                     const { BLUEPRINT_ROLLOUT_CAPTURE, StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
@@ -1733,36 +1737,21 @@ export class BlueprintService {
                         };
                     } else {
                         // The version the node already has, with nothing to
-                        // write: only Compose can still change something, by
-                        // replacing a container. The earlier point stays the
-                        // current one unless it does. After a rollback the
-                        // marker still names the version that was left, so it
-                        // says nothing about what runs.
+                        // write: the earlier point stays the current one. After
+                        // a rollback the marker still names the version that was
+                        // left, so it says nothing about what runs.
                         const current = recoverySvc.getCurrent(nodeId, stackName);
                         reapplies = isSameVersion(onDisk, expected)
                             && sameComposeFile
                             && current !== undefined
                             && current.status !== 'restored_current'
                             && !await fs.hasAlternateRootComposeFiles(stackName);
-                        // A rollback that did not finish left a mix of two
-                        // versions, or nothing, running. A point of that would
-                        // replace the one that can still finish it.
-                        if (reapplies) {
-                            keptPointId = (await recoverySvc.getHalfRestoredCurrent(nodeId, stackName))?.id ?? null;
+                        if (reapplies && DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName)) {
+                            // What runs was left by a run that did not finish, so
+                            // there is no state to go back to if this one fails.
                             // A capture refuses this too: the files may be half restored.
-                            if (keptPointId !== null) await recoverySvc.assertNoBlockingRestoreIntent(nodeId, stackName);
-                        }
-                        // The capture an earlier, cut-short apply of this
-                        // version took before its up. Refused before the up,
-                        // this apply leaves it for the next one.
-                        const leftover = reapplies ? await recoverySvc.getLeftoverReapplied(nodeId, stackName) : null;
-                        if (leftover) {
-                            handOffRecovery = () => {
-                                upStarted = true;
-                                recoveryId = leftover.id;
-                                recoverySvc.resumeReapplied(leftover.id);
-                            };
-                        } else if (keptPointId === null) {
+                            await recoverySvc.assertNoBlockingRestoreIntent(nodeId, stackName);
+                        } else {
                             const candidate = await recoverySvc.captureCandidate({
                                 nodeId,
                                 stackName,
@@ -1779,15 +1768,15 @@ export class BlueprintService {
                             // point, so the deploy runs it only when nothing can refuse
                             // it any more. Until then the row is a candidate the catch
                             // below abandons; after it, the row is the stack's current
-                            // point and the catch compensates it.
+                            // point and the catch compensates it. The candidate of a
+                            // repeat apply is never handed off: it only undoes this
+                            // apply if it fails, and is dropped either way.
                             handOffRecovery = () => {
-                                upStarted = true;
-                                if (reapplies) return;
-                                if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
+                                if (!reapplies && !recoverySvc.handoff(candidate.id, nodeId, stackName)) {
                                     throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
                                 }
                                 handedOff = true;
-                                if (!recoverySvc.markReconciling(candidate.id)) {
+                                if (!reapplies && !recoverySvc.markReconciling(candidate.id)) {
                                     throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
                                 }
                             };
@@ -1796,13 +1785,11 @@ export class BlueprintService {
                 }
                 let composeWritten = false;
                 try {
-                    if (recoveryId !== null) {
-                        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                        const recoverySvc = StackUpdateRecoveryService.getInstance();
-                        if (reapplies) await recoverySvc.markReapplied(recoveryId);
-                        else await recoverySvc.markFilesReplaced(recoveryId);
-                    }
                     if (!reapplies) {
+                        if (recoveryId !== null) {
+                            const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+                            await StackUpdateRecoveryService.getInstance().markFilesReplaced(recoveryId);
+                        }
                         await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
                         composeWritten = true;
                         // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
@@ -1854,11 +1841,11 @@ export class BlueprintService {
                     // verified then leaves an unfinished apply, which a repeat
                     // takes up, and not a finished one under the old marker.
                     await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
-                    if (keptPointId !== null) {
+                    if (reapplies) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                        StackUpdateRecoveryService.getInstance().settleHalfRestored(keptPointId);
-                    }
-                    if (recoveryId !== null && (!reapplies || await this.settleReapplied(recoveryId, stackName))) {
+                        StackUpdateRecoveryService.getInstance().settleHalfRestored(nodeId, stackName);
+                        if (recoveryId !== null) await this.settleUnusedRecovery(recoveryId, nodeId, stackName, true);
+                    } else if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                         if (!StackUpdateRecoveryService.getInstance().markImmediateVerified(recoveryId)) {
                             console.warn(
@@ -1876,16 +1863,19 @@ export class BlueprintService {
                     // cannot complete is logged and the original failure still
                     // surfaces.
                     let filesBack = !composeWritten;
-                    // An apply that wrote no file has none to put back, and
-                    // restores the runtime only if the up changed it.
+                    // An apply that wrote no file has none to put back.
                     if (reapplies) previousComposeContent = null;
-                    if (reapplies && upStarted && recoveryId !== null) {
-                        handedOff = await this.settleReapplied(recoveryId, stackName, { afterFailure: true });
-                        if (!handedOff) recoveryId = null;
+                    // Files someone changed after the capture are not
+                    // overwritten without being asked for.
+                    const leftAsFound = recoveryId !== null && handedOff && (tookUpUnfinished || reapplies)
+                        && await this.filesChangedSinceCapture(recoveryId);
+                    if (leftAsFound) {
+                        previousComposeContent = null;
+                        noteFilesLeftAsFound(err);
                     }
                     if (recoveryId !== null && !handedOff) {
                         if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);
-                    } else if (recoveryId !== null) {
+                    } else if (recoveryId !== null && !leftAsFound) {
                         try {
                             // A data restore overwriting a compose file the
                             // restore's up names refuses it before any file
@@ -1949,7 +1939,7 @@ export class BlueprintService {
                             );
                         }
                     }
-                    if (recoveryId !== null && !handedOff) {
+                    if (recoveryId !== null && (!handedOff || reapplies)) {
                         await this.settleUnusedRecovery(recoveryId, nodeId, stackName, filesBack);
                     }
                     throw err;
@@ -1983,35 +1973,15 @@ export class BlueprintService {
         return false;
     }
 
-    /**
-     * Settle the recovery point of an apply that wrote no file, once Compose was
-     * handed the up. Returns whether it became the current point. A point that
-     * could not be settled stays a candidate, which the recovery sweep settles
-     * the same way.
-     */
-    private async settleReapplied(
-        recoveryId: string,
-        stackName: string,
-        opts: { afterFailure?: boolean } = {},
-    ): Promise<boolean> {
-        try {
-            const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-            return await StackUpdateRecoveryService.getInstance().keepIfContainersReplaced(recoveryId, opts);
-        } catch (error) {
-            console.error(
-                '[BlueprintService] Failed to settle recovery point %s of "%s": %s',
-                sanitizeForLog(recoveryId),
-                sanitizeForLog(stackName),
-                sanitizeForLog(BlueprintService.formatError(error)),
-            );
-            return false;
-        }
+    private async filesChangedSinceCapture(recoveryId: string): Promise<boolean> {
+        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+        return StackUpdateRecoveryService.getInstance().hasFilesChangedSinceCapture(recoveryId);
     }
 
     /**
-     * Settle the recovery point of an apply that stopped before Compose was
-     * handed the up. The runtime is still the one the stack had, so the point is
-     * dropped and the earlier one stays current. If not every captured file
+     * Settle a recovery point that must not become the current one: the apply
+     * that took it stopped before Compose was handed the up, or wrote no file.
+     * It is dropped and the earlier one stays current. If not every captured file
      * could be put back, the point holds the only copy of the rest and is kept
      * as the current one instead.
      */
@@ -2024,7 +1994,7 @@ export class BlueprintService {
         try {
             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
             const recoverySvc = StackUpdateRecoveryService.getInstance();
-            if (filesBack) await recoverySvc.abandon(recoveryId);
+            if (filesBack) await recoverySvc.dropCandidate(recoveryId);
             else recoverySvc.handoff(recoveryId, nodeId, stackName);
         } catch (error) {
             console.error(

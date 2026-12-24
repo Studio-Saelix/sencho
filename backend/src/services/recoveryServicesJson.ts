@@ -11,12 +11,6 @@ export interface StackRecoveryReplicaCapture {
   repoDigest: string | null;
   state: 'running' | 'stopped' | 'none';
   rollbackTag: string | null;
-  /**
-   * Set when the replica did not run although nobody had stopped it: its
-   * container never started or kept restarting, or it was stopped for a
-   * successor that had not started. Absent on points of earlier releases.
-   */
-  unsettled?: true;
 }
 
 export interface StackRecoveryServiceCapture {
@@ -27,6 +21,13 @@ export interface StackRecoveryServiceCapture {
   declaredImageRef: string | null;
   referenceKind: ImageReferenceKind;
   replicas: StackRecoveryReplicaCapture[];
+  /**
+   * Set when a replica did not run and nobody is known to have stopped it: its
+   * container never started or kept restarting, it was stopped for a successor
+   * that had not started, or it was down while a Compose run of the stack had
+   * not finished. Absent on points of earlier releases.
+   */
+  unsettled?: true;
 }
 
 export type ParsedServicesJson =
@@ -72,7 +73,6 @@ function parseReplicaCapture(raw: unknown): StackRecoveryReplicaCapture | null {
     repoDigest: asNullableString(r.repoDigest),
     state,
     rollbackTag: asNullableString(r.rollbackTag),
-    ...(r.unsettled === true ? { unsettled: true as const } : {}),
   };
 }
 
@@ -101,6 +101,7 @@ function parseServiceCapture(raw: unknown): StackRecoveryServiceCapture | null {
     declaredImageRef: asNullableString(s.declaredImageRef),
     referenceKind: s.referenceKind as ImageReferenceKind,
     replicas,
+    ...(s.unsettled === true ? { unsettled: true as const } : {}),
   };
 }
 
@@ -125,6 +126,17 @@ export function parseServicesJsonStrict(raw: string): ParsedServicesJson {
 export function parseServicesJson(raw: string): StackRecoveryServiceCapture[] {
   const parsed = parseServicesJsonStrict(raw);
   return parsed.ok ? parsed.services : [];
+}
+
+/** States of a container that does not run although nobody stopped it. */
+export const UNSETTLED_STATES: ReadonlySet<string> = new Set(['created', 'restarting', 'removing']);
+
+/** Why a point names no version, for an answer that refuses it; null when its services were as they should be. */
+export function unsettledPointReason(servicesJson: string): string | null {
+  const names = parseServicesJson(servicesJson).filter((svc) => svc.unsettled).map((svc) => svc.serviceName);
+  if (names.length === 0) return null;
+  return `The recovery point was taken while a service was not running normally (${names.join(', ')}), so it does not stand for a version. `
+    + 'The stack\'s own Rollback can still restore it.';
 }
 
 /** The services a restore of this capture leaves stopped, because none of their containers ran. */

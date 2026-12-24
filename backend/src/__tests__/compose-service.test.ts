@@ -16,7 +16,7 @@ import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
 // ── Hoisted mocks ──────────────────────────────────────────────────────
 
 const {
-  mockSpawn,
+  mockSpawn, composeRun,
   mockGetContainersByStack, mockGetLegacyOrphanContainersByStack, mockRemoveContainers, mockListContainers,
   mockNoEnvTeardownProjectIsSafe,
   mockTeardownProjectClaim,
@@ -68,6 +68,8 @@ const {
   mockAssertComposeInputs: vi.fn<(opts: unknown) => Promise<void>>().mockResolvedValue(undefined),
   MockComposeExpansionRefusal,
   mockSpawn: vi.fn(),
+  /** The stored record that a Compose run on the stack has begun. */
+  composeRun: { open: false },
   mockGetContainersByStack: vi.fn().mockResolvedValue([]),
   mockNoEnvTeardownProjectIsSafe: vi.fn().mockResolvedValue({ safe: true }),
   mockTeardownProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
@@ -251,6 +253,8 @@ vi.mock('../services/DatabaseService', () => ({
       getDb: () => ({
         prepare: () => ({ get: () => undefined, all: () => [], run: () => undefined }),
       }),
+      openComposeRun: () => { const wasOpen = composeRun.open; composeRun.open = true; return wasOpen; },
+      closeComposeRun: () => { composeRun.open = false; },
     }),
   },
 }));
@@ -421,6 +425,7 @@ function createMockWs(): MockWebSocket {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  composeRun.open = false;
   // The secret volume guard is covered in secret-volume-deploy-guard.test.ts;
   // here it passes, as the mocked endpoint guard does.
   vi.spyOn(ComposeService.prototype, 'evaluateSecretVolumeUse').mockResolvedValue(null);
@@ -1120,6 +1125,82 @@ describe.each(STACK_RUNTIME_WRITES)('ComposeService - $label and the health gate
     // update that pulled first has legitimately spawned by now.
     expect(mockSpawn.mock.calls.some(c => (c[1] as string[]).includes('up'))).toBe(false);
     expect(mockSupersedeForContainerOp).not.toHaveBeenCalled();
+  });
+});
+
+describe('ComposeService - the record that a Compose run has begun', () => {
+  const TOUCHES_CONTAINERS = new Set(['up', 'down', 'start', 'stop', 'restart']);
+  /** Spawns that close with `code`, and whether the record stood when each command that touches containers started. */
+  const spawns = (code = 0) => {
+    const openAtStart: boolean[] = [];
+    mockSpawn.mockImplementation((_command: string, args: string[]) => {
+      const touches = args.some((arg) => TOUCHES_CONTAINERS.has(arg));
+      if (touches) openAtStart.push(composeRun.open);
+      const proc = createMockProcess();
+      void Promise.resolve().then(() => proc.emit('close', touches ? code : 0));
+      return proc;
+    });
+    return openAtStart;
+  };
+  const settle = async (run: Promise<unknown>) => {
+    const outcome = run.then(() => true, () => false);
+    await vi.advanceTimersByTimeAsync(3100);
+    return outcome;
+  };
+  const container = (State: string, labels: Record<string, string> = {}) => ({ Id: `c-${State}`, State, Labels: labels });
+
+  describe.each(STACK_RUNTIME_WRITES)('$label', ({ write }) => {
+    it.each([
+      ['closes it when the services run', [container('running')], false],
+      ['closes it when a one-time job has finished', [container('running'), container('exited')], false],
+      ['keeps it while a container never started', [container('running'), container('created')], true],
+      ['keeps it while a container keeps restarting', [container('restarting')], true],
+      ['does not count a one-off run', [container('created', { 'com.docker.compose.oneoff': 'True' })], false],
+    ])('%s', async (_what, containers, stays) => {
+      const openAtStart = spawns();
+      mockContainerInspect.mockResolvedValue({ State: { ExitCode: 0 } });
+      mockListContainers.mockResolvedValue(containers);
+      composeRun.open = true;
+      expect(await settle(write(ComposeService.getInstance(1)))).toBe(true);
+      expect(openAtStart).toEqual([true]);
+      expect(composeRun.open).toBe(stays);
+    });
+
+    it('keeps it when the up fails', async () => {
+      const openAtStart = spawns(1);
+      mockListContainers.mockResolvedValue([]);
+      expect(await settle(write(ComposeService.getInstance(1)))).toBe(false);
+      expect(openAtStart).toEqual([true]);
+      expect(composeRun.open).toBe(true);
+    });
+  });
+
+  it('opens it for a recovery up, which its caller closes', async () => {
+    const openAtStart = spawns();
+    await ComposeService.getInstance(1).composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml');
+    expect(openAtStart).toEqual([true]);
+    expect(composeRun.open).toBe(true);
+  });
+
+  it.each<[string, (svc: ComposeService) => Promise<unknown>]>([
+    ['stop', (svc) => svc.runCommand('my-stack', 'stop')],
+    ['start', (svc) => svc.runCommand('my-stack', 'start')],
+    ['take down', (svc) => svc.runDown('my-stack')],
+    ['service update', (svc) => svc.updateService('my-stack', 'web', false)],
+    ['service restore', (svc) => svc.recreateServiceFromLocal('my-stack', 'web')],
+  ])('leaves it as it was after a %s, and open when that fails', async (_what, run) => {
+    const openAtStart = spawns();
+    await run(ComposeService.getInstance(1));
+    expect(composeRun.open).toBe(false);
+    composeRun.open = true;
+    await run(ComposeService.getInstance(1));
+    expect(composeRun.open).toBe(true);
+    expect(openAtStart).toEqual([true, true]);
+
+    composeRun.open = false;
+    spawns(1);
+    await expect(run(ComposeService.getInstance(1))).rejects.toThrow();
+    expect(composeRun.open).toBe(true);
   });
 });
 
