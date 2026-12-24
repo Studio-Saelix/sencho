@@ -195,6 +195,8 @@ interface ForeignContainer {
   refusal: ForeignContainerRefusal;
   onDisk: boolean;
   stopped: boolean;
+  /** Whether an operator's answer lets a take down that keeps volumes remove it. */
+  confirmable: boolean;
 }
 
 /** The Compose folder a container that is not this stack's records. */
@@ -1668,8 +1670,6 @@ class DockerController {
     for (const container of containers) {
       const claimed = container.Labels?.['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
-      // `teardownProjectClaim` decides about a leftover one-off.
-      if (DockerController.isComposeOneOff(container.Labels) && DockerController.isStoppedContainer(container)) continue;
       const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
       if (foreign) return { safe: false, reason: 'container-outside-stack', container: foreign.refusal };
     }
@@ -1844,7 +1844,7 @@ class DockerController {
       reason: `${subject} ${DockerController.unplacedFolderReason(folder)}`,
       remedy: DockerController.REMOVED_FOLDER_REMEDY,
     };
-    return { container, refusal, onDisk: folder.onDisk, stopped };
+    return { container, refusal, onDisk: folder.onDisk, stopped, confirmable: stopped && !folder.onDisk };
   }
 
   /** What a refusal says about a container whose folder is not on disk or not known. */
@@ -1866,7 +1866,7 @@ class DockerController {
   private static foreignContainersRefusal(
     foreign: readonly ForeignContainer[],
   ): ForeignContainerRefusal & { containerIds?: string[] } {
-    const lead = foreign.find((entry) => entry.onDisk) ?? foreign.find((entry) => !entry.stopped) ?? foreign[0];
+    const lead = foreign.find((entry) => entry.onDisk && !entry.confirmable) ?? foreign.find((entry) => !entry.stopped) ?? foreign[0];
     const ids = foreign.map((entry) => String(entry.container.Id ?? '').slice(0, 12)).filter(Boolean);
     const shown = ids.slice(0, MAX_REFUSAL_CONTAINER_IDS);
     if (ids.length > shown.length) shown.push(`and ${ids.length - shown.length} more`);
@@ -2188,13 +2188,29 @@ class DockerController {
         // A one-off `run` container is a transient member of the project it
         // names, not a deployment of the folder it was started from: an
         // explicit project name records that folder only as where the command
-        // ran. A stopped one is a leftover nothing is using, so it must not
-        // make the project undeletable; the delete's own `down --remove-orphans`
-        // removes it. Any live or unconfirmed state refuses and names it.
+        // ran. A stopped one is a leftover nothing is using, so a take down that
+        // keeps volumes can be confirmed for it although that folder is there.
+        // Any live or unconfirmed state refuses and names it.
         if (DockerController.isComposeOneOff(labels)) {
           const state = String(container.State ?? '').trim().toLowerCase();
-          if (PRUNEABLE_CONTAINER_STATES.has(state)) continue;
           const displayName = DockerController.containerDisplayName(container);
+          if (PRUNEABLE_CONTAINER_STATES.has(state)) {
+            const id = String(container.Id ?? '');
+            if (canConfirm && options.confirmed?.has(id)) accepted.push(id);
+            else {
+              unplaced.push({
+                container,
+                refusal: {
+                  reason: `the Compose project has a stopped one-off container (${displayName}) started from another stack folder (${directory.stack})`,
+                  remedy: `check that nobody needs it any more. If so, ${DockerController.TAKE_DOWN_ONCE}`,
+                },
+                confirmable: true,
+                onDisk: true,
+                stopped: true,
+              });
+            }
+            continue;
+          }
           const reason = DockerController.ACTIVE_ONE_OFF_STATES.has(state)
             ? `the Compose project has a ${state} one-off container (${displayName}) started from another stack folder (${directory.stack})`
             : `the Compose project has a one-off container (${displayName}) whose state could not be confirmed, started from another stack folder (${directory.stack})`;
@@ -2221,11 +2237,11 @@ class DockerController {
       const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
       if (!foreign) continue;
       const id = String(container.Id ?? '');
-      if (canConfirm && foreign.stopped && !foreign.onDisk && options.confirmed?.has(id)) accepted.push(id);
+      if (canConfirm && foreign.confirmable && options.confirmed?.has(id)) accepted.push(id);
       else unplaced.push(foreign);
     }
     if (unplaced.length > 0) {
-      const confirmable = canConfirm && unplaced.every((entry) => entry.stopped && !entry.onDisk);
+      const confirmable = canConfirm && unplaced.every((entry) => entry.confirmable);
       return {
         safe: false,
         ...DockerController.foreignContainersRefusal(unplaced),
@@ -5047,7 +5063,7 @@ class DockerController {
     if (composeContainers.length > 0) return [];
     // Empty successful ps: only then may smartFallback report leftovers (name + stack-dir evidence).
     try {
-      return toIds(await this.smartFallback(stackName, stackDir));
+      return toIds(await this.ownLegacyOrphans(stackName, stackDir));
     } catch (fallbackError) {
       console.error(
         'Smart Fallback failed for %s:',
@@ -5085,7 +5101,7 @@ class DockerController {
       | { status: 'classification_failed'; error: string }
     > => {
       try {
-        const ids = toIds(await this.smartFallback(stackName, stackDir));
+        const ids = toIds(await this.ownLegacyOrphans(stackName, stackDir));
         return ids.length === 0 ? { status: 'none' } : { status: 'orphans', ids };
       } catch (fallbackError) {
         return {
@@ -5489,6 +5505,26 @@ class DockerController {
 
     const firstFile = labels['com.docker.compose.project.config_files']?.split(',')[0]?.trim();
     return firstFile ? underStack(firstFile) : false;
+  }
+
+  /**
+   * The `smartFallback` matches this stack can show are its own, by the rule its
+   * project's containers are judged by. The others stay, and Compose reports the
+   * name one of them holds.
+   */
+  private async ownLegacyOrphans(stackName: string, stackDir: string): Promise<Array<{ Id?: string }>> {
+    const found = await this.smartFallback(stackName, stackDir);
+    if (found.length === 0) return [];
+    const roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
+    const absDirToStack = DockerController.buildAbsDirMap([...roster.stacks, ...roster.unreadable], this.composeBaseDir());
+    const own: Array<{ Id?: string }> = [];
+    for (const container of found) {
+      const foreign = await DockerController.foreignWorkingDir(
+        container.Labels ?? {}, stackDir, { nodeId: this.nodeId, stackName }, absDirToStack,
+      );
+      if (foreign === null) own.push(container);
+    }
+    return own;
   }
 
   /**

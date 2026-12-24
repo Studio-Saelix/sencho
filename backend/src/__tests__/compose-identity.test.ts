@@ -147,6 +147,26 @@ describe('readComposeProjectIdentity - relocated project .env', () => {
   });
 });
 
+describe('readComposeProjectIdentity - a stack folder that is a link', () => {
+  const unnamed = COMPOSE.replace('name: root-project\n', '');
+
+  // The names real Compose gives, with the stack folder as its working directory.
+  it.each([
+    ['its own file', {}, [], 'target'],
+    ['a file next to the target', { COMPOSE_FILE: '../sibling/compose.yaml' }, [], 'sibling'],
+    ['a --project-directory', {}, ['--project-directory', 'LINK', '-f', 'LINK/compose.yaml'], 'case'],
+  ])('is named as Compose names it for %s', async (_label, env, args, project) => {
+    const dir = await fixture('target', { 'compose.yaml': unnamed, '../sibling/compose.yaml': unnamed });
+    const base = await fixture('x', { keep: '' });
+    const link = path.join(base, TEST_STACK);
+    await fs.symlink(path.join(dir, 'target'), link);
+    for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+    fileArgsRef.current = args.map((arg) => arg.replace('LINK', link));
+
+    await expect(readComposeProjectIdentity(TEST_STACK, 1, base)).resolves.toEqual({ project, unknown: false });
+  });
+});
+
 describe('readComposeProjectIdentity - COMPOSE_DISABLE_ENV_FILE', () => {
   it.each(['false', '0', 'f', 'FALSE'])('keeps the project .env for %s, as Compose does', async (value) => {
     vi.stubEnv('COMPOSE_DISABLE_ENV_FILE', value);

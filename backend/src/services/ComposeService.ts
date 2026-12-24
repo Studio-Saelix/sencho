@@ -61,6 +61,8 @@ import {
   type DeployInvocationContext,
 } from './network/missingExternalNetworksError';
 import { digestPinsOverlayYaml, type DigestPinsMap } from './gitops/digestPins';
+import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
+import { normalizedPullPolicy, pullPolicyRefreshDue } from './candidateImage';
 import {
   admitComposeProcess,
   prepareComposeAdmission,
@@ -299,6 +301,49 @@ type RenderOutcome = {
  * adding a guard to an entry point costs no second render.
  */
 export type SharedRender = () => Promise<RenderOutcome>;
+
+/** The parts of a rendered service that decide which images an `up` needs. */
+interface AcquireService {
+  image?: string;
+  platform?: string;
+  pull_policy?: string;
+  build?: { platforms?: string[] };
+  pre_start?: Array<{ image?: string } | null>;
+  volumes?: Array<{ type?: string; source?: string } | null>;
+}
+
+interface AcquireModel {
+  name?: string;
+  services?: Record<string, AcquireService | null>;
+  secrets?: unknown;
+}
+
+type AcquireServiceEntry = AcquireService & { name: string; policy: string };
+
+/** Runs one `docker` command of the acquisition under a heading in the deploy output. */
+type AcquireRun = (heading: string, args: string[]) => Promise<void>;
+
+function hookImages(service: AcquireService): string[] {
+  return (service.pre_start ?? []).flatMap((hook) => hook?.image ?? []);
+}
+
+/**
+ * The builds of a rendered model without their lists of several platforms.
+ * `compose build` builds every listed platform, which a node may not be able to
+ * run, while an `up` builds only the one it starts.
+ */
+function singlePlatformBuildModel(model: AcquireModel): string {
+  const services = Object.entries(model.services ?? {}).flatMap(([name, service]) => {
+    if (!service?.build) return [];
+    const { platforms, ...build } = service.build;
+    return [[name, {
+      image: service.image,
+      platform: service.platform,
+      build: { ...build, ...(platforms?.length === 1 ? { platforms } : {}) },
+    }]];
+  });
+  return JSON.stringify({ name: model.name, services: Object.fromEntries(services), secrets: model.secrets });
+}
 
 /**
  * True when the only reason a render failed is a service `env_file` that is not
@@ -958,61 +1003,136 @@ export class ComposeService {
   }
 
   /**
-   * The services whose image an `up` would pull or build before it touches a
-   * container: no local image, or a pull policy that fetches or builds every
-   * time. An image that cannot be inspected counts as present, and so does
-   * every image of a model that does not render: the `up` then acquires what
-   * it needs itself.
+   * Pull and build what an `up` of this model would, as steps of their own, so
+   * the claim check that follows runs after the slow part. Returns the flags the
+   * `up` then needs: `--pull missing` overrides every pull policy, so an image
+   * that is here is neither fetched nor built again. An `up` that already says
+   * what it may pull keeps its flags.
+   *
+   * An image that cannot be inspected counts as present, and a model that does
+   * not render acquires nothing: the `up` then does what is left itself.
    */
-  private async servicesToAcquire(
+  private async acquireImagesForUp(
     stackName: string,
     render: SharedRender,
-  ): Promise<{ pull: string[]; pullOrBuild: string[]; build: () => Promise<string[]> }> {
+    upArgs: readonly string[],
+    stackDir: string,
+    run: AcquireRun,
+  ): Promise<string[]> {
     const project = await this.renderedProjectName(stackName, render);
     const { rendered } = await render();
-    if (project === null || rendered === null) return { pull: [], pullOrBuild: [], build: async () => [] };
-    const model = JSON.parse(rendered) as {
-      services?: Record<string, { image?: string; build?: unknown; pull_policy?: string } | null>;
-    };
-    const services = Object.entries(model.services ?? {});
-    const missing = async (name: string, image: string | undefined): Promise<boolean> => {
-      // Compose names a built image `<project>-<service>`, or with an
-      // underscore in compatibility mode.
-      const refs = image ? [image] : [`${project}-${name}`, `${project}_${name}`];
-      const found = await Promise.all(refs.map((ref) => this.imageIsLocal(ref)));
-      return !found.includes(true);
-    };
-    const pull: string[] = [];
-    // With both an image and a build, an up builds what it cannot pull.
-    const pullOrBuild: string[] = [];
-    for (const [name, service] of services) {
-      if (!service?.image || service.pull_policy === 'never' || service.pull_policy === 'build') continue;
-      if (service.pull_policy === 'always' || await missing(name, service.image)) {
-        (service.build ? pullOrBuild : pull).push(name);
+    if (project === null || rendered === null) return [];
+    const model = JSON.parse(rendered) as AcquireModel;
+    const services = Object.entries(model.services ?? {}).flatMap(([name, service]) => (
+      service ? [{ ...service, name, policy: normalizedPullPolicy(service.pull_policy) }] : []));
+    const upAt = upArgs.lastIndexOf('up');
+    const prefix = upArgs.slice(0, upAt);
+    const mayPull = !upArgs.includes('--pull', upAt);
+
+    await this.pullImagesForUp(services, prefix, mayPull, run);
+    await this.buildImagesForUp(model, services, project, prefix, stackDir, run);
+    if (!mayPull) return [];
+    // `missing` would also fetch for a service that must never pull. Its image is
+    // not here, so the up fails, as it does without the flag.
+    for (const service of services.filter(({ policy }) => policy === 'never')) {
+      for (const image of [...(service.image ? [service.image] : []), ...hookImages(service)]) {
+        if ((await this.localImage(image)).missing) return ['--pull', 'never'];
       }
     }
-    return {
-      pull,
-      pullOrBuild,
-      // Asked after the pulls, for the images that are still missing.
-      build: async () => {
-        const build: string[] = [];
-        for (const [name, service] of services) {
-          if (!service?.build) continue;
-          if (service.pull_policy === 'build' || await missing(name, service.image)) build.push(name);
-        }
-        return build;
-      },
-    };
+    return ['--pull', 'missing'];
   }
 
-  /** False only when the daemon says it has no such image. */
-  private async imageIsLocal(ref: string): Promise<boolean> {
+  /** The pulls of `acquireImagesForUp`. Volume images are fetched whatever the `up` says it may pull, as it does. */
+  private async pullImagesForUp(
+    services: readonly AcquireServiceEntry[],
+    prefix: readonly string[],
+    mayPull: boolean,
+    run: AcquireRun,
+  ): Promise<void> {
+    const isBuilt = (image: string): boolean => services.some((service) => service.build && service.image === image);
+    const due = async (policy: string, image: string, platform?: string): Promise<boolean> => {
+      if (policy === 'never') return false;
+      const local = await this.localImage(image, platform);
+      return local.missing || (!['', 'missing', 'if_not_present', 'build'].includes(policy)
+        && pullPolicyRefreshDue(policy, local.lastTagTime));
+    };
+    const pull: string[] = [];
+    // An up builds what it cannot pull when any service has a build for the image.
+    const pullOrBuild: string[] = [];
+    const images = new Set<string>();
+    for (const service of services) {
+      for (const volume of service.volumes ?? []) {
+        if (volume?.type !== 'image' || !volume.source || isBuilt(volume.source)) continue;
+        if ((await this.localImage(volume.source)).missing) images.add(volume.source);
+      }
+      if (!mayPull) continue;
+      if (service.image && service.policy !== 'build' && await due(service.policy, service.image, service.platform)) {
+        (isBuilt(service.image) ? pullOrBuild : pull).push(service.name);
+      }
+      for (const image of hookImages(service)) {
+        if (!isBuilt(image) && await due(service.policy, image)) images.add(image);
+      }
+    }
+    if (pull.length > 0) await run('Pulling registry images', [...prefix, 'pull', ...pull]);
+    if (pullOrBuild.length > 0) {
+      await run('Pulling images that can also be built', [...prefix, 'pull', '--ignore-pull-failures', ...pullOrBuild]);
+    }
+    for (const image of images) await run('Pulling an image a hook or a volume uses', ['pull', image]);
+  }
+
+  /** The builds of `acquireImagesForUp`: what the pulls left missing, and what is built every time. */
+  private async buildImagesForUp(
+    model: AcquireModel,
+    services: readonly AcquireServiceEntry[],
+    project: string,
+    prefix: readonly string[],
+    stackDir: string,
+    run: AcquireRun,
+  ): Promise<void> {
+    const build: AcquireServiceEntry[] = [];
+    for (const service of services) {
+      if (!service.build) continue;
+      // Compose names a built image `<project>-<service>`, or with an
+      // underscore in compatibility mode.
+      const refs = service.image ? [service.image] : [`${project}-${service.name}`, `${project}_${service.name}`];
+      const local = await Promise.all(refs.map((ref) => this.localImage(ref, service.platform)));
+      if (service.policy === 'build' || local.every((image) => image.missing)) build.push(service);
+    }
+    if (build.length === 0) return;
+    const action = ['build', ...build.map((service) => service.name)];
+    if (!build.some((service) => (service.build?.platforms?.length ?? 0) > 1)) {
+      await run('Building images', [...prefix, ...action]);
+      return;
+    }
+    // Under the prefix startup sweeps: build arguments can hold decrypted values.
+    const snapshot = await this.materializeTeardownSnapshot(
+      singlePlatformBuildModel(model),
+      path.join(os.tmpdir(), DIGEST_PIN_TEMP_PREFIX),
+    );
     try {
-      await DockerController.getInstance(this.nodeId).getDocker().getImage(ref).inspect();
-      return true;
+      await run('Building images', ['compose', '--project-directory', stackDir, '-p', project, '-f', snapshot.file, ...action]);
+    } finally {
+      await fs.promises.rm(snapshot.dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * What the node holds for an image reference. It is missing when the daemon
+   * says so, or when the copy is for another platform than the one asked for,
+   * which an up fetches or builds again.
+   */
+  private async localImage(ref: string, platform?: string): Promise<{ missing: boolean; lastTagTime: number | null }> {
+    try {
+      const info = await DockerController.getInstance(this.nodeId).getDocker().getImage(ref).inspect();
+      const wanted = platform ? platformCacheKey(platform) : null;
+      const held = imagePlatformLabel(info);
+      const lastTagTime = Date.parse((info as { Metadata?: { LastTagTime?: string } }).Metadata?.LastTagTime ?? '');
+      return {
+        missing: wanted !== null && held !== null && wanted !== held,
+        lastTagTime: Number.isFinite(lastTagTime) ? lastTagTime : null,
+      };
     } catch (error) {
-      return (error as { statusCode?: number })?.statusCode !== 404;
+      return { missing: (error as { statusCode?: number })?.statusCode === 404, lastTagTime: null };
     }
   }
 
@@ -2958,29 +3078,11 @@ export class ComposeService {
           }
           // The images the up would still pull or build itself are fetched
           // here, so the claim check below runs after the slow part and not
-          // before it. The up's own flags are unchanged.
-          const acquire = await this.servicesToAcquire(stackName, render);
-          const upAt = args.lastIndexOf('up');
-          const runAction = async (action: string[]): Promise<void> => this.execute(
-            'docker', [...args.slice(0, upAt), ...action],
-            stackDir, ws, true, env, getComposeStallTimeoutMs(),
-          );
-          // An up with `--pull never` must not have an image fetched for it.
-          if (!args.includes('--pull', upAt)) {
-            if (acquire.pull.length > 0) {
-              sendOutput('=== Pulling registry images ===\n');
-              await runAction(['pull', ...acquire.pull]);
-            }
-            if (acquire.pullOrBuild.length > 0) {
-              sendOutput('=== Pulling images that can also be built ===\n');
-              await runAction(['pull', '--ignore-pull-failures', ...acquire.pullOrBuild]);
-            }
-          }
-          const buildServices = await acquire.build();
-          if (buildServices.length > 0) {
-            sendOutput('=== Building images ===\n');
-            await runAction(['build', ...buildServices]);
-          }
+          // before it, and the up does not repeat it.
+          args.push(...await this.acquireImagesForUp(stackName, render, args, stackDir, async (heading, action) => {
+            sendOutput(`=== ${heading} ===\n`);
+            await this.execute('docker', action, stackDir, ws, true, env, getComposeStallTimeoutMs());
+          }));
           // The up's own files are admitted against a data restore's directory
           // fences here, after the pulls and the verification and before the
           // first irreversible step (orphan removal, retiring the gates), and
@@ -4500,8 +4602,11 @@ export class ComposeService {
    * exclusively with owner-only permissions, so no other local user can read or
    * replace it.
    */
-  private async materializeTeardownSnapshot(rendered: string): Promise<{ dir: string; file: string }> {
-    const dir = await fs.promises.mkdtemp(path.join(this.teardownSnapshotRoot(), 'sencho-teardown-'));
+  private async materializeTeardownSnapshot(
+    rendered: string,
+    dirPrefix = path.join(this.teardownSnapshotRoot(), 'sencho-teardown-'),
+  ): Promise<{ dir: string; file: string }> {
+    const dir = await fs.promises.mkdtemp(dirPrefix);
     try {
       const file = path.join(dir, 'compose.snapshot.yaml');
       await fs.promises.writeFile(file, rendered, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
@@ -4596,6 +4701,19 @@ export class ComposeService {
     }
   }
 
+  /** Refuse a stack deletion's or rollback's `down` for a project that is not this stack's alone. */
+  private async assertDownStackProjectClaimSafe(stackName: string, project: string, removeVolumes: boolean): Promise<void> {
+    const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
+      stackName,
+      project,
+      { requireVolumeAttribution: removeVolumes, forDelete: true },
+    );
+    if (claim.safe) return;
+    throw new ComposeProjectClaimError(
+      `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. Nothing was stopped; ${claim.remedy ?? 'fix the cause'}, then try again.`,
+    );
+  }
+
   /**
    * Take a stack down. The guard, the protected-name checks, and the command all
    * read one rendered model: the canonical model is written to a private staging
@@ -4670,6 +4788,11 @@ export class ComposeService {
         // The template rollback's explicit opt-out: a stack this request just
         // created and Compose rejects has no runtime to snapshot.
         const stackPath = path.join(this.baseDir, stackName);
+        // Compose loads less for a `down` than for a render, so it can still run,
+        // on whatever carries the project name.
+        const project = await this.authoredProjectName(stackName) ?? await this.downProjectName(stackName);
+        if (!project) throw this.teardownSnapshotRefusal(stackName, 'Its Compose project could not be read.');
+        await this.assertDownStackProjectClaimSafe(stackName, normalizeComposeProjectName(project), false);
         try {
           const composeArgs = await this.authoredComposeArgs(stackName, ['down', '--remove-orphans']);
           await this.supersedeGatesForContainerOp(stackName, 'the stack was torn down during the observation');
@@ -4692,17 +4815,7 @@ export class ComposeService {
       // A project name claimed twice would make Compose stop the project's
       // containers wherever they run, including a copied stack's live original.
       // Refuse before anything is stopped.
-      const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
-        stackName,
-        project,
-        { requireVolumeAttribution: options?.removeVolumes === true, forDelete: true },
-      );
-      if (!claim.safe) {
-        const nextStep = claim.remedy ?? 'fix the cause';
-        throw new ComposeProjectClaimError(
-          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. Nothing was stopped; ${nextStep}, then try again.`,
-        );
-      }
+      await this.assertDownStackProjectClaimSafe(stackName, project, options?.removeVolumes === true);
       const snapshot = await this.materializeTeardownSnapshot(result.rendered);
       try {
         const args = ['compose', '-f', snapshot.file, '-p', project, 'down'];

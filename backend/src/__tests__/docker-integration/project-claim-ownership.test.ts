@@ -236,6 +236,27 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(readData(before)).toBe('mine');
   });
 
+  it('asks about the stopped one-off container another stack left under the project name', async () => {
+    const [stack, other] = [newProject('claimjob'), newProject('claimjobber')];
+    for (const name of [stack, other]) {
+      fs.mkdirSync(path.join(composeDir, name));
+      fs.writeFileSync(path.join(composeDir, name, 'compose.yaml'), compose('mine'));
+    }
+    docker('compose', '--project-directory', path.join(composeDir, other), '-p', stack, 'run', '--name', `${stack}-job`, 'web', 'sh', '-c', 'echo theirs > /kept');
+    const job = only(stack);
+    const kept = () => docker('cp', `${job}:/kept`, '-');
+
+    await expectRefused(stack, /one-off container \(.+-job\) started from another stack folder/);
+    await expect(ComposeService.getInstance(nodeId).runCommand(stack, 'down')).rejects.toThrow(/a stopped one-off container/);
+    expect(only(stack)).toBe(job);
+    expect(kept()).toContain('theirs');
+
+    await takeDownConfirming(stack, [job]);
+    expect(ids(stack)).toEqual([]);
+    const deleted = await call('delete', stack);
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+  });
+
   it('leaves the same-named container of another project alone on a service update and restore', async () => {
     const stack = newProject('claimsvc');
     fs.mkdirSync(path.join(composeDir, stack));
@@ -383,6 +404,172 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(docker('image', 'inspect', '-f', '{{.Id}}', image)).toBe(built);
     docker('rm', '-f', only(stack));
     docker('image', 'rm', '-f', image);
+  });
+
+  it('deploys a service that uses an image another service builds, first, after a prune and on a new tag', async () => {
+    const stack = newProject('claimshared');
+    const file = path.join(composeDir, stack, 'compose.yaml');
+    const image = (tag: string) => `localhost:1/${stack}:${tag}`;
+    const yaml = (tag: string) => [
+      'services:',
+      '  worker:', `    image: ${image(tag)}`, '    command: ["sleep", "600"]',
+      '  web:', `    image: ${image(tag)}`, '    command: ["sleep", "600"]',
+      '    build:', '      context: .', `      dockerfile_inline: "FROM ${IMAGE}"`, '',
+    ].join('\n');
+    fs.mkdirSync(path.dirname(file));
+    for (const [tag, prune] of [['v1', false], ['v1', true], ['v2', false]] as const) {
+      if (prune) {
+        docker('rm', '-f', ...ids(stack));
+        docker('image', 'rm', '-f', image('v1'));
+      }
+      fs.writeFileSync(file, yaml(tag));
+      const deployed = await call('post', `${stack}/deploy`);
+      expect(deployed.status, `${tag} ${prune}: ${JSON.stringify(deployed.body)}`).toBe(200);
+      expect(ids(stack).map((id) => docker('inspect', '-f', '{{.State.Running}} {{.Config.Image}}', id)))
+        .toEqual([`true ${image(tag)}`, `true ${image(tag)}`]);
+    }
+    docker('rm', '-f', ...ids(stack));
+    docker('image', 'rm', '-f', image('v1'), image('v2'));
+  });
+
+  it.each([['this node', ''], ['the service', '    platform: linux/amd64\n']])('builds only the platform of %s for a build that lists more', async (_label, platform) => {
+    const stack = newProject('claimplatforms');
+    fs.mkdirSync(path.join(composeDir, stack));
+    // No node runs s390x and the native platform, so the RUN fails for one of them.
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine').replace(`    image: ${IMAGE}\n`, () => [
+      platform, '    build:\n', '      context: .\n', '      platforms: ["linux/amd64", "linux/arm64", "linux/s390x"]\n',
+      '      args: { PRICE: "$$5" }\n',
+      '      dockerfile_inline: |\n', `        FROM ${IMAGE}\n`, '        ARG PRICE\n', '        RUN echo "$${PRICE}" > /built\n',
+    ].join('')));
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(docker('exec', only(stack), 'cat', '/built')).toBe('$5');
+    docker('rm', '-f', only(stack));
+    docker('image', 'rm', '-f', `${stack}-web`);
+  });
+
+  it('builds a service that is built on every deploy once', async () => {
+    const stack = newProject('claimonce');
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine').replace(`    image: ${IMAGE}\n`, [
+      '    pull_policy: build', '    build:', '      context: .', '      no_cache: true',
+      '      dockerfile_inline: |', `        FROM ${IMAGE}`, '        RUN sleep 4 && cat /proc/uptime > /built', '',
+    ].join('\n')));
+    const pending = Promise.resolve(call('post', `${stack}/deploy`));
+    const builtId = () => docker('image', 'ls', '-q', '--no-trunc', `${stack}-web`);
+    while (builtId() === '') await new Promise((resolve) => setTimeout(resolve, 200));
+    const first = builtId();
+    const deployed = await pending;
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(builtId()).toBe(first);
+    expect((await call('post', `${stack}/deploy`)).status).toBe(200);
+    expect(builtId()).not.toBe(first);
+    docker('rm', '-f', only(stack));
+    docker('image', 'rm', '-f', `${stack}-web`);
+  });
+
+  it.each([
+    ['always', true], ['every_1s', true], ['daily', false], ['missing', false], ['never', false],
+  ])('fetches an image that is here for pull policy %s: %s', async (policy, fetched) => {
+    const stack = newProject('claimpolicy');
+    const other = 'busybox:1.36';
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'),
+      compose('mine').replace(`image: ${IMAGE}`, `image: ${other}\n    pull_policy: ${policy}`));
+    // Another image under the tag, so a fetch shows.
+    docker('image', 'rm', '-f', other);
+    docker('tag', IMAGE, other);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const id = (ref: string) => docker('image', 'inspect', '-f', '{{.Id}}', ref);
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(id(other) !== id(IMAGE)).toBe(fetched);
+    docker('rm', '-f', only(stack));
+    docker('image', 'rm', '-f', other);
+  });
+
+  it('deploys a service whose hook and volume use images that are not here', async () => {
+    const stack = newProject('claimhook');
+    fs.mkdirSync(path.join(composeDir, stack));
+    const extra = ['busybox:1.35', 'busybox:1.34'];
+    docker('image', 'rm', '-f', ...extra);
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine').replace('    volumes: ["data:/data"]\n', [
+      '    volumes:', `      - { type: image, source: "${extra[0]}", target: /extra }`,
+      '    pre_start:', `      - image: ${extra[1]}`, '        command: ["true"]', '',
+    ].join('\n')));
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(docker('exec', docker('ps', '-q', '--filter', `name=${stack}-web-1`), 'ls', '/extra/bin/busybox')).toBe('/extra/bin/busybox');
+    docker('rm', '-f', ...ids(stack));
+    docker('image', 'rm', '-f', ...extra);
+  });
+
+  it.each(['deploy', 'update'])('leaves the container of another stack that holds a name on %s, and removes its own', async (action) => {
+    const [stack, other] = [newProject('claimname'), newProject('claimnamed')];
+    for (const name of [stack, other]) fs.mkdirSync(path.join(composeDir, name));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), withSide(compose('mine')).replace('    init: true', `    init: true\n    container_name: ${stack}-fixed`));
+    fs.writeFileSync(path.join(composeDir, other, 'compose.yaml'), 'services:\n  web:\n    environment: { EXTRA: "1" }\n');
+    fs.writeFileSync(path.join(composeDir, other, '.env'), `COMPOSE_FILE=../${stack}/compose.yaml:compose.yaml\nCOMPOSE_PROJECT_NAME=${other}\n`);
+    const composeIn = (cwd: string, ...args: string[]) => execFileSync('docker', ['compose', ...args], { cwd, stdio: 'pipe', timeout: 120_000 });
+    composeIn(path.join(composeDir, other), 'up', '-d', 'web');
+    const theirs = only(other);
+
+    const res = await call('post', `${stack}/${action}`);
+    expect(res.status, JSON.stringify(res.body)).toBe(500);
+    expect(res.body.error).toContain(`${stack}-fixed`);
+    expect(only(other)).toBe(theirs);
+    expect(docker('inspect', '-f', '{{.State.Running}}', theirs)).toBe('true');
+    docker('rm', '-f', theirs, ...ids(stack));
+
+    // Started from this stack's own file under another project name.
+    composeIn(composeDir, '-f', path.join(composeDir, stack, 'compose.yaml'), '-p', other, 'up', '-d', 'web');
+    const again = await call('post', `${stack}/${action}`);
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(ids(other)).toEqual([]);
+    expect(ids(stack)).toHaveLength(2);
+  });
+
+  it('checks a stack folder that is a link under the name Compose gives its project', async () => {
+    const [link, target] = [newProject('claimlink'), newProject('claimtarget')];
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'outside-'));
+    fs.mkdirSync(path.join(outside, target));
+    fs.writeFileSync(path.join(outside, target, 'compose.yaml'), compose('mine'));
+    fs.symlinkSync(path.join(outside, target), path.join(composeDir, link));
+    startElsewhere(target, compose('theirs'));
+    const theirs = only(target);
+    writeData(theirs, 'theirs');
+
+    await expectRefused(link, /a running container/);
+    expect((await call('post', `${link}/down`)).status).toBe(409);
+    expect(only(target)).toBe(theirs);
+    expect(readData(target)).toBe('theirs');
+
+    // The project started from the folder the link leads to is the stack's own.
+    docker('rm', '-f', theirs);
+    docker('volume', 'rm', `${target}_data`);
+    docker('compose', '--project-directory', path.join(outside, target), 'up', '-d');
+    const down = await call('post', `${link}/down?removeVolumes=true`);
+    expect(down.status, JSON.stringify(down.body)).toBe(200);
+    expect(ids(target)).toEqual([]);
+    expect(volumeExists(target)).toBe(false);
+    fs.rmSync(path.join(composeDir, link));
+    fs.rmSync(outside, { recursive: true });
+  });
+
+  it('checks the project of a rollback that has no rendered model', async () => {
+    const stack = newProject('claimrollback');
+    fs.mkdirSync(path.join(composeDir, stack));
+    // Compose reads service env files for a render and not for a down.
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine').replace('    init: true', '    init: true\n    env_file: broken.env'));
+    fs.writeFileSync(path.join(composeDir, stack, 'broken.env'), 'A="open\n');
+    startElsewhere(stack, compose('theirs'));
+    const theirs = only(stack);
+    CacheService.getInstance().flush();
+    const rollback = () => ComposeService.getInstance(nodeId).downStack(stack, { allowUnverifiedRender: true });
+    await expect(rollback()).rejects.toThrow(/a running container .*Nothing was stopped/);
+    expect(only(stack)).toBe(theirs);
+    docker('rm', '-f', theirs);
+    await rollback();
   });
 
   it('takes a stack through stop, deploy, take down and delete with its own containers', async () => {

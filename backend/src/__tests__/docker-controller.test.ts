@@ -3491,6 +3491,8 @@ function spyOrphanDc(
   return vi.spyOn(dc as unknown as OrphanDcSpies, method);
 }
 
+const ownLegacy = (id: string) => ({ Id: id, Labels: { 'com.docker.compose.project.working_dir': '/test/compose/my-stack' } });
+
 describe('DockerController - getLegacyOrphanContainersByStack', () => {
   it('returns [] when compose ps already manages containers', async () => {
     const dc = DockerController.getInstance(1);
@@ -3506,7 +3508,7 @@ describe('DockerController - getLegacyOrphanContainersByStack', () => {
   it('returns legacy orphan IDs when compose ps is empty', async () => {
     const dc = DockerController.getInstance(1);
     const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
-    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'legacy-c1' }, { Id: '' }, {}]);
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([ownLegacy('legacy-c1'), ownLegacy(''), {}]);
 
     await expect(dc.getLegacyOrphanContainersByStack('my-stack')).resolves.toEqual([{ Id: 'legacy-c1' }]);
     fetchSpy.mockRestore();
@@ -3716,7 +3718,7 @@ describe('DockerController - classifyLegacyOrphansForUpdate', () => {
   it('returns orphans when compose ps is empty and fallback finds legacy containers', async () => {
     const dc = await classifyDc();
     spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
-    spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'legacy-c1' }, { Id: 'legacy-c2' }]);
+    spyOrphanDc(dc, 'smartFallback').mockResolvedValue([ownLegacy('legacy-c1'), ownLegacy('legacy-c2')]);
     await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({
       status: 'orphans',
       ids: ['legacy-c1', 'legacy-c2'],
@@ -3781,6 +3783,28 @@ describe('DockerController - smartFallback stack-dir evidence', () => {
   afterEach(async () => {
     composeDirRef.current = '/test/compose';
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['another stack\'s folder after this stack\'s file', (own: string, other: string) => ({ dir: own, files: `${own}/docker-compose.yml,${other}/compose.yaml` }), []],
+    ['another stack\'s folder and this stack\'s file', (own: string, other: string) => ({ dir: other, files: `${own}/docker-compose.yml` }), []],
+    ['this stack\'s file and an unknown folder', (own: string) => ({ dir: '/srv/gone', files: `${own}/docker-compose.yml` }), ['legacy-web']],
+  ] as Array<[string, (own: string, other: string) => { dir: string; files: string }, string[]]>)('judges a name match that records %s', async (_label, record, expected) => {
+    const other = path.join(tmpRoot, 'other');
+    await fs.mkdir(other);
+    await fs.writeFile(path.join(other, 'compose.yaml'), composeYaml);
+    const { dir, files } = record(stackDir, other);
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/compose-web-1', {
+        'com.docker.compose.project': 'other',
+        'com.docker.compose.project.working_dir': dir,
+        'com.docker.compose.project.config_files': files,
+      }),
+    ]);
+    allStacksRef.current = ['my-stack', 'other'];
+    await expect(orphansWithEmptyPs()).resolves.toEqual(expected.map((Id) => ({ Id })));
+    await expect(DockerController.getInstance(1).classifyLegacyOrphansForUpdate('my-stack'))
+      .resolves.toEqual(expected.length > 0 ? { status: 'orphans', ids: expected } : { status: 'none' });
   });
 
   it('excludes name-matched containers without stack-dir evidence', async () => {
@@ -3902,13 +3926,13 @@ services:
     await expect(orphansWithEmptyPs()).resolves.toEqual([]);
   });
 
-  it('includes name-matched containers whose config_files path is under the stack dir', async () => {
+  it('excludes name-matched containers that record no folder, whatever their config_files say', async () => {
     mockDocker.listContainers.mockResolvedValue([
       runningContainer('legacy-cfg', '/my-stack-web-1', {
         'com.docker.compose.project.config_files': path.join(stackDir, 'docker-compose.yml'),
       }),
     ]);
-    await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-cfg' }]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([]);
   });
 
   it('surfaces listContainers failure as classification_failed on update', async () => {
@@ -5625,7 +5649,7 @@ describe('DockerController - teardown project claim', () => {
   });
 
   it.each(['created', 'exited', 'dead'] as const)(
-    'allows a delete when a %s one-off of the project was started from another stack folder',
+    'asks about a %s one-off of the project that was started from another stack folder',
     async (state) => {
       allStacksRef.current = ['shop', 'original'];
       CacheService.getInstance().flush();
@@ -5638,6 +5662,7 @@ describe('DockerController - teardown project claim', () => {
         throw Object.assign(new Error('missing'), { code: 'ENOENT' });
       });
       mockDocker.listContainers.mockResolvedValue([{
+        Id: 'job',
         State: state,
         Names: ['/shop_web_run_1a2b'],
         Labels: {
@@ -5648,10 +5673,24 @@ describe('DockerController - teardown project claim', () => {
         },
       }]);
 
-      const result = await DockerController.getInstance(1)
-        .teardownProjectClaim('shop', 'shop', { requireVolumeAttribution: true });
+      const controller = DockerController.getInstance(1);
+      const refusal = {
+        safe: false,
+        reason: 'the Compose project has a stopped one-off container (shop_web_run_1a2b) started from another stack folder (original)',
+        remedy: `check that nobody needs it any more. If so, ${TAKE_DOWN_ONCE}`,
+        containerIds: ['job'],
+      };
+      const confirmed = new Set(['job']);
 
-      expect(result).toEqual({ safe: true });
+      for (const options of [{ forDelete: true }, { requireVolumeAttribution: true }]) {
+        expect(await controller.teardownProjectClaim('shop', 'shop', options)).toEqual(refusal);
+        expect(await controller.teardownProjectClaim('shop', 'shop', { ...options, confirmed })).toEqual(refusal);
+      }
+      expect(await controller.teardownProjectClaim('shop', 'shop')).toEqual({
+        ...refusal,
+        confirm: [{ id: 'job', name: 'shop_web_run_1a2b', service: null, folder: '/test/compose/original', oneOff: true }],
+      });
+      expect(await controller.teardownProjectClaim('shop', 'shop', { confirmed })).toEqual({ safe: true, accepted: ['job'] });
     },
   );
 
@@ -5948,6 +5987,7 @@ describe('DockerController - teardown project claim', () => {
       ['no folder', {}, 'that records no Compose folder'],
       ['no folder and a config file of this stack', { [CONFIG_FILES]: `${own}/compose.yaml` }, 'that records no Compose folder'],
       ['this stack\'s folder and another stack\'s config file', { [WORKING_DIR]: own, [CONFIG_FILES]: '/test/compose/other/compose.yaml' }, 'whose Compose labels name the folders of more than one stack'],
+      ['an unknown folder and the config files of two stacks', { [WORKING_DIR]: '/srv/gone', [CONFIG_FILES]: `${own}/compose.yaml,/test/compose/other/compose.yaml` }, 'from a folder that no longer exists (gone)'],
     ] as Array<[string, Record<string, string>, string]>)('%s', (_label, labels, reason) => {
       it.each(['running', 'exited'])('is refused by every action while %s', async (state) => {
         mockDocker.listContainers.mockResolvedValue([odd('odd', state, labels)]);
@@ -5991,9 +6031,14 @@ describe('DockerController - teardown project claim', () => {
       });
     });
 
-    it.each(['running', 'exited'])('names the folder of a %s container whose labels name two other stacks', async (state) => {
+    it.each([
+      ['running', 'two other stacks', '/test/compose/third/compose.yaml'],
+      ['exited', 'two other stacks', '/test/compose/third/compose.yaml'],
+      ['running', 'another stack and this stack\'s config file', `${own}/compose.yaml`],
+      ['exited', 'another stack and this stack\'s config file', `${own}/compose.yaml`],
+    ])('names the folder of a %s container whose labels name %s', async (state, _label, configFiles) => {
       mockDocker.listContainers.mockResolvedValue([odd('odd', state, {
-        [WORKING_DIR]: '/test/compose/other', [CONFIG_FILES]: '/test/compose/third/compose.yaml',
+        [WORKING_DIR]: '/test/compose/other', [CONFIG_FILES]: configFiles,
       })]);
       const controller = DockerController.getInstance(1);
       const refusal = {
@@ -6020,6 +6065,42 @@ describe('DockerController - teardown project claim', () => {
     await DockerController.getInstance(1).removeConfirmedContainers(['a']);
     remove.mockRejectedValueOnce(Object.assign(new Error('container is running'), { statusCode: 409 }));
     await expect(DockerController.getInstance(1).removeConfirmedContainers(['a'])).rejects.toThrow('container is running');
+  });
+
+  it('does not remove a confirmed container that carries the Docker connection', async () => {
+    const remove = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getContainer.mockReturnValue({ remove } as never);
+    const guard = vi.spyOn(DockerController.prototype as unknown as { assertNotDockerEndpointContainer: (id: string) => Promise<void> }, 'assertNotDockerEndpointContainer')
+      .mockImplementation(async (id) => { if (id === 'proxy') throw new Error('carries the Docker connection'); });
+
+    await expect(DockerController.getInstance(1).removeConfirmedContainers(['proxy', 'b'])).rejects.toThrow('carries the Docker connection');
+
+    expect(guard).toHaveBeenCalledWith('proxy', 'stop');
+    expect(remove).not.toHaveBeenCalled();
+    guard.mockRestore();
+  });
+
+  it.each(['running', 'paused', 'exited'])('keeps the volumes of a project with a %s one-off container that is not the stack\'s own', async (state) => {
+    allStacksRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'job', State: state, Names: ['/job'],
+      Labels: {
+        'com.docker.compose.project': 'shop', 'com.docker.compose.oneoff': 'True',
+        'com.docker.compose.project.working_dir': '/srv/gone/shop',
+      },
+    }]);
+
+    const claim = await (DockerController.getInstance(1) as unknown as { volumeCleanupClaim: (stack: string, project: string) => Promise<unknown> })
+      .volumeCleanupClaim('shop', 'shop');
+
+    expect(claim).toMatchObject({ safe: false, reason: 'container-outside-stack' });
   });
 
   it('refuses a container whose recorded folder still exists and is not this stack', async () => {

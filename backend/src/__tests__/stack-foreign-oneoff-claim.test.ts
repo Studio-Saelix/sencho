@@ -4,8 +4,8 @@
  *
  * Real: the stack files, the project identity read, and the teardown claim.
  * Stand-ins: Docker's container list and the node registry. A stopped one-off
- * is a leftover and must not refuse the take down; a running one is a live
- * command, so the refusal names it.
+ * is a leftover the take down asks about; a running one is a live command, so
+ * the refusal names it.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'fs/promises';
@@ -76,6 +76,7 @@ afterEach(async () => {
 
 function foreignOneOff(state: string) {
   return {
+    Id: 'a'.repeat(64),
     State: state,
     Names: ['/shop_web_run_1a2b'],
     Labels: {
@@ -88,12 +89,18 @@ function foreignOneOff(state: string) {
 }
 
 describe('ComposeService - take down with another folder\'s one-off', () => {
-  it('takes the stack down when the one-off is stopped', async () => {
+  it('takes the stack down once a stopped one-off is confirmed', async () => {
     mockDocker.listContainers.mockResolvedValue([foreignOneOff('exited')]);
+    const id = 'a'.repeat(64);
+    const claim = (confirmed?: Set<string>) => ComposeService.getInstance(1)
+      .assertStackActionProjectClaimSafe('shop', 'take down', { confirmed });
 
-    await expect(
-      ComposeService.getInstance(1).assertStackActionProjectClaimSafe('shop', 'take down'),
-    ).resolves.toEqual([]);
+    await expect(claim()).rejects.toMatchObject({
+      code: 'project_claim_conflict',
+      message: expect.stringContaining('a stopped one-off container (shop_web_run_1a2b) started from another stack folder (original)'),
+      confirmContainers: [expect.objectContaining({ id, oneOff: true })],
+    });
+    await expect(claim(new Set([id]))).resolves.toEqual([id]);
   });
 
   it('names the running one-off whose project the take down would stop', async () => {
@@ -110,9 +117,13 @@ describe('ComposeService - take down with another folder\'s one-off', () => {
     expect(error).toMatchObject({ message: expect.stringContaining('remove that one-off container') });
   });
 
-  it.each(['running', 'paused'] as const)(
-    'refuses downStack on a %s foreign one-off with the container name and remedy',
-    async (state) => {
+  it.each([
+    ['running', 'running', 'remove that one-off container'],
+    ['paused', 'paused', 'remove that one-off container'],
+    ['exited', 'stopped', 'check that nobody needs it any more'],
+  ] as const)(
+    'refuses downStack on a foreign one-off that is %s with the container name and remedy',
+    async (state, shown, remedy) => {
       mockDocker.listContainers.mockResolvedValue([foreignOneOff(state)]);
       const svc = ComposeService.getInstance(1);
       vi.spyOn(svc, 'evaluateDockerEndpoint').mockResolvedValue(null);
@@ -135,10 +146,10 @@ describe('ComposeService - take down with another folder\'s one-off', () => {
         message: expect.stringContaining('shop_web_run_1a2b'),
       });
       expect(error).toMatchObject({
-        message: expect.stringContaining(`${state} one-off container`),
+        message: expect.stringContaining(`${shown} one-off container`),
       });
       expect(error).toMatchObject({
-        message: expect.stringContaining('remove that one-off container'),
+        message: expect.stringContaining(remedy),
       });
       expect(mockSpawn).not.toHaveBeenCalled();
     },

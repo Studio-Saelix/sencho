@@ -23,7 +23,7 @@ const {
   mockUpProjectClaim,
   mockRemoveConfirmedContainers,
   mockReadComposeProjectIdentity,
-  mockContainerInspect, mockContainerLogs, mockImageInspect,
+  mockContainerInspect, mockContainerLogs, mockImageInspect, getImageRef,
   mockGetRegistries, mockResolveDockerConfig,
   mockBackupStackFiles, mockRestoreStackFiles,
   mockGetComposeFilename, mockGetOverrideFilename, mockEnsureStackOverride,
@@ -80,6 +80,7 @@ const {
   mockListContainers: vi.fn().mockResolvedValue([]),
   mockContainerInspect: vi.fn().mockResolvedValue({ State: { ExitCode: 0 } }),
   mockImageInspect: vi.fn(),
+  getImageRef: { current: null as ((ref: string) => { inspect: () => Promise<unknown> }) | null },
   mockContainerLogs: vi.fn().mockResolvedValue(Buffer.from('')),
   mockGetRegistries: vi.fn().mockReturnValue([]),
   mockResolveDockerConfig: vi.fn().mockResolvedValue({ config: { auths: {} }, warnings: [] }),
@@ -231,7 +232,7 @@ vi.mock('../services/DockerController', () => ({
           inspect: mockContainerInspect,
           logs: mockContainerLogs,
         }),
-        getImage: () => ({ inspect: mockImageInspect }),
+        getImage: (ref: string) => getImageRef.current?.(ref) ?? { inspect: mockImageInspect },
       }),
     }),
   },
@@ -1787,7 +1788,10 @@ describe('ComposeService - same-named Compose project', () => {
   describe('when another project starts under the name while images are fetched', () => {
     const model = JSON.stringify({
       name: 'shop',
-      services: { built: { build: { context: '.' } }, both: { image: 'mine:1', build: { context: '.' } }, pulled: { image: 'nginx:1' }, here: { image: 'alpine:3' } },
+      services: {
+        built: { build: { context: '.' } }, both: { image: 'mine:1', build: { context: '.' } }, shares: { image: 'mine:1' },
+        pulled: { image: 'nginx:1' }, here: { image: 'alpine:3' },
+      },
     });
     const commands = () => mockSpawn.mock.calls.map(([, args]) => (args as string[]).join(' '));
     const foreign = { safe: false, reason: 'the Compose project has a running container (web-1) from another folder (/srv/other)' };
@@ -1797,9 +1801,7 @@ describe('ComposeService - same-named Compose project', () => {
       mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
       vi.spyOn(ComposeService.prototype, 'renderConfig')
         .mockResolvedValue({ rendered: model, stderr: '', code: 0, timedOut: false } as Awaited<ReturnType<ComposeService['renderConfig']>>);
-      const local = new Set(['alpine:3']);
-      vi.spyOn(ComposeService.prototype as unknown as { imageIsLocal: (ref: string) => Promise<boolean> }, 'imageIsLocal')
-        .mockImplementation(async (ref) => local.has(ref));
+      holdImages({ 'alpine:3': {} });
       // The other project is there from the first pull or build on.
       mockUpProjectClaim.mockImplementation(async () => (
         commands().some((line) => / (pull|build) /.test(`${line} `)) ? foreign : { safe: true }
@@ -1808,11 +1810,11 @@ describe('ComposeService - same-named Compose project', () => {
 
     afterEach(() => {
       vi.mocked(ComposeService.prototype.renderConfig).mockRestore();
-      vi.mocked((ComposeService.prototype as unknown as { imageIsLocal: () => Promise<boolean> }).imageIsLocal).mockRestore();
+      getImageRef.current = null;
     });
 
     it.each([
-      ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true), ['pull pulled', 'pull --ignore-pull-failures both', 'build built both']],
+      ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true), ['pull pulled', 'pull --ignore-pull-failures both shares', 'build built both']],
       ['update', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true), ['pull']],
       ['service update', (svc: ComposeService) => svc.updateService('my-stack', 'built', true), ['build --pull built']],
     ])('refuses the up of a %s and keeps the earlier rollback point', async (label, run, fetched) => {
@@ -1823,6 +1825,90 @@ describe('ComposeService - same-named Compose project', () => {
       expect(mockRemoveContainers).not.toHaveBeenCalled();
       expect(mockSupersedeForContainerOp).not.toHaveBeenCalled();
       if (label !== 'service update') expect(mockAbandon).toHaveBeenCalledWith('recovery-1');
+    });
+
+    /** Images the node holds, by reference; any other is not there. */
+    function holdImages(images: Record<string, { Os?: string; Architecture?: string; tagged?: number }>): void {
+      getImageRef.current = (ref) => ({
+        inspect: async () => {
+          const image = images[ref];
+          if (!image) throw Object.assign(new Error('no such image'), { statusCode: 404 });
+          const { tagged = Date.now(), ...info } = image;
+          return { ...info, Metadata: { LastTagTime: new Date(tagged).toISOString() } };
+        },
+      });
+    }
+
+    async function deployed(services: Record<string, unknown>): Promise<string[]> {
+      mockUpProjectClaim.mockResolvedValue({ safe: true });
+      vi.mocked(ComposeService.prototype.renderConfig)
+        .mockResolvedValue({ rendered: JSON.stringify({ name: 'shop', services }), stderr: '', code: 0, timedOut: false });
+      const deploy = ComposeService.getInstance(1).deployStack('my-stack');
+      await vi.advanceTimersByTimeAsync(3100);
+      await deploy;
+      return commands().map((line) => line.replace(/^compose /, ''));
+    }
+
+    const UP = 'up -d --remove-orphans --pull missing';
+    const DAY = 24 * 60 * 60 * 1000;
+    const build = { context: '.' };
+
+    it.each([
+      ['always', 0, ['pull web']],
+      ['daily', 2 * DAY, ['pull web']],
+      ['daily', DAY / 2, []],
+      ['weekly', 2 * DAY, []],
+      ['every_12h', 2 * DAY, ['pull web']],
+      ['missing', 9 * DAY, []],
+      ['if_not_present', 9 * DAY, []],
+      ['never', 9 * DAY, []],
+    ])('asks for an image that is here under policy %s and tagged %i ms ago in its own step', async (pull_policy, age, fetched) => {
+      holdImages({ 'nginx:1': { tagged: Date.now() - age } });
+      expect(await deployed({ web: { image: 'nginx:1', pull_policy } })).toEqual([...fetched, UP]);
+    });
+
+    it('builds a service with policy build before the up, and pulls nothing for it', async () => {
+      holdImages({ 'mine:1': {} });
+      expect(await deployed({ web: { image: 'mine:1', build, pull_policy: 'build' }, db: { image: 'mine:1' } })).toEqual(['build web', UP]);
+    });
+
+    it('keeps the up from pulling for a service that must never pull', async () => {
+      holdImages({});
+      expect(await deployed({ web: { image: 'nginx:1', pull_policy: 'never' } })).toEqual(['up -d --remove-orphans --pull never']);
+    });
+
+    it('fetches the images of hooks and volumes, by the policy of the service', async () => {
+      holdImages({ 'nginx:1': {}, 'hook:here': {} });
+      const hooks = (pull_policy?: string) => ({ image: 'nginx:1', pull_policy, pre_start: [{ image: 'hook:1' }, { image: 'hook:here' }] });
+      const volumes = [{ type: 'image', source: 'files:1' }, { type: 'volume', source: 'data' }];
+      expect(await deployed({ web: hooks(), db: { image: 'nginx:1', volumes } })).toEqual(['pull hook:1', 'pull files:1', UP]);
+      mockSpawn.mockClear();
+      expect(await deployed({ web: hooks('never') })).toEqual(['up -d --remove-orphans --pull never']);
+    });
+
+    it('fetches an image that is here for another platform', async () => {
+      holdImages({ 'nginx:1': { Os: 'linux', Architecture: 'amd64' } });
+      expect(await deployed({ web: { image: 'nginx:1', platform: 'linux/arm64' }, db: { image: 'nginx:1', platform: 'linux/amd64' } }))
+        .toEqual(['pull web', UP]);
+    });
+
+    it('builds a service that lists several platforms from a model without the list', async () => {
+      holdImages({});
+      const lines = await deployed({
+        web: { build: { ...build, platforms: ['linux/amd64', 'linux/arm64'] } }, one: { build: { ...build, platforms: ['linux/arm64'] } }, db: { image: 'nginx:1' },
+      });
+      expect(lines[1]).toMatch(/^--project-directory \S+my-stack -p shop -f \S+compose\.snapshot\.yaml build web one$/);
+      const model = mockPromisesWriteFile.mock.calls.map(([, body]) => String(body)).find((body) => body.includes('"build"'));
+      expect(JSON.parse(model ?? '')).toEqual({ name: 'shop', services: { web: { build }, one: { build: { ...build, platforms: ['linux/arm64'] } } } });
+    });
+
+    it('leaves the up as it is when the model does not render', async () => {
+      mockUpProjectClaim.mockResolvedValue({ safe: true });
+      vi.mocked(ComposeService.prototype.renderConfig).mockResolvedValue({ rendered: null, stderr: '', code: 1, timedOut: false });
+      const deploy = ComposeService.getInstance(1).deployStack('my-stack');
+      await vi.advanceTimersByTimeAsync(3100);
+      await deploy;
+      expect(commands()).toEqual(['compose up -d --remove-orphans']);
     });
 
     it('fetches nothing for a deploy whose up may not pull', async () => {
@@ -4226,6 +4312,35 @@ describe('ComposeService - downStack', () => {
     expect(args.slice(0, 2)).toEqual(['compose', '-f']);
     expect(args).not.toContain('--volumes');
     expect(args).toContain('--remove-orphans');
+  });
+
+  describe('when a rollback has no rendered model', () => {
+    const rollback = async () => {
+      const svc = ComposeService.getInstance(1);
+      vi.spyOn(svc, 'renderConfig').mockResolvedValue({ rendered: null, stderr: 'broken', code: 1, timedOut: false });
+      await svc.downStack('my-stack', { allowUnverifiedRender: true });
+    };
+    const downs = () => mockSpawn.mock.calls.filter(([, args]) => (args as string[]).includes('down'));
+
+    it('refuses a project that is not the stack\'s alone', async () => {
+      setupAutoCloseSpawn();
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockTeardownProjectClaim.mockResolvedValue({ safe: false, reason: 'theirs', remedy: 'look' });
+
+      await expect(rollback()).rejects.toMatchObject({ code: 'project_claim_conflict' });
+
+      expect(mockTeardownProjectClaim).toHaveBeenCalledWith('my-stack', 'shop', { requireVolumeAttribution: false, forDelete: true });
+      expect(downs()).toEqual([]);
+    });
+
+    it('takes down nothing when the project cannot be read', async () => {
+      setupAutoCloseSpawn();
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: null, unknown: true });
+
+      await expect(rollback()).rejects.toThrow(/nothing was stopped/);
+
+      expect(downs()).toEqual([]);
+    });
   });
 
   it('does not retry without env files for a teardown that removes volumes', async () => {

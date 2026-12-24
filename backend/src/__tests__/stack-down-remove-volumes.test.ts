@@ -86,6 +86,23 @@ beforeEach(async () => {
   StackOpLockService.resetForTests();
 });
 
+describe('POST /api/stacks/:name/down confirmContainers', () => {
+  const ids = (count: number) => Array.from({ length: count }, (_, i) => i.toString(16).padStart(64, '0'));
+
+  it('takes up to 500 ids', async () => {
+    const down = (confirmContainers: string[]) => request(app)
+      .post('/api/stacks/web/down').set('Cookie', authCookie).send({ confirmContainers });
+
+    expect((await down(ids(500))).status).toBe(200);
+    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: false, confirmContainers: ids(500) }, undefined);
+    mockRunDown.mockClear();
+    const refused = await down(ids(501));
+    expect(refused.status).toBe(400);
+    expect(refused.body.code).toBe('invalid_confirm_containers');
+    expect(mockRunDown).not.toHaveBeenCalled();
+  });
+});
+
 describe('POST /api/stacks/:name/down removeVolumes', () => {
   it('runs plain down when removeVolumes is omitted', async () => {
     const res = await request(app)
