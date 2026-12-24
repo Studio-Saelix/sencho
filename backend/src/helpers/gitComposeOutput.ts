@@ -29,8 +29,8 @@ import { actionServices, composeActionIndex } from './composeInvocation';
  *   build prints lines of it even when it succeeds. Docker also quotes the
  *   profile, and what a Dockerfile says of the user and the command, each time
  *   it cannot start a container. When the project can name one outside the
- *   stack folder, the output of each command that builds, creates or starts is
- *   always left out.
+ *   stack folder, or could before, the output of each command that builds,
+ *   creates or starts is always left out.
  *
  * In both cases Sencho says what to check instead. Any other output is shown as
  * it is. A project that does not come from Git is not affected.
@@ -53,7 +53,7 @@ export const UNCHECKED_PROJECT = 'Docker Compose failed, and Sencho could not fi
 
 /** A command failed that can open a build input or a seccomp profile outside the repository. */
 export const RUN_INPUT_FAILURE = 'Docker Compose failed. '
-  + 'Its message is left out, because this project can use a build input or a seccomp profile from outside the repository, and the message can quote it. '
+  + 'Its message is left out, because this project uses or used a build input or a seccomp profile that can be outside the repository, and the message can quote it. '
   + 'Run the same action with Docker Compose in the stack folder on the host to see why.';
 
 /** Docker did not start a container that can hold text from outside the repository. */
@@ -122,7 +122,11 @@ export interface ProjectReads {
   fileKeys: readonly ServiceFileKey[];
   /** Those that can name one outside the stack folder. */
   hostFileKeys: readonly ServiceFileKey[];
-  /** What Compose can open outside the stack folder only while it runs a command. */
+  /**
+   * What Compose can open outside the stack folder only while it runs a command.
+   * For a stack, also what an earlier version of the project named: its images
+   * and containers can still hold it.
+   */
   runInputs: readonly RunInput[];
 }
 
@@ -134,18 +138,20 @@ export async function gitProjectReads(stackName: string, nodeId: number): Promis
   if (!await isGitProject(stackName, nodeId)) return NO_READS;
   const { GitSourceService } = await import('../services/GitSourceService');
   const reads = await GitSourceService.getInstance().liveProjectReads(stackName, nodeId);
-  rememberOutsideInputs(stackName, nodeId, reads);
-  return reads;
+  const outside = rememberOutsideInputs(stackName, nodeId, reads);
+  return { ...reads, runInputs: RUN_INPUTS.filter((input) => outside.has(input)) };
 }
 
 /** An input outside the stack folder whose text a container or an image keeps. */
 export type OutsideInput = 'label_file' | RunInput;
 
+const RUN_INPUTS: readonly RunInput[] = ['build', 'seccomp'];
+
 const outsideInputsKey = (stackName: string, nodeId: number): string => `git_outside_inputs:${nodeId}:${stackName}`;
 
 function parseOutsideInputs(stored: string | null): Set<OutsideInput> {
   const inputs = stored?.split(',') ?? [];
-  return new Set((['label_file', 'build', 'seccomp'] as const).filter((input) => inputs.includes(input)));
+  return new Set((['label_file', ...RUN_INPUTS] as const).filter((input) => inputs.includes(input)));
 }
 
 function rememberedOutsideInputs(stackName: string, nodeId: number): Set<OutsideInput> {
@@ -153,16 +159,17 @@ function rememberedOutsideInputs(stackName: string, nodeId: number): Set<Outside
 }
 
 /**
- * Remember that the project names such an input. A container and an image
- * outlive the compose files they were made from, and neither says which files
- * those were.
+ * Remember that the project names such an input, and return every one it has
+ * named so far. A container and an image outlive the compose files they were
+ * made from, and neither says which files those were.
  */
-function rememberOutsideInputs(stackName: string, nodeId: number, reads: ProjectReads): void {
+function rememberOutsideInputs(stackName: string, nodeId: number, reads: ProjectReads): ReadonlySet<OutsideInput> {
   const known = rememberedOutsideInputs(stackName, nodeId);
   const before = known.size;
   if (reads.hostFileKeys.includes('label_file')) known.add('label_file');
   for (const input of reads.runInputs) known.add(input);
   if (known.size > before) DatabaseService.getInstance().setSystemState(outsideInputsKey(stackName, nodeId), [...known].join(','));
+  return known;
 }
 
 /** What the containers and images of a stack from Git can hold from outside its folder. Empty for any other stack. */

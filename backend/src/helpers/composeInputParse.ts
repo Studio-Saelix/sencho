@@ -161,6 +161,8 @@ interface ComposeRefs {
     walkStopped: boolean;
     /** What the project opens outside itself only while Compose runs a command. */
     runInputs: Set<RunInput>;
+    /** The runtime base of the main project, for paths that Compose never resolves from an included file. */
+    mainProjectBase: string | null;
     /** The build folders and climbing Dockerfiles of each service, across all files. */
     buildPaths: Map<string, BuildPaths>;
     /** Set once a service extends another, so a build can combine two services. */
@@ -913,13 +915,17 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
     }
 }
 
-/** Whether a `security_opt` list names a seccomp profile outside the stack folder. Docker can quote its text. */
-function namesOutsideProfile(options: unknown, ctx: FileContext): boolean {
+/**
+ * Whether a `security_opt` list names a seccomp profile outside the stack
+ * folder. Docker can quote its text. Compose reads the path from the main
+ * project directory, also when an included or extended file names it.
+ */
+function namesOutsideProfile(options: unknown, mainProjectBase: string | null): boolean {
     return (Array.isArray(options) ? options : []).some((option) => {
         const text = asString(option) ?? '';
         const profile = /^seccomp[:=](.*)$/s.exec(text)?.[1];
         if (profile === undefined) return COMPOSE_VARIABLE.test(text) || isDynamicPath(text);
-        return profile !== 'unconfined' && profile !== 'builtin' && canBeOutside(profile, ctx.runtimeProjectBase);
+        return profile !== 'unconfined' && profile !== 'builtin' && canBeOutside(profile, mainProjectBase);
     });
 }
 
@@ -952,7 +958,7 @@ function walkService(serviceName: string, service: unknown, fromFile: string, re
     if (record.build !== undefined) collectBuild(record.build, fromFile, refs, ctx, serviceName);
     collectBindMounts(record.volumes, fromFile, refs, ctx);
     if (record.extends !== undefined) refs.hasExtends = true;
-    if (namesOutsideProfile(record.security_opt, ctx)) refs.runInputs.add('seccomp');
+    if (namesOutsideProfile(record.security_opt, refs.mainProjectBase)) refs.runInputs.add('seccomp');
 
     // Per-service configs/secrets references are keys into the top-level
     // maps, which the top-level walk emits; nothing to record here.
@@ -1360,7 +1366,7 @@ export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
 ): ParsedDeclaredInputs {
-    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), buildPaths: new Map(), hasExtends: false };
+    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false };
     const visited = new Set<string>();
     const stack = new Set<string>();
     // Merged (-f) files share the TOP project's bases: the context dir, or
@@ -1368,7 +1374,7 @@ export function parseDeclaredInputs(
     // root at runtime, so its runtime path is '' while additional files keep
     // their repository paths.
     const orderedProjectBase = opts.projectRoot ?? dirOf(orderedContents[0]?.path ?? '');
-    const orderedRuntimeProjectBase = opts.projectRoot ?? null;
+    const orderedRuntimeProjectBase = refs.mainProjectBase;
     for (const [index, file] of orderedContents.entries()) {
         parseFile(
             {

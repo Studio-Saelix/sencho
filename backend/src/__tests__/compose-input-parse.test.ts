@@ -1659,4 +1659,17 @@ describe('parseDeclaredInputs run inputs', () => {
     ])('reads the security option %s', (option, expected) => {
         expect(runInputs({ 'compose.yaml': service({ image: 'nginx', security_opt: [option] }) })).toEqual(expected);
     });
+
+    it.each([
+        ['included', { include: ['sub/inc.yaml'] }],
+        ['included with its own project directory', { include: [{ path: 'sub/inc.yaml', project_directory: 'sub' }] }],
+        ['extended', { services: { web: { extends: { file: 'sub/inc.yaml', service: 'web' } } } }],
+    ])('reads a seccomp path of an %s file from the main project directory', (_name, main) => {
+        const files = (option: string) => ({
+            'compose.yaml': JSON.stringify(main),
+            'sub/inc.yaml': service({ image: 'nginx', security_opt: [option] }),
+        });
+        expect(runInputs(files('seccomp:../profile.json'))).toEqual(['seccomp']);
+        expect(runInputs(files('seccomp:sub/profile.json'))).toEqual([]);
+    });
 });

@@ -67,7 +67,7 @@ name=${OTHER_NAME}
 [ $warn = yes ] && echo "level=warning msg=\\"The \\\\\\"$name\\\\\\" variable is not set. Defaulting to a blank string.\\"" >&2
 case " $* " in *" pull "*|*" ps "*) [ -e "$bin/pulls" ] && exit 0 ;; esac
 # These are opened by the command itself, so a check accepts the project. A start without a build quotes the image.
-if grep -qsE 'build:|seccomp' compose.yaml; then
+if grep -qsE 'build:|seccomp' compose.yaml || [ -e "$bin/kept" ]; then
   case " $* " in
     *" config "*|*" pull "*|*" ps "*) ;;
     *) echo "#1 RUN cat ${RUN_TEXT}"; echo "${RUN_TEXT}" >&2; [ -e "$bin/succeeds" ] && exit 0 ;;
@@ -532,10 +532,25 @@ describe('the output of Docker Compose for a Git project', () => {
         const { stackName, dir } = await earlierRollout();
         await fsp.writeFile(path.join(dir, 'compose.yaml'), HOST_BUILD);
         const remote = await applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true });
-        expect(remote.body.error).toContain(REASON);
+        expect(remote.body.error).toContain(messages.RUN_INPUT_FAILURE);
         expect(logged.join('\n')).toContain('Compensation failed');
         expect(kept()).not.toContain(RUN_TEXT);
     });
+
+    it.each([['build', HOST_BUILD], ['seccomp profile', outsideInputs[5][1]]])(
+        'leaves out the output of an action after the repository stops naming a host %s', async (_name, compose) => {
+            const { stackName } = await applied(compose);
+            await fsp.writeFile(path.join(process.env.COMPOSE_DIR!, stackName, 'compose.yaml'), WEB);
+            // The image and the container of the earlier deploy still hold the text.
+            await withFlag('kept', '', async () => {
+                expect((await call('post', stackName, 'deploy')).text).toContain(messages.RUN_INPUT_FAILURE);
+                const { ws, text } = progress();
+                await expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(messages.RUN_INPUT_FAILURE);
+                expect(text()).toContain(messages.LEFT_OUT_STREAM['run-input']);
+                expect(text() + kept()).not.toContain(RUN_TEXT);
+            });
+        },
+    );
 
     it('shows the output of a build that stays in the repository, and of an action that opens no build input', async () => {
         const own = await applied(building('{ context: ., dockerfile: docker/Dockerfile }'));

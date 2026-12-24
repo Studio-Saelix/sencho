@@ -173,6 +173,8 @@ vi.mock('../services/DatabaseService', () => ({
       updateGitSourcePendingPlan: mockUpdateGitSourcePendingPlan,
       setGitSourceLastPlan: mockSetGitSourceLastPlan,
       addNotificationHistory: mockAddNotificationHistory,
+      getSystemState: vi.fn().mockReturnValue(null),
+      setSystemState: vi.fn(),
       getStackProjectEnvFiles: vi.fn().mockReturnValue([]),
       getDb: () => ({
         prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }),
