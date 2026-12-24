@@ -49,6 +49,7 @@ import { validateStackPatternForRedos } from '../helpers/stackPattern';
 import { FINDING_SEVERITIES, POLICY_SEVERITIES } from '../utils/severity';
 import { isNoOpBlockingPolicy } from '../utils/policy-risk';
 import { DEFAULT_POLICY_PACKS } from '../services/policy-packs';
+import { shownSbom } from '../services/shownRuntimeLabels';
 import { getTerminalWs, DEPLOY_SESSION_HEADER } from '../websocket/generic';
 
 const CVE_ID_RE = /^(CVE-\d{4}-\d{4,}|GHSA-[\w-]{14,})$/;
@@ -1028,7 +1029,7 @@ securityRouter.post('/sbom', authMiddleware, async (req: Request, res: Response)
     res.status(400).json({ error: 'format must be spdx-json or cyclonedx' }); return;
   }
   try {
-    const sbom = await svc.generateSBOM(imageRef, formatRaw as SbomFormat);
+    const sbom = await shownSbom(req.nodeId, imageRef, await svc.generateSBOM(imageRef, formatRaw as SbomFormat));
     const safeName = imageRef.replace(/[^a-zA-Z0-9._-]/g, '_');
     const ext = formatRaw === 'spdx-json' ? 'spdx.json' : 'cdx.json';
     res.setHeader('Content-Type', 'application/json');

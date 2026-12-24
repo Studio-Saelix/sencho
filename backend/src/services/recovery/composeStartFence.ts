@@ -7,7 +7,7 @@ import { gitSecretsAreaBase } from '../gitops/managedPaths';
 import { parseEffectiveModel, type EffectiveModel } from '../preflight/effectiveModel';
 import { MAX_COMPOSE_INPUT_BYTES } from '../../helpers/composeExpansionGuard';
 import { readComposeInputWithinCap } from '../../helpers/composeInputReadSink';
-import { composeActionIndex } from '../../helpers/composeInvocation';
+import { actionServices, composeActionIndex } from '../../helpers/composeInvocation';
 import { prepareFileWorkAdmission, spawnUnderLease, type ComposeProcessInput } from '../../helpers/composeArgvFence';
 import { DataRestoreFenceError } from '../../helpers/dataRestoreFenceError';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
@@ -44,8 +44,6 @@ import { mapLimited, RENDER_CONCURRENCY } from './volumeSources';
 const START_ACTIONS: ReadonlySet<string> = new Set(['up', 'create', 'run', 'start', 'restart']);
 /** The ones that start the containers a project already has, as they are. */
 const EXISTING_CONTAINER_ACTIONS: ReadonlySet<string> = new Set(['start', 'restart']);
-/** Flags of those actions whose value is the next argument, so it is not read as a service name. */
-const ACTION_VALUE_FLAGS: ReadonlySet<string> = new Set(['--pull', '--scale', '--timeout', '-t', '--wait-timeout']);
 
 /** The pull policies under which Compose runs the image the node has. */
 const KEEPS_LOCAL_IMAGE: ReadonlySet<string> = new Set(['missing', 'if_not_present', 'never']);
@@ -120,15 +118,6 @@ async function mayReadOtherFiles(paths: readonly string[]): Promise<boolean> {
   return found.includes(true);
 }
 
-/** Whether an action names services. Compose then starts them whatever profile they are in. */
-function namesServices(args: readonly string[]): boolean {
-  for (let i = composeActionIndex(args) + 1; i < args.length; i += 1) {
-    if (!args[i].startsWith('-')) return true;
-    if (ACTION_VALUE_FLAGS.has(args[i])) i += 1;
-  }
-  return false;
-}
-
 /** The node Compose runs on: this instance's own. The default node can be a remote one. */
 function localNodeId(): number {
   const nodeId = NodeRegistry.getInstance().getLocalNodeId();
@@ -144,7 +133,7 @@ function localNodeId(): number {
  */
 async function renderModel({ input, inputPaths }: StartCommand): Promise<Record<string, unknown>> {
   const globalFlags = input.args.slice(0, composeActionIndex(input.args));
-  const profiles = namesServices(input.args) ? ['--profile', '*'] : [];
+  const profiles = actionServices(input.args).length > 0 ? ['--profile', '*'] : [];
   const admission = await prepareFileWorkAdmission(inputPaths ?? [], input.cwd);
   // A stack runs in its own directory or in a decrypt overlay, nowhere else.
   // CodeQL credits one check on every path, and only outside a callback, so the

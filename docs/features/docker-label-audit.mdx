@@ -122,6 +122,7 @@ For the **Fleet** tab specifically, the gate is evaluated against the active (no
 
 ## Limitations
 
+- **Labels from outside a repository are left out.** For a stack from Git, neither view shows a label that can come from a `label_file`, or from an image build, outside the repository. The Compose Labels tab names the label file, and an affected container says that labels are not shown. See [What a pull materializes](/features/git-sources#what-a-pull-materializes).
 - **Read-only.** Neither view can add, edit, or remove a label. To change a label, edit the compose file directly and redeploy the stack; see [Editing the stack](/features/editor).
 - **Live, not stored.** Every time you open a tab, switch layouts, or press Refresh, Sencho re-fetches current state from Docker. There is no history and no point-in-time snapshot to compare against.
 - **An authored origin is absent when the source cannot be decided.** A label file that cannot be read, a Compose layer or `extends` base that cannot be parsed, a duplicate key, an unreadable alias, an interpolated value or `label_file` path, a `!reset` or `!override` marker, or a declaration outside the stack shows the reason word and no link. The value and its provenance classification are unchanged.

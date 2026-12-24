@@ -187,6 +187,31 @@ describe('the fence record', () => {
     )).rejects.toMatchObject({ errorClass: 'fence_unavailable' });
     expect(intents.RestoreIntentStore.getInstance().get(intentId)?.fenceState).toBe('release_failed');
   });
+
+  it.each([['leaves out', 'build'], ['logs', '']])('%s why Docker does not start a container when a stack from Git used "%s" from outside', async (kind, inputs) => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const nodeId = NodeRegistryModule.NodeRegistry.getInstance().getDefaultNodeId();
+    DatabaseService.getInstance().setSystemState(`git_outside_inputs:${nodeId}:built`, inputs);
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const intentId = seedIntent('swapped');
+    const fake = fakeDocker({ containers: [container({ Id: 'c1' })] });
+    const getContainer = fake.docker.getContainer.bind(fake.docker);
+    let refused = false;
+    // Docker refuses the start, and then does not say which stack the container is of.
+    fake.docker.getContainer = ((id: string) => {
+      const found = getContainer(id);
+      const inspect = found.inspect.bind(found);
+      return Object.assign(found, {
+        start: () => { refused = true; return Promise.reject(Object.assign(new Error('unable to find user zorp'), { statusCode: 500 })); },
+        inspect: () => (refused ? Promise.reject(new Error('no answer')) : inspect()),
+      });
+    }) as typeof getContainer;
+    fence.RestoreFenceStore.getInstance().recordMembers(intentId, [member()]);
+    await expect(fence.releaseRestoreFence(intentId, fake.docker, { restart: true, nodeId })).rejects.toMatchObject({ errorClass: 'fence_unavailable' });
+    const text = JSON.stringify(logged.mock.calls);
+    expect(text.includes('zorp')).toBe(kind === 'logs');
+    expect(text.includes('Docker could not start the container')).toBe(kind === 'leaves out');
+  });
 });
 
 describe('what the fence closes', () => {
