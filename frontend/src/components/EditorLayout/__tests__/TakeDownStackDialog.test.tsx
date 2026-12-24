@@ -111,6 +111,7 @@ describe('TakeDownStackDialog', () => {
                 confirmContainers={[
                     { id: 'a'.repeat(64), name: 'plex-web-1', service: 'web', folder: '/srv/old/plex', oneOff: false },
                     { id: 'b'.repeat(64), name: null, service: 'job', folder: 'op-1', oneOff: true },
+                    { id: 'c'.repeat(64), name: 'odd', service: null, folder: '', oneOff: false },
                 ]}
                 onConfirm={onConfirm}
             />,
@@ -120,8 +121,9 @@ describe('TakeDownStackDialog', () => {
         expect(items.map((item) => item.textContent)).toEqual([
             'plex-web-1service web · from /srv/old/plex · aaaaaaaaaaaa',
             'bbbbbbbbbbbbservice job · one-off · from op-1',
+            'oddno folder recorded · cccccccccccc',
         ]);
-        expect(screen.getByText(/Cancel if any of them belongs to another project/)).toBeInTheDocument();
+        expect(screen.getByText(/Cancel if any belongs to another project/)).toBeInTheDocument();
         expect(screen.getByText(/anonymous volumes is lost/)).toBeInTheDocument();
         expect(screen.queryByTestId('take-down-remove-volumes')).toBeNull();
 

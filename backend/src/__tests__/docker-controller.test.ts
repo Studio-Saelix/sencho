@@ -4972,7 +4972,7 @@ describe('DockerController - Stack Detail follows ownership', () => {
     CacheService.getInstance().flush();
   });
 
-  it('drops a compose-ps container whose paths name another stack', async () => {
+  it('drops a compose-ps container started from another stack\'s folder', async () => {
     allStacksRef.current = ['collide', 'victim'];
     const dc = DockerController.getInstance(1);
     spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([{
@@ -4990,13 +4990,33 @@ describe('DockerController - Stack Detail follows ownership', () => {
       Status: 'Up',
       Labels: {
         'com.docker.compose.project': 'collide',
-        'com.docker.compose.project.working_dir': '/test/compose/collide',
+        'com.docker.compose.project.working_dir': '/test/compose/victim',
         'com.docker.compose.project.config_files':
           '/test/compose/collide/compose.yaml,/test/compose/victim/compose.yaml',
       },
     }]);
 
     await expect(dc.getContainersByStack('collide')).resolves.toEqual([]);
+  });
+
+  it.each([
+    ['are a path of another system', { 'com.docker.compose.project.working_dir': 'C:\\Users\\me\\shop', 'com.docker.compose.project.config_files': 'C:\\Users\\me\\shop\\compose.yaml' }],
+    ['are missing', {}],
+    ['name two stacks', { 'com.docker.compose.project.working_dir': '/test/compose/collide', 'com.docker.compose.project.config_files': '/test/compose/victim/compose.yaml' }],
+  ])('reaches a container of the project whose folder labels %s, for Stop and for the status', async (_label, labels) => {
+    allStacksRef.current = ['collide', 'victim'];
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'odd', Names: ['/odd'], State: 'running', Status: 'Up', Created: 1000,
+      Labels: { 'com.docker.compose.project': 'collide', ...labels },
+    }]);
+
+    expect((await dc.getContainersByStack('collide')).map((c) => c.Id)).toEqual(['odd']);
+    expect(await dc.getContainersByStack('victim')).toEqual([]);
+    const statuses = await dc.getBulkStackStatuses(['collide', 'victim']);
+    expect(statuses.collide).toMatchObject({ status: 'running', running: 1 });
+    expect(statuses.victim.status).toBe('unknown');
   });
 
   it('lists an owned container Compose ps missed', async () => {
@@ -5897,6 +5917,93 @@ describe('DockerController - teardown project claim', () => {
       expect(refused.containerIds).toHaveLength(21);
       expect(refused.containerIds?.at(-1)).toBe('and 3 more');
       expect(refused.confirm).toHaveLength(23);
+    });
+  });
+
+  describe('with a container whose folder labels cannot say where it came from', () => {
+    const WORKING_DIR = 'com.docker.compose.project.working_dir';
+    const CONFIG_FILES = 'com.docker.compose.project.config_files';
+    const own = '/test/compose/shop';
+    const odd = (id: string, state: string, labels: Record<string, string>) => ({
+      Id: id, State: state, Names: [`/${id}`], Labels: { 'com.docker.compose.project': 'shop', ...labels },
+    });
+
+    beforeEach(() => {
+      allStacksRef.current = ['shop', 'other', 'third'];
+      composeDirRef.current = '/test/compose';
+      CacheService.getInstance().flush();
+      vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+        const stack = /\/(shop|other|third)\/compose\.yaml$/.exec(String(filePath))?.[1];
+        if (stack) return `name: ${stack}\nservices:\n  web:\n    image: alpine\n`;
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+      vi.spyOn(fs, 'stat').mockImplementation(async (target) => {
+        if (String(target).startsWith('/test/compose/')) return { isDirectory: () => true } as never;
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+    });
+
+    describe.each([
+      ['a folder of another system', { [WORKING_DIR]: 'C:\\Users\\me\\shop', [CONFIG_FILES]: 'C:\\Users\\me\\shop\\compose.yaml' }, 'whose recorded Compose folder is not a path on this host (C:\\Users\\me\\shop)'],
+      ['no folder', {}, 'that records no Compose folder'],
+      ['no folder and a config file of this stack', { [CONFIG_FILES]: `${own}/compose.yaml` }, 'that records no Compose folder'],
+      ['this stack\'s folder and another stack\'s config file', { [WORKING_DIR]: own, [CONFIG_FILES]: '/test/compose/other/compose.yaml' }, 'whose Compose labels name the folders of more than one stack'],
+    ] as Array<[string, Record<string, string>, string]>)('%s', (_label, labels, reason) => {
+      it.each(['running', 'exited'])('is refused by every action while %s', async (state) => {
+        mockDocker.listContainers.mockResolvedValue([odd('odd', state, labels)]);
+        const controller = DockerController.getInstance(1);
+        const refusal = {
+          safe: false,
+          reason: `the Compose project has a ${state === 'running' ? 'running' : 'stopped'} container (odd) ${reason}`,
+          remedy: REMOVED_FOLDER_REMEDY,
+          containerIds: ['odd'],
+        };
+
+        expect(await controller.upProjectClaim('shop', 'shop')).toEqual(refusal);
+        expect(await controller.teardownProjectClaim('shop', 'shop', { forDelete: true })).toEqual(refusal);
+        expect(await controller.teardownProjectClaim('shop', 'shop', { requireVolumeAttribution: true })).toEqual(refusal);
+        expect(await (controller as unknown as { volumeCleanupClaim: (stack: string, project: string) => Promise<unknown> })
+          .volumeCleanupClaim('shop', 'shop')).toMatchObject({ safe: false, reason: 'container-outside-stack', container: { reason: refusal.reason } });
+
+        const down = await controller.teardownProjectClaim('shop', 'shop');
+        const confirmed = await controller.teardownProjectClaim('shop', 'shop', { confirmed: new Set(['odd']) });
+        if (state === 'running') {
+          expect(down).toEqual(refusal);
+          expect(confirmed).toEqual(refusal);
+        } else {
+          expect(down).toEqual({
+            ...refusal,
+            confirm: [{ id: 'odd', name: 'odd', service: null, folder: labels[WORKING_DIR] ?? '', oneOff: false }],
+          });
+          expect(confirmed).toEqual({ safe: true, accepted: ['odd'] });
+        }
+      });
+
+      it.each(['running', 'exited'])('keeps a confirmation of another container from going ahead while %s and unlisted', async (state) => {
+        const moved = odd('moved', 'exited', { [WORKING_DIR]: '/srv/old/shop', [CONFIG_FILES]: '/srv/old/shop/compose.yaml' });
+        mockDocker.listContainers.mockResolvedValue([moved, odd('odd', state, labels)]);
+
+        const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop', { confirmed: new Set(['moved']) });
+
+        expect(result).toMatchObject({ safe: false, reason: expect.stringContaining('(odd)') });
+        expect(result.accepted).toBeUndefined();
+        expect(result.confirm?.map((entry) => entry.id)).toEqual(state === 'running' ? undefined : ['moved', 'odd']);
+      });
+    });
+
+    it.each(['running', 'exited'])('names the folder of a %s container whose labels name two other stacks', async (state) => {
+      mockDocker.listContainers.mockResolvedValue([odd('odd', state, {
+        [WORKING_DIR]: '/test/compose/other', [CONFIG_FILES]: '/test/compose/third/compose.yaml',
+      })]);
+      const controller = DockerController.getInstance(1);
+      const refusal = {
+        safe: false,
+        reason: `the Compose project has a ${state === 'running' ? 'running' : 'stopped'} container (odd) from another folder (/test/compose/other)`,
+        remedy: foreignFolderRemedy('shop', '/test/compose/other'),
+        containerIds: ['odd'],
+      };
+      expect(await controller.upProjectClaim('shop', 'shop')).toEqual(refusal);
+      expect(await controller.teardownProjectClaim('shop', 'shop', { confirmed: new Set(['odd']) })).toEqual(refusal);
     });
   });
 

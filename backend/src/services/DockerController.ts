@@ -177,7 +177,7 @@ export interface TakeDownConfirmation {
   /** Null when it can come from a decrypted value. */
   name: string | null;
   service: string | null;
-  /** The folder that started it, or the operation id of a decrypt folder. */
+  /** The folder that started it, or the operation id of a decrypt folder. Empty when none is recorded. */
   folder: string;
   oneOff: boolean;
 }
@@ -195,6 +195,14 @@ interface ForeignContainer {
   refusal: ForeignContainerRefusal;
   onDisk: boolean;
   stopped: boolean;
+}
+
+/** The Compose folder a container that is not this stack's records. */
+interface ForeignFolder {
+  dir: string;
+  onDisk: boolean;
+  /** Why the labels cannot tell which folder started the container. */
+  unusable?: 'missing' | 'not-a-path' | 'disagree';
 }
 
 /** How many container ids a refusal repeats; the take down dialog lists them all. */
@@ -1655,13 +1663,14 @@ class DockerController {
     // is another claim on the project and its volumes. No stack folder on the
     // roster may prove it, so read the containers before deciding the project
     // is unused.
+    const absDirToStack = DockerController.buildAbsDirMap(roster.stacks, baseDir);
     const containers = await this.docker.listContainers({ all: true }) as ClaimContainer[];
     for (const container of containers) {
       const claimed = container.Labels?.['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
       // `teardownProjectClaim` decides about a leftover one-off.
       if (DockerController.isComposeOneOff(container.Labels) && DockerController.isStoppedContainer(container)) continue;
-      const foreign = await this.foreignContainer(container, stackName, project);
+      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
       if (foreign) return { safe: false, reason: 'container-outside-stack', container: foreign.refusal };
     }
     const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
@@ -1809,28 +1818,43 @@ class DockerController {
     container: ClaimContainer,
     stackName: string,
     project: string,
+    absDirToStack: Map<string, string>,
   ): Promise<ForeignContainer | null> {
     const labels = container.Labels ?? {};
     const folder = await DockerController.foreignWorkingDir(
       labels,
       path.join(this.composeBaseDir(), stackName),
       { nodeId: this.nodeId, stackName },
+      absDirToStack,
     );
     if (folder === null) return null;
     const stopped = DockerController.isStoppedContainer(container);
     const state = stopped ? 'stopped' : 'running';
-    const name = DockerController.containerDisplayName(container);
-    const refusal = this.decryptFolderRefusal(labels, stackName, folder.onDisk ? 'a container' : `a ${state} container`)
-      ?? (folder.onDisk
-        ? {
-          reason: `the Compose project has a ${state} container (${name}) from another folder (${folder.dir})`,
-          remedy: DockerController.foreignFolderRemedy(project, folder.dir),
-        }
-        : {
-          reason: `the Compose project has a ${state} container (${name}) from a folder that no longer exists (${path.basename(folder.dir)})`,
-          remedy: DockerController.REMOVED_FOLDER_REMEDY,
-        });
+    const subject = `the Compose project has a ${state} container (${DockerController.containerDisplayName(container)})`;
+    let refusal: ForeignContainerRefusal | null = this.decryptFolderRefusal(
+      labels, stackName, folder.onDisk ? 'a container' : `a ${state} container`,
+    );
+    if (!refusal && folder.onDisk) {
+      refusal = {
+        reason: `${subject} from another folder (${folder.dir})`,
+        remedy: DockerController.foreignFolderRemedy(project, folder.dir),
+      };
+    }
+    refusal ??= {
+      reason: `${subject} ${DockerController.unplacedFolderReason(folder)}`,
+      remedy: DockerController.REMOVED_FOLDER_REMEDY,
+    };
     return { container, refusal, onDisk: folder.onDisk, stopped };
+  }
+
+  /** What a refusal says about a container whose folder is not on disk or not known. */
+  private static unplacedFolderReason(folder: ForeignFolder): string {
+    switch (folder.unusable) {
+      case 'missing': return 'that records no Compose folder';
+      case 'not-a-path': return `whose recorded Compose folder is not a path on this host (${folder.dir})`;
+      case 'disagree': return 'whose Compose labels name the folders of more than one stack';
+      default: return `from a folder that no longer exists (${path.basename(folder.dir)})`;
+    }
   }
 
   /**
@@ -2160,7 +2184,6 @@ class DockerController {
       const claimed = labels['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
       const directory = DockerController.stackForPathLabels(labels, absDirToStack);
-      if (directory.contradiction) continue;
       if (directory.stack !== null && directory.stack !== stackName) {
         // A one-off `run` container is a transient member of the project it
         // names, not a deployment of the folder it was started from: an
@@ -2195,7 +2218,7 @@ class DockerController {
           };
         }
       }
-      const foreign = await this.foreignContainer(container, stackName, project);
+      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
       if (!foreign) continue;
       const id = String(container.Id ?? '');
       if (canConfirm && foreign.stopped && !foreign.onDisk && options.confirmed?.has(id)) accepted.push(id);
@@ -2308,16 +2331,13 @@ class DockerController {
       const claimed = labels['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== normalizedProject) continue;
       const paths = DockerController.stackForPathLabels(labels, absDirToStack);
-      if (paths.contradiction) {
-        return {
-          safe: false,
-          reason: 'a container of the Compose project has path labels that disagree',
-        };
-      }
       // The files a container names do not make it this stack's when it was
-      // started from a decrypt folder: only the record of that folder does.
-      const needsRecord = this.startedFromUnclaimedDecryptFolder(labels, stackName);
-      if (paths.stack === stackName && !needsRecord) continue;
+      // started from a decrypt folder (only the record of that folder does),
+      // or when its labels record no usable folder or disagree.
+      const labelsDecide = !paths.contradiction
+        && path.isAbsolute(labels['com.docker.compose.project.working_dir'] ?? '')
+        && !this.startedFromUnclaimedDecryptFolder(labels, stackName);
+      if (labelsDecide && paths.stack === stackName) continue;
       if (paths.stack !== null && paths.stack !== stackName) {
         if (DockerController.isComposeOneOff(labels)) {
           return {
@@ -2332,8 +2352,8 @@ class DockerController {
           remedy: DockerController.leftoverContainersRemedy(normalizedProject, paths.stack),
         };
       }
-      if (!needsRecord && DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
-      const foreign = await this.foreignContainer(container, stackName, normalizedProject);
+      if (labelsDecide && DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
+      const foreign = await this.foreignContainer(container, stackName, normalizedProject, absDirToStack);
       if (foreign) unplaced.push(foreign);
     }
     if (unplaced.length > 0) return { safe: false, ...DockerController.foreignContainersRefusal(unplaced) };
@@ -4580,6 +4600,28 @@ class DockerController {
   }
 
   /**
+   * The stack a container belongs to by its project name alone, when its path
+   * labels cannot say which folder started it. `resolveContainerStack` leaves
+   * such a container out, which also keeps it out of prune. Stop and the stack
+   * status still have to reach it: a take down asks about it only once it is
+   * stopped. A container started from another stack's folder stays with that
+   * stack.
+   */
+  private static stackForUnplacedContainer(
+    labels: Record<string, string> | undefined,
+    projectToStack: Map<string, string>,
+    absDirToStack: Map<string, string>,
+  ): string | null {
+    const project = labels?.['com.docker.compose.project'];
+    const stack = project ? projectToStack.get(project) : undefined;
+    if (!labels || !stack || !DockerController.stackForPathLabels(labels, absDirToStack).contradiction) return null;
+    const folderOwner = DockerController.stackForPath(
+      labels['com.docker.compose.project.working_dir'] ?? '', absDirToStack,
+    );
+    return folderOwner === null || folderOwner === stack ? stack : null;
+  }
+
+  /**
    * Resolves the effective Compose project name of every stack on the node.
    * Claims come from the authored invocation Compose would run, never from a
    * reimplementation. A project claimed by more than one stack is ambiguous and
@@ -4709,7 +4751,7 @@ class DockerController {
     for (const container of allContainers as any[]) {
       let stackDir = DockerController.resolveContainerStack(
         container.Labels, projectToStack, knownStackSet, absDirToStack, resolvedBase,
-      );
+      ) ?? DockerController.stackForUnplacedContainer(container.Labels, projectToStack, absDirToStack);
       if (!stackDir) {
         // Only a container whose project label maps to no single stack can be
         // attributed by its folder. A label naming another known stack stays
@@ -5112,12 +5154,12 @@ class DockerController {
       // A container belongs here when ownership resolves to this stack, or
       // when the project identity is merely unestablished (colliding claim,
       // empty project name, unreadable Compose identity) and the directory
-      // labels name only this stack. A label that names another stack, or a
-      // path contradiction, still excludes it.
+      // labels name only this stack. A folder of another stack still excludes
+      // it (see `stackForUnplacedContainer` for labels that disagree).
       const owns = (labels: Record<string, string> | undefined): boolean => {
         const ownership = DockerController.resolveContainerStack(
           labels, projectToStack, knownSet, absDirToStack, resolvedBase,
-        );
+        ) ?? DockerController.stackForUnplacedContainer(labels, projectToStack, absDirToStack);
         if (ownership === stackName) return true;
         if (ownership !== null) return false;
         if (stackHasEstablishedProject) return false;
@@ -5319,6 +5361,11 @@ class DockerController {
    * `--project-directory` may point elsewhere. A decrypt overlay is not such a
    * directory, so for one only the record counts.
    *
+   * It is never this stack's when the folder is not recorded, is not a path on
+   * this host (a project started on another system), or disagrees with the
+   * config files about which stack it is. Such labels do not tell which folder
+   * started the container, so it is reported as one Sencho cannot find.
+   *
    * A folder on disk is a live project somewhere else, even when it holds no
    * Compose file any more. A folder that is not on disk may have been moved or
    * removed, or may be one Sencho cannot see, such as a host folder that is not
@@ -5328,13 +5375,19 @@ class DockerController {
     labels: Record<string, string>,
     stackDir: string,
     own: { nodeId: number; stackName: string },
-  ): Promise<{ dir: string; onDisk: boolean } | null> {
+    absDirToStack: Map<string, string>,
+  ): Promise<ForeignFolder | null> {
     const workingDir = labels['com.docker.compose.project.working_dir'];
-    if (!workingDir || !path.isAbsolute(workingDir)) return null;
+    if (!workingDir) return { dir: '', onDisk: false, unusable: 'missing' };
+    if (!path.isAbsolute(workingDir)) return { dir: workingDir, onDisk: false, unusable: 'not-a-path' };
     if (isStackDecryptOverlayPath(workingDir, own.nodeId, own.stackName)) return null;
+    const disagree = DockerController.stackForPathLabels(labels, absDirToStack).contradiction;
     const lexical = path.resolve(workingDir);
-    if (DockerController.pathIsWithin(lexical, stackDir)) return null;
-    if (!hasDecryptOverlayForm(workingDir) && DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
+    if (DockerController.pathIsWithin(lexical, stackDir)) {
+      return disagree ? { dir: lexical, onDisk: false, unusable: 'disagree' } : null;
+    }
+    if (!disagree && !hasDecryptOverlayForm(workingDir)
+      && DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
     const dir = DockerController.realPathOrNull(lexical) ?? lexical;
     const onDisk = await fs.stat(dir).then(() => true, () => false);
     return { dir, onDisk };

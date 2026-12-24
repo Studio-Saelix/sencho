@@ -48,6 +48,9 @@ const compose = (value: string) => [
   '',
 ].join('\n');
 
+// A service-scoped update needs a second service.
+const withSide = (yaml: string) => yaml.replace('volumes:\n  data:', `  side:\n    image: ${IMAGE}\n    command: ["sleep", "600"]\nvolumes:\n  data:`);
+
 describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () => {
   let tmpDir: string;
   let composeDir: string;
@@ -93,6 +96,18 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     fs.writeFileSync(path.join(elsewhere, 'compose.yaml'), yaml);
     docker('compose', '--project-directory', elsewhere, '-p', project, 'up', '-d');
     fs.rmSync(elsewhere, { recursive: true });
+  };
+  // A container of the project with the Compose folder labels given here.
+  const startLabelled = (project: string, name: string, labels: Record<string, string>) => {
+    const all: Record<string, string> = {
+      'com.docker.compose.project': project,
+      'com.docker.compose.service': 'web',
+      'com.docker.compose.container-number': '1',
+      'com.docker.compose.oneoff': 'False',
+      ...labels,
+    };
+    return docker('run', '-d', '--init', '--name', name, '-v', `${project}_data:/data`,
+      ...Object.entries(all).flatMap(([key, value]) => ['--label', `${key}=${value}`]), IMAGE, 'sleep', '600');
   };
   const newProject = (prefix: string) => {
     const name = `${prefix}${randomUUID().slice(0, 8)}`;
@@ -224,8 +239,7 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
   it('leaves the same-named container of another project alone on a service update and restore', async () => {
     const stack = newProject('claimsvc');
     fs.mkdirSync(path.join(composeDir, stack));
-    const two = compose('mine').replace('volumes:\n  data:', `  side:\n    image: ${IMAGE}\n    command: ["sleep", "600"]\nvolumes:\n  data:`);
-    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), two);
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), withSide(compose('mine')));
     startElsewhere(stack, compose('theirs'));
     const theirs = only(stack);
     writeData(theirs, 'theirs');
@@ -236,6 +250,96 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     await expect(ComposeService.getInstance(nodeId).recreateServiceFromLocal(stack, 'web')).rejects.toThrow(/a running container/);
     expect(only(stack)).toBe(theirs);
     expect(docker('inspect', '-f', '{{.State.Running}}', theirs)).toBe('true');
+  });
+
+  const WINDOWS = {
+    'com.docker.compose.project.working_dir': 'C:\\Users\\me\\proj',
+    'com.docker.compose.project.config_files': 'C:\\Users\\me\\proj\\compose.yaml',
+  };
+  it.each([
+    ['is a Windows path', () => WINDOWS, /whose recorded Compose folder is not a path on this host/],
+    ['is missing', () => ({}), /that records no Compose folder/],
+    ['disagrees with the config file', (own: string, other: string) => ({
+      'com.docker.compose.project.working_dir': path.join(composeDir, own),
+      'com.docker.compose.project.config_files': path.join(composeDir, other, 'compose.yaml'),
+    }), /whose Compose labels name the folders of more than one stack/],
+  ])('keeps a container whose folder label %s until it is stopped and confirmed', async (_label, labels, reason) => {
+    const [stack, other] = [newProject('claimlabel'), newProject('claimother')];
+    for (const name of [stack, other]) {
+      fs.mkdirSync(path.join(composeDir, name));
+      fs.writeFileSync(path.join(composeDir, name, 'compose.yaml'), withSide(compose('mine')));
+    }
+    const kept = startLabelled(stack, `${stack}-web-1`, labels(stack, other));
+    writeData(kept, 'kept');
+
+    for (const state of ['running', 'stopped']) {
+      if (state === 'stopped') {
+        const statuses = await request(app).get('/api/stacks/statuses').set('Cookie', cookie);
+        expect(statuses.body[stack]).toMatchObject({ status: 'running' });
+        const stopped = await call('post', `${stack}/stop`);
+        expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+      }
+      expect(docker('inspect', '-f', '{{.State.Running}}', kept)).toBe(String(state === 'running'));
+      await expectRefused(stack, new RegExp(`a ${state} container \\(${stack}-web-1\\) ${reason.source}.* \\(container ids: ${kept.slice(0, 12)}\\)\\. .*stop the stack, then take it down with volumes kept`));
+      const service = await call('post', `${stack}/services/web/update`);
+      expect(service.status, JSON.stringify(service.body)).toBe(409);
+      const down = await call('post', `${stack}/down`, { confirmContainers: state === 'running' ? [kept] : [] });
+      expect(down.status, JSON.stringify(down.body)).toBe(409);
+      expect(only(stack)).toBe(kept);
+      expect(readData(stack)).toBe('kept');
+    }
+
+    await takeDownConfirming(stack, [kept]);
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(ids(stack)).toHaveLength(2);
+    expect(ids(stack)).not.toContain(kept);
+    expect(readData(stack)).toBe('kept');
+  });
+
+  it('removes nothing on a confirmation while a container it did not list is there', async () => {
+    const stack = newProject('claimlist');
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine'));
+    startElsewhere(stack, compose('theirs'));
+    const listed = only(stack);
+    docker('stop', '-t', '1', listed);
+    const asked = await call('post', `${stack}/down`);
+    expect(asked.body.confirmContainers.map((c: { id: string }) => c.id)).toEqual([listed]);
+
+    const unlisted = startLabelled(stack, `${stack}-web-9`, WINDOWS);
+    const answered = await call('post', `${stack}/down`, { confirmContainers: [listed] });
+    expect(answered.status, JSON.stringify(answered.body)).toBe(409);
+    expect(ids(stack).sort()).toEqual([listed, unlisted].sort());
+    expect(docker('inspect', '-f', '{{.State.Running}}', unlisted)).toBe('true');
+  });
+
+  it.each(['deploy', 'update', 'services/web/update'])('leaves a project alone that starts while the image of a %s is built', async (action) => {
+    const stack = newProject('claimlate');
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), withSide(compose('mine'))
+      .replace(`    image: ${IMAGE}`, `    build:\n      context: .\n      dockerfile_inline: |\n        FROM ${IMAGE}\n        RUN sleep 12 && echo ${stack}`));
+
+    const pending = Promise.resolve(call('post', `${stack}/${action}`));
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    startElsewhere(stack, compose('theirs'));
+    const theirs = only(stack);
+    // Still building, so the check before the build found nothing.
+    expect(docker('image', 'ls', '-q', `${stack}-web`)).toBe('');
+    const res = await pending;
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.code).toBe('project_claim_conflict');
+    expect(docker('image', 'ls', '-q', `${stack}-web`)).not.toBe('');
+    expect(only(stack)).toBe(theirs);
+    expect(docker('inspect', '-f', '{{.State.Running}}', theirs)).toBe('true');
+    docker('image', 'rm', '-f', `${stack}-web`);
+
+    // With the name free again the same stack deploys.
+    docker('rm', '-f', theirs);
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    docker('image', 'rm', '-f', `${stack}-web`);
   });
 
   it('uses the project name Compose resolves when COMPOSE_PROJECT_NAME is empty', async () => {
@@ -260,6 +364,25 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
     // A stack whose name Sencho cannot read stands in the way of other deletes.
     expect((await call('delete', stack)).status).toBe(200);
+  });
+
+  it('deploys a service whose image is built because no registry has it, and keeps that image on the next deploy', async () => {
+    const stack = newProject('claimbuilt');
+    const image = `localhost:1/${stack}:dev`;
+    const file = path.join(composeDir, stack, 'compose.yaml');
+    fs.mkdirSync(path.dirname(file));
+    const yaml = compose('one').replace(`    image: ${IMAGE}`, `    image: ${image}\n    build:\n      context: .\n      dockerfile_inline: |\n        FROM ${IMAGE}`);
+    fs.writeFileSync(file, yaml);
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    const built = docker('image', 'inspect', '-f', '{{.Id}}', image);
+
+    fs.writeFileSync(file, yaml.replace('VALUE: one', 'VALUE: two').replace(`FROM ${IMAGE}`, `FROM ${IMAGE}\n        RUN echo ${stack}`));
+    expect((await call('post', `${stack}/deploy`)).status).toBe(200);
+    expect(docker('exec', only(stack), 'printenv', 'VALUE')).toBe('two');
+    expect(docker('image', 'inspect', '-f', '{{.Id}}', image)).toBe(built);
+    docker('rm', '-f', only(stack));
+    docker('image', 'rm', '-f', image);
   });
 
   it('takes a stack through stop, deploy, take down and delete with its own containers', async () => {

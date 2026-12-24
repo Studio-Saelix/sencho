@@ -61,8 +61,8 @@ export function TakeDownStackDialog({
             {asking && (
                 <>
                     <p className="text-sm text-stat-subtitle">
-                        Nothing was taken down yet. These stopped containers use this stack&apos;s Compose project, but
-                        nothing shows that this stack started them. Cancel if any of them belongs to another project.
+                        These stopped containers use this stack&apos;s Compose project, but nothing shows that this
+                        stack started them. Cancel if any belongs to another project.
                     </p>
                     <ul
                         aria-label="Containers to remove"
@@ -77,7 +77,7 @@ export function TakeDownStackDialog({
                                     {[
                                         container.service && `service ${container.service}`,
                                         container.oneOff && 'one-off',
-                                        container.folder && `from ${container.folder}`,
+                                        container.folder ? `from ${container.folder}` : 'no folder recorded',
                                         container.name && container.id.slice(0, 12),
                                     ].filter(Boolean).join(' · ')}
                                 </p>
@@ -85,7 +85,7 @@ export function TakeDownStackDialog({
                         ))}
                     </ul>
                     <p className="text-sm text-stat-subtitle">
-                        Taking down removes them. Data inside the containers and in anonymous volumes is lost.
+                        Data inside the containers and in anonymous volumes is lost.
                     </p>
                 </>
             )}
