@@ -12,12 +12,12 @@
  * cannot be established the image is reported as unproven and the gate decides
  * it like any other scan that could not complete.
  */
-import { promises as fs } from 'fs';
-import os from 'os';
 import path from 'path';
+import { withCapturedProject } from '../helpers/capturedProject';
 import { effectiveServicePlatform, nodePlatformFor } from './candidateImage';
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './DatabaseService';
 import DockerController from './DockerController';
+import { FileSystemService } from './FileSystemService';
 import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
 import type { StackRecoveryServiceCapture } from './recoveryServicesJson';
 import { parseImageRef } from './registry-api';
@@ -289,18 +289,21 @@ export async function checkHeldImages(
 
 /** The platforms the captured project gives its services, read from a private copy of its files. */
 async function capturedServicePlatforms(row: StackUpdateRecoveryGenerationRow): Promise<ServicePlatforms> {
-  if (!row.content_path) throw new Error('the rollback point holds no project files');
-  const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-captured-project-'));
-  try {
-    const { node_id: nodeId, stack_name: stackName, content_path: contentPath } = row;
-    await RollbackGenerationStore.copyPresentFilesToDir(nodeId, stackName, contentPath, staging);
-    const { invocation } = await RollbackGenerationStore.readVerifiedGeneration(nodeId, stackName, contentPath);
-    const { ComposeService } = await import('./ComposeService');
-    return await ComposeService.getInstance(nodeId)
-      .servicePlatforms(stackName, { dir: staging, invocation: invocation ?? null });
-  } finally {
-    await fs.rm(staging, { recursive: true, force: true });
-  }
+  const { node_id: nodeId, stack_name: stackName, content_path: contentPath } = row;
+  if (!contentPath) throw new Error('the rollback point holds no project files');
+  const baseDir = path.resolve(FileSystemService.getInstance(nodeId).getBaseDir());
+  const liveStackDir = path.resolve(baseDir, stackName);
+  if (!liveStackDir.startsWith(baseDir + path.sep)) throw new Error('the stack folder is not valid');
+  const { invocation, uncapturedRelativePaths } = await RollbackGenerationStore
+    .readVerifiedGeneration(nodeId, stackName, contentPath);
+  const { ComposeService } = await import('./ComposeService');
+  return withCapturedProject(
+    liveStackDir,
+    (dir) => RollbackGenerationStore.copyPresentFilesToDir(nodeId, stackName, contentPath, dir),
+    uncapturedRelativePaths ?? [],
+    (project) => ComposeService.getInstance(nodeId)
+      .servicePlatforms(stackName, { project, invocation: invocation ?? null }),
+  );
 }
 
 /**

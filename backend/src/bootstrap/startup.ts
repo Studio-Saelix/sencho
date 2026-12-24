@@ -45,6 +45,7 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { PORT } from '../helpers/constants';
 import { isNativeTlsEnabled } from '../helpers/nativeTls';
 import { sweepDockerAuthTempDirs, classifyDockerAuthChildName } from '../helpers/dockerAuthTempDir';
+import { sweepOrphanedCapturedProjects } from '../helpers/capturedProject';
 import { sweepStaleDigestPinDirs } from '../helpers/digestPinTempDir';
 import { recordRegistryDeliveryEvent } from '../helpers/registryDeliveryEvidence';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
@@ -592,6 +593,9 @@ export async function startServer(server: Server): Promise<void> {
   });
   sweepStaleDigestPinDirs().catch((err) => {
     console.warn('[Compose] Digest-pin temp dir sweep failed:', (err as Error).message);
+  });
+  sweepOrphanedCapturedProjects().catch((err) => {
+    console.warn('[Compose] Captured project sweep failed:', (err as Error).message);
   });
 
   const isPilotAgent = isPilotMode();

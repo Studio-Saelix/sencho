@@ -20,8 +20,8 @@ import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJs
 
 const { restoreFromContext, project } = vi.hoisted(() => ({
   restoreFromContext: vi.fn(),
-  /** What Compose answers for the project files: each service's platform, and the project environment. */
-  project: { services: {} as Record<string, { platform?: string }>, environment: '', fails: false, stderr: '', output: null as string | null },
+  /** What Compose answers for the project files: each service's platform, and the project's default one. */
+  project: { services: {} as Record<string, { platform?: string }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null },
 }));
 
 vi.mock('../services/composeProjectContext', async () => {
@@ -41,7 +41,7 @@ vi.mock('child_process', async () => {
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
       setImmediate(() => {
         child.stdout.emit('data', Buffer.from(
-          args.includes('--environment') ? project.environment : project.output ?? JSON.stringify({ services: project.services }),
+          project.output ?? JSON.stringify({ services: project.services, 'x-sencho-platform': project.defaultPlatform }),
         ));
         if (project.fails) child.stderr.emit('data', Buffer.from(project.stderr));
         child.emit('close', project.fails && args.includes('config') ? 1 : 0);
@@ -189,7 +189,7 @@ beforeEach(() => {
   scanned.length = 0;
   variants.clear();
   listsVariants = true;
-  Object.assign(project, { services: {}, environment: '', fails: false, stderr: '', output: null });
+  Object.assign(project, { services: {}, defaultPlatform: '', fails: false, stderr: '', output: null });
   for (const imageId of [PASSING, BLOCKED, OTHER]) local.set(imageId, imageId);
   restoreFromContext.mockReset().mockResolvedValue(undefined);
   m.db.updateGlobalSettings({ security_scanner_unavailable: 'block', security_scan_failure: 'block', deploy_block_honor_suppressions: '1' });
@@ -377,7 +377,7 @@ describe('services that share one image ID on different platforms', () => {
     project.services = { web: {}, api: {} };
     point();
     expect(await rollback()).toEqual({ rolledBack: true });
-    project.environment = 'HOME=/root\nDOCKER_DEFAULT_PLATFORM=linux/386\n';
+    project.defaultPlatform = 'linux/386';
     expect(await panel()).toBe('prohibited');
     expect(await rollback()).toMatchObject({ policy: true });
   });
@@ -403,7 +403,7 @@ describe('services that share one image ID on different platforms', () => {
     ['the captured files do not have the service', () => { project.services = { web: {} }; }],
     ['the node no longer holds the variant', () => { project.services.api = { platform: 'linux/arm64' }; }],
     ['the platform is not readable', () => { project.services.api = { platform: 'a/b/c/d' }; }],
-    ['the project default is ambiguous', () => { project.environment = 'DOCKER_DEFAULT_PLATFORM=linux/386\nDOCKER_DEFAULT_PLATFORM=linux/amd64'; }],
+    ['the project default is not an answer', () => { project.defaultPlatform = undefined; }],
   ])('leaves it to the scan failure setting when %s', async (_name, arrange) => {
     variants.set(SHARED, { 'linux/amd64': 'clean', 'linux/386': 'clean' });
     point(arrange() ?? {});
