@@ -138,9 +138,12 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
 
   // `.env` is the stack's own file, whatever it links to.
   const fromGit = await isGitProject(stackName, nodeId);
+  const composeDir = path.resolve(sources.baseDir);
+  const stackDir = path.resolve(sources.stackDir);
+  // The inline containment check is the CodeQL path-injection barrier for the lookup.
   const linkedOutside = new Set(sources.envFiles.filter(({ resolvedPath, isInterpolationSource }) => fromGit
     && resolvedPath !== null && !isInterpolationSource
-    && !staysInFolder(sources.stackDir, path.relative(sources.stackDir, resolvedPath))));
+    && !(stackDir.startsWith(composeDir + path.sep) && staysInFolder(stackDir, path.relative(stackDir, resolvedPath)))));
 
   // Env-file provenance: each physical file contributes ONE source label and ONE
   // location, so the project `.env` doubling as `env_file: .env` is not a duplicate.

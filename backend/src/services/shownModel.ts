@@ -30,10 +30,13 @@ export async function shownModel(nodeId: number, stackName: string, rendered: st
     const listing = await compose.renderConfig(stackName, { noEnvResolution: true });
     if (listing.rendered === null) throw new Error(listing.stderr);
     const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
-    const { files, override } = outsideServiceFiles(
-      JSON.parse(listing.rendered),
-      [path.join(composeDir, stackName), path.join(await fsp.realpath(composeDir), stackName)],
-    );
+    const stackDirs = [composeDir, await fsp.realpath(composeDir)].map((base) => {
+      const stackDir = path.resolve(base, stackName);
+      // Inline barrier ahead of the lookups below (CodeQL path-injection).
+      if (!stackDir.startsWith(base + path.sep)) throw new Error('Invalid stack path');
+      return stackDir;
+    });
+    const { files, override } = outsideServiceFiles(JSON.parse(listing.rendered), stackDirs);
     outsideFiles = files;
     if (files.length === 0) return { parsed: full, full, outsideFiles };
     dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sencho-shown-model-'));

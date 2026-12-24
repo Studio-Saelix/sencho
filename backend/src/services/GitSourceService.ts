@@ -2088,7 +2088,11 @@ export class GitSourceService {
     ): Promise<{ ok: boolean; error?: string; whenDecrypted?: string }> {
         const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
         const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
-        const candidateAbs = validationRoot ?? path.join(dataDir, 'git-managed', String(nodeId), stackName, candidateRelPath);
+        const managedRoot = path.resolve(stackManagedRoot(stackName));
+        const stagedAbs = path.resolve(managedRoot, candidateRelPath);
+        // Inline barrier ahead of the reads below (CodeQL path-injection).
+        if (!stagedAbs.startsWith(managedRoot + path.sep)) return { ok: false, error: 'Invalid candidate path' };
+        const candidateAbs = validationRoot ?? stagedAbs;
         const localFiles = gitSourceLocalComposeFiles(composePaths);
 
         const args = ['compose'];
