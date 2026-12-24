@@ -62,7 +62,7 @@ vi.mock('../FleetView/hooks/useFleetUpdateStatus', () => ({
 }));
 vi.mock('../FleetView/hooks/useFleetOverview', async (importOriginal) => {
   const real = await importOriginal<typeof import('../FleetView/hooks/useFleetOverview')>();
-  const useStub = () => ({
+  const stubOverview = () => ({
     nodes: [],
     processedNodes: [],
     allNodes: [],
@@ -85,7 +85,7 @@ vi.mock('../FleetView/hooks/useFleetOverview', async (importOriginal) => {
     refreshing: false,
     fetchOverview: vi.fn(),
   });
-  return { useFleetOverview: (options: Parameters<typeof real.useFleetOverview>[0]) => (mocks.liveData ? real.useFleetOverview(options) : useStub()) };
+  return { useFleetOverview: (options: Parameters<typeof real.useFleetOverview>[0]) => (mocks.liveData ? real.useFleetOverview(options) : stubOverview()) };
 });
 vi.mock('../FleetView/hooks/useFleetPolling', () => ({ useFleetPolling: () => {} }));
 vi.mock('../FleetView/hooks/usePilotAttention', async (importOriginal) => {
