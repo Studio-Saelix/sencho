@@ -28,6 +28,7 @@ const IDENTITY: OperatorIdentityView = {
     activeKid: 'hk_0123456789abcdef0123456789abcdef',
     activeFingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
     retiredKids: [],
+    retiredKeys: [],
     state: 'pinned',
 };
 

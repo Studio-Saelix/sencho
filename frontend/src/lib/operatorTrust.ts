@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import type { StatusPathAnswer } from '@/components/ui/status-path';
 import type { StatusTone } from '@/lib/statusTone';
+import type { RetiredKeyOnNode } from '@/lib/operatorKeyRetirement';
 import { formatVersion } from '@/lib/version';
 
 /** The advisory pin state the hub derives from the key ids a node last reported. */
@@ -30,6 +31,8 @@ export interface OperatorIdentityView {
     activeFingerprint: string;
     retiredKids: string[];
     state: OperatorPinState;
+    /** Each key this hub has retired and whether this node still accepts it. */
+    retiredKeys: RetiredKeyOnNode[];
 }
 
 export interface OperatorPinView {

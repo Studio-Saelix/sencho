@@ -42,6 +42,7 @@ interface OverviewTabProps {
     onOpenNodeDetails: (nodeId: number) => void;
     /** Opens the remote-administration trust panel; only supplied with node:manage. */
     onOpenRemoteAdministration?: (nodeId: number) => void;
+    trustRefreshKey?: number;
     topologyMode: LayoutMode;
     onTopologyModeChange: (mode: LayoutMode) => void;
     topologyPositions: SavedPositions;
@@ -79,6 +80,7 @@ export function OverviewTab({
     onOpenMuteRulesWithPrefill,
     onOpenNodeDetails,
     onOpenRemoteAdministration,
+    trustRefreshKey,
     topologyMode,
     onTopologyModeChange,
     topologyPositions,
@@ -160,6 +162,7 @@ export function OverviewTab({
                                     onOpenMuteRulesWithPrefill={onOpenMuteRulesWithPrefill}
                                     onOpenDetails={onOpenNodeDetails}
                                     onOpenRemoteAdministration={onOpenRemoteAdministration}
+                                    trustRefreshKey={trustRefreshKey}
                                 />
                             ))}
                         </div>

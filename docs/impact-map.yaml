@@ -1501,7 +1501,6 @@ entries:
       - frontend/src/lib/operatorTrust.ts
       - frontend/src/lib/operatorKeyRetirement.ts
       - frontend/src/hooks/useOperatorTrust.ts
-      - frontend/src/hooks/useRetiredKeyStates.ts
       - frontend/src/components/FleetView/OperatorTrustIndicator.tsx
     pages:
       - docs/operations/operator-administration.mdx
