@@ -1696,38 +1696,65 @@ export class BlueprintService {
                 // is written. A newly created stack has no prior state and no
                 // rollback to offer.
                 let recoveryId: string | null = null;
+                let handedOff = false;
+                let tookUpUnstarted = false;
+                let handOffRecovery: (() => void) | undefined;
                 if (options.captureRecovery === true && !createdStack) {
                     const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                     const recoverySvc = StackUpdateRecoveryService.getInstance();
-                    const candidate = await recoverySvc.captureCandidate({
-                        nodeId,
-                        stackName,
-                        createdBy: 'blueprint-rollout',
-                        operationKind: 'deployment',
-                        gitopsBinding: options.recoveryBinding,
-                    });
-                    if (!recoverySvc.markAcquired(candidate.id)) {
-                        await recoverySvc.abandon(candidate.id);
-                        throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
+                    const unstarted = await recoverySvc.getUnstartedCurrent(
+                        nodeId, stackName, options.recoveryBinding?.gitops_generation_id ?? null,
+                    );
+                    if (unstarted) {
+                        // An earlier apply of this rollout ended before Compose
+                        // started and its point is the current one. This apply
+                        // takes it up with the up. Refused before that, it owns
+                        // no point and puts back only the compose file it found.
+                        handOffRecovery = () => {
+                            recoveryId = unstarted.id;
+                            handedOff = true;
+                            tookUpUnstarted = true;
+                            if (!recoverySvc.resumeUnstarted(unstarted.id)) {
+                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                            }
+                        };
+                    } else {
+                        const candidate = await recoverySvc.captureCandidate({
+                            nodeId,
+                            stackName,
+                            createdBy: 'blueprint-rollout',
+                            operationKind: 'deployment',
+                            gitopsBinding: options.recoveryBinding,
+                        });
+                        if (!recoverySvc.markAcquired(candidate.id)) {
+                            await recoverySvc.abandon(candidate.id);
+                            throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
+                        }
+                        recoveryId = candidate.id;
+                        // The handoff supersedes the stack's previous rollback
+                        // point, so the deploy runs it only when nothing can refuse
+                        // it any more. Until then the row is a candidate the catch
+                        // below abandons; after it, the row is the stack's current
+                        // point and the catch compensates it.
+                        handOffRecovery = () => {
+                            if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
+                                throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
+                            }
+                            handedOff = true;
+                            if (!recoverySvc.markReconciling(candidate.id)) {
+                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                            }
+                        };
                     }
-                    if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
-                        await recoverySvc.abandon(candidate.id);
-                        throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
-                    }
-                    // From here the row is the stack's current recovery point,
-                    // so every later failure path must settle it: the catch
-                    // below compensates it rather than leaving a current row
-                    // nothing owns.
-                    recoveryId = candidate.id;
                 }
+                let composeWritten = false;
                 try {
                     if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                        if (!StackUpdateRecoveryService.getInstance().markReconciling(recoveryId)) {
-                            throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
-                        }
+                        await StackUpdateRecoveryService.getInstance().markFilesReplaced(recoveryId);
                     }
                     await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
+                    composeWritten = true;
                     // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
                     await fs.removeAlternateRootComposeFiles(stackName);
                     if (options.digestPins) {
@@ -1761,6 +1788,7 @@ export class BlueprintService {
                             source: 'blueprint',
                             actor: 'system:blueprint',
                             digestPins: options.digestPins,
+                            beforeUp: handOffRecovery,
                         },
                         evaluatedDeployCandidateVerification(
                             stackName,
@@ -1782,13 +1810,17 @@ export class BlueprintService {
                     }
                     await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
                 } catch (err) {
-                    // A failed apply attempts to restore the project and the
-                    // runtime the recovery point captured, so the node is not
-                    // left running a half-applied generation. A restore that
+                    // An apply that fails once Compose may have started
+                    // attempts to restore the project and the runtime the
+                    // recovery point captured, so the node is not left running
+                    // a half-applied generation. One that stops earlier changed
+                    // no container, so only the files go back. A restore that
                     // cannot complete is logged and the original failure still
                     // surfaces.
-                    let restoreRan = false;
-                    if (recoveryId !== null) {
+                    let filesBack = !composeWritten;
+                    if (recoveryId !== null && !handedOff) {
+                        if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);
+                    } else if (recoveryId !== null) {
                         try {
                             // A data restore overwriting a compose file the
                             // restore's up names refuses it before any file
@@ -1797,18 +1829,13 @@ export class BlueprintService {
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
                                 async (overridePath, invocation, overlay) => {
-                                    try {
-                                        await ComposeService.getInstance(nodeId)
-                                            .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
-                                        restoreRan = true;
-                                    } catch (upError) {
-                                        // A refusal started nothing; any other
-                                        // failure may have recreated containers.
-                                        restoreRan = !(isDataRestoreFenceError(upError) || upError instanceof ComposeProjectClaimError);
-                                        throw upError;
-                                    }
+                                    await ComposeService.getInstance(nodeId)
+                                        .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
                                 },
                             );
+                            // The compose file this apply found is not the
+                            // one a taken-up point has just put back.
+                            if (recovered && tookUpUnstarted) previousComposeContent = null;
                             if (!recovered) {
                                 console.warn(
                                     '[BlueprintService] Recovery compensation did not complete for "%s"',
@@ -1857,13 +1884,66 @@ export class BlueprintService {
                             );
                         }
                     }
-                    if (restoreRan && err instanceof ComposeProjectClaimError) err.noteRestoreRan();
+                    if (recoveryId !== null && !handedOff) {
+                        await this.settleUnusedRecovery(recoveryId, nodeId, stackName, filesBack);
+                    }
                     throw err;
                 }
             },
             getRegistryDeliveryLockContext(),
         );
         return lock.ran ? { ran: true, ...(policyEvidence ? { policyEvidence } : {}) } : { ran: false, existingAction: lock.existing.action };
+    }
+
+    /**
+     * Put back the files a recovery point captured, without starting anything,
+     * for an apply that stopped before Compose was handed the up. False when
+     * they could not all be put back.
+     */
+    private async revertToCapturedFiles(recoveryId: string, stackName: string): Promise<boolean> {
+        try {
+            const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+            if (await StackUpdateRecoveryService.getInstance().revertToGenerationContent(recoveryId)) return true;
+        } catch (error) {
+            console.warn(
+                '[BlueprintService] Could not read back the captured files of "%s": %s',
+                sanitizeForLog(stackName),
+                sanitizeForLog(BlueprintService.formatError(error)),
+            );
+        }
+        console.warn(
+            '[BlueprintService] The captured files of "%s" were not all put back after an apply that started nothing',
+            sanitizeForLog(stackName),
+        );
+        return false;
+    }
+
+    /**
+     * Settle the recovery point of an apply that stopped before Compose was
+     * handed the up. The runtime is still the one the stack had, so the point is
+     * dropped and the earlier one stays current. If not every captured file
+     * could be put back, the point holds the only copy of the rest and is kept
+     * as the current one instead.
+     */
+    private async settleUnusedRecovery(
+        recoveryId: string,
+        nodeId: number,
+        stackName: string,
+        filesBack: boolean,
+    ): Promise<void> {
+        try {
+            const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+            const recoverySvc = StackUpdateRecoveryService.getInstance();
+            if (filesBack) await recoverySvc.abandon(recoveryId);
+            else recoverySvc.handoff(recoveryId, nodeId, stackName);
+        } catch (error) {
+            console.error(
+                '[BlueprintService] Failed to settle recovery point %s of "%s": %s',
+                sanitizeForLog(recoveryId),
+                sanitizeForLog(stackName),
+                sanitizeForLog(BlueprintService.formatError(error)),
+            );
+        }
     }
 
     private async withdrawLocal(blueprint: Blueprint, node: Node): Promise<DeployOutcome> {

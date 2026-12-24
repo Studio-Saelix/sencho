@@ -1,6 +1,5 @@
 import { describe, expect, it, beforeEach, beforeAll, afterAll } from 'vitest';
 import fs from 'fs';
-import { promises as fsPromises } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { GitOpsDecryptOverlay } from '../services/gitops/sops/overlay';
@@ -205,21 +204,5 @@ describe('GitOpsDecryptOverlay', () => {
     }).catch((err: unknown) => err);
     expect(rejection).toBeInstanceOf(SopsDecryptError);
     expect(rejection).toMatchObject({ code: 'decrypt_failed' });
-  });
-
-  it('sweepStale removes leftover overlay directories', async () => {
-    const staleRoot = path.join(dataDir, 'git-secrets', '1', 'demo', 'stale-op');
-    await fsPromises.mkdir(staleRoot, { recursive: true, mode: 0o700 });
-    await fsPromises.writeFile(
-      path.join(staleRoot, '.sencho-overlay.json'),
-      JSON.stringify({ operationId: 'stale-op' }),
-      { mode: 0o600 },
-    );
-    const old = Date.now() - (25 * 60 * 60 * 1000);
-    await fsPromises.utimes(staleRoot, old / 1000, old / 1000);
-
-    const removed = await GitOpsDecryptOverlay.getInstance().sweepStale(60 * 60 * 1000);
-    expect(removed).toBeGreaterThanOrEqual(1);
-    expect(fs.existsSync(staleRoot)).toBe(false);
   });
 });

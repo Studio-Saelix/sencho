@@ -53,8 +53,8 @@ describe('stored reads', () => {
     beforeEach(() => localStorage.clear());
     afterEach(() => localStorage.clear());
 
-    it('returns the fixed/default values on an empty cache', () => {
-        expect(currentSidebarMode()).toBe('fixed');
+    it('returns the resizable/default values on an empty cache', () => {
+        expect(currentSidebarMode()).toBe('resizable');
         expect(currentSidebarWidth()).toBe(SIDEBAR_WIDTH.default);
     });
 
@@ -76,8 +76,13 @@ describe('stored reads', () => {
         expect(currentSidebarWidth()).toBe(SIDEBAR_WIDTH.max);
     });
 
-    it('falls back to fixed on an unknown mode value', () => {
+    it('falls back to resizable on an unknown mode value', () => {
         localStorage.setItem(SIDEBAR_MODE_KEY, 'float');
+        expect(currentSidebarMode()).toBe('resizable');
+    });
+
+    it('keeps a saved Fixed choice', () => {
+        localStorage.setItem(SIDEBAR_MODE_KEY, 'fixed');
         expect(currentSidebarMode()).toBe('fixed');
     });
 });
@@ -177,12 +182,12 @@ describe('useSidebarLayout', () => {
 
     it('re-reads localStorage on the settings-changed event', () => {
         const { result } = renderHook(() => useSidebarLayout());
-        expect(result.current.sidebarMode).toBe('fixed');
-        localStorage.setItem(SIDEBAR_MODE_KEY, 'resizable');
+        expect(result.current.sidebarMode).toBe('resizable');
+        localStorage.setItem(SIDEBAR_MODE_KEY, 'fixed');
         act(() => {
             window.dispatchEvent(new CustomEvent(SENCHO_SETTINGS_CHANGED));
         });
-        expect(result.current.sidebarMode).toBe('resizable');
+        expect(result.current.sidebarMode).toBe('fixed');
     });
 
     it('re-reads localStorage on cross-tab storage events for its keys', () => {

@@ -36,6 +36,7 @@ import {
 } from '../helpers/blueprintMarker';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
+import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
 import { scrapeRollbackTagsLenient } from './recoveryServicesJson';
 import { StorageIdentityStore } from './recovery/storageIdentity';
 
@@ -629,6 +630,28 @@ export class DeployedStackDeletionService {
     }
   }
 
+  /**
+   * Decrypted files must not outlive the stack. Never fatal to the deletion: the
+   * next start removes what is left.
+   */
+  private async removeDecryptLeftovers(nodeId: number, stackName: string): Promise<void> {
+    try {
+      const result = await GitOpsDecryptOverlay.getInstance().destroyStackLeftovers(nodeId, stackName);
+      if (result.status === 'in_use') {
+        console.warn(
+          '[DeployedStackDeletion] Decrypt folders of %s were kept because decrypted files are in use on this data folder. They are removed when that work ends or at the next start.',
+          sanitizeForLog(stackName),
+        );
+      }
+    } catch (error) {
+      console.warn(
+        '[DeployedStackDeletion] Could not remove the decrypt folders of %s: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+    }
+  }
+
   private async finalizeLogicalDeletion(
     input: DeleteDeployedStackInput,
     intentId: string,
@@ -643,6 +666,8 @@ export class DeployedStackDeletionService {
         error: 'Failed to commit stack deletion ready transaction',
       };
     }
+
+    await this.removeDecryptLeftovers(nodeId, stackName);
 
     try {
       db.clearStackUpdateStatus(nodeId, stackName);
@@ -959,6 +984,7 @@ export class DeployedStackDeletionService {
           );
           continue;
         }
+        await this.removeDecryptLeftovers(nodeId, stackName);
         try {
           await MeshService.getInstance().optOutStack(nodeId, stackName, 'system:startup');
         } catch (meshErr) {
@@ -1015,6 +1041,7 @@ export class DeployedStackDeletionService {
 
     for (const intent of db.listReadyCleanupPending()) {
       if (intent.node_id != null && intent.stack_name) {
+        await this.removeDecryptLeftovers(intent.node_id, intent.stack_name);
         try {
           await MeshService.getInstance().optOutStack(intent.node_id, intent.stack_name, 'system:startup');
         } catch (meshErr) {

@@ -153,7 +153,7 @@ docker compose up -d
 
 ### Step 4: Update remote node references
 
-If other Sencho instances were pointing to your old host as a remote node, update their node config to use the new host's IP or hostname. Node tokens are JWTs signed with a secret stored in `sencho.db`, so any token issued before the move is copied along with your data and keeps working automatically; you only need to update the URL, not regenerate the token. Generate a fresh one from **Settings → Infrastructure → Nodes** only if you want to rotate it for its own sake.
+If other Sencho instances were pointing to your old host as a remote node, update their node config to use the new host's IP or hostname. Node tokens are JWTs signed with a secret stored in `sencho.db`, so any token issued before the move is copied along with your data and keeps working. When you change the URL of a node in Distributed API Proxy mode, Sencho also asks for its API token: enter the token you already use for that node, or generate a fresh one on the new host from **Settings → Infrastructure → Nodes** if you no longer have it.
 
 ### Step 5: Verify
 
