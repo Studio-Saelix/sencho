@@ -393,8 +393,7 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
   if (!requireLocalUserSession(req, res)) return;
   if (!requirePermission(req, res, 'node:manage')) return;
   try {
-    const { name, type, compose_dir, is_default, api_url: enteredUrl, api_token, mode } = req.body;
-    const api_url = typeof enteredUrl === 'string' ? normalizeNodeAddress(enteredUrl) ?? enteredUrl : enteredUrl;
+    const { name, type, compose_dir, is_default, api_url, api_token, mode } = req.body;
 
     if (!name || typeof name !== 'string' || name.trim() === '') {
       return res.status(400).json({ error: 'Node name is required' });
@@ -476,7 +475,7 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
       type,
       compose_dir: pilotComposeDir ?? (compose_dir || DEFAULT_COMPOSE_DIR),
       is_default: is_default || false,
-      api_url: resolvedMode === 'pilot_agent' ? '' : (api_url || ''),
+      api_url: resolvedMode === 'pilot_agent' || !api_url ? '' : (normalizeNodeAddress(api_url) ?? api_url),
       api_token: resolvedMode === 'pilot_agent' ? '' : (api_token || ''),
       mode: resolvedMode,
     });
