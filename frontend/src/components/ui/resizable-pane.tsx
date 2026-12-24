@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import type { PaneWidthBounds } from '@/hooks/use-pane-layout-preference';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { chosenPaneWidth, type PaneWidthBounds } from '@/hooks/use-pane-layout-preference';
 
 export interface ResizablePaneConfig {
   side: 'start' | 'end';
@@ -7,7 +7,13 @@ export interface ResizablePaneConfig {
   minComplementWidth: number;
   separatorSize: number;
   boundsFootprint: number;
+  /** Start the grab area at the divider and reach rightwards instead of centring
+   *  it, so it never covers the scrollbar of a pane on the left. */
+  grabAreaStartsAtSeparator?: boolean;
   keyboardStep: number;
+  /** The default width stands for "no chosen width": the pane takes half of the
+   *  shared space until the user picks a size. */
+  evenSplitAtDefault?: boolean;
   label: string;
   testId: string;
   paneClassName?: string;
@@ -27,9 +33,10 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
   const separatorRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number; lastWidth: number } | null>(null);
+  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number; lastWidth: number; moved: boolean } | null>(null);
 
-  useEffect(() => {
+  // Measured before paint so an even split never flashes the default width.
+  useLayoutEffect(() => {
     const el = paneRef.current?.parentElement;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -51,7 +58,14 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
   const sanitizedWidth = Number.isInteger(width)
     ? Math.min(config.bounds.max, Math.max(config.bounds.min, width))
     : config.bounds.default;
-  const effectiveWidth = Math.min(effectiveMax, Math.max(config.bounds.min, sanitizedWidth));
+  const preferredWidth = config.evenSplitAtDefault && sanitizedWidth === config.bounds.default && containerWidth > 0
+    ? Math.floor((containerWidth - config.boundsFootprint) / 2)
+    : sanitizedWidth;
+  const effectiveWidth = Math.min(effectiveMax, Math.max(config.bounds.min, preferredWidth));
+
+  const commitChosenWidth = useCallback((chosen: number): void => {
+    onCommitWidth(config.evenSplitAtDefault ? chosenPaneWidth(chosen, config.bounds.default) : chosen);
+  }, [config.bounds.default, config.evenSplitAtDefault, onCommitWidth]);
 
   const applyPaneWidth = useCallback((nextWidth: number): void => {
     if (paneRef.current) paneRef.current.style.width = `${nextWidth}px`;
@@ -79,7 +93,7 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
   const onPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || dragRef.current !== null) return;
     event.preventDefault();
-    dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: effectiveWidth, lastWidth: effectiveWidth };
+    dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: effectiveWidth, lastWidth: effectiveWidth, moved: false };
     setDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
     document.body.style.cursor = 'col-resize';
@@ -93,6 +107,7 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
     const rawWidth = drag.startWidth + direction * (event.clientX - drag.startX);
     const nextWidth = Math.min(effectiveMax, Math.max(config.bounds.min, rawWidth));
     drag.lastWidth = nextWidth;
+    if (event.clientX !== drag.startX) drag.moved = true;
     applyPaneWidth(nextWidth);
   }, [applyPaneWidth, config.bounds.min, config.side, effectiveMax]);
 
@@ -100,11 +115,12 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
     const drag = dragRef.current;
     if (drag === null || drag.pointerId !== event.pointerId) return;
     try {
-      onCommitWidth(Math.round(drag.lastWidth));
+      // A click that never moved the handle chooses nothing: the saved width stays.
+      if (drag.moved) commitChosenWidth(Math.round(drag.lastWidth));
     } finally {
       endDrag();
     }
-  }, [endDrag, onCommitWidth]);
+  }, [commitChosenWidth, endDrag]);
 
   const onKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     let nextWidth: number | null = null;
@@ -121,15 +137,21 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
     if (nextWidth === null) return;
     event.preventDefault();
     applyPaneWidth(nextWidth);
-    onCommitWidth(nextWidth);
-  }, [applyPaneWidth, config.bounds.min, config.keyboardStep, config.side, effectiveMax, effectiveWidth, onCommitWidth]);
+    commitChosenWidth(nextWidth);
+  }, [applyPaneWidth, commitChosenWidth, config.bounds.min, config.keyboardStep, config.side, effectiveMax, effectiveWidth]);
 
   // Double-click the handle to restore the default width, matching common split-pane editors.
   const onDoubleClick = useCallback(() => {
+    if (config.evenSplitAtDefault) {
+      onCommitWidth(config.bounds.default);
+      return;
+    }
     const nextWidth = Math.min(effectiveMax, config.bounds.default);
     applyPaneWidth(nextWidth);
     onCommitWidth(nextWidth);
-  }, [applyPaneWidth, config.bounds.default, effectiveMax, onCommitWidth]);
+  }, [applyPaneWidth, config.bounds.default, config.evenSplitAtDefault, effectiveMax, onCommitWidth]);
+
+  const grabAreaPosition = config.grabAreaStartsAtSeparator ? 'left-0' : 'left-1/2 -translate-x-1/2';
 
   const pane = (
     <div ref={paneRef} id={paneId} data-testid={`${config.testId}-pane`} className={config.paneClassName} style={{ width: effectiveWidth }}>
@@ -162,11 +184,11 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
       onDoubleClick={onDoubleClick}
     >
       <span
-        className="absolute inset-y-0 left-1/2 -translate-x-1/2"
+        className={`absolute inset-y-0 ${grabAreaPosition}`}
         style={{ width: config.boundsFootprint }}
         aria-hidden
       >
-        <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-glass-border transition-colors group-hover:bg-brand group-focus-visible:bg-brand group-data-[dragging]:bg-brand" />
+        <span className={`absolute inset-y-0 w-px ${grabAreaPosition} bg-glass-border transition-colors group-hover:bg-brand group-focus-visible:bg-brand group-data-[dragging]:bg-brand`} />
       </span>
     </div>
   );

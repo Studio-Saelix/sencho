@@ -80,6 +80,7 @@ import {
 import { COMPOSE_OVERRIDE_FILENAMES, COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
 import { readComposeInputWithinCap, resolvePhysicalDirectory } from './composeInputReadSink';
 import { composePlainScalarText, composeTaggedScalarText } from './composeScalarText';
+import { GLOBAL_VALUE_FLAGS } from './composeInvocation';
 
 /**
  * Expanded-node budget per file. A compose file that reuses an anchor across a
@@ -500,16 +501,6 @@ export function assertComposeSourceWithinExpansionLimits(source: string, label: 
 export function composeFileArgsFromInvocation(invocation: readonly string[]): string[] {
   return flagValues(invocation, '-f', '--file');
 }
-
-/**
- * Compose global flags that take a separate value. They are skipped so their
- * value is not mistaken for the subcommand, which ends the global prefix.
- */
-const GLOBAL_VALUE_FLAGS = new Set([
-  '-f', '--file', '--env-file', '--project-directory',
-  '-p', '--project-name', '-c', '--context',
-  '--profile', '--ansi', '--progress', '--log-level', '--parallel',
-]);
 
 /**
  * Values of one Compose global flag, in order. Accepts `--flag value`,

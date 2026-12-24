@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type WheelEvent } from 'react';
 import { Button } from './ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
 import { Download, RefreshCw, Maximize2, Minimize2 } from 'lucide-react';
@@ -9,6 +9,8 @@ import { hitTarget } from '@/lib/hit-target';
 
 interface StructuredLogViewerProps {
   stackName: string;
+  /** Change it to reopen the stream of the same stack; the lines, filter and paused state stay. */
+  streamKey?: number;
   /**
    * When true, render a service chip on prefixed log rows.
    * Pass true only for multi-service or multi-container stacks; defaults to
@@ -66,6 +68,10 @@ function parseLine(raw: string): Omit<LogRow, 'id'> {
   return { ts, level, message: body, containerName };
 }
 
+function rowIdentity({ containerName, ts, message }: Pick<LogRow, 'containerName' | 'ts' | 'message'>): string {
+  return `${containerName}|${ts}|${message}`;
+}
+
 function formatTs(iso: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -105,27 +111,39 @@ function LogServiceChip({ name, colorMode }: { name: string; colorMode: LogChipC
   );
 }
 
-export default function StructuredLogViewer({ stackName, showServiceChips = false, expanded, onToggleExpand }: StructuredLogViewerProps) {
+export default function StructuredLogViewer({ stackName, streamKey = 0, showServiceChips = false, expanded, onToggleExpand }: StructuredLogViewerProps) {
   const [rows, setRows] = useState<LogRow[]>([]);
   const [filter, setFilter] = useState<Filter>('all');
   const [following, setFollowing] = useState(true);
   const [connectionState, setConnectionState] = useState<'connecting' | 'open' | 'reconnecting'>('connecting');
   const [chipColorMode] = useLogChipColorMode();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const lastScrollTopRef = useRef(0);
+  const lastPaneHeightRef = useRef(0);
   const followingRef = useRef(true);
   const rowIdRef = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
   const pendingRef = useRef<LogRow[]>([]);
+  const rowsRef = useRef<LogRow[]>(rows);
+  const shownStackRef = useRef<string | null>(null);
 
   useEffect(() => { followingRef.current = following; }, [following]);
+  useEffect(() => { rowsRef.current = rows; }, [rows]);
 
   useEffect(() => {
-    // Reset state accumulated from the previous stack before connecting.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setRows([]);
-    rowIdRef.current = 0;
-    setFollowing(true);
-    followingRef.current = true;
+    // A new stream first repeats the latest lines, so skip those already shown.
+    const shown = new Set<string>();
+    if (shownStackRef.current === stackName) {
+      for (const row of rowsRef.current) if (row.ts) shown.add(rowIdentity(row));
+    } else {
+      // Reset state accumulated from the previous stack before connecting.
+      shownStackRef.current = stackName;
+      setRows([]);
+      rowIdRef.current = 0;
+      setFollowing(true);
+      followingRef.current = true;
+    }
 
     const cleanStackName = stackDisplayName(stackName);
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -192,7 +210,7 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
         for (const line of text.split(/\r?\n/)) {
           if (!line) continue;
           const parsed = parseLine(line);
-          if (!parsed.message) continue;
+          if (!parsed.message || shown.has(rowIdentity(parsed))) continue;
           rowIdRef.current += 1;
           pendingRef.current.push({ id: rowIdRef.current, ...parsed });
         }
@@ -229,7 +247,7 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
       wsRef.current = null;
       pendingRef.current = [];
     };
-  }, [stackName]);
+  }, [stackName, streamKey]);
 
   const filtered = useMemo(() => {
     if (filter === 'all') return rows;
@@ -238,30 +256,80 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
 
   const errCount = useMemo(() => rows.reduce((n, r) => r.level === 'err' ? n + 1 : n, 0), [rows]);
 
-  // Auto-scroll to bottom when following.
-  useEffect(() => {
-    if (!followingRef.current) return;
+  const rememberPosition = useCallback((el: HTMLElement) => {
+    lastScrollTopRef.current = el.scrollTop;
+    lastPaneHeightRef.current = el.clientHeight;
+  }, []);
+
+  const scrollToEnd = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [filtered]);
+    rememberPosition(el);
+  }, [rememberPosition]);
+
+  // Auto-scroll to bottom when following.
+  useLayoutEffect(() => {
+    if (followingRef.current) scrollToEnd();
+  }, [filtered, scrollToEnd]);
+
+  // The end also moves when the pane or its rows change size without new lines,
+  // for example when the container list above it loads.
+  useEffect(() => {
+    const observer = new ResizeObserver(() => {
+      const el = scrollRef.current;
+      if (followingRef.current) scrollToEnd();
+      else if (el && el.clientHeight !== lastPaneHeightRef.current) rememberPosition(el);
+    });
+    if (scrollRef.current) observer.observe(scrollRef.current);
+    if (contentRef.current) observer.observe(contentRef.current);
+    return () => observer.disconnect();
+  }, [scrollToEnd, rememberPosition]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distanceFromBottom < 24;
-    if (atBottom !== followingRef.current) {
-      followingRef.current = atBottom;
-      setFollowing(atBottom);
+    const top = el.scrollTop;
+    const lastTop = lastScrollTopRef.current;
+    const resized = el.clientHeight !== lastPaneHeightRef.current;
+    rememberPosition(el);
+    const distanceFromBottom = el.scrollHeight - top - el.clientHeight;
+    // Any move up away from the end is the user leaving, however small. Nothing
+    // else is: scroll events arrive late, so newer rows or a resize may already
+    // have moved the end away from where auto-scroll left it. Only moving down to
+    // the end resumes: a smooth scroll up can start with a single pixel. A resize
+    // is not such a move: the resume control makes the header taller, and the
+    // browser then shifts a pane at its end down to the new end.
+    if (top < lastTop && distanceFromBottom > 1) {
+      followingRef.current = false;
+      setFollowing(false);
+    } else if (top > lastTop && !resized && distanceFromBottom < 24) {
+      followingRef.current = true;
+      setFollowing(true);
+    } else if (followingRef.current) {
+      scrollToEnd();
     }
+  };
+
+  // Auto-scroll on a busy log can cancel a scroll before the pane moves, and
+  // then no scroll event reports it. Pause on the wheel or key itself.
+  const pauseIfScrollable = (el: HTMLElement) => {
+    if (el.scrollTop <= 0) return;
+    followingRef.current = false;
+    setFollowing(false);
+  };
+  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+    if (event.deltaY < 0 && !event.ctrlKey) pauseIfScrollable(event.currentTarget);
+  };
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const scrollsUp = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey);
+    if (scrollsUp) pauseIfScrollable(event.currentTarget);
   };
 
   const resumeFollow = () => {
     setFollowing(true);
     followingRef.current = true;
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    scrollToEnd();
   };
 
   const downloadLogs = () => {
@@ -357,39 +425,47 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto font-mono text-xs leading-[1.5]"
+        onWheel={handleWheel}
+        onKeyDown={handleKeyDown}
+        // Focusable so a click or Tab lets the keyboard scroll it.
+        tabIndex={0}
+        role="region"
+        aria-label={label}
+        className="flex-1 min-h-0 overflow-y-auto font-mono text-xs leading-[1.5] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
       >
-        {filtered.length === 0 ? (
-          <div className="px-3 py-2 text-stat-subtitle">Waiting for log output…</div>
-        ) : (
-          filtered.map(row => (
-            <div
-              key={row.id}
-              className={cn(
-                'grid grid-cols-[64px_44px_1fr] items-start gap-2 border-l-2 border-transparent px-3 py-0.5',
-                row.level === 'err' && 'border-destructive bg-destructive/[0.04]',
-                row.level === 'warn' && 'bg-warning/[0.04]',
-                row.synthetic && 'opacity-70',
-              )}
-            >
-              <span className="text-stat-subtitle">{formatTs(row.ts)}</span>
-              <span className={cn(
-                'font-mono text-[9px] uppercase tracking-wide',
-                row.level === 'err' && 'text-destructive',
-                row.level === 'warn' && 'text-warning',
-                row.level === 'info' && 'text-success/80',
-              )}>
-                {row.level}
-              </span>
-              <span className="whitespace-pre-wrap break-all text-foreground/90">
-                {showServiceChips && row.containerName && (
-                  <LogServiceChip name={row.containerName} colorMode={chipColorMode} />
+        <div ref={contentRef}>
+          {filtered.length === 0 ? (
+            <div className="px-3 py-2 text-stat-subtitle">Waiting for log output…</div>
+          ) : (
+            filtered.map(row => (
+              <div
+                key={row.id}
+                className={cn(
+                  'grid grid-cols-[64px_44px_1fr] items-start gap-2 border-l-2 border-transparent px-3 py-0.5',
+                  row.level === 'err' && 'border-destructive bg-destructive/[0.04]',
+                  row.level === 'warn' && 'bg-warning/[0.04]',
+                  row.synthetic && 'opacity-70',
                 )}
-                {row.message}
-              </span>
-            </div>
-          ))
-        )}
+              >
+                <span className="text-stat-subtitle">{formatTs(row.ts)}</span>
+                <span className={cn(
+                  'font-mono text-[9px] uppercase tracking-wide',
+                  row.level === 'err' && 'text-destructive',
+                  row.level === 'warn' && 'text-warning',
+                  row.level === 'info' && 'text-success/80',
+                )}>
+                  {row.level}
+                </span>
+                <span className="whitespace-pre-wrap break-all text-foreground/90">
+                  {showServiceChips && row.containerName && (
+                    <LogServiceChip name={row.containerName} colorMode={chipColorMode} />
+                  )}
+                  {row.message}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );

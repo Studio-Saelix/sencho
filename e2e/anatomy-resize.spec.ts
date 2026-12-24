@@ -161,8 +161,15 @@ test.describe('Resizable Anatomy panel', () => {
     await openAppearanceSettings(page);
     await page.getByRole('button', { name: 'Reset Anatomy panel layout' }).click();
     await expectStoredAppearance(page.request, prefUser!.userId, {
-      anatomyMode: 'fixed', anatomyWidth: 640, sidebarMode: 'resizable', sidebarWidth: 400,
+      anatomyMode: 'resizable', anatomyWidth: 640, sidebarMode: 'resizable', sidebarWidth: 400,
     });
+
+    // With no width chosen the two panes split the space evenly.
+    await openStack(page, STACK_NAME);
+    await expect(separator(page)).toBeVisible();
+    const primaryBox = await page.getByTestId('stack-detail-primary-pane').boundingBox();
+    const anatomyBox = await pane(page).boundingBox();
+    expect(Math.abs(primaryBox!.width - anatomyBox!.width)).toBeLessThanOrEqual(1);
     await context.close();
   });
 

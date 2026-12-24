@@ -151,26 +151,23 @@ describe('POST /api/blueprints/apply-local (node-to-node atomic apply)', () => {
         apply.mockRestore();
     });
 
-    it('does not claim pre_mutation when a restore ran after the claim refusal', async () => {
+    it('returns 409 data_restore with the reason when a data restore holds what the deploy mounts', async () => {
         const { BlueprintService } = await import('../services/BlueprintService');
-        const { ComposeProjectClaimError } = await import('../services/ComposeService');
-        const refusal = new ComposeProjectClaimError('Refused.');
-        refusal.noteRestoreRan();
-        const apply = vi.spyOn(BlueprintService.prototype, 'applyLocalUnderLock').mockRejectedValue(refusal);
-        try {
-            const res = await request(app)
-                .post('/api/blueprints/apply-local')
-                .set('Cookie', adminCookie)
-                .send({
-                    stackName: 'apply-local-restored',
-                    composeContent: 'services:\n  app:\n    image: nginx\n',
-                    markerContent: JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 123 }),
-                });
-            expect(res.status).toBe(409);
-            expect(res.body).toEqual({ error: refusal.message, code: 'project_claim_conflict' });
-        } finally {
-            apply.mockRestore();
-        }
+        const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+        const apply = vi.spyOn(BlueprintService.prototype, 'applyLocalUnderLock')
+            .mockRejectedValue(new DataRestoreFenceError('/srv/library', 'stack', 'directory'));
+        const res = await request(app)
+            .post('/api/blueprints/apply-local')
+            .set('Cookie', adminCookie)
+            .send({
+                stackName: 'apply-local-refused',
+                composeContent: 'services:\n  app:\n    image: nginx\n',
+                markerContent: JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 123 }),
+            });
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe('data_restore');
+        expect(res.body.error).toContain('uses the directory "/srv/library"');
+        apply.mockRestore();
     });
 
     it('returns 409 project_claim_conflict with the reason when the project-claim guard refuses the deploy', async () => {

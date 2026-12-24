@@ -19,6 +19,7 @@ import { LocalUpdateConfirmDialog } from '@/components/FleetView/LocalUpdateConf
 import { ReconnectingOverlay } from '@/components/FleetView/ReconnectingOverlay';
 import { useFleetUpdateStatus } from '@/components/FleetView/hooks/useFleetUpdateStatus';
 import { usePilotAttention } from '@/components/FleetView/hooks/usePilotAttention';
+import { pilotConnectKey, trustReadKey } from '@/components/FleetView/pilotAttention';
 import { PilotAttentionLine } from '@/components/FleetView/PilotAttentionLine';
 import { PilotReenrollmentSheet } from '@/components/FleetView/PilotReenrollmentSheet';
 import type { FleetNode, NodeUpdateStatus } from '@/components/FleetView/types';
@@ -181,7 +182,7 @@ function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen, trustIn
         </div>
       </button>
       {trustIndicator ? (
-        <div className="px-[13px] pb-2.5" data-testid="mobile-trust-chip">{trustIndicator}</div>
+        <div className="flex flex-wrap gap-1.5 px-[13px] pb-2.5" data-testid="mobile-trust-chip">{trustIndicator}</div>
       ) : null}
       <button type="button" onClick={onOpen} className={hitTarget('grow', 'block w-full text-left')}>
         <div className="flex items-stretch divide-x divide-hairline border-t border-hairline">
@@ -428,7 +429,13 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
   // Bootstrap is experimental: the desktop entry and this pointer share the gate.
   const showBootstrapHint = experimentalReady && experimental;
   const updateStatus = useFleetUpdateStatus();
-  const pilotAttention = usePilotAttention(isAdmin);
+  const pilotAttention = usePilotAttention(isAdmin, pilotConnectKey(nodes));
+  const [trustRefreshKey, setTrustRefreshKey] = useState(0);
+  // Everything this view shows about Pilot trust, after something may have changed it.
+  const refreshPilotTrust = () => {
+    setTrustRefreshKey((key) => key + 1);
+    void pilotAttention.refresh();
+  };
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [pilotReenrollmentOpen, setPilotReenrollmentOpen] = useState(false);
   const [pilotReenrollmentScope, setPilotReenrollmentScope] = useState<number[] | null>(null);
@@ -487,7 +494,7 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
         open={pilotReenrollmentOpen}
         onOpenChange={(open) => {
           setPilotReenrollmentOpen(open);
-          if (!open) void pilotAttention.refresh();
+          if (!open) refreshPilotTrust();
         }}
         scopeNodeIds={pilotReenrollmentScope}
       />
@@ -611,6 +618,7 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
                             ? () => { void refreshNodeMeta(node.id); }
                             : undefined}
                           onOpen={(id, intent) => setRemoteAdmin({ nodeId: id, focusPin: intent === 'pin' })}
+                          refreshKey={trustReadKey(node, trustRefreshKey)}
                         />
                       ) : null}
                     />
@@ -639,7 +647,7 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
         onOpenChange={(open) => {
           if (!open) {
             setRemoteAdmin(null);
-            void pilotAttention.refresh();
+            refreshPilotTrust();
           }
         }}
         node={remoteAdminNodeId !== null ? (nodes.find(n => n.id === remoteAdminNodeId) ?? null) : null}

@@ -14,6 +14,7 @@ import { LocalUpdateConfirmDialog } from './FleetView/LocalUpdateConfirmDialog';
 import { PilotReenrollmentSheet } from './FleetView/PilotReenrollmentSheet';
 import { PilotAttentionLine } from './FleetView/PilotAttentionLine';
 import { usePilotAttention } from './FleetView/hooks/usePilotAttention';
+import { pilotConnectKey } from './FleetView/pilotAttention';
 import { OverviewTab } from './FleetView/OverviewTab';
 import { useFleetPreferences } from './FleetView/hooks/useFleetPreferences';
 import { useFleetUpdateStatus } from './FleetView/hooks/useFleetUpdateStatus';
@@ -143,7 +144,14 @@ export function FleetView({
     // Null is the ordinary menu entry: the sheet lists every node. A count
     // from the Overview line opens it narrowed to the nodes that need action.
     const [pilotReenrollmentScope, setPilotReenrollmentScope] = useState<number[] | null>(null);
-    const pilotAttention = usePilotAttention(isAdmin);
+    // The unfiltered list: a search or filter must neither trigger a read nor hide a reconnect.
+    const pilotAttention = usePilotAttention(isAdmin, pilotConnectKey(overview.nodes));
+    const [trustRefreshKey, setTrustRefreshKey] = useState(0);
+    // Everything Fleet shows about Pilot trust, after something may have changed it.
+    const refreshPilotTrust = () => {
+        setTrustRefreshKey((key) => key + 1);
+        void pilotAttention.refresh();
+    };
     // Bumped by the toolbar Refresh so the Readiness tab re-checks alongside the overview.
     const [readinessRefreshKey, setReadinessRefreshKey] = useState(0);
     // Owned here, not by the tab, so the check runs while Fleet opens and a
@@ -247,7 +255,7 @@ export function FleetView({
                                         icon={RefreshCw}
                                         onClick={() => {
                                             void overview.fetchOverview(true);
-                                            void pilotAttention.refresh();
+                                            refreshPilotTrust();
                                             // Overview refreshes skip the fleet-wide readiness fan-out;
                                             // returning to the tab re-checks a stale result instead.
                                             if (activeTab === 'readiness') setReadinessRefreshKey(key => key + 1);
@@ -320,6 +328,7 @@ export function FleetView({
                         onOpenMuteRulesWithPrefill={onOpenMuteRulesWithPrefill}
                         onOpenNodeDetails={setDetailsNodeId}
                         onOpenRemoteAdministration={openRemoteAdministration}
+                        trustRefreshKey={trustRefreshKey}
                         nodeManagement={nodeManagement}
                         topologyMode={topology.prefs.mode}
                         onTopologyModeChange={topology.setMode}
@@ -408,7 +417,7 @@ export function FleetView({
                 open={pilotReenrollmentOpen}
                 onOpenChange={(open) => {
                     setPilotReenrollmentOpen(open);
-                    if (!open) void pilotAttention.refresh();
+                    if (!open) refreshPilotTrust();
                 }}
                 scopeNodeIds={pilotReenrollmentScope}
             />
@@ -435,8 +444,8 @@ export function FleetView({
                     if (!open) {
                         setRemoteAdmin(null);
                         // A pin is installed on the node and confirmed here, so
-                        // re-read the fleet count rather than wait for a reload.
-                        void pilotAttention.refresh();
+                        // re-read the card and the count rather than wait for a reload.
+                        refreshPilotTrust();
                     }
                 }}
                 node={remoteAdminNodeId !== null ? (overview.allNodes.find(n => n.id === remoteAdminNodeId) ?? null) : null}
