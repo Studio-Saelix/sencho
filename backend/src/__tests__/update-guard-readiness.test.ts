@@ -94,6 +94,15 @@ describe('preflightSignal', () => {
     expect(signal.detail).toContain('2 checks could not run: node state unavailable');
   });
 
+  it('does not ask for another run when only the variables in env and label files are left out', () => {
+    const leftOut: AssuranceCoverage['skipped'][number] = { ruleId: 'env-unset', missing: ['env-file-variables'], affectsVerdict: true };
+    const detail = (skipped: AssuranceCoverage['skipped']) => (
+      preflightSignal({ activeStatus: 'pass', coverage: { state: 'partial', evaluated: 10, notApplicable: 0, skipped } }).detail
+    );
+    expect(detail([leftOut])).toMatch(/1 check could not run: variables in env and label files left out\.$/);
+    expect(detail([leftOut, { ...leftOut, missing: ['node-state'] }])).toContain('Run preflight again');
+  });
+
   it('does not report a partial run as passed when its skipped list names no readable check', () => {
     const stored = (skipped: unknown[]) => parseCoverage(JSON.stringify({ state: 'partial', evaluated: 9, notApplicable: 0, skipped }));
     const malformed = [

@@ -16,3 +16,18 @@ export function composeActionIndex(invocation: readonly string[]): number {
   }
   return -1;
 }
+
+/** Flags of an action whose value is the next argument, so it is not read as a service name. */
+const ACTION_VALUE_FLAGS: ReadonlySet<string> = new Set(['--format', '--pull', '--scale', '--timeout', '-t', '--wait-timeout']);
+
+/** The services an action names. Compose then includes them whatever profile they are in. */
+export function actionServices(args: readonly string[]): string[] {
+  const services: string[] = [];
+  const action = composeActionIndex(args);
+  for (let i = action + 1; i < args.length; i += 1) {
+    if (!args[i].startsWith('-')) services.push(args[i]);
+    // The `--pull` of a build has no value.
+    else if (ACTION_VALUE_FLAGS.has(args[i]) && !(args[i] === '--pull' && args[action] === 'build')) i += 1;
+  }
+  return services;
+}

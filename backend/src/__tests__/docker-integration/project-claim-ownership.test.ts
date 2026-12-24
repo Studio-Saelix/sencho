@@ -607,6 +607,62 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     docker('image', 'rm', '-f', `${stack}-base`, `${stack}-app`);
   });
 
+  it('applies the rules for a stack from Git and the ones for its containers in the same actions', async () => {
+    const stack = newProject('claimgit');
+    const stackDir = path.join(composeDir, stack);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'outside-'));
+    const sent: string[] = [];
+    const ws = { readyState: 1, send: (text: string) => { sent.push(text); } } as unknown as import('ws').WebSocket;
+    fs.writeFileSync(path.join(outside, 'Dockerfile'), `FROM ${IMAGE}\nRUN echo text_of_the_file > /built && cat /built\n`);
+    fs.writeFileSync(path.join(outside, 'outside.env'), 'FROM_FILE=$name_in_the_file\n');
+    const built = compose('mine').replace(`    image: ${IMAGE}\n`,
+      `    build: { context: "${outside}" }\n    env_file: ["${outside}/outside.env"]\n`);
+    fs.mkdirSync(stackDir);
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), built);
+    // What a rollout from Git leaves in the folder.
+    fs.writeFileSync(path.join(stackDir, '.blueprint.json'), JSON.stringify({ blueprintId: 9001, revision: 1, lastApplied: 1, applicationId: 'app' }));
+
+    // Another project's container refuses the deploy and is named, as for any stack.
+    startElsewhere(stack, compose('theirs'));
+    const theirs = only(stack);
+    docker('stop', '-t', '1', theirs);
+    await expectRefused(stack, /a stopped container \(.+-web-1\) from a folder Sencho cannot find/);
+    expect(only(stack)).toBe(theirs);
+
+    // A take down that cannot run removes nothing that was confirmed for it.
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), `${built.replace('volumes:\n  data:', '  tool:\n    provider: { type: sh }\nvolumes:\n  data:')}`);
+    const refused = await call('post', `${stack}/down`, { confirmContainers: [theirs] });
+    expect(refused.status, JSON.stringify(refused.body)).toBeGreaterThanOrEqual(400);
+    expect(refused.body.error).toContain('uses "provider"');
+    expect(only(stack)).toBe(theirs);
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), built);
+    await takeDownConfirming(stack, [theirs]);
+
+    // The images are prepared and the containers replaced, with the output left out of both.
+    await ComposeService.getInstance(nodeId).deployStack(stack, ws);
+    const mine = only(stack);
+    expect(docker('exec', mine, 'cat', '/built')).toBe('text_of_the_file');
+    const stream = sent.join('');
+    expect(stream).toContain('=== Preparing images ===');
+    expect(stream).toContain('The output of Docker Compose is left out');
+    expect(stream).not.toMatch(/text_of_the_file|name_in_the_file|sencho-image-step/);
+
+    // A build that fails there replaces nothing, and its text is left out too.
+    fs.writeFileSync(path.join(outside, 'Dockerfile'), `FROM ${IMAGE}\nRUN echo text_of_the_file && false\n`);
+    docker('image', 'rm', '-f', `${stack}-web`);
+    const failed = await call('post', `${stack}/deploy`);
+    expect(failed.status).toBe(500);
+    expect(failed.body.error).toContain('Its message is left out');
+    expect(failed.text).not.toContain('text_of_the_file');
+    expect(only(stack)).toBe(mine);
+
+    const deleted = await call('delete', `${stack}?pruneVolumes=true`);
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+    expect(ids(stack)).toEqual([]);
+    expect(volumeExists(stack)).toBe(false);
+    fs.rmSync(outside, { recursive: true });
+  });
+
   it('deploys a stack with a line that starts with COMPOSE_FILE= inside another variable', async () => {
     const stack = newProject('claimnote');
     fs.mkdirSync(path.join(composeDir, stack));

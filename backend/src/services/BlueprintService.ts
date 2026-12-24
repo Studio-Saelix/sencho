@@ -28,6 +28,7 @@ import { getRegistryDeliveryLockContext } from '../helpers/registryDeliveryConte
 import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { runAsGitProject } from '../helpers/gitComposeOutput';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -386,7 +387,11 @@ export class BlueprintService {
             blueprint,
             node,
             composeContent,
-            marker: this.buildMarker(blueprint, binding),
+            marker: {
+                ...this.buildMarker(blueprint, binding),
+                // On the node, this says that the project is from Git.
+                ...(app.target_mode === 'blueprint' ? { applicationId: app.id } : {}),
+            },
             auditPath: `/api/blueprints/${blueprint.id}/enforce-reapply`,
             digestPins,
         });
@@ -444,6 +449,7 @@ export class BlueprintService {
                     args.auditPath,
                     {
                         allowGitManaged: true,
+                        fromGit: true,
                         digestPins: args.digestPins,
                         captureRecovery: args.captureRecovery,
                         recoveryBinding: args.recoveryBinding,
@@ -1645,6 +1651,12 @@ export class BlueprintService {
         auditPath: string,
         options: {
             allowGitManaged?: boolean;
+            /**
+             * The content is one the hub authorized, as in a Git rollout. Its env and label files are on
+             * this node, so this node checks them, and an error quotes no
+             * text of theirs.
+             */
+            fromGit?: boolean;
             digestPins?: DigestPinsMap;
             /** Capture a recovery generation of the pre-deploy state (atomic deploy). */
             captureRecovery?: boolean;
@@ -1660,8 +1672,9 @@ export class BlueprintService {
             throwIfGitManagedDeploy(DatabaseService.getInstance().getBlueprint(expected.blueprintId));
         }
         const fs = FileSystemService.getInstance(nodeId);
+        const gitSources = options.fromGit ? (await import('./GitSourceService')).GitSourceService.getInstance() : null;
         let policyEvidence: AllowedPolicyEvidence | undefined;
-        const lock = await StackOpLockService.getInstance().runExclusive(
+        const lock = await runAsGitProject(options.fromGit === true, stackName, () => StackOpLockService.getInstance().runExclusive(
             nodeId, stackName, 'deploy', 'system',
             async () => {
                 let createdStack = false;
@@ -1719,6 +1732,9 @@ export class BlueprintService {
                             }
                         };
                     } else {
+                        // The capture reports what Compose says about the
+                        // project it finds, so that project is checked first.
+                        await gitSources?.assertDeployFilesReadable(stackName, nodeId);
                         const candidate = await recoverySvc.captureCandidate({
                             nodeId,
                             stackName,
@@ -1757,6 +1773,7 @@ export class BlueprintService {
                     composeWritten = true;
                     // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
                     await fs.removeAlternateRootComposeFiles(stackName);
+                    await gitSources?.assertDeployFilesReadable(stackName, nodeId);
                     if (options.digestPins) {
                         const model = await buildEffectiveServiceModel(nodeId, stackName);
                         if (!model.renderable) {
@@ -1891,7 +1908,7 @@ export class BlueprintService {
                 }
             },
             getRegistryDeliveryLockContext(),
-        );
+        ));
         return lock.ran ? { ran: true, ...(policyEvidence ? { policyEvidence } : {}) } : { ran: false, existingAction: lock.existing.action };
     }
 

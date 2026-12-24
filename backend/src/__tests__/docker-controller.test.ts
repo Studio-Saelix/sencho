@@ -3908,6 +3908,17 @@ services:
     await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web' }]);
   });
 
+  it('lists a name match without its labels', async () => {
+    const dc = DockerController.getInstance(1);
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/web', { 'com.docker.compose.project.working_dir': stackDir, 'from.a.file': 'text' }),
+    ]);
+    const listed = await (dc as unknown as { listViaSoftSmartFallback: (name: string, dir: string) => Promise<unknown[]> })
+      .listViaSoftSmartFallback('my-stack', stackDir);
+    expect(listed).toEqual([expect.objectContaining({ Id: 'legacy-web', Service: 'web' })]);
+    expect(JSON.stringify(listed)).not.toContain('from.a.file');
+  });
+
   it('matches working_dir case-insensitively on win32', async () => {
     if (process.platform !== 'win32') return;
     mockDocker.listContainers.mockResolvedValue([

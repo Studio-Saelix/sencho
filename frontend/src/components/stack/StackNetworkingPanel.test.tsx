@@ -711,4 +711,11 @@ describe('StackNetworkingPanel: one answer', () => {
     expect(screen.queryByTestId('networking-skeleton')).not.toBeInTheDocument();
     expect(await screen.findByTestId('networking-skeleton')).toBeInTheDocument();
   });
+
+  it('names the label files outside the repository', async () => {
+    const [service] = facts().services;
+    mockApi(facts({ services: [{ ...service, outsideLabelFiles: ['/srv/a.labels', '/srv/b.labels'] }] }));
+    render(<StackNetworkingPanel stackName="web" canEdit doctorEnabled />);
+    expect(await screen.findByText('Labels from /srv/a.labels, /srv/b.labels are not shown, because the files are outside the repository.')).toBeInTheDocument();
+  });
 });

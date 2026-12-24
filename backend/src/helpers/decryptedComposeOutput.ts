@@ -35,6 +35,11 @@ export function runWithDecryptedComposeOutput<T>(
   return storage.run(operation, fn);
 }
 
+/** The operation of the `runWithDecryptedComposeOutput` scope the caller is in, if any. */
+export function decryptedComposeOperation(): DecryptedComposeOperation | undefined {
+  return storage.getStore();
+}
+
 /** True while the caller is inside a `runWithDecryptedComposeOutput` scope. */
 export function decryptedComposeOutputWithheld(): boolean {
   return storage.getStore() !== undefined;

@@ -37,6 +37,8 @@ export interface ContainerLabelRow {
   service: string | null;
   state: string;
   labels: LabelValue[];
+  /** Labels were left out, because they can come from a file outside the repository. Absent on older nodes. */
+  labelsLeftOut?: boolean;
 }
 
 export interface LabelIndexContainerRef {
@@ -87,6 +89,7 @@ export interface StackLabelReplica {
   // Optional so older nodes (pre-provenance) still typecheck during mixed-version operation.
   changed?: string[];
   inspectFailed?: boolean;
+  labelsLeftOut?: boolean;
 }
 
 /**
@@ -114,6 +117,8 @@ export interface StackServiceLabelRow {
   declaredLabels: LabelValue[];
   replicas: StackLabelReplica[];
   authored?: Record<string, LabelAuthoredOrigin>;
+  /** The label files outside the repository that the service names. Absent on older nodes. */
+  outsideLabelFiles?: string[];
 }
 
 export interface StackLabelInventory {
@@ -131,6 +136,16 @@ export const BEHAVIOR_LABELS: Record<LabelBehaviorState, string> = {
   unsupported: 'Unsupported',
   inert: 'Inert',
 };
+
+/** Why the labels of a label file outside the repository are not listed. */
+export function outsideLabelFilesCopy(files: readonly string[]): string {
+  return files.length === 1
+    ? `Labels from ${files[0]} are not shown, because the file is outside the repository.`
+    : `Labels from ${files.join(', ')} are not shown, because the files are outside the repository.`;
+}
+
+export const LABELS_LEFT_OUT_COPY =
+  'Some labels of this container are not shown, because they can come from a file outside the repository.';
 
 export const SENCHO_LABELS_NODE_COPY =
   'This node does not apply io.sencho.* labels. Update the node to use them.';
@@ -346,6 +361,7 @@ export function withReadBehaviors(inventory: StackLabelInventory): StackLabelInv
         declaredLabels,
         replicas: svc.replicas.map(rep => ({ ...rep, runtimeLabels: readLabelValues(rep.runtimeLabels) })),
         ...(authored ? { authored } : {}),
+        ...(Array.isArray(svc.outsideLabelFiles) ? { outsideLabelFiles: svc.outsideLabelFiles.map(String) } : {}),
       };
     }),
   };

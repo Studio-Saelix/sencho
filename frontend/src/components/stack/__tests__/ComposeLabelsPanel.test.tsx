@@ -928,4 +928,19 @@ describe('ComposeLabelsPanel io.sencho.* status', () => {
     }
     expect(screen.getAllByText('Declared in Compose').length).toBe(services.length);
   });
+
+  it('names a label file outside the repository and says that labels are left out', async () => {
+    const [service] = mockInventory.services;
+    vi.mocked(apiFetch).mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        ...mockInventory,
+        services: [{ ...service, outsideLabelFiles: ['/srv/app/web.labels'], replicas: [{ ...service.replicas[0], runtimeLabels: [], labelsLeftOut: true }] }],
+      }),
+    } as Response);
+    render(<ComposeLabelsPanel stackName="demo" />);
+    expect(await screen.findByText('Labels from /srv/app/web.labels are not shown, because the file is outside the repository.')).toBeInTheDocument();
+    expect(screen.getByText('Some labels of this container are not shown, because they can come from a file outside the repository.')).toBeInTheDocument();
+    expect(screen.queryByText('No runtime labels on this container.')).not.toBeInTheDocument();
+  });
 });

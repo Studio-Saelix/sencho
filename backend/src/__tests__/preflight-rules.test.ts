@@ -43,6 +43,7 @@ function ctx(over: Partial<PreflightContext> = {}): PreflightContext {
     stackIntent: null, serviceIntents: {}, accessUrlPorts: new Set(), hasAccessUrls: false,
     exposureAvailable: true,
     envContextAvailable: true,
+    envFileVariablesChecked: true,
     isSelfStack: false,
     meshManaged: false,
     healthchecks: {},

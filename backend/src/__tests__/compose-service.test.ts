@@ -176,6 +176,7 @@ vi.mock('fs', () => ({
     rmdirSync: (...args: unknown[]) => mockRmdirSync(...args),
     promises: {
       stat: (...args: unknown[]) => mockFsStat(...args),
+      readFile: async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }); },
       mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
       writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
       rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
@@ -188,6 +189,7 @@ vi.mock('fs', () => ({
   rmdirSync: (...args: unknown[]) => mockRmdirSync(...args),
   promises: {
     stat: (...args: unknown[]) => mockFsStat(...args),
+    readFile: async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }); },
     mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
     writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
     rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
@@ -853,6 +855,26 @@ describe('ComposeService - Docker endpoint guard', () => {
     await check;
 
     expect(hash).toBeNull();
+  });
+
+  it.each([undefined, '/data/git-secrets/overlay'])('logs what Compose says of a failed hash unless it read a decrypt overlay: %s', async (overlayDir) => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockEvaluateDockerEndpointGuard.mockImplementation(async (input: { probes: { configHash(s: string): Promise<string | null> } }) => {
+      await input.probes.configHash('socket-proxy');
+      return null;
+    });
+    try {
+      const check = ComposeService.getInstance(1).evaluateDockerEndpoint('my-stack', { kind: 'up' }, overlayDir);
+      await waitForSpawn();
+      proc.stderr.emit('data', Buffer.from('invalid compose project'));
+      proc.emit('close', 1);
+      await check;
+      expect(JSON.stringify(warn.mock.calls).includes('invalid compose project')).toBe(overlayDir === undefined);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -4280,6 +4302,7 @@ describe('ComposeService - downStack', () => {
       .mockResolvedValueOnce({
         rendered: null,
         stderr: 'env file /tmp/x/app.env not found: stat /tmp/x/app.env: no such file or directory',
+        missingEnvFile: true,
         code: 1,
         timedOut: false,
       })
@@ -4378,6 +4401,7 @@ describe('ComposeService - downStack', () => {
     const renderSpy = vi.spyOn(svc, 'renderConfig').mockResolvedValue({
       rendered: null,
       stderr: 'env file /tmp/x/app.env not found: stat /tmp/x/app.env: no such file or directory',
+      missingEnvFile: true,
       code: 1,
       timedOut: false,
     });

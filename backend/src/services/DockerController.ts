@@ -6,6 +6,7 @@ import { isIP } from 'node:net';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isSecretVolume, isSecretVolumeRef, SecretVolumeProtectedError, secretVolumeAccessMessage } from '../helpers/secretVolume';
 import { parseComposeYaml } from '../helpers/composeInputParse';
+import { gitComposeCommand, shownComposeFailure } from '../helpers/gitComposeOutput';
 import WebSocket from 'ws';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -536,6 +537,8 @@ export interface SocketInventoryContainerRow {
   composeProject: string | null;
   composeWorkingDir: string | null;
   labels: Record<string, string>;
+  /** The labels to return, when some of `labels` are left out. */
+  shownLabels?: Record<string, string>;
   inspectFailed: boolean;
   health: string | null;
   mounts: SocketInventoryMountRow[];
@@ -5008,17 +5011,24 @@ class DockerController {
     // `compose ps` loads the project's files, so a data restore's directory
     // fence refuses it or waits for it, as for every Compose process.
     const { prepareComposeAdmission } = await import('../helpers/composeArgvFence');
+    const rule = await gitComposeCommand(psArgs, stackDir, this.nodeId);
     const lease = (await prepareComposeAdmission({ cwd: stackDir, args: psArgs })).admit();
     let stdout: string;
     let stderr: string;
     try {
-      ({ stdout, stderr } = await execFileAsync('docker', psArgs, {
+      ({ stdout, stderr } = await execFileAsync('docker', rule.spawnArgs, {
         cwd: stackDir,
         env: {
           ...process.env,
           PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
         }
       }));
+    } catch (error) {
+      if (rule.fileKeys.length === 0) throw error;
+      const said = (error as { stderr?: string }).stderr?.trim() || getErrorMessage(error, 'docker compose ps failed');
+      const command = { args: psArgs, cwd: stackDir, nodeId: this.nodeId };
+      // eslint-disable-next-line preserve-caught-error -- a cause is logged with the error, and it holds the message that is left out
+      throw new Error(await shownComposeFailure(command, rule, said));
     } finally {
       lease.release();
     }
@@ -5345,7 +5355,10 @@ class DockerController {
   /** UI listing path: smartFallback, or empty list if it throws. */
   private async listViaSoftSmartFallback(stackName: string, stackDir: string) {
     try {
-      return await this.enrichContainers(await this.smartFallback(stackName, stackDir));
+      const found = await this.smartFallback(stackName, stackDir);
+      // The labels are for the ownership check. A listing leaves them out, because
+      // they can come from a file outside the repository of a stack from Git.
+      return await this.enrichContainers(found.map((container) => ({ ...container, Labels: undefined })));
     } catch (fallbackError) {
       console.error(
         'Smart Fallback failed for %s:',
@@ -5770,10 +5783,17 @@ class DockerController {
    * directory the container mounts. The fence is checked and the start registered in one
    * step, so a start cannot slip between the check and a fence being installed
    * (see `startUnderFence`). Docker is asked only when a fence is live.
+   *
+   * A start that Docker refuses fails with the error that can be shown.
    */
   private async startUnderFence<T>(containerId: string, start: () => Promise<T>): Promise<T> {
     const { startContainerUnderFence } = await import('./recovery/restoreFence');
-    return startContainerUnderFence(this.docker, containerId, start);
+    try {
+      return await startContainerUnderFence(this.docker, containerId, start);
+    } catch (error) {
+      const { shownStartError } = await import('./shownRuntimeLabels');
+      throw await shownStartError(this.nodeId, error, () => this.docker.getContainer(containerId).inspect());
+    }
   }
 
   // State-safe: silently ignores 304 "already started" errors

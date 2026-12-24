@@ -29,6 +29,7 @@ import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import { isRecoveryVolumeProtectedError } from '../helpers/recoveryVolumeGuard';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { ComposeExpansionRefusal } from '../helpers/composeExpansionGuard';
+import { forgetOutsideInputs } from '../helpers/gitComposeOutput';
 import { isPathWithinBase, isValidStackName } from '../utils/validation';
 import {
   BLUEPRINT_MARKER_FILENAME,
@@ -695,6 +696,7 @@ export class DeployedStackDeletionService {
       db.clearStackScanAttempts(nodeId, stackName);
       db.deleteRoleAssignmentsByStack(nodeId, stackName);
       db.deleteGitSource(stackName);
+      forgetOutsideInputs(stackName, nodeId);
       db.deleteGitProviderEndpointsForStack(stackName);
       // R6: the managed-project area must not outlive the stack; failures are
       // logged inside, never fatal to the deletion.
