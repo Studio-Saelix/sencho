@@ -162,6 +162,24 @@ describe.skipIf(!composeAvailable())('the platform a captured project runs on', 
       fs.symlinkSync('../shared.env', path.join(base, stack, '.env'));
       expect(await judged(await capture())).toEqual(PROVEN_386);
     });
+
+    it.each([
+      ['are read', () => undefined],
+      ['were removed since', (file: string) => fs.rmSync(file)],
+    ])('stay untouched when a linked folder and files in it are all inputs and %s', async (_name, change) => {
+      const common = path.join(base, 'common');
+      const appEnv = path.join(common, 'app.env');
+      fs.writeFileSync(appEnv, 'GREETING=hello\n');
+      write('compose.yaml', `${web(
+        'platform: linux/386', 'configs: [shared]', 'env_file: [{ path: ./linked/app.env, required: false }]',
+      )}configs:\n  shared: { file: ./linked }\n`);
+      fs.symlinkSync('../common', path.join(base, stack, 'linked'));
+      const generation = await capture(() => change(appEnv));
+      const before = fs.readdirSync(common);
+      const result = await judged(generation);
+      expect(fs.readdirSync(common)).toEqual(before);
+      expect(result).toEqual(PROVEN_386);
+    });
   });
 
   describe('files inside the stack folder', () => {

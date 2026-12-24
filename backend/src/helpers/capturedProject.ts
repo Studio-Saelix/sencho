@@ -64,12 +64,20 @@ export async function withCapturedProject<T>(
       }
     }
     const kept = new Set<string>();
-    for (const rel of liveInputs) {
-      const live = path.resolve(stackDir, rel);
-      const copy = path.resolve(dir, rel);
-      if (!live.startsWith(stackDir + path.sep) || !copy.startsWith(dir + path.sep)) continue;
-      await fs.mkdir(path.dirname(copy), { recursive: true, mode: 0o700 });
-      await fs.symlink(live, copy);
+    const links = liveInputs
+      .map((rel) => ({ live: path.resolve(stackDir, rel), copy: path.resolve(dir, rel) }))
+      .filter(({ live, copy }) => live.startsWith(stackDir + path.sep) && copy.startsWith(dir + path.sep));
+    // Every folder exists before the first link does, so nothing is created
+    // through a link to a live folder. An input that is a folder holding other
+    // inputs is then already there, and those are linked one by one.
+    for (const { copy } of links) await fs.mkdir(path.dirname(copy), { recursive: true, mode: 0o700 });
+    for (const { live, copy } of links) {
+      try {
+        await fs.symlink(live, copy);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
       kept.add(await realPathOr(live, live));
     }
     return await use({
