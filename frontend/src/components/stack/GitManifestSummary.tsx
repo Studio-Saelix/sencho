@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, FileBox } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 /** Backend projections of the managed-project manifest (types/gitProjectManifest.ts). */
 export interface ManifestSummary {
@@ -106,7 +107,7 @@ export function GitManifestSummary({ stackName, summary, nodeId }: GitManifestSu
     <div className="rounded-md border border-glass-border bg-muted/30 shadow-card-bevel">
       <button
         type="button"
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] text-stat-subtitle"
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] text-stat-subtitle max-md:min-h-11"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
       >
@@ -161,7 +162,7 @@ export function GitManifestSummary({ stackName, summary, nodeId }: GitManifestSu
               <p className="text-destructive/90">{error}</p>
               <button
                 type="button"
-                className="text-[11px] font-medium text-primary underline-offset-2 hover:underline"
+                className={hitTarget('grow', 'text-[11px] font-medium text-primary underline-offset-2 hover:underline')}
                 onClick={() => {
                   setAttempted(false);
                   setError(null);

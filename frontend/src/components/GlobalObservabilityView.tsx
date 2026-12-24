@@ -562,7 +562,7 @@ export function GlobalObservabilityView({ headerActions }: GlobalObservabilityVi
                         <button
                             type="button"
                             onClick={handleResume}
-                            className="pointer-events-auto rounded-full border border-brand/40 bg-brand/15 px-3 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-brand shadow-btn-glow"
+                            className="max-md:min-h-11 pointer-events-auto rounded-full border border-brand/40 bg-brand/15 px-3 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-brand shadow-btn-glow"
                         >
                             {pendingCount} new · resume
                         </button>
@@ -600,7 +600,7 @@ export function GlobalObservabilityView({ headerActions }: GlobalObservabilityVi
                     <button
                         type="button"
                         onClick={handleResume}
-                        className="pointer-events-auto rounded-md border border-brand/40 bg-brand/15 px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-brand shadow-btn-glow transition-colors hover:bg-brand/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50"
+                        className="max-md:min-h-11 pointer-events-auto rounded-md border border-brand/40 bg-brand/15 px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-brand shadow-btn-glow transition-colors hover:bg-brand/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50"
                     >
                         {pendingCount} new · resume
                     </button>

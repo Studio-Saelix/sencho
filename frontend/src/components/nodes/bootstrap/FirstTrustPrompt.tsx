@@ -36,7 +36,7 @@ export function FirstTrustPrompt({
         </div>
       )}
       <HostKeyCompare algorithm={algorithm} knownHostsLine={knownHostsLine} />
-      <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
+      <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs text-muted-foreground max-md:min-h-[44px]">
         <input
           type="checkbox"
           className="mt-0.5"

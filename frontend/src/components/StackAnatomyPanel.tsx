@@ -581,7 +581,7 @@ export default function StackAnatomyPanel({
               type="button"
               data-testid="anatomy-files-btn"
               onClick={onOpenFiles}
-              className="inline-flex items-center gap-1 font-mono text-xs uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors"
+              className={hitTarget('grow', 'inline-flex items-center gap-1 font-mono text-xs uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors')}
             >
               <FolderOpen className="h-3 w-3" strokeWidth={1.5} />
               files
@@ -633,7 +633,7 @@ export default function StackAnatomyPanel({
                       aria-pressed={showHiddenServices}
                       onClick={() => setShowHiddenServices(prev => !prev)}
                       title={showHiddenServices ? 'Hide services marked io.sencho.hidden' : 'Show services hidden by io.sencho.hidden'}
-                      className="rounded-md border border-hairline px-1.5 py-0.5 font-mono text-xs text-stat-subtitle transition-colors hover:text-foreground"
+                      className={hitTarget('grow', 'rounded-md border border-hairline px-1.5 py-0.5 font-mono text-xs text-stat-subtitle transition-colors hover:text-foreground')}
                     >
                       {showHiddenServices ? 'hide hidden' : `${hiddenServiceNames.length} hidden`}
                     </button>

@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { SeverityChip } from '@/components/VulnerabilityScanSheet';
 import type { VulnSeverity } from '@/types/security';
 import { buildEvidenceLines, candidateEvidenceFor, shortDigest } from './policyBlockEvidence';
+import { hitTarget } from '@/lib/hit-target';
 
 /** Risk inputs a deploy gate can block on; mirrors the backend reason set. */
 export type PolicyBlockReason = 'severity' | 'kev' | 'fixable';
@@ -331,7 +332,7 @@ export function PolicyBlockDialog({
                   <button
                     type="button"
                     onClick={openEvidenceSettings}
-                    className="font-medium text-brand hover:underline"
+                    className={hitTarget('extend', 'font-medium text-brand hover:underline')}
                   >
                     Open Evidence availability &rarr;
                   </button>

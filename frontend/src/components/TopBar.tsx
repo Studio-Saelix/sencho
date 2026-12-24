@@ -603,7 +603,7 @@ export function TopBar({
                     onMobileNavOpenChange(false);
                   }}
                   className={cn(
-                    'flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-colors',
+                    'flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-colors max-md:min-h-11',
                     activeView === value
                       ? 'bg-glass-highlight font-medium text-foreground'
                       : 'text-muted-foreground hover:bg-glass-highlight hover:text-foreground',
