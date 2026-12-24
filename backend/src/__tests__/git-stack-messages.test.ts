@@ -335,9 +335,9 @@ describe('GitOps entries', () => {
     expect(reason(held.applicationId)).toBe(cleared);
     expect(reason(reviewed.applicationId)).toBe(typed);
     expect(JSON.parse(one('SELECT after_json FROM gitops_history WHERE operation_id = ?', hold.operationId))).toMatchObject({ pauseReason: cleared, pauseOrigin: 'system' });
-    expect(sql().prepare("SELECT message FROM notification_history WHERE category = 'gitops_rollout_paused' ORDER BY id").pluck().all()).toEqual([
-      `GitOps rollout paused for Blueprint "fleet-web": ${cleared}`,
+    expect(sql().prepare("SELECT message FROM notification_history WHERE category = 'gitops_rollout_paused' ORDER BY message").pluck().all()).toEqual([
       `GitOps rollout paused for Blueprint "fleet-db": ${typed}`,
+      `GitOps rollout paused for Blueprint "fleet-web": ${cleared}`,
     ]);
   });
 });
