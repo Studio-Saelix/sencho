@@ -137,7 +137,7 @@ Sencho builds the plan when the sheet opens and rebuilds it a moment after every
 
 Scope is a segmented control with two options:
 
-- **Managed only** (default). Sencho looks up the stacks it knows about on the node, then prunes only unused resources that carry the Compose project name of one of them. Active containers are untouched. A project outside Sencho that uses the same name as a stack counts as that stack, so review the plan. Images without a project name are left alone, unless the same prune removes the last containers that use them.
+- **Managed only** (default). Sencho looks up the stacks it knows about on the node, then prunes only unused resources that carry the Compose project name of one of them. Active containers are untouched. A project outside Sencho that uses the same name as a stack counts as that stack, so review the plan. Images without a project name, which includes most images pulled from a registry, are left alone.
 - **All unused**. Sencho applies the target-specific Docker prune eligibility rules to each selected resource type. Any selected image, volume, or network not currently in use is deleted, including resources from workloads Sencho does not manage. The button changes to **Prune all** and the helper text says that unmanaged resources are included.
 
 **Managed only** needs every stack on every reachable node to be readable. If one is not, the sheet reads **Plan unavailable** and no node prunes. The amount on the Actions list row also leaves that node out. **All unused** still builds a plan from the stacks it can read. Belonging to an unreadable stack does not protect a resource there, and the plan can list it as **UNMANAGED**. Review the plan before you click **Prune all**.
@@ -218,7 +218,7 @@ Define a label like `Media` on one node (for example the local node) under **Set
 
 ### Free disk before a heavy deploy
 
-Open **Reclaim disk space** with **Images** selected and **Managed only** scope. Review the plan and each image in **Per-node plan**, then click **Prune**. Switch to **All unused** if you want the plan to include workloads that Sencho does not manage.
+Open **Reclaim disk space** with **Images** selected and **Managed only** scope. Review the plan and each image in **Per-node plan**, then click **Prune**. Switch to **All unused** to include images without a project name, such as most images pulled from a registry, and workloads that Sencho does not manage.
 
 ## Common questions
 
