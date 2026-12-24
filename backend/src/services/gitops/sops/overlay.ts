@@ -8,6 +8,7 @@ import type { OverlayBinding } from './types';
 import { decryptSopsAgeDocument, SopsDecryptError } from './decode';
 import { isValidRelativeStackPath, isValidStackName } from '../../../utils/validation';
 import { NodeRegistry } from '../../NodeRegistry';
+import { DatabaseService } from '../../DatabaseService';
 import { GIT_SECRETS_ROOT_NAME, gitSecretsAreaBase } from '../managedPaths';
 import { sanitizeForLog } from '../../../utils/safeLog';
 
@@ -287,6 +288,13 @@ export class GitOpsDecryptOverlay {
     await this.destroy(args.binding.nodeId, args.binding.stackName, args.binding.operationId);
     this.claim(overlayDir);
     try {
+      // Recorded before the overlay exists, so Compose never runs from a folder
+      // the project-claim guard would not recognize later.
+      DatabaseService.getInstance().recordStackDecryptOverlay(
+        args.binding.nodeId,
+        args.binding.stackName,
+        args.binding.operationId,
+      );
       return await this.populate(args, overlayDir, sourceRoot);
     } catch (err) {
       try {
@@ -580,6 +588,135 @@ export class GitOpsDecryptOverlay {
 
     await copyRecursive(srcBase, destBase);
   }
+}
+
+/**
+ * Whether `candidate` names a decrypt overlay this installation created for this
+ * node's stack, or a folder inside one: `<git-secrets>/<nodeId>/<stackName>/<operation uuid>[/...]`.
+ *
+ * A Git deploy with encrypted inputs runs Compose inside the overlay, so its
+ * containers record the overlay as their Compose working folder, or the context
+ * directory below it when the Git source has one (`--project-directory`), and
+ * the overlay is destroyed once the deploy ends. The project-claim guard reads that
+ * recorded folder on the next deploy or delete, so it has to tell the stack's
+ * own earlier overlay apart from a folder that belongs to someone else.
+ *
+ * The path alone proves nothing: another installation on the same Docker host
+ * can have the same data path, node id and stack name. So the operation id in it
+ * must also be one this installation recorded when it built the overlay. An
+ * overlay built before the ids were recorded is refused like any other folder.
+ *
+ * The match is strict: an absolute, already normalised path (no dot segments,
+ * repeated or trailing separators) that starts with the git-secrets base, in
+ * its configured or its resolved form (Compose records the resolved working
+ * folder), then exactly this node id, this stack name and an operation uuid.
+ * Every part of it below the base that still exists must be a real directory
+ * rather than a link; a part that cannot be inspected fails closed.
+ */
+export function isStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): boolean {
+  return claimStackDecryptOverlayPath(candidate, nodeId, stackName) === 'own';
+}
+
+/** `unrecorded`: the path fits, but this installation has no record of creating that overlay. */
+export type DecryptOverlayClaim = DecryptOverlayMatch | 'unrecorded';
+
+/** What the project-claim guard may conclude from a recorded working folder. */
+export function claimStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): DecryptOverlayClaim {
+  const { match, operationId } = inspectDecryptOverlayPath(candidate, nodeId, stackName);
+  if (match !== 'own') return match;
+  return DatabaseService.getInstance().hasStackDecryptOverlay(nodeId, stackName, operationId) ? 'own' : 'unrecorded';
+}
+
+/**
+ * `unverified`: the path names this stack's overlay, or may, but the folders
+ * could not be checked (unreadable, or a link or a file in the path).
+ */
+export type DecryptOverlayMatch = 'own' | 'unverified' | 'other';
+
+/**
+ * The path and folder match alone, without the creation record. Only for checks
+ * that add a refusal: a delete asking what it would leave behind counts every
+ * matching folder, recorded or not, and keeps "could not check" apart from "not
+ * this stack's", or it reports success past containers it could not place.
+ */
+export function matchStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): DecryptOverlayMatch {
+  return inspectDecryptOverlayPath(candidate, nodeId, stackName).match;
+}
+
+/**
+ * The operation id in a matching path, or '' for any other path. A working
+ * folder can sit below the overlay (a context directory), so its last segment
+ * is not the id.
+ */
+export function decryptOverlayOperationId(candidate: string, nodeId: number, stackName: string): string {
+  return inspectDecryptOverlayPath(candidate, nodeId, stackName).operationId;
+}
+
+function inspectDecryptOverlayPath(
+  candidate: string,
+  nodeId: number,
+  stackName: string,
+): { match: DecryptOverlayMatch; operationId: string } {
+  const answer = (match: DecryptOverlayMatch, operationId = '') => ({ match, operationId });
+  if (!Number.isInteger(nodeId) || nodeId <= 0 || !isValidStackName(stackName)) return answer('other');
+  if (!path.isAbsolute(candidate) || path.normalize(candidate) !== candidate || candidate.endsWith(path.sep)) return answer('other');
+  const configured = path.resolve(gitSecretsAreaBase());
+  const bases = [configured];
+  let resolvedFormUnknown = false;
+  try {
+    const real = fs.realpathSync(configured);
+    if (real !== configured) bases.push(real);
+  } catch (err) {
+    // An absent git-secrets area has no resolved form; the configured one
+    // stands. Any other failure leaves only the configured form to match, so
+    // an own overlay recorded under the resolved form is refused; say why.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      resolvedFormUnknown = true;
+      console.warn('[GitOpsDecryptOverlay] Could not resolve the git-secrets area: %s', sanitizeForLog((err as Error).message));
+    }
+  }
+  const nodeSegment = String(nodeId);
+  const base = bases.find((root) => {
+    const [node, stack, operation] = path.relative(root, candidate).split(path.sep);
+    return node === nodeSegment
+      && stack === stackName
+      && operation !== undefined
+      && OVERLAY_OPERATION_ID_RE.test(operation);
+  });
+  if (base === undefined) {
+    // Compose may have recorded the resolved form of an area that cannot be
+    // resolved now, so the same tail under a git-secrets folder is not ruled out.
+    const tail = candidate.split(path.sep);
+    const at = tail.lastIndexOf('git-secrets');
+    const sameTail = at >= 0 && tail[at + 1] === nodeSegment && tail[at + 2] === stackName
+      && OVERLAY_OPERATION_ID_RE.test(tail[at + 3] ?? '');
+    return resolvedFormUnknown && sameTail ? answer('unverified', tail[at + 3]) : answer('other');
+  }
+  const operationId = path.relative(base, candidate).split(path.sep)[2];
+  let part = base;
+  for (const segment of path.relative(base, candidate).split(path.sep)) {
+    part = path.join(part, segment);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(part);
+    } catch (err) {
+      // The overlay is gone after its deploy; that is the case this answers.
+      // A missing part means nothing below it exists, so the walk stops here.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return answer('own', operationId);
+      // Anything else fails closed, so the guard refuses the claim; the log
+      // names the real cause the refusal message cannot.
+      console.warn(
+        '[GitOpsDecryptOverlay] Could not inspect a decrypt folder for "%s", so it is not treated as this stack\'s own: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog((err as Error).message),
+      );
+      return answer('unverified', operationId);
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return answer('unverified', operationId);
+  }
+  // The overlay still exists (its deploy is running, or a crash left it) and
+  // every part of it below the base is a real directory.
+  return answer('own', operationId);
 }
 
 export function scrubOverlayPaths(message: string, dataDir: string): string {

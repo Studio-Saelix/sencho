@@ -1152,14 +1152,35 @@ export interface StackLogsSectionProps {
     setLogsMode: (mode: 'structured' | 'raw') => void;
     /** True when the stack has more than one service or container; gates log chips. */
     showServiceChips: boolean;
+    /** Containers the stack has, or null while the list is loading or failed. */
+    containerCount: number | null;
     /** When set, the structured viewer shows an expand control that collapses
      *  the Command Center to give the logs more vertical room. */
     logsExpanded?: boolean;
     onToggleLogsExpand?: () => void;
 }
 
+/**
+ * A key that changes when the open stack grows from one container to several.
+ * The node does not look for new containers while one is still logging, so the
+ * stream has to reopen to include them. The first list of a visit never changes
+ * the key, and neither does growing from none: the node keeps looking for
+ * containers by itself until it finds some.
+ */
+function useLogStreamKey(stackName: string, containerCount: number | null): number {
+    const [seen, setSeen] = useState({ stackName, containerCount, key: 0 });
+    if (seen.stackName !== stackName) {
+        setSeen({ stackName, containerCount, key: seen.key });
+    } else if (containerCount !== null && containerCount !== seen.containerCount) {
+        const grew = seen.containerCount === 1 && containerCount > 1;
+        setSeen({ stackName, containerCount, key: grew ? seen.key + 1 : seen.key });
+    }
+    return seen.key;
+}
+
 // Logs pane: structured / raw-terminal toggle + the live viewer.
-export function StackLogsSection({ stackName, logsMode, setLogsMode, showServiceChips, logsExpanded, onToggleLogsExpand }: StackLogsSectionProps) {
+export function StackLogsSection({ stackName, logsMode, setLogsMode, showServiceChips, containerCount, logsExpanded, onToggleLogsExpand }: StackLogsSectionProps) {
+    const streamKey = useLogStreamKey(stackName, containerCount);
     return (
         <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-hidden">
             <div className="flex items-center justify-between">
@@ -1189,13 +1210,13 @@ export function StackLogsSection({ stackName, logsMode, setLogsMode, showService
             </div>
             {logsMode === 'structured' ? (
                 <ErrorBoundary>
-                    <StructuredLogViewer stackName={stackName} showServiceChips={showServiceChips} expanded={logsExpanded} onToggleExpand={onToggleLogsExpand} />
+                    <StructuredLogViewer streamKey={streamKey} stackName={stackName} showServiceChips={showServiceChips} expanded={logsExpanded} onToggleExpand={onToggleLogsExpand} />
                 </ErrorBoundary>
             ) : (
                 <div className="flex-1 rounded-xl overflow-hidden border border-muted bg-black p-3 shadow-[inset_0_2px_4px_0_oklch(0_0_0/0.4)]">
                     <div className="h-full">
                         <ErrorBoundary>
-                            <TerminalComponent stackName={stackName} />
+                            <TerminalComponent key={streamKey} stackName={stackName} />
                         </ErrorBoundary>
                     </div>
                 </div>

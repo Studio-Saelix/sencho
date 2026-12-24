@@ -491,6 +491,7 @@ export function EditorView(props: EditorViewProps) {
             logsMode={logsMode}
             setLogsMode={setLogsMode}
             showServiceChips={isMultiContainerLayout}
+            containerCount={containersLoadStatus === 'success' ? safeContainers.length : null}
             logsExpanded={logsExpanded}
             onToggleLogsExpand={toggleLogsExpand}
         />
@@ -666,12 +667,15 @@ export function EditorView(props: EditorViewProps) {
 
                     {/* Logs Section (fills remaining left-column height). On multi-
                         container stacks a min-h guarantees logs are never hidden.
-                        Hidden when containers are expanded to fill the column. */}
-                    {!containersExpanded && (isMultiContainerLayout ? (
-                    <div className="flex-1 min-h-[180px] flex flex-col">
+                        Hidden when containers are expanded to fill the column.
+                        Both layouts share one wrapper element: the container list
+                        arrives after the pane is on screen, and a different element
+                        would remount it and open a second log stream on the node. */}
+                    {!containersExpanded && (
+                    <div className={`flex-1 flex flex-col ${isMultiContainerLayout ? 'min-h-[180px]' : 'min-h-0'}`}>
                         {stackLogsSection}
                     </div>
-                    ) : stackLogsSection)}
+                    )}
                 </div>
                 )}
 

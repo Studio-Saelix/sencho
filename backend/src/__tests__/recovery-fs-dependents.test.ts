@@ -538,7 +538,7 @@ describe('the fence when nothing was fenced at the match', () => {
 /**
  * One host tree that Sencho reaches through two of its own bind destinations.
  * Unit tests cannot make bind mounts, so the second destination is a symlink
- * whose spelling `realpath` is made to keep: the two paths then differ
+ * that `realpath` and `readlink` are made not to see: the two paths then differ
  * lexically and share a device and inode, which is what two bind destinations
  * of one directory look like.
  */
@@ -560,6 +560,7 @@ describe('the fence through another spelling of the fenced directory', () => {
     unrelated = path.join(tree, 'elsewhere');
     fs.mkdirSync(unrelated);
     vi.spyOn(fs.promises, 'realpath').mockImplementation((async (target: fs.PathLike) => path.resolve(String(target))) as unknown as typeof fs.promises.realpath);
+    vi.spyOn(fs.promises, 'readlink').mockRejectedValue(Object.assign(new Error('not a link'), { code: 'EINVAL' }));
   });
 
   afterEach(() => {
@@ -673,6 +674,7 @@ describe('another spelling of a directory whose identity cannot be read', () => 
     unrelated = path.join(tree, 'elsewhere');
     fs.mkdirSync(unrelated);
     vi.spyOn(fs.promises, 'realpath').mockImplementation((async (target: fs.PathLike) => path.resolve(String(target))) as unknown as typeof fs.promises.realpath);
+    vi.spyOn(fs.promises, 'readlink').mockRejectedValue(Object.assign(new Error('not a link'), { code: 'EINVAL' }));
     vi.spyOn(SelfIdentityService.getInstance(), 'getBindMounts').mockResolvedValue(null);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
@@ -1001,6 +1003,22 @@ describe('a named volume that mounts a host directory', () => {
       .rejects.toMatchObject({ code: 'data_restore', message: expect.stringMatching(/cannot prove/) });
     expect(start).not.toHaveBeenCalled();
     await expect(fence.startContainerUnderFence(daemon([localVolume('media_data', null)]).docker, 'media-1', start)).resolves.toBe('started');
+  });
+
+  it('refuses to start a container on a link into the directory while its target is moved aside', async () => {
+    const tree = fs.realpathSync(fs.mkdtempSync(path.join(tmpDir, 'moved-aside-')));
+    const held = path.join(tree, 'data');
+    const link = path.join(tree, 'link');
+    fs.mkdirSync(path.join(held, 'inside'), { recursive: true });
+    fs.mkdirSync(path.join(held, '.sencho-restore-work'));
+    fs.symlinkSync(path.join(held, 'inside'), link);
+    fs.renameSync(path.join(held, 'inside'), path.join(held, '.sencho-restore-work', 'inside'));
+    fencedDirectory({ senchoPath: held, hostPath: held });
+    const start = vi.fn(async () => 'started');
+    const mounts = [{ Type: 'bind', Source: link, Destination: '/data', RW: true }];
+    await expect(fence.startContainerUnderFence(daemon([], mounts).docker, 'media-1', start))
+      .rejects.toMatchObject({ code: 'data_restore', message: expect.stringContaining(`uses the directory "${held}"`) });
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('refuses a start on a volume when a directory is fenced after the match', async () => {

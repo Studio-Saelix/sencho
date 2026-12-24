@@ -1,5 +1,6 @@
 import fs from 'fs/promises';
 import DockerController from './DockerController';
+import { NodeRegistry } from './NodeRegistry';
 import { classifyBuildChannel, isSenchoDevRepository, type BuildChannel } from '../helpers/selfUpdateCompose';
 import { defaultInspectImage } from './selfDevBuildDetect';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigest } from './registry-api';
@@ -139,8 +140,18 @@ class SelfIdentityService {
     return this.state === 'unresolved' ? this.unresolvedReason : null;
   }
 
+  /**
+   * The daemon Sencho's own container runs on: this machine's, never the
+   * default node's, which can be a remote. Every own-volume and own-container
+   * guard reads what this answers.
+   */
+  private docker(): ReturnType<typeof DockerController.prototype.getDocker> {
+    const localNodeId = NodeRegistry.getInstance().getLocalNodeId();
+    return DockerController.getInstance(localNodeId ?? undefined).getDocker();
+  }
+
   private async initializeInternal(): Promise<void> {
-    const docker = DockerController.getInstance().getDocker();
+    const docker = this.docker();
     this.lastAttemptAt = Date.now();
     const probe = await this.resolveSelfInspect(docker);
     if (probe.state === 'unresolved') {
@@ -411,7 +422,7 @@ class SelfIdentityService {
    * diagnostic.
    */
   async getBindMounts(): Promise<Array<{ source: string; destination: string }> | null> {
-    const docker = DockerController.getInstance().getDocker();
+    const docker = this.docker();
     const probe = await this.resolveSelfInspect(docker);
     if (probe.state !== 'resolved') {
       if (this.containerId || probe.state === 'unresolved') {

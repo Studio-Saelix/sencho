@@ -279,6 +279,61 @@ describe('BlueprintService remote deploy', () => {
         expect(dep?.last_error).toContain('HTTP 500');
     });
 
+    it('records the node\'s project-claim refusal as the deploy failure, on both remote apply paths', async () => {
+        const node = seedRemoteNode();
+        const bp = seedBlueprint([node.id]);
+        const nodeObj = DatabaseService.getInstance().getNode(node.id)!;
+        const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
+        const reason = `Sencho cannot run this operation on "${bpObj.name}" because the Compose project has a running container from a folder that no longer exists (gone). Nothing was started or replaced; stop or remove that container, then try again.`;
+
+        vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: [] });
+        vi.spyOn(axios, 'put').mockResolvedValue({ status: 200, data: {} });
+        vi.spyOn(axios, 'post').mockResolvedValue({
+            status: 409,
+            data: { error: reason, code: 'project_claim_conflict', failureClass: 'pre_mutation' },
+        });
+
+        const direct = await BlueprintService.getInstance().deployToNode(bpObj, nodeObj);
+        expect(direct).toMatchObject({ status: 'failed', error: reason });
+        expect(DatabaseService.getInstance().getDeployment(bp.id, node.id)?.last_error).toBe(reason);
+
+        const rollout = await BlueprintService.getInstance().deployAuthorizedMaterialization({
+            blueprint: bpObj,
+            node: nodeObj,
+            composeContent: bpObj.compose_content,
+            marker: {
+                blueprintId: bpObj.id,
+                revision: bpObj.revision,
+                lastApplied: Date.now(),
+                applicationId: 'app-1',
+                bindingRevision: 'intent-1',
+            },
+            auditPath: `/api/blueprints/${bpObj.id}/rollout/app-1`,
+        });
+        expect(rollout).toMatchObject({ status: 'failed', error: reason });
+    });
+
+    it.each([
+        // A node that sent the code without its reason still records a claim refusal.
+        ['a claim refusal with no reason', { code: 'project_claim_conflict' }, /another folder claims this stack's Compose project/],
+        // A node that answers 409 without the claim code (an older node, or a busy stack)
+        // still records a failure with its reason.
+        ['a 409 with no claim code', { error: 'stack is busy' }, /blueprint apply skipped: stack is busy/],
+    ])('records %s as a failed deploy with a visible reason', async (_label, data, expected) => {
+        const node = seedRemoteNode();
+        const bp = seedBlueprint([node.id]);
+        const nodeObj = DatabaseService.getInstance().getNode(node.id)!;
+        const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
+
+        vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: [] });
+        vi.spyOn(axios, 'put').mockResolvedValue({ status: 200, data: {} });
+        vi.spyOn(axios, 'post').mockResolvedValue({ status: 409, data });
+
+        const outcome = await BlueprintService.getInstance().deployToNode(bpObj, nodeObj);
+        expect(outcome).toMatchObject({ status: 'failed' });
+        expect(DatabaseService.getInstance().getDeployment(bp.id, node.id)?.last_error).toMatch(expected);
+    });
+
     it('refuses to deploy when an unmanaged stack of the same name exists on the remote', async () => {
         const node = seedRemoteNode();
         const bp = seedBlueprint([node.id]);

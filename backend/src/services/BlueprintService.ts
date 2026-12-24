@@ -8,7 +8,7 @@ import {
     type BlueprintDeploymentStatus,
     type Node,
 } from './DatabaseService';
-import { ComposeService } from './ComposeService';
+import { ComposeProjectClaimError, ComposeService } from './ComposeService';
 import { StackOpLockService, stackOpSkipMessage, type StackOpAction } from './StackOpLockService';
 import { DeployedStackDeletionService } from './DeployedStackDeletionService';
 import { FileSystemService } from './FileSystemService';
@@ -70,6 +70,13 @@ import {
     type ObservedArtifactIdentity,
     type ServiceArtifactEvidence,
 } from './gitops/json';
+import {
+    KEPT_DEPLOYMENT_FOREIGN_STACK,
+    KEPT_DEPLOYMENT_UNCOMPARED,
+    keptDeploymentNodeIds,
+    settlesKeptDeployment,
+    keptDeploymentRepairBlock,
+} from './gitops/keptDeployments';
 import { GitOpsStore } from './gitops/store';
 import {
     describeRuntimeRepairHold,
@@ -90,6 +97,8 @@ const COMPOSE_FILENAME = 'compose.yaml';
 const REMOTE_HTTP_TIMEOUT_MS = 30_000;
 /** Appended when a node connected with an API token refuses the marker read. */
 export const API_TOKEN_MARKER_READ_HINT = 'This node is connected with an API token, which cannot read the Blueprint marker; reconnect it with a node token in Settings → Nodes.';
+/** Appended when a node's session guard refuses the marker read to a node credential, as those releases do. */
+export const NODE_RELEASE_MARKER_READ_HINT = 'A node on 0.98.7 through 0.99.x refuses this read; upgrade Sencho on the node to 0.100.0 or later.';
 
 /**
  * Artifact qualifications a drift check re-resolves.
@@ -151,8 +160,23 @@ export type RepairBlock = {
 
 export type DriftCheckResult =
     | { kind: 'matched' }
-    | { kind: 'drifted'; reason: string; cause: DriftCause; repairBlock?: RepairBlock }
-    | { kind: 'unverified'; reason: string; repairBlock?: RepairBlock };
+    | {
+        kind: 'drifted';
+        reason: string;
+        cause: DriftCause;
+        repairBlock?: RepairBlock;
+        /** Nothing confirmed this deployment, so only an operator's Apply can redeploy it. */
+        awaitingApply?: boolean;
+    }
+    | {
+        kind: 'unverified';
+        reason: string;
+        repairBlock?: RepairBlock;
+        /** The marker and the containers did pass, so a drift recorded from either is over. */
+        clearsDrift?: boolean;
+        /** The marker and container checks ran and passed; only the image was not compared. */
+        imageOnly?: boolean;
+    };
 
 function isDeveloperModeEnabled(): boolean {
     try {
@@ -564,6 +588,7 @@ export class BlueprintService {
                     || `A stack named "${blueprint.name}" already exists on this node and is not managed by this blueprint.`,
                 );
             }
+            BlueprintService.throwIfProjectClaimRefusal(res.data);
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {
@@ -682,11 +707,16 @@ export class BlueprintService {
                 const viaApiToken = res.status === 403
                     && !target.trustedLoopback
                     && classifyNodeCredential(target.apiToken) === 'api-token';
+                // The releases that refuse this read to the node credential do it
+                // with the session guard, which carries its own code.
+                const viaOldRelease = res.status === 403
+                    && BlueprintService.extractApiCode(res.data) === 'SESSION_REQUIRED';
+                const hint = viaApiToken
+                    ? API_TOKEN_MARKER_READ_HINT
+                    : viaOldRelease ? NODE_RELEASE_MARKER_READ_HINT : null;
                 return {
                     kind: 'failed',
-                    error: viaApiToken
-                        ? `${answer}${/[.!?]$/.test(answer) ? ' ' : '. '}${API_TOKEN_MARKER_READ_HINT}`
-                        : answer,
+                    error: hint ? `${answer}${/[.!?]$/.test(answer) ? ' ' : '. '}${hint}` : answer,
                 };
             }
             const body = res.data;
@@ -704,7 +734,9 @@ export class BlueprintService {
             // corrupt-file case is close to unreachable anyway; the ambiguous one
             // is the response, and it is the response that must not authorize a
             // write.
-            return marker ? { kind: 'present', marker } : { kind: 'failed', error: 'the marker file could not be parsed' };
+            return marker
+                ? { kind: 'present', marker }
+                : { kind: 'failed', error: 'the marker file could not be parsed. If it is damaged on the node, rename or remove that stack there' };
         } catch (err) {
             return { kind: 'failed', error: BlueprintService.formatError(err) };
         }
@@ -805,6 +837,22 @@ export class BlueprintService {
             throw BlueprintService.ownershipProbeError(blueprintName, markerRead.error);
         }
         return markerRead.kind === 'missing' || markerRead.marker.blueprintId !== blueprintId;
+    }
+
+    /**
+     * Why an Apply would not redeploy a kept deployment on this node, or null
+     * when it can. Reads the node and writes nothing.
+     *
+     * Asked before the deploy starts because a deploy that fails here records
+     * `failed`, and a failed row is retried by the tick: the redeploy the
+     * operator confirmed would then happen whenever the node becomes readable.
+     */
+    async keptRedeployObstacle(blueprint: Blueprint, node: Node): Promise<string | null> {
+        try {
+            return await this.hasNameConflict(blueprint.name, node, blueprint.id) ? KEPT_DEPLOYMENT_FOREIGN_STACK : null;
+        } catch (err) {
+            return BlueprintService.formatError(err);
+        }
     }
 
     /** Read and parse a local on-disk marker without going through the remote HTTP path. */
@@ -975,6 +1023,10 @@ export class BlueprintService {
      * merely fails to prove the repair authority is not one, because nothing
      * would have attempted a repair anyway.
      *
+     * A deployment an upgrade kept has no acknowledged target. Its marker and containers
+     * are checked like any other, but nothing acknowledged what it runs, so a
+     * drift there always carries a block and a pass is never `matched`.
+     *
      * Drift is detected even when the repair is blocked. A legacy marker or a
      * superseded rollout says Sencho may not overwrite what is running; it does
      * not say the workload is fine.
@@ -1001,14 +1053,24 @@ export class BlueprintService {
         // a transport failure is exactly the case where a hold must survive.
         let bindingBlock: RepairBlock | undefined;
         let markerBlock: RepairBlock | undefined;
+        let kept = false;
+        let foreignStack = false;
+        let containersPassed = false;
         const drifted = (reason: string, cause: DriftCause): DriftCheckResult => {
-            const block = bindingBlock ?? markerBlock;
-            return { kind: 'drifted', reason, cause, ...(block ? { repairBlock: block } : {}) };
+            const block = kept ? keptDeploymentRepairBlock(cause, foreignStack) : bindingBlock ?? markerBlock;
+            return {
+                kind: 'drifted',
+                reason,
+                cause,
+                ...(block ? { repairBlock: block } : {}),
+                ...(kept ? { awaitingApply: true } : {}),
+            };
         };
-        const unverified = (reason: string): DriftCheckResult => ({
+        const unverified = (reason: string): Extract<DriftCheckResult, { kind: 'unverified' }> => ({
             kind: 'unverified',
             reason,
             ...(bindingBlock ? { repairBlock: bindingBlock } : {}),
+            ...(containersPassed ? { imageOnly: true } : {}),
         });
         try {
             const store = GitOpsStore.getInstance();
@@ -1018,15 +1080,21 @@ export class BlueprintService {
             }
 
             const target = store.getTarget(app.id, node.id);
-            // A Blueprint with no target row has no runtime to speak about, so
-            // this check cannot classify anything. That is missing evidence, not
-            // a decision to decline a repair.
-            if (!target) return { kind: 'unverified', reason: 'no GitOps target for this node' };
+            if (!target || !settlesKeptDeployment(target)) {
+                const deployment = DatabaseService.getInstance().getDeployment(blueprint.id, node.id);
+                kept = !!deployment && keptDeploymentNodeIds(blueprint, [deployment]).has(node.id);
+            }
+            // With neither a target nor a deployment to check there is no
+            // runtime to speak about. That is missing evidence, not a decision
+            // to decline a repair.
+            if (!target && !kept) return { kind: 'unverified', reason: 'no GitOps target for this node' };
 
             // Resolved first so the rest of the check can carry the block, not
-            // stop on it.
+            // stop on it. A kept deployment is not announced as held while it is
+            // healthy: nothing was going to repair it, so its block is raised
+            // only by a drift.
             const binding = resolveRuntimeRepairBinding(store, app, target);
-            if (binding.kind === 'hold') {
+            if (binding.kind === 'hold' && !kept) {
                 bindingBlock = { reason: binding.reason, detail: describeRuntimeRepairHold(binding.reason) };
             }
 
@@ -1040,10 +1108,14 @@ export class BlueprintService {
                 return unverified(`marker file could not be read: ${markerRead.error}`);
             }
             if (markerRead.kind === 'missing') {
+                // With the folder gone too, a deploy can put it back. With the
+                // folder there, a deploy refuses it, so the hold has to say so.
+                if (kept) foreignStack = await this.hasNameConflict(blueprint.name, node, blueprint.id);
                 return drifted('marker file missing on node', 'revision');
             }
             const marker = markerRead.marker;
             if (marker.blueprintId !== blueprint.id) {
+                foreignStack = true;
                 return drifted('marker references a different blueprint', 'revision');
             }
             // A marker that names no generation, or a different one than the
@@ -1079,6 +1151,8 @@ export class BlueprintService {
             if (containerState.kind === 'not_running') {
                 return drifted(containerState.detail, 'container');
             }
+            containersPassed = true;
+            if (kept) return { ...unverified(KEPT_DEPLOYMENT_UNCOMPARED), clearsDrift: true };
 
             const observed = await this.observeRuntimeIdentity(blueprint.name, node);
             if (!observed) {
@@ -1622,38 +1696,65 @@ export class BlueprintService {
                 // is written. A newly created stack has no prior state and no
                 // rollback to offer.
                 let recoveryId: string | null = null;
+                let handedOff = false;
+                let tookUpUnstarted = false;
+                let handOffRecovery: (() => void) | undefined;
                 if (options.captureRecovery === true && !createdStack) {
                     const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                     const recoverySvc = StackUpdateRecoveryService.getInstance();
-                    const candidate = await recoverySvc.captureCandidate({
-                        nodeId,
-                        stackName,
-                        createdBy: 'blueprint-rollout',
-                        operationKind: 'deployment',
-                        gitopsBinding: options.recoveryBinding,
-                    });
-                    if (!recoverySvc.markAcquired(candidate.id)) {
-                        await recoverySvc.abandon(candidate.id);
-                        throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
+                    const unstarted = await recoverySvc.getUnstartedCurrent(
+                        nodeId, stackName, options.recoveryBinding?.gitops_generation_id ?? null,
+                    );
+                    if (unstarted) {
+                        // An earlier apply of this rollout ended before Compose
+                        // started and its point is the current one. This apply
+                        // takes it up with the up. Refused before that, it owns
+                        // no point and puts back only the compose file it found.
+                        handOffRecovery = () => {
+                            recoveryId = unstarted.id;
+                            handedOff = true;
+                            tookUpUnstarted = true;
+                            if (!recoverySvc.resumeUnstarted(unstarted.id)) {
+                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                            }
+                        };
+                    } else {
+                        const candidate = await recoverySvc.captureCandidate({
+                            nodeId,
+                            stackName,
+                            createdBy: 'blueprint-rollout',
+                            operationKind: 'deployment',
+                            gitopsBinding: options.recoveryBinding,
+                        });
+                        if (!recoverySvc.markAcquired(candidate.id)) {
+                            await recoverySvc.abandon(candidate.id);
+                            throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
+                        }
+                        recoveryId = candidate.id;
+                        // The handoff supersedes the stack's previous rollback
+                        // point, so the deploy runs it only when nothing can refuse
+                        // it any more. Until then the row is a candidate the catch
+                        // below abandons; after it, the row is the stack's current
+                        // point and the catch compensates it.
+                        handOffRecovery = () => {
+                            if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
+                                throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
+                            }
+                            handedOff = true;
+                            if (!recoverySvc.markReconciling(candidate.id)) {
+                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                            }
+                        };
                     }
-                    if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
-                        await recoverySvc.abandon(candidate.id);
-                        throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
-                    }
-                    // From here the row is the stack's current recovery point,
-                    // so every later failure path must settle it: the catch
-                    // below compensates it rather than leaving a current row
-                    // nothing owns.
-                    recoveryId = candidate.id;
                 }
+                let composeWritten = false;
                 try {
                     if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                        if (!StackUpdateRecoveryService.getInstance().markReconciling(recoveryId)) {
-                            throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
-                        }
+                        await StackUpdateRecoveryService.getInstance().markFilesReplaced(recoveryId);
                     }
                     await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
+                    composeWritten = true;
                     // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
                     await fs.removeAlternateRootComposeFiles(stackName);
                     if (options.digestPins) {
@@ -1687,6 +1788,7 @@ export class BlueprintService {
                             source: 'blueprint',
                             actor: 'system:blueprint',
                             digestPins: options.digestPins,
+                            beforeUp: handOffRecovery,
                         },
                         evaluatedDeployCandidateVerification(
                             stackName,
@@ -1708,12 +1810,17 @@ export class BlueprintService {
                     }
                     await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
                 } catch (err) {
-                    // A failed apply attempts to restore the project and the
-                    // runtime the recovery point captured, so the node is not
-                    // left running a half-applied generation. A restore that
+                    // An apply that fails once Compose may have started
+                    // attempts to restore the project and the runtime the
+                    // recovery point captured, so the node is not left running
+                    // a half-applied generation. One that stops earlier changed
+                    // no container, so only the files go back. A restore that
                     // cannot complete is logged and the original failure still
                     // surfaces.
-                    if (recoveryId !== null) {
+                    let filesBack = !composeWritten;
+                    if (recoveryId !== null && !handedOff) {
+                        if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);
+                    } else if (recoveryId !== null) {
                         try {
                             // A data restore overwriting a compose file the
                             // restore's up names refuses it before any file
@@ -1721,9 +1828,14 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                (overridePath, invocation, overlay) => ComposeService.getInstance(nodeId)
-                                    .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay),
+                                async (overridePath, invocation, overlay) => {
+                                    await ComposeService.getInstance(nodeId)
+                                        .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
+                                },
                             );
+                            // The compose file this apply found is not the
+                            // one a taken-up point has just put back.
+                            if (recovered && tookUpUnstarted) previousComposeContent = null;
                             if (!recovered) {
                                 console.warn(
                                     '[BlueprintService] Recovery compensation did not complete for "%s"',
@@ -1731,11 +1843,14 @@ export class BlueprintService {
                                 );
                             }
                         } catch (compError) {
-                            // A data restore's fence refusing the restore is
-                            // a refusal, not a failed compensation.
-                            if (isDataRestoreFenceError(compError)) {
+                            // A data restore's fence or the project claim
+                            // guard refusing the restore is a refusal, not a
+                            // failed compensation: nothing was started.
+                            if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
                                 console.warn(
-                                    '[BlueprintService] Recovery compensation for "%s" was refused by a data restore: %s',
+                                    isDataRestoreFenceError(compError)
+                                        ? '[BlueprintService] Recovery compensation for "%s" was refused by a data restore: %s'
+                                        : '[BlueprintService] Recovery compensation for "%s" was refused by the project claim guard: %s',
                                     sanitizeForLog(stackName),
                                     sanitizeForLog(BlueprintService.formatError(compError)),
                                 );
@@ -1769,12 +1884,66 @@ export class BlueprintService {
                             );
                         }
                     }
+                    if (recoveryId !== null && !handedOff) {
+                        await this.settleUnusedRecovery(recoveryId, nodeId, stackName, filesBack);
+                    }
                     throw err;
                 }
             },
             getRegistryDeliveryLockContext(),
         );
         return lock.ran ? { ran: true, ...(policyEvidence ? { policyEvidence } : {}) } : { ran: false, existingAction: lock.existing.action };
+    }
+
+    /**
+     * Put back the files a recovery point captured, without starting anything,
+     * for an apply that stopped before Compose was handed the up. False when
+     * they could not all be put back.
+     */
+    private async revertToCapturedFiles(recoveryId: string, stackName: string): Promise<boolean> {
+        try {
+            const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+            if (await StackUpdateRecoveryService.getInstance().revertToGenerationContent(recoveryId)) return true;
+        } catch (error) {
+            console.warn(
+                '[BlueprintService] Could not read back the captured files of "%s": %s',
+                sanitizeForLog(stackName),
+                sanitizeForLog(BlueprintService.formatError(error)),
+            );
+        }
+        console.warn(
+            '[BlueprintService] The captured files of "%s" were not all put back after an apply that started nothing',
+            sanitizeForLog(stackName),
+        );
+        return false;
+    }
+
+    /**
+     * Settle the recovery point of an apply that stopped before Compose was
+     * handed the up. The runtime is still the one the stack had, so the point is
+     * dropped and the earlier one stays current. If not every captured file
+     * could be put back, the point holds the only copy of the rest and is kept
+     * as the current one instead.
+     */
+    private async settleUnusedRecovery(
+        recoveryId: string,
+        nodeId: number,
+        stackName: string,
+        filesBack: boolean,
+    ): Promise<void> {
+        try {
+            const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+            const recoverySvc = StackUpdateRecoveryService.getInstance();
+            if (filesBack) await recoverySvc.abandon(recoveryId);
+            else recoverySvc.handoff(recoveryId, nodeId, stackName);
+        } catch (error) {
+            console.error(
+                '[BlueprintService] Failed to settle recovery point %s of "%s": %s',
+                sanitizeForLog(recoveryId),
+                sanitizeForLog(stackName),
+                sanitizeForLog(BlueprintService.formatError(error)),
+            );
+        }
     }
 
     private async withdrawLocal(blueprint: Blueprint, node: Node): Promise<DeployOutcome> {
@@ -1852,6 +2021,7 @@ export class BlueprintService {
                     || `A stack named "${blueprint.name}" already exists on this node and is not managed by this blueprint.`,
                 );
             }
+            BlueprintService.throwIfProjectClaimRefusal(res.data);
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {
@@ -1931,6 +2101,19 @@ export class BlueprintService {
     private static ownershipProbeError(blueprintName: string, detail: string): BlueprintOwnershipProbeError {
         return new BlueprintOwnershipProbeError(
             `Cannot verify stack ownership for "${blueprintName}": ${detail}`,
+        );
+    }
+
+    /**
+     * A node that refused an apply on its project-claim guard answers 409
+     * `project_claim_conflict`. That refusal is the deploy failure, not a
+     * skipped apply, so the node's reason becomes the recorded error.
+     */
+    private static throwIfProjectClaimRefusal(body: unknown): void {
+        if (BlueprintService.extractApiCode(body) !== 'project_claim_conflict') return;
+        throw new ComposeProjectClaimError(
+            BlueprintService.extractApiError(body)
+            || 'The node refused the apply because another folder claims this stack\'s Compose project.',
         );
     }
 

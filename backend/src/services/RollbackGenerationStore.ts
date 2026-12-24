@@ -32,6 +32,7 @@ const GENERATION_JSON = 'generation.json';
 const FILES_DIR = 'files';
 const PRE_RESTORE_DIR = 'pre-restore';
 const RESTORE_INTENT_FILE = 'restore-intent.json';
+const FILES_REPLACED_FILE = 'files-replaced';
 
 /**
  * Declaration-set brackets of restore transactions that have rewritten the
@@ -952,6 +953,42 @@ export class RollbackGenerationStore {
     if (!intentPath.startsWith(genResolved + path.sep)) return false;
     try {
       await fsPromises.access(intentPath);
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw e;
+    }
+  }
+
+  /**
+   * Record, before it writes the first one, that an operation replaces the
+   * files this generation captured. If the process stops before the operation
+   * settles, it says the generation may hold the only copy of them.
+   */
+  static async markFilesReplaced(nodeId: number, stackName: string, generationId: string): Promise<void> {
+    assertSafeStackName(stackName);
+    assertSafeGenerationId(generationId);
+    const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
+    const markPath = path.resolve(genResolved, FILES_REPLACED_FILE);
+    // Inline barrier at the mark write sink.
+    if (!markPath.startsWith(genResolved + path.sep)) {
+      throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
+    }
+    await fsPromises.writeFile(markPath, '', { flush: true });
+  }
+
+  /** Whether `markFilesReplaced` was recorded for this generation. */
+  static async hasFilesReplaced(nodeId: number, stackName: string, generationId: string): Promise<boolean> {
+    assertSafeStackName(stackName);
+    assertSafeGenerationId(generationId);
+    const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
+    const markPath = path.resolve(genResolved, FILES_REPLACED_FILE);
+    // Inline barrier at the mark read sink.
+    if (!markPath.startsWith(genResolved + path.sep)) {
+      throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
+    }
+    try {
+      await fsPromises.access(markPath);
       return true;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;

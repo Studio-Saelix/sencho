@@ -36,7 +36,14 @@ function dominantStatus(counts: Partial<Record<BlueprintDeploymentStatus, number
 const ATTENTION_STATUSES: readonly BlueprintDeploymentStatus[] = ['failed', 'name_conflict', 'evict_blocked', 'pending_state_review', 'repair_held', 'drifted'];
 
 function needsAttention(b: BlueprintListItem): boolean {
-    return ATTENTION_STATUSES.some(s => (b.deploymentCounts[s] ?? 0) > 0) || b.effectiveApproval === 'reapproval_required';
+    return ATTENTION_STATUSES.some(s => (b.deploymentCounts[s] ?? 0) > 0)
+        || b.effectiveApproval === 'reapproval_required'
+        || awaitsApply(b);
+}
+
+/** Has deployments that only an Apply puts under full drift checks and repair. */
+function awaitsApply(b: BlueprintListItem): boolean {
+    return (b.deploymentsAwaitingApply ?? 0) > 0;
 }
 
 function statusTextClass(status: BlueprintDeploymentStatus | null): string {
@@ -151,6 +158,7 @@ function FilterChip({ active, count, label, onClick, tone }: { active: boolean; 
 function BlueprintTile({ blueprint, onClick }: { blueprint: BlueprintListItem; onClick: () => void }) {
     const dom = dominantStatus(blueprint.deploymentCounts);
     const active = blueprint.deploymentCounts.active ?? 0;
+    const applyNeeded = dom === 'active' && awaitsApply(blueprint);
     return (
         <button
             type="button"
@@ -159,7 +167,7 @@ function BlueprintTile({ blueprint, onClick }: { blueprint: BlueprintListItem; o
         >
             <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                    <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${statusDot(dom)}`} aria-hidden />
+                    <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${applyNeeded ? 'bg-warning' : statusDot(dom)}`} aria-hidden />
                     <span className="font-heading text-base tracking-[-0.01em] text-stat-value truncate">
                         {blueprint.name}
                     </span>
@@ -179,6 +187,12 @@ function BlueprintTile({ blueprint, onClick }: { blueprint: BlueprintListItem; o
                     <>
                         <span>·</span>
                         <span className={statusTextClass(dom)}>{DEPLOYMENT_STATUS_LABEL[dom].toLowerCase()}</span>
+                    </>
+                )}
+                {applyNeeded && (
+                    <>
+                        <span>·</span>
+                        <span className="text-warning">apply needed</span>
                     </>
                 )}
                 <span>·</span>

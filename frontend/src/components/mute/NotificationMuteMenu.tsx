@@ -6,7 +6,9 @@ import {
     DropdownMenuItem,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { createMuteFromNotification } from '@/lib/muteRules';
+import { useNodes } from '@/context/NodeContext';
+import { createMuteFromNotification, type BellMuteMode } from '@/lib/muteRules';
+import { namedOwnNodeId } from '@/lib/ownNode';
 import type { NotificationItem } from '@/components/dashboard/types';
 import { cardActionLabel } from '@/lib/a11yLabels';
 
@@ -23,6 +25,8 @@ export function NotificationMuteMenu({ notif, name }: {
     /** The row's name, which keeps one row's menu apart from the next. */
     name: string;
 }) {
+    const { nodes } = useNodes();
+    const mute = (mode: BellMuteMode) => void createMuteFromNotification(notif, mode, namedOwnNodeId(nodes));
     return (
         <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -39,15 +43,15 @@ export function NotificationMuteMenu({ notif, name }: {
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52" onClick={(e) => e.stopPropagation()}>
                 {notif.category ? (
-                    <DropdownMenuItem onClick={() => void createMuteFromNotification(notif, 'category')}>
+                    <DropdownMenuItem onClick={() => mute('category')}>
                         Mute this category
                     </DropdownMenuItem>
                 ) : null}
-                <DropdownMenuItem onClick={() => void createMuteFromNotification(notif, 'similar')}>
+                <DropdownMenuItem onClick={() => mute('similar')}>
                     Mute notifications like this
                 </DropdownMenuItem>
                 {notif.stack_name ? (
-                    <DropdownMenuItem onClick={() => void createMuteFromNotification(notif, 'stack')}>
+                    <DropdownMenuItem onClick={() => mute('stack')}>
                         Mute this stack
                     </DropdownMenuItem>
                 ) : null}

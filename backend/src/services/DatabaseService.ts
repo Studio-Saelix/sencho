@@ -1924,6 +1924,7 @@ export class DatabaseService {
         this.migrateNodeBootstrapTrustHostCase();
         this.migratePublicExposure();
         this.migrateSealedSecrets();
+        this.migrateStackDecryptOverlays();
         this.migrateCommunitySupportPromptIdentity();
         this.migrateEncryptNotificationChannelUrls();
         applyApiTokenNodeAdministrationColumn(this.db);
@@ -1997,6 +1998,41 @@ export class DatabaseService {
                 created_at INTEGER NOT NULL
             );
         `);
+    }
+
+    private migrateStackDecryptOverlays(): void {
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS stack_decrypt_overlays (
+                node_id INTEGER NOT NULL,
+                stack_name TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (node_id, stack_name, operation_id)
+            );
+        `);
+    }
+
+    /**
+     * The decrypt overlays this installation created. A container keeps its
+     * overlay as its Compose working folder for as long as it lives, and the
+     * folder is gone after the deploy, so this record is what tells the stack's
+     * own containers from another installation's. One row per encrypted deploy
+     * or rollback, kept until the stack is deleted.
+     */
+    public recordStackDecryptOverlay(nodeId: number, stackName: string, operationId: string): void {
+        this.db.prepare(
+            'INSERT OR IGNORE INTO stack_decrypt_overlays (node_id, stack_name, operation_id, created_at) VALUES (?, ?, ?, ?)'
+        ).run(nodeId, stackName, operationId, Date.now());
+    }
+
+    public hasStackDecryptOverlay(nodeId: number, stackName: string, operationId: string): boolean {
+        return this.db.prepare(
+            'SELECT 1 FROM stack_decrypt_overlays WHERE node_id = ? AND stack_name = ? AND operation_id = ?'
+        ).get(nodeId, stackName, operationId) !== undefined;
+    }
+
+    public deleteStackDecryptOverlays(nodeId: number, stackName: string): void {
+        this.db.prepare('DELETE FROM stack_decrypt_overlays WHERE node_id = ? AND stack_name = ?').run(nodeId, stackName);
     }
 
     /**
@@ -2148,9 +2184,9 @@ export class DatabaseService {
         last_fired_at INTEGER DEFAULT 0
       );
 
-      -- FK cascade is declarative only: PRAGMA foreign_keys is never enabled
-      -- on this connection, so parent deletes must remove children explicitly
-      -- (see deleteStackAlert).
+      -- The driver enforces foreign keys on this connection, so dropping or
+      -- deleting from stack_alerts cascades here. deleteStackAlert also removes
+      -- the children explicitly.
       CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
         alert_id INTEGER NOT NULL,
         service_name TEXT NOT NULL,
@@ -4334,7 +4370,7 @@ stmt.run('gitops_schema_version', '1');
 
     private migrateNodeSealingKeys(): void {
         try {
-            // FK is declarative only (foreign_keys pragma off); deleteNode removes children.
+            // FK is enforced, so removing a node cascades here; deleteNode also removes children.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS node_sealing_keys (
                     node_id INTEGER PRIMARY KEY,
@@ -4352,7 +4388,7 @@ stmt.run('gitops_schema_version', '1');
     private migrateStackAlertServiceScope(): void {
         this.tryAddColumn('stack_alerts', 'service_name', 'TEXT');
         try {
-            // FK is not enforced (foreign_keys pragma off); deleteStackAlert removes children.
+            // FK is enforced, so removing an alert cascades here; deleteStackAlert also removes children.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
                     alert_id INTEGER NOT NULL,
@@ -4703,9 +4739,10 @@ stmt.run('gitops_schema_version', '1');
     /**
      * Rebuild blueprints when the content-origin pairing CHECK is missing.
      * Additive ALTER TABLE cannot install a two-column CHECK, so older DBs
-     * follow the health_gate_runs rebuild: drop a stale temp table, copy in
-     * one transaction, then recreate indexes. Existing Inline rows stay
-     * inline with a null application_id; compose_content stays NOT NULL.
+     * copy the rows into a new table and swap it in. blueprint_deployments
+     * references this table with ON DELETE CASCADE, so the swap must run with
+     * foreign keys off or the DROP deletes every deployment. Existing Inline
+     * rows stay inline with a null application_id; compose_content stays NOT NULL.
      */
     private migrateBlueprintContentBinding(): void {
         const tableSql = (this.db.prepare(
@@ -4729,9 +4766,9 @@ stmt.run('gitops_schema_version', '1');
         const originExpr = colNames.has('content_origin') ? 'content_origin' : "'inline'";
         const applicationExpr = colNames.has('application_id') ? 'application_id' : 'NULL';
 
-        this.db.exec('DROP TABLE IF EXISTS blueprints_new');
-        this.db.transaction(() => {
+        this.rebuildReferencedTable('blueprints', () => {
             this.db.exec(`
+                DROP TABLE IF EXISTS blueprints_new;
                 CREATE TABLE blueprints_new (${this.blueprintsTableBodySql()});
                 INSERT INTO blueprints_new (
                     id, name, description, compose_content, selector_json, drift_mode,
@@ -4751,7 +4788,69 @@ stmt.run('gitops_schema_version', '1');
                 ALTER TABLE blueprints_new RENAME TO blueprints;
             `);
             this.ensureBlueprintsApplicationIndex();
-        })();
+        });
+    }
+
+    /**
+     * Rebuild a table that other tables reference. The callback must create the
+     * new table, drop the old one, then rename the new one into its place, so
+     * the children's REFERENCES clauses keep naming `table`.
+     *
+     * The connection enforces foreign keys (the driver turns them on), and with
+     * them on, DROP TABLE deletes the parent rows first and cascades into the
+     * children. SQLite silently ignores the pragma inside a transaction, so it
+     * is switched before one opens and read back: if a caller already holds a
+     * transaction, this throws before the DROP can cascade.
+     *
+     * Before the commit, every table with a foreign key to `table` is checked
+     * for orphans. Only those tables and the ones they reference are read, so
+     * damage elsewhere in the database does not stop the upgrade. The check compares counts, not rows:
+     * orphans that were already there are left alone, and more of them than
+     * before is a failure. It cannot see child rows that a cascade removed.
+     *
+     * Any failure rolls the rebuild back, is logged here (it stops startup
+     * before the startup error handler is in place) and is rethrown. The next
+     * start runs the rebuild again.
+     */
+    private rebuildReferencedTable(table: string, rebuild: () => void): void {
+        try {
+            this.db.pragma('foreign_keys = OFF');
+            if (this.db.pragma('foreign_keys', { simple: true }) !== 0) {
+                throw new Error('Foreign keys could not be switched off; a transaction is already open');
+            }
+            // Immediate: wait for another writer up front. A transaction that
+            // has already read fails at once when it then needs the write lock.
+            this.db.transaction(() => {
+                const orphansBefore = this.countOrphansByChildTable(table);
+                rebuild();
+                const orphansAfter = this.countOrphansByChildTable(table);
+                const orphaned = [...orphansAfter.keys()]
+                    .filter(child => (orphansAfter.get(child) ?? 0) > (orphansBefore.get(child) ?? 0));
+                if (orphaned.length > 0) {
+                    throw new Error(`Rebuilding ${table} would leave rows without their parent in: ${orphaned.join(', ')}`);
+                }
+            }).immediate();
+        } catch (error) {
+            console.error(
+                '[DatabaseService] Upgrading the %s table failed. No change was kept, and the next start will try again:',
+                table,
+                error,
+            );
+            throw error;
+        } finally {
+            this.db.pragma('foreign_keys = ON');
+        }
+    }
+
+    /** Orphaned rows in each table that has a foreign key to `parent`, read from the schema. */
+    private countOrphansByChildTable(parent: string): Map<string, number> {
+        const children = this.db.prepare(`
+            SELECT DISTINCT m.name
+            FROM sqlite_master m, pragma_foreign_key_list(m.name) fk
+            WHERE m.type = 'table' AND fk."table" = ? COLLATE NOCASE
+        `).all(parent) as Array<{ name: string }>;
+        const count = this.db.prepare('SELECT COUNT(*) AS n FROM pragma_foreign_key_check(?)');
+        return new Map(children.map(({ name }) => [name, (count.get(name) as { n: number }).n]));
     }
 
     private migrateFleetSyncStickyError(): void {
@@ -5919,8 +6018,8 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Delete an alert and its per-service cooldown rows.
-     * SQLite foreign_keys is not enabled here, so child rows are removed
-     * explicitly rather than relying on ON DELETE CASCADE.
+     * The cooldown rows also cascade from stack_alerts; they are removed
+     * explicitly as well, so the cleanup does not depend on that.
      */
     public deleteStackAlert(id: number): void {
         this.transaction(() => {
@@ -7076,6 +7175,7 @@ stmt.run('gitops_schema_version', '1');
             ).run(Date.now(), intentId);
             this.deleteStackUpdateRecoveryGenerations(nodeId, stackName);
             this.deleteServiceUpdateRecoveries(nodeId, stackName);
+            this.deleteStackDecryptOverlays(nodeId, stackName);
             return true;
         });
         return run();
@@ -7663,6 +7763,13 @@ stmt.run('gitops_schema_version', '1');
         return row?.id ?? null;
     }
 
+    /** The default node's id, local or remote. Reads the id only and decrypts no row. */
+    public getDefaultNodeId(): number | null {
+        const row = this.db.prepare('SELECT id FROM nodes WHERE is_default = 1 LIMIT 1')
+            .get() as { id: number } | undefined;
+        return row?.id ?? null;
+    }
+
     /** Whether a node row still exists, without decrypting its credentials. */
     public nodeExists(id: number): boolean {
         return this.db.prepare('SELECT 1 FROM nodes WHERE id = ?').get(id) !== undefined;
@@ -7795,6 +7902,7 @@ stmt.run('gitops_schema_version', '1');
             this.db.prepare('DELETE FROM scheduled_task_runs WHERE task_id IN (SELECT id FROM scheduled_tasks WHERE node_id = ?)').run(id);
             this.db.prepare('DELETE FROM scheduled_tasks WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_update_status WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM stack_decrypt_overlays WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_label_assignments WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_labels WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_dossiers WHERE node_id = ?').run(id);
@@ -8281,7 +8389,7 @@ stmt.run('gitops_schema_version', '1');
                         SELECT id FROM node_bootstrap_operations WHERE active = 0 ORDER BY created_at DESC, id DESC LIMIT ?
                     ) RETURNING id`
                 ).all(DatabaseService.BOOTSTRAP_OPERATION_HISTORY) as Array<{ id: string }>;
-                // The foreign key is declarative only, so the events of the runs just pruned go here, by the operation index.
+                // The events of the runs just pruned also cascade; they are removed here as well, by the operation index.
                 const dropEvents = this.db.prepare('DELETE FROM node_bootstrap_events WHERE operation_id = ?');
                 for (const { id } of pruned) dropEvents.run(id);
             })();
@@ -9664,7 +9772,12 @@ stmt.run('gitops_schema_version', '1');
         ).run(nodeId, stackName);
     }
 
-    /** Clear all stack-scoped grants for a node (explicit cleanup; FK CASCADE is not enforced). */
+    /**
+     * Clear all stack-scoped grants for a node. These rows also cascade from
+     * nodes through node_id. Node-scoped grants have a NULL node_id, so
+     * deleting the node does not cascade to them: they need
+     * deleteRoleAssignmentsByResource.
+     */
     public deleteRoleAssignmentsByStackNode(nodeId: number): void {
         this.db.prepare(
             "DELETE FROM role_assignments WHERE resource_type = 'stack' AND node_id = ?"
@@ -9891,8 +10004,9 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public deleteSnapshot(id: number): void {
-        // FKs are declarative only (foreign_keys pragma is off), so the node
-        // mapping rows are removed explicitly with the snapshot.
+        // fleet_snapshot_files cascades from fleet_snapshots.
+        // fleet_snapshot_node_map has no foreign key, so its rows must be
+        // removed explicitly.
         const remove = this.db.transaction(() => {
             this.db.prepare('DELETE FROM fleet_snapshot_node_map WHERE snapshot_id = ?').run(id);
             this.db.prepare('DELETE FROM fleet_snapshots WHERE id = ?').run(id);
@@ -10970,9 +11084,10 @@ stmt.run('gitops_schema_version', '1');
     /**
      * Per-identity scan history pruner. For each (node_id, digest-or-ref
      * identity), keep the newest N scans and delete older rows plus child
-     * findings. SQLite FK cascade is not enabled here, so children are deleted
-     * explicitly. The subquery is self-contained to stay under
-     * SQLITE_MAX_VARIABLE_NUMBER on large first-run backlogs.
+     * findings. The three finding tables also cascade from vulnerability_scans
+     * (deleteOldScans relies on that); here they are deleted explicitly as well.
+     * The subquery is self-contained to stay under SQLITE_MAX_VARIABLE_NUMBER
+     * on large first-run backlogs.
      */
     public pruneScanHistoryPerImage(perImageLimit: number): number {
         const limit = Math.max(1, Math.floor(perImageLimit));
@@ -11017,10 +11132,9 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Delete every scan (and its findings) for one (node_id, image_ref). Used
-     * to purge scans whose artifact is gone. Children are deleted explicitly
-     * because SQLite foreign-key cascade is not enabled at the connection
-     * level (see pruneScanHistoryPerImage). Returns the parent rows removed;
-     * idempotent (0 when nothing matches).
+     * to purge scans whose artifact is gone. The findings are deleted
+     * explicitly, although they also cascade (see pruneScanHistoryPerImage).
+     * Returns the parent rows removed; idempotent (0 when nothing matches).
      */
     public deleteScansByImageRef(nodeId: number, imageRef: string): number {
         const idSubquery =
