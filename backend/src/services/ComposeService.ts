@@ -51,6 +51,7 @@ import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import {
   gitComposeCommand,
+  isUnreadGitProject,
   LEFT_OUT_STREAM,
   LeftOutComposeError,
   leftOutMessage,
@@ -2865,8 +2866,9 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
+            const hidesRefs = verification.pullRefs.length > 0 && await isUnreadGitProject(stackName, this.nodeId);
             for (const ref of verification.pullRefs) {
-              sendOutput(`=== Pulling ${ref} ===\n`);
+              sendOutput(hidesRefs ? '=== Pulling an image ===\n' : `=== Pulling ${ref} ===\n`);
               await this.execute(
                 'docker', ['pull', ref], stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );

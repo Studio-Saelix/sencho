@@ -1750,6 +1750,41 @@ describe('parseDeclaredInputs run inputs', () => {
     });
 });
 
+const parsed = (files: Record<string, unknown>, reportUnenumerable: boolean) => {
+    const texts = Object.fromEntries(Object.entries(files).map(([file, content]) => [file, JSON.stringify(content)]));
+    return parseDeclaredInputs([{ path: 'compose.yaml', content: texts['compose.yaml'] }], { projectRoot: null, read: (file) => texts[file] ?? null, ...(reportUnenumerable ? { reportUnenumerable } : {}) });
+};
+
+describe('parseDeclaredInputs pre_start', () => {
+    const FILE_KEYS: Array<[string, unknown]> = [
+        ['env_file', '/srv/app.env'], ['env_file', [{ path: 'own.env', required: false }]], ['label_file', 'own.labels'],
+        ['security_opt', ['seccomp:profile.json']], ['credential_spec', { file: 'spec.json' }],
+    ];
+    const hook = { command: ['true'], image: 'busybox' };
+    const web = (service: unknown) => ({ services: { web: service } });
+    const forms = (entry: object): Array<Record<string, unknown>> => [
+        { 'compose.yaml': web({ pre_start: [hook, { ...hook, ...entry }] }) },
+        { 'compose.yaml': web({ pre_start: [{ ...hook, '<<': entry }] }) },
+        { 'compose.yaml': web({ pre_start: [{ ...hook, '<<': [{ user: 'app' }, { '<<': entry }] }] }) },
+        { 'compose.yaml': web({ '<<': { pre_start: [{ ...hook, ...entry }] } }) },
+        { 'compose.yaml': { include: ['inc.yaml'] }, 'inc.yaml': web({ pre_start: [entry] }) },
+        { 'compose.yaml': web({ extends: { file: 'base.yaml', service: 'web' } }), 'base.yaml': web({ pre_start: [entry] }) },
+    ];
+
+    it.each(FILE_KEYS)('refuses %s in an entry of a Git source, and not in a rollback capture: %j', (key, value) => {
+        for (const files of forms({ [key]: value })) {
+            expect(parsed(files, false).parseErrors, JSON.stringify(files)).toEqual([expect.stringContaining(`"${key}" in "pre_start"`)]);
+            expect(parsed(files, true).parseErrors).toEqual([]);
+        }
+    });
+
+    it('accepts an entry with any other key, also when the service names such files', () => {
+        const entry = { ...hook, environment: { A: '1' }, volumes: ['./data:/data'], user: 'app', per_replica: true, env_file: null };
+        const service = { env_file: 'own.env', label_file: 'own.labels', security_opt: ['seccomp:profile.json'], pre_start: [entry] };
+        expect(parsed({ 'compose.yaml': web(service) }, false).parseErrors).toEqual([]);
+    });
+});
+
 describe('parseDeclaredInputs provider', () => {
     const provider = { type: 'sh' };
     const PROJECTS: Array<[string, Record<string, unknown>]> = [
@@ -1759,11 +1794,6 @@ describe('parseDeclaredInputs provider', () => {
         ['an included file', { 'compose.yaml': { include: ['inc.yaml'] }, 'inc.yaml': { services: { web: { provider } } } }],
         ['an extended file', { 'compose.yaml': { services: { web: { extends: { file: 'base.yaml', service: 'web' } } } }, 'base.yaml': { services: { web: { provider } } } }],
     ];
-    const parsed = (files: Record<string, unknown>, reportUnenumerable: boolean) => {
-        const texts = Object.fromEntries(Object.entries(files).map(([file, content]) => [file, JSON.stringify(content)]));
-        return parseDeclaredInputs([{ path: 'compose.yaml', content: texts['compose.yaml'] }], { projectRoot: null, read: (file) => texts[file] ?? null, ...(reportUnenumerable ? { reportUnenumerable } : {}) });
-    };
-
     it.each(PROJECTS)('refuses a program in %s of a Git source, and not in a rollback capture', (_name, files) => {
         expect(parsed(files, false).parseErrors).toEqual([expect.stringContaining('"provider"')]);
         expect(parsed(files, true).parseErrors).toEqual([]);

@@ -54,7 +54,7 @@ import type {
     ParsedDeclaredInputs,
     RunInput,
 } from '../types/gitProjectManifest';
-import { namesNoOtherBuildInput, namesOutsideProfile } from './composeRunKeys';
+import { namesNoOtherBuildInput, namesOutsideProfile, PRE_START_FILE_KEYS } from './composeRunKeys';
 import { composeShapeError, foldLineBreaks, isBlankYaml, repositoryFileError, repositoryPathError, SEPARATOR_ERROR, withoutSeparators } from './composeFileShape';
 
 // Refuse to parse anything beyond this bound so a malformed (or adversarial)
@@ -171,6 +171,8 @@ interface ComposeRefs {
     buildPaths: Map<string, BuildPaths>;
     /** Set once a service extends another, so a build can combine two services. */
     hasExtends: boolean;
+    /** The `pre_start` lists that were read, because an anchor can give one to many services. */
+    readHooks: WeakSet<object>;
 }
 
 /** One service's build folders, by their place in the stack folder, and its Dockerfiles as they are written. */
@@ -910,6 +912,16 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
     }
 }
 
+/** The first key in the `pre_start` entries of a service that names a file. A list that services share is read once. */
+function preStartFileKey(definitions: Array<Record<string, unknown>>, refs: ComposeRefs): string | undefined {
+    const hooks = definitions.flatMap(({ pre_start: entries }) => {
+        if (typeof entries !== 'object' || entries === null || refs.readHooks.has(entries)) return [];
+        refs.readHooks.add(entries);
+        return mergeSourceMaps(entries);
+    });
+    return PRE_START_FILE_KEYS.find((key) => hooks.some((hook) => hook[key] !== undefined && hook[key] !== null));
+}
+
 /** Walk one service definition for file-backed inputs. */
 function walkService(serviceName: string, service: unknown, fromFile: string, refs: ComposeRefs, ctx: FileContext): void {
     if (!service || typeof service !== 'object' || Array.isArray(service)) return;
@@ -941,9 +953,14 @@ function walkService(serviceName: string, service: unknown, fromFile: string, re
     if (record.extends !== undefined) refs.hasExtends = true;
     // Compose reads the path of a profile from the main project directory, also when an included or extended file names it.
     const isInside = (profile: string): boolean => placeInStack(profile, refs.mainProjectBase) !== null;
-    if ([record, ...mergeSourceMaps(record['<<'])].some((source) => namesOutsideProfile(source.security_opt, isInside))) refs.runInputs.add('seccomp');
+    const definitions = [record, ...mergeSourceMaps(record['<<'])];
+    if (definitions.some((source) => namesOutsideProfile(source.security_opt, isInside))) refs.runInputs.add('seccomp');
     if (record.provider !== undefined && record.provider !== null) {
         pushShapeError(refs, `Service "${serviceName}" in ${fromFile} uses "provider", which makes Docker Compose run a program on the host; a stack from Git cannot use it, so remove it`);
+    }
+    const hookKey = preStartFileKey(definitions, refs);
+    if (hookKey !== undefined) {
+        pushShapeError(refs, `Service "${serviceName}" in ${fromFile} sets "${hookKey}" in "pre_start", where a stack from Git cannot use it; set it on the service instead`);
     }
 
     // Per-service configs/secrets references are keys into the top-level
@@ -1352,7 +1369,7 @@ export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
 ): ParsedDeclaredInputs {
-    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false };
+    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false, readHooks: new WeakSet() };
     const visited = new Set<string>();
     const stack = new Set<string>();
     // Merged (-f) files share the TOP project's bases: the context dir, or

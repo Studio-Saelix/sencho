@@ -42,7 +42,11 @@ import { readRenderedModel, type RenderedReads } from './renderedRunInputs';
  *   reads them, and the model that Compose renders right before such a command
  *   say so; what neither can place counts as outside.
  *
- * In both cases Sencho says what to check instead. Any other output is shown as
+ * A project that Sencho cannot read the way Compose does can take any text from
+ * such a file, an image name for example, and its model does not say where a
+ * text came from. All output of the commands that run on it is left out.
+ *
+ * In each case Sencho says what to check instead. Any other output is shown as
  * it is. A project that does not come from Git is not affected.
  */
 
@@ -66,6 +70,11 @@ export const RUN_INPUT_FAILURE = 'Docker Compose failed. '
   + 'Its message is left out, because this project can use, or can have used, a build input or a seccomp profile from outside the repository, and the message can quote it. '
   + 'Run the same action with Docker Compose in the stack folder on the host to see why.';
 
+/** A command failed on a project that Compose accepts and Sencho cannot read. */
+export const UNREAD_PROJECT_FAILURE = 'Docker Compose failed. '
+  + 'Its message is left out, because Sencho could not read the compose files of this stack the way Docker Compose does, and the message can quote a file from outside the repository. '
+  + 'Correct the compose files in the repository and pull the change, or run the same action with Docker Compose in the stack folder on the host to see why.';
+
 /** Docker did not start a container that can hold text from outside the repository. */
 export const CONTAINER_START_FAILURE = 'Docker could not start the container. '
   + 'Its message is left out, because the container can use a build input or a seccomp profile from outside the repository, and the message can quote it. '
@@ -80,6 +89,7 @@ export const OWN_PROJECT_FAILURE = 'Docker Compose failed for the project that r
 export const LEFT_OUT_STREAM: Readonly<Record<LeftOutReason, string>> = {
   'refused': '=== The output of Docker Compose is left out, because it can quote an env or label file of this project ===\n',
   'unchecked': '=== The output of Docker Compose is left out, because it can quote an env or label file of this project ===\n',
+  'unread': '=== The output of Docker Compose is left out, because Sencho could not read the compose files of this stack and the output can quote a file from outside the repository ===\n',
   'run-input': '=== The output of Docker Compose is left out, because it can quote a build input or a seccomp profile from outside the repository ===\n',
 };
 
@@ -168,11 +178,16 @@ export async function gitProjectReads(stackName: string, nodeId: number): Promis
   return { ...reads, runInputs: RUN_INPUTS.filter((input) => outside.has(input)) };
 }
 
+/** Whether the project of `stackName` is from Git and Sencho cannot read it the way Compose does. */
+export async function isUnreadGitProject(stackName: string, nodeId: number): Promise<boolean> {
+  return (await gitProjectReads(stackName, nodeId)).unread === true;
+}
+
 /** An input outside the stack folder whose text a container or an image keeps. */
 export type OutsideInput = 'label_file' | RunInput;
 
 const outsideInputsKey = (stackName: string, nodeId: number): string => `git_outside_inputs:${nodeId}:${stackName}`;
-/** For the images that a deleted stack left behind. */
+/** When a stack was deleted that can have left images behind. */
 const leftImagesKey = (stackName: string, nodeId: number): string => `git_outside_images:${nodeId}:${stackName}`;
 
 function parseOutsideInputs(stored: string | null): Set<OutsideInput> {
@@ -204,7 +219,9 @@ function rememberOutsideInputs(stackName: string, nodeId: number, reads: Project
  */
 export function forgetOutsideInputs(stackName: string, nodeId: number): void {
   const db = DatabaseService.getInstance();
-  if (rememberedOutsideInputs(stackName, nodeId).has('build')) db.setSystemState(leftImagesKey(stackName, nodeId), 'build');
+  if (rememberedOutsideInputs(stackName, nodeId).has('build')) {
+    db.setSystemState(leftImagesKey(stackName, nodeId), new Date().toISOString());
+  }
   db.deleteSystemState(outsideInputsKey(stackName, nodeId));
 }
 
@@ -239,6 +256,8 @@ export interface GitComposeCommand {
   fileKeys: readonly ServiceFileKey[];
   /** What this command can quote from outside the stack folder. */
   runInputs: readonly RunInput[];
+  /** Set when Sencho cannot read the project, so anything the command writes can be text from outside the stack folder. */
+  unread?: true;
 }
 
 /** The actions that can write text of each input. An image and a container keep it, so a start without a build can too. */
@@ -271,18 +290,20 @@ export async function gitComposeCommand(
 ): Promise<GitComposeCommand> {
   const plain: GitComposeCommand = { spawnArgs: args, fileKeys: [], runInputs: [] };
   const action = args[composeActionIndex(args)];
-  if (args[0] !== 'compose' || action === 'version') return plain;
+  if (args.length === 0 || (args[0] === 'compose' && action === 'version')) return plain;
   const command = { args, cwd, nodeId, ...(env ? { env } : {}) };
   // Compose runs in a folder of its own then, and none of its output is shown.
   const decrypted = decryptedComposeOperation();
   if (decrypted) {
-    if (!READ_ONLY.has(action)) await commandReads(decrypted.stackName, command);
+    if (args[0] === 'compose' && !READ_ONLY.has(action)) await commandReads(decrypted.stackName, command);
     return plain;
   }
   const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
   const stackDir = path.resolve(cwd);
   if (path.dirname(stackDir) !== composeDir) return plain;
   const stackName = path.basename(stackDir);
+  // The project says what another `docker` command works on, the image to pull for example.
+  if (args[0] !== 'compose') return await isUnreadGitProject(stackName, nodeId) ? { ...plain, unread: true } : plain;
   const reads = await (READ_ONLY.has(action) ? gitProjectReads(stackName, nodeId) : commandReads(stackName, command));
   const runInputs = quotedRunInputs(args, reads.runInputs);
   // This flag leaves the env files unread. A label file is still read.
@@ -291,6 +312,7 @@ export async function gitComposeCommand(
     spawnArgs: fileKeys.length === 0 ? args : ['--log-level', 'error', ...args],
     fileKeys,
     runInputs,
+    ...(reads.unread ? { unread: true } : {}),
   };
 }
 
@@ -382,6 +404,10 @@ export const PROVIDER_REFUSAL = 'A service of this stack uses "provider", which 
 export const UNREAD_PROVIDER_REFUSAL = 'Sencho could not read this project the way Docker Compose does, so it cannot tell whether a service uses "provider", which a stack from Git cannot use. '
   + 'Sencho did not run the command. Correct the compose files in the repository, pull the change, then try again.';
 
+/** The same for the project that runs Sencho itself, which a helper container reads. */
+export const OWN_PROJECT_UNREAD_REFUSAL = 'Sencho could not read the project that runs it, so it cannot tell whether a service uses "provider", which a stack from Git cannot use. '
+  + 'Run "docker compose config" in its folder on the host to check the project, correct it in the repository, pull the change, then try again.';
+
 /**
  * Refuse to take a project from Git down with a model that names a provider.
  * `rendered` is the model that the command runs on.
@@ -392,6 +418,15 @@ export async function refuseProvider(stackName: string, nodeId: number, rendered
   const model = await readModelOf(stackName, nodeId, rendered, stackDir, stackDir);
   if (model === null) throw new ComposeExpansionRefusal(UNREAD_PROVIDER_REFUSAL);
   if (model.hasProvider) throw new ComposeExpansionRefusal(PROVIDER_REFUSAL);
+}
+
+/** Whether a rendered model names a program that Compose runs. Null when it is not a model. */
+export function modelHasProvider(rendered: string): boolean | null {
+  try {
+    return readRenderedModel(JSON.parse(rendered), { roots: [], projectDir: path.sep })?.hasProvider ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -470,10 +505,10 @@ async function commandReads(stackName: string, command: ComposeCommandContext): 
 
 /**
  * Why the output of a command is left out: Compose does not accept the project,
- * the check for that did not finish, or the command can quote a file outside the
- * stack folder that no check covers.
+ * the check for that did not finish, Sencho cannot read the project, or the
+ * command can quote a file outside the stack folder that no check covers.
  */
-export type LeftOutReason = 'refused' | 'unchecked' | 'run-input';
+export type LeftOutReason = 'refused' | 'unchecked' | 'unread' | 'run-input';
 
 /**
  * Why what a command writes can hold the text of a file the project names, or
@@ -490,6 +525,7 @@ export async function leftOutReason(command: ComposeCommandContext, rule: GitCom
       return 'unchecked';
     }
   }
+  if (rule.unread) return 'unread';
   return rule.runInputs.length > 0 ? 'run-input' : null;
 }
 
@@ -500,6 +536,7 @@ export async function leftOutMessage(
   reason: LeftOutReason,
 ): Promise<string> {
   if (reason === 'unchecked') return UNCHECKED_PROJECT;
+  if (reason === 'unread') return UNREAD_PROJECT_FAILURE;
   try {
     if (reason === 'refused') return await hostFileFailure(fileKeys, () => checkProject(command, ['--no-env-resolution']));
     // The check opens no build input, so what it says about the project can be shown.

@@ -22,7 +22,7 @@ containersRouter.get('/', async (req: Request, res: Response) => {
       : await dockerController.getRunningContainers();
     const readShownLabels = runtimeLabelReader(req.nodeId);
     res.json(await Promise.all((await excludeSelfContainers(containers)).map(async (container) => (
-      shownContainer(container, await readShownLabels({ name: container.Names?.[0], labels: container.Labels ?? {}, imageLabels: null }))
+      shownContainer(container, await readShownLabels({ name: container.Names?.[0], labels: container.Labels ?? {}, imageLabels: null, imageId: container.ImageID }))
     ))));
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch containers' });

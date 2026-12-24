@@ -31,9 +31,10 @@ vi.mock('util', () => ({
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: { getInstance: () => ({ getGlobalSettings: () => ({}) }) },
 }));
-vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 1 }) } }));
+vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getLocalNodeId: () => 1, getComposeDir: () => '/opt' }) } }));
 vi.mock('../helpers/gitComposeOutput', async (original) => ({
   ...(await original<typeof import('../helpers/gitComposeOutput')>()),
+  isGitProject: async () => false,
   namesQuotableFile: async () => false,
 }));
 // SelfUpdateService imports `fs` as a namespace; spying on the real ESM

@@ -57,7 +57,9 @@ function hasOutsideProfile(options: unknown, { roots, projectDir }: RenderedPlac
 export function readRenderedModel(model: unknown, places: RenderedPlaces): RenderedReads | null {
   // Compose writes the services of every project, also when there are none. A job is declared like a service.
   if (!isRecord(model) || !isRecord(model.services) || !isRecord(model.jobs ?? {})) return null;
-  const definitions = [model.services, model.jobs ?? {}].flatMap((section) => Object.values(section));
+  const services = [model.services, model.jobs ?? {}].flatMap((section) => Object.values(section));
+  // Each entry of `pre_start` defines a container of its own, with the keys of a service.
+  const definitions = services.flatMap((service) => [service, ...Object.values((isRecord(service) ? service.pre_start : null) ?? {})]);
   if (!definitions.every(isRecord)) return null;
   const hasUnknownKey = definitions.some((definition) => !Object.keys(definition).every(isKnownServiceKey));
   const isDeclared = (value: unknown): boolean => value !== undefined && value !== null;

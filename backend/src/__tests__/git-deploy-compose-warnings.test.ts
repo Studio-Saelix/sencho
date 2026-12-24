@@ -593,6 +593,68 @@ describe('the output of Docker Compose for a Git project', () => {
         expect(kept()).not.toContain(RUN_TEXT);
     });
 
+    /** Compose accepts a project whose image takes its tag from a file that the repository does not hold. */
+    async function unreadStack(): Promise<string> {
+        const { stackName } = await applied(WEB);
+        await write(stackName, 'include: [ { path: part.yaml, env_file: ../outside.env } ]\n');
+        await fsp.writeFile(path.join(stackDir(stackName), 'part.yaml'), 'services:\n  web:\n    image: "nginx:${TAG}"\n');
+        return stackName;
+    }
+    /** Run `fn` while a command that fails writes the name of that image. */
+    const saysImage = <T>(fn: () => Promise<T>) => withFlag('says', `Image nginx:${NAME} Error`, fn);
+    const pullByName = async (stackName: string) => {
+        const { ws, text } = progress();
+        await expect(saysImage(() => ComposeService.getInstance(nodeId).deployStack(stackName, ws, false, undefined, { pullServices: [], pullRefs: [`nginx:${NAME}`] })))
+            .rejects.toThrow();
+        return text();
+    };
+
+    it('leaves out all output of the commands on a project that only Compose can read, in the answer, the stream and what is kept', async () => {
+        const stackName = await unreadStack();
+        const { ws, text } = progress();
+        const answers: string[] = [];
+        await saysImage(async () => {
+            const compose = ComposeService.getInstance(nodeId);
+            await expect(compose.deployStack(stackName, ws)).rejects.toThrow(messages.UNREAD_PROJECT_FAILURE);
+            await expect(compose.updateStack(stackName, ws)).rejects.toThrow(messages.UNREAD_PROJECT_FAILURE);
+            await expect(compose.updateService(stackName, 'web', false)).rejects.toThrow(messages.UNREAD_PROJECT_FAILURE);
+            for (const action of ['stop', 'restart', 'down'] as const) {
+                await expect(compose.runCommand(stackName, action, ws), action).rejects.toThrow(messages.UNREAD_PROJECT_FAILURE);
+            }
+            for (const route of ['deploy', 'update', 'pull-images']) answers.push((await call('post', stackName, route)).text);
+        });
+        for (const answer of answers) expect(answer).toContain(messages.UNREAD_PROJECT_FAILURE);
+        expect(text()).toContain(messages.LEFT_OUT_STREAM.unread);
+        const pulled = await pullByName(stackName);
+        expect(pulled).toContain(messages.LEFT_OUT_STREAM.unread);
+        for (const shown of [...answers, text(), pulled, kept()]) {
+            for (const left of [NAME, RUN_TEXT]) expect(shown).not.toContain(left);
+        }
+        // The model names no input, so nothing is remembered.
+        expect(recorded(stackName)).toBeNull();
+    });
+
+    it('asks Compose nothing about a pull by name in the folder for decrypted files, whose output is never shown', async () => {
+        const stackName = await unreadStack();
+        const argv = path.join(tmpDir, 'bin', 'argv');
+        const before = await fsp.readFile(argv, 'utf8');
+        const { runWithDecryptedComposeOutput } = await import('../helpers/decryptedComposeOutput');
+        const args = ['pull', 'nginx'];
+        const rule = await runWithDecryptedComposeOutput({ stackName, nodeId }, () => messages.gitComposeCommand(args, stackDir(stackName), nodeId));
+        expect(rule).toEqual({ spawnArgs: args, fileKeys: [], runInputs: [] });
+        expect(await fsp.readFile(argv, 'utf8')).toBe(before);
+    });
+
+    it('remembers a host profile that only a container of pre_start names, and leaves out the output', async () => {
+        const { stackName } = await applied(WEB);
+        const hook = { command: ['true'], security_opt: ['seccomp:/srv/profile.json'] };
+        await write(stackName, JSON.stringify({ services: { web: { image: 'nginx', pre_start: [hook] } } }));
+        await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), JSON.stringify({ services: { web: { image: 'nginx', pre_start: [hook] } } }));
+        await withFlag('kept', '', async () => expect((await call('post', stackName, 'deploy')).text).toContain(messages.UNREAD_PROJECT_FAILURE));
+        expect(recorded(stackName)).toBe('seccomp');
+        expect(kept()).not.toContain(RUN_TEXT);
+    });
+
     const included = (build: string) => ({ 'compose.yaml': 'include: [ a/b/c/part.yaml ]\n', 'a/b/c/part.yaml': building(build) });
     const HOST_FOLDER = '/srv/app';
     /** What Compose 5.8 renders for forms that the compose files do not show plainly. DIR is the stack folder. */
@@ -686,20 +748,23 @@ describe('the output of Docker Compose for a Git project', () => {
         /** The commands that Compose ran, without the ones that only read. */
         const ran = async (before: string) => (await argv()).slice(before.length).split('\n').filter((line) => line !== '' && !/ (config|version|ps|images) ?/.test(`${line} `));
 
-        it('refuses to create, pull or apply it', async () => {
-            commit(PROVIDER);
+        it.each([
+            ['provider', PROVIDER],
+            ['pre_start', `x-hook: &hook { env_file: [ ${OUTSIDE} ] }\n${WEB}    pre_start: [ { <<: *hook, command: [ 'true' ] } ]\n`],
+        ])('refuses to create, pull or apply it, or a file that a container of its own names: %s', async (key, refused) => {
+            commit(refused);
             const service = GitSourceService.getInstance();
-            const stackName = `warn-provider-${counter}`;
+            const stackName = `warn-refused-${counter}`;
             await expect(service.createStackFromGit({
                 stackName, repoUrl: 'https://github.com/example/repo.git', branch: 'main', composePaths: ['compose.yaml'],
                 contextDir: null, syncEnv: false, envPath: null, authType: 'none', token: null,
                 autoApplyOnWebhook: false, autoDeployOnApply: false,
-            })).rejects.toThrow(/"provider"/);
+            })).rejects.toThrow(`"${key}"`);
             const { stackName: existing } = await applied(WEB);
             const before = await argv();
-            const sha = commit(PROVIDER);
+            const sha = commit(refused);
             const pulled = await service.pull(existing).then((result) => JSON.stringify(result.validation), (e: Error) => e.message);
-            expect(pulled).toContain('provider');
+            expect(pulled).toContain(key);
             expect(pulled).not.toContain('"ok":true');
             await expect(service.apply(existing, sha, { requirePlanFingerprint: false, deploy: true, actor: 'test' })).rejects.toThrow();
             expect(await fsp.readFile(path.join(stackDir(existing), 'compose.yaml'), 'utf8')).toBe(WEB);
@@ -813,6 +878,14 @@ describe('the output of Docker Compose for a Git project', () => {
         expect(recorded(stackName)).toBeNull();
     });
 
+    it('shows the output of a project that only Compose could read again once Sencho can', async () => {
+        const stackName = await unreadStack();
+        expect((await call('post', stackName, 'deploy')).text).toContain(messages.UNREAD_PROJECT_FAILURE);
+        await write(stackName, OWN_BUILD);
+        await expectVisibleError(stackName);
+        expect(await pullByName(stackName)).toContain(`=== Pulling nginx:${NAME} ===`);
+    });
+
     it('shows the output again once a mistake in the compose file is fixed', async () => {
         const { stackName } = await applied(OWN_BUILD);
         await write(stackName, 'services: [\n');
@@ -865,11 +938,15 @@ describe('the output of Docker Compose for a Git project', () => {
     it('shows the output of a new stack with the name of a deleted one that built from outside', async () => {
         const { stackName } = await applied(HOST_BUILD);
         expect(recorded(stackName)).toBe('build');
+        const before = Date.now();
         const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
         const deleted = await withFlag('succeeds', '', () => withFlag('pulls', '', () =>
             request(app).delete(`/api/stacks/${stackName}`).set('Authorization', `Bearer ${token}`)));
         expect(deleted.status, deleted.text).toBe(200);
         expect(recorded(stackName)).toBeNull();
+        const deletedAt = Date.parse(DatabaseService.getInstance().getSystemState(`git_outside_images:${nodeId}:${stackName}`)!);
+        expect(deletedAt).toBeGreaterThanOrEqual(before);
+        expect(deletedAt).toBeLessThanOrEqual(Date.now());
         commit(OWN_BUILD);
         await GitSourceService.getInstance().createStackFromGit({
             stackName, repoUrl: 'https://github.com/example/repo.git', branch: 'main', composePaths: ['compose.yaml'],

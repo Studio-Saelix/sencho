@@ -571,11 +571,32 @@ describe('the views of a stack that names files outside the repository', () => {
         const left = await views();
         expect(left.text).not.toMatch(OUTSIDE_TEXT);
         expect(left.started).toBe(CONTAINER_START_FAILURE);
+        // A project in the labels of such a container can only come from the image it starts from.
+        const ofProject = async (extra: Record<string, string>) => {
+            run(host);
+            const project = { 'com.docker.compose.project': own, 'canary.label': 'canary-label' };
+            containers = [{ ...containers[0], Names: [name], Labels: { ...project, ...extra } }];
+            imageLabels = project;
+            const started = await DockerController.getInstance(nodeId).startContainer(containers[0].Id).then(() => '', (error: Error) => error.message);
+            return { started, text: [...(await nodeAnswers(own)).values()].join('\n') };
+        };
+        const named = await ofProject({});
+        expect(named.text).not.toMatch(OUTSIDE_TEXT);
+        expect(named.started).toBe(CONTAINER_START_FAILURE);
+        // Compose made this one: its image does not have the label.
+        imageTags = ['app:1'];
+        const made = await ofProject({ 'com.docker.compose.config-hash': 'ab' });
+        expect(made.text).toContain('canary-command');
+        expect(made.started).toContain('canary-user');
+        inspectStatus = 500;
+        expect((await ofProject({ 'com.docker.compose.config-hash': 'ab' })).text).not.toMatch(OUTSIDE_TEXT);
+        expect(JSON.parse((await read('/api/containers?all=true')).text)).toEqual([expect.objectContaining({ Id: containers[0].Id, Labels: {} })]);
+        inspectStatus = 200;
         // A container that somebody named is not one of a build.
         run(host);
         containers = [{ ...containers[0], Names: ['/my-tool'], Labels: { 'own.label': 'own-value' } }];
-        const [named] = JSON.parse((await read('/api/containers?all=true')).text) as Array<{ Command: string; Labels: object }>;
-        expect(named).toMatchObject({ Command: 'canary-command', Labels: { 'own.label': 'own-value' } });
+        const [tool] = JSON.parse((await read('/api/containers?all=true')).text) as Array<{ Command: string; Labels: object }>;
+        expect(tool).toMatchObject({ Command: 'canary-command', Labels: { 'own.label': 'own-value' } });
 
         vi.spyOn(FileSystemService.prototype, 'getStacks').mockResolvedValue([own]);
         await forgetEveryBuild();

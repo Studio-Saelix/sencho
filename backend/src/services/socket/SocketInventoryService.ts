@@ -1399,7 +1399,7 @@ export async function loadSocketInventory(
   const { rows, listedContainers, truncated } = listing;
   const readShownLabels = runtimeLabelReader(nodeId);
   await Promise.all(rows.map(async (row) => {
-    row.shownLabels = (await readShownLabels({ name: row.name, labels: row.labels, imageLabels: null })).labels;
+    row.shownLabels = (await readShownLabels({ name: row.name, labels: row.labels, imageLabels: null, imageId: row.imageId })).labels;
   }));
 
   const self = await readSelf(deps, errors);
