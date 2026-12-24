@@ -227,11 +227,11 @@ An existing Pilot with no pin does not need a fresh enrollment. Its tunnel crede
 
    `reportedKeyIds` is what the node last reported on an authenticated connect, and `reportedAt` is when it did so. `activeKid` and `activeFingerprint` are the hub's current key, and `retiredKids` lists keys this hub has retired. `retiredKeys` says for each of those whether this node still accepts it, with the states in [Which nodes still accept a retired key](#which-nodes-still-accept-a-retired-key). `state` is advisory and describes the node as of the last connect, never a live capability probe:
 
-   - `pinned`: the node reports a key this hub still trusts, or the hub sent it one on that connect and the node held a key that could verify it, and its installation identity is bound. A key you retire later is then only the node's history, and the state stays `pinned`.
+   - `pinned`: the node's installation identity is bound, and one of two things is true. Either the node reports a key this hub still trusts, or it reports a key that was trusted at its last connect and has been retired since, and another key trusted at that connect is still trusted now. The hub works out the second case from the keys it sent; the node has not confirmed it. Retiring one of the node's keys leaves the state `pinned` as long as the node also reported, or was sent on that connect, another key the hub still trusts. If you retire the only one before the Pilot has connected again after a rollover, the state becomes `retired`.
    - `unpinned`: the node reports no key ids.
-   - `retired`: every reported key id has been retired by this hub, and the node has not received a key it can use, so it is not pinned to a usable key.
+   - `retired`: every reported key id has been retired by this hub and the second case of `pinned` does not apply, so the node is not known to hold a usable key.
    - `foreign`: the node reports an id this hub does not know, which means a wrong hub or a substituted pin.
-   - `identity_unbound`: the node reports a trusted key but no installation identity is bound, so the hub has no audience for an assertion.
+   - `identity_unbound`: either case of `pinned` is true for the node's keys but no installation identity is bound, so the hub has no audience for an assertion.
 
    The state is guidance, not the minting gate. The hub still mints only when the node's capability probe says it can verify an assertion, and the tunnel handshake decision reads the live connect header only. No minting, handshake or key-trust decision reads the stored report. A connect that reports a key id this hub does not hold also writes one bounded `HUB_OPERATOR_KEY_UNKNOWN` warning with the node id and that id.
 
@@ -430,7 +430,7 @@ For each retired key the hub reports a state for every remote node. For a Pilot 
 Fleet shows the same states for each node:
 
 - A Pilot in `cannot_enforce` carries **Key retirement cannot be enforced** on its card, beside its administration state. The status only reports: it changes nothing on the node, and selecting it opens **Remote administration**.
-- **Remote administration**, in the node card's menu, lists each retired key under **Retired hub keys** with its state and the step that closes the gap. **Update node** is offered there when an update is that step.
+- **Remote administration**, in the node card's menu, lists each retired key under **Retired hub keys** with its state and the step that closes the gap. The panel reads **Refused by this node** for `enforced`, **Waiting for the node** for `pending`, **Cannot be enforced** for `cannot_enforce` and **Not reported** for `unknown`. An administrator also gets **Update node** there when the node cannot enforce a retirement and an update is available for it.
 
 The card reads the state again when the Pilot connects, when you refresh Fleet, and when you close **Remote administration** or **Pilot credentials**.
 
@@ -441,7 +441,7 @@ curl -s https://hub.example.com/api/operator-trust/hub-key/<kid>/enforcement \
   -H "Cookie: sencho_token=$HUB_SESSION"
 ```
 
-The answer is `{ "kid": "...", "nodesNotEnforcing": [{ "nodeId": 3, "name": "edge-1", "state": "cannot_enforce" }] }`. It lists every node whose state is not `enforced`, so an empty list means no remote node is known, or suspected, to still accept the key. It can be read before you retire a key, to see what the retirement would leave behind.
+The answer is `{ "kid": "...", "nodesNotEnforcing": [{ "nodeId": 3, "name": "edge-1", "state": "cannot_enforce" }] }`. It lists every node whose state is not `enforced`, so an empty list means no remote node is known, or suspected, to still accept the key. You can read it before you retire a key. Up-to-date nodes are listed then too, as `pending`, because they learn the retirement only after it happens. The nodes to act on first are those in `cannot_enforce` or `unknown`.
 
 Retiring a key while any node is not `enforced` needs an explicit acknowledgement. Without it the hub answers `409` with code `UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT`, the same `nodesNotEnforcing` list, and leaves the key trusted:
 

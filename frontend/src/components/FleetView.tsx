@@ -144,7 +144,8 @@ export function FleetView({
     // Null is the ordinary menu entry: the sheet lists every node. A count
     // from the Overview line opens it narrowed to the nodes that need action.
     const [pilotReenrollmentScope, setPilotReenrollmentScope] = useState<number[] | null>(null);
-    const pilotAttention = usePilotAttention(isAdmin, pilotConnectKey(overview.allNodes));
+    // The unfiltered list: a search or filter must neither trigger a read nor hide a reconnect.
+    const pilotAttention = usePilotAttention(isAdmin, pilotConnectKey(overview.nodes));
     const [trustRefreshKey, setTrustRefreshKey] = useState(0);
     // Everything Fleet shows about Pilot trust, after something may have changed it.
     const refreshPilotTrust = () => {

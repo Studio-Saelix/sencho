@@ -57,8 +57,9 @@ export interface DeriveOperatorPinStateInput {
  * - At least one reported id this hub still trusts (active or older trusted):
  *   pinned, unless the installation identity is not bound.
  * - Only retired ids, but one of them was still trusted at that connect and a
- *   key this hub still trusts was sent then: also pinned. The node verified the
- *   delivery with the key it held, so the retired key is only its history.
+ *   key this hub still trusts was sent then: also pinned. This is worked out
+ *   from what the hub sent; the node has not confirmed it. Once every key trusted
+ *   at that connect is retired, the state is retired.
  * - Only ids this hub has retired: retired, which reads as not pinned.
  * - No id this hub knows: foreign.
  */

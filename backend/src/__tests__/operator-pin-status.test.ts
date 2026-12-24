@@ -226,4 +226,26 @@ describe('deriveOperatorPinState', () => {
       identityBound: true,
     })).toBe(state);
   });
+
+  it('returns identity_unbound for a now retired key and a current one from the same connect without a binding', () => {
+    expect(deriveOperatorPinState({
+      reportedKeyIds: ['hk_retired'],
+      reportedAt: 7,
+      keys,
+      identityBound: false,
+    })).toBe('identity_unbound');
+  });
+
+  it('returns retired once every key trusted at the last connect is retired, though the hub has a newer key', () => {
+    expect(deriveOperatorPinState({
+      reportedKeyIds: ['hk_retired'],
+      reportedAt: 7,
+      keys: [
+        { kid: 'hk_retired', activatedAt: 1, retiredAt: 10 },
+        { kid: 'hk_active', activatedAt: 5, retiredAt: 12 },
+        { kid: 'hk_newer', activatedAt: 11, retiredAt: null },
+      ],
+      identityBound: true,
+    })).toBe('retired');
+  });
 });

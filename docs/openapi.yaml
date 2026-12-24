@@ -6081,7 +6081,7 @@ paths:
                   state:
                     type: string
                     enum: [pinned, unpinned, retired, foreign, identity_unbound]
-                    description: "`pinned` means the node reports a key this hub still trusts, or was sent one on its last connect that it could verify, with a bound identity. `retired` means every key it reports is retired and it received no usable key."
+                    description: "`pinned` means the installation identity is bound and the node either reports a key this hub still trusts, or reports a key that was trusted at its last connect and has been retired since while another key trusted at that connect is still trusted now. The hub works out the second case from the keys it sent; the node has not confirmed it. `identity_unbound` is either case without a bound identity. `retired` means every key it reports is retired and the second case does not apply."
         "400":
           description: Invalid node id.
           content:

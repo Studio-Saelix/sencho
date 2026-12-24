@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { NodeManagementActions } from '../FleetView/types';
+import type { FleetNode, NodeManagementActions } from '../FleetView/types';
 
 const mocks = vi.hoisted(() => ({
   openCreate: vi.fn(),
@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
   auth: { isAdmin: true, can: () => true as boolean },
   experimental: true,
   experimentalReady: true,
+  apiFetch: vi.fn(),
+  /** Fleet data from the mocked API through the real hooks, instead of the stubs below. */
+  liveData: false,
   pilotAttention: {
     rows: [] as unknown[],
     needingAction: [] as Array<{ nodeId: number }>,
@@ -19,6 +22,10 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  apiFetch: mocks.apiFetch,
+}));
 vi.mock('@/hooks/useExperimental', () => ({
   useExperimental: () => ({ experimental: mocks.experimental, experimentalReady: mocks.experimentalReady }),
 }));
@@ -53,8 +60,9 @@ vi.mock('../FleetView/hooks/useFleetUpdateStatus', () => ({
     triggerUpdateAll: vi.fn(),
   }),
 }));
-vi.mock('../FleetView/hooks/useFleetOverview', () => ({
-  useFleetOverview: () => ({
+vi.mock('../FleetView/hooks/useFleetOverview', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../FleetView/hooks/useFleetOverview')>();
+  const useStub = () => ({
     nodes: [],
     processedNodes: [],
     allNodes: [],
@@ -76,10 +84,17 @@ vi.mock('../FleetView/hooks/useFleetOverview', () => ({
     loading: false,
     refreshing: false,
     fetchOverview: vi.fn(),
-  }),
-}));
+  });
+  return { useFleetOverview: (options: Parameters<typeof real.useFleetOverview>[0]) => (mocks.liveData ? real.useFleetOverview(options) : useStub()) };
+});
 vi.mock('../FleetView/hooks/useFleetPolling', () => ({ useFleetPolling: () => {} }));
-vi.mock('../FleetView/hooks/usePilotAttention', () => ({ usePilotAttention: () => mocks.pilotAttention }));
+vi.mock('../FleetView/hooks/usePilotAttention', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../FleetView/hooks/usePilotAttention')>();
+  return {
+    usePilotAttention: (...args: Parameters<typeof real.usePilotAttention>) =>
+      (mocks.liveData ? real.usePilotAttention(...args) : mocks.pilotAttention),
+  };
+});
 vi.mock('../FleetView/hooks/useFleetDossierExport', () => ({ useFleetDossierExport: () => ({ exporting: false, exportDossier: vi.fn() }) }));
 vi.mock('@/hooks/useTopologyPreferences', () => ({ useTopologyPreferences: () => ({ prefs: { mode: 'hub', positions: {} }, setMode: vi.fn(), setPositions: vi.fn() }) }));
 vi.mock('@/hooks/useFleetReadiness', () => ({}));
@@ -95,7 +110,12 @@ vi.mock('../fleet/readiness/useFleetReadiness', () => ({ useFleetReadiness: () =
 vi.mock('../fleet/readiness/canDismissFinding', () => ({ canDismissFinding: () => false }));
 vi.mock('../fleet/readiness/readinessVerbs', () => ({ canRunVerb: () => false }));
 vi.mock('../FleetView/OverviewTab', () => ({
-  OverviewTab: ({ nodeManagement }: { nodeManagement?: NodeManagementActions }) => {
+  OverviewTab: ({ nodeManagement, processedNodes, onSearchQueryChange, onCordonChange }: {
+    nodeManagement?: NodeManagementActions;
+    processedNodes: FleetNode[];
+    onSearchQueryChange: (query: string) => void;
+    onCordonChange: () => void;
+  }) => {
     mocks.nodeManagement = nodeManagement ?? null;
     if (!nodeManagement) return <div data-testid="overview-tab" />;
     return (
@@ -104,6 +124,9 @@ vi.mock('../FleetView/OverviewTab', () => ({
         {nodeManagement.canBootstrapServer && <button type="button" onClick={nodeManagement.onBootstrapServer}>call-bootstrap</button>}
         {nodeManagement.canOpenPilotCredentials && <button type="button" onClick={nodeManagement.onOpenPilotCredentials}>call-credentials</button>}
         <button type="button" onClick={nodeManagement.onCheckUpdates}>call-updates</button>
+        <input aria-label="Search nodes" onChange={(event) => onSearchQueryChange(event.target.value)} />
+        <button type="button" onClick={onCordonChange}>reload-nodes</button>
+        <ul aria-label="Listed nodes">{processedNodes.map((node) => <li key={node.id}>{node.name}</li>)}</ul>
       </div>
     );
   },
@@ -148,6 +171,7 @@ describe('FleetView node management', () => {
     mocks.auth = { isAdmin: true, can: () => true };
     mocks.experimental = true;
     mocks.experimentalReady = true;
+    mocks.liveData = false;
     mocks.pilotAttention = { rows: [], needingAction: [], count: 0, loading: false, refresh: vi.fn() };
   });
 
@@ -254,5 +278,38 @@ describe('FleetView node management', () => {
     renderFleet();
     await user.click(screen.getByRole('button', { name: 'call-credentials' }));
     expect(screen.getByTestId('pilot-credentials-sheet')).toHaveAttribute('data-scope', '');
+  });
+
+  it('reads the Pilot count again when a Pilot reconnects, whatever the search shows, and not when the search changes', async () => {
+    const user = userEvent.setup();
+    mocks.liveData = true;
+    const pilot = (id: number, name: string, lastSeen: number) => ({
+      id, name, type: 'remote', mode: 'pilot_agent', status: 'online',
+      stats: null, systemStats: null, stacks: [], pilot_last_seen: lastSeen,
+    });
+    let nodes = [pilot(2, 'edge-east', 100), pilot(3, 'edge-north', 100)];
+    mocks.apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/fleet/overview') return new Response(JSON.stringify(nodes));
+      if (path === '/nodes/pilot/credentials') return new Response('[]');
+      return new Response('{}', { status: 503 });
+    });
+    const countReads = () => mocks.apiFetch.mock.calls.filter(([path]) => path === '/nodes/pilot/credentials').length;
+    const listed = () => screen.queryAllByRole('listitem').map((item) => item.textContent);
+
+    renderFleet();
+    await user.click(screen.getByRole('button', { name: 'reload-nodes' }));
+    await waitFor(() => expect(listed()).toEqual(['edge-east', 'edge-north']));
+    expect(countReads()).toBe(1);
+
+    await user.type(screen.getByRole('textbox', { name: 'Search nodes' }), 'east');
+    expect(listed()).toEqual(['edge-east']);
+    await user.type(screen.getByRole('textbox', { name: 'Search nodes' }), '-none');
+    expect(listed()).toEqual([]);
+    expect(countReads()).toBe(1);
+
+    nodes = [pilot(2, 'edge-east', 100), pilot(3, 'edge-north', 200)];
+    await user.click(screen.getByRole('button', { name: 'reload-nodes' }));
+    await waitFor(() => expect(countReads()).toBe(2));
+    expect(listed()).toEqual([]);
   });
 });
