@@ -12,6 +12,7 @@ import {
   type FsRootListing,
   type RootMount,
 } from '../StackFileRootsService';
+import { linkSpellings } from '../../helpers/linkSpellings';
 import { resolveHostBindPath, type BindPathMapping } from '../../utils/composePathMapping';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
 import { volumeBindDevice } from '../../utils/volumeBindDevice';
@@ -845,9 +846,10 @@ export function readsHostPath(mount: ContainerMount, volumeBinds: VolumeBindSour
 /**
  * Match one container's mounts against a root. A bind source, and the directory
  * a named volume mounts, is a host path: it is compared with the host path and
- * the declared aliases, and it is also mapped into Sencho's namespace and
- * canonicalized there when Sencho can reach it, so a symlinked spelling of the
- * root is still recognised.
+ * the declared aliases. It is also mapped into Sencho's namespace when Sencho
+ * can reach it, and every path its links lead through is compared there, as for
+ * file work: a link into the root is still recognised while a restore has moved
+ * what it names aside.
  */
 export async function matchContainerToRoot(
   container: Pick<ListedContainer, 'Mounts'>,
@@ -873,7 +875,10 @@ export async function matchContainerToRoot(
     const senchoView = hostToSenchoPath(source, ownMounts);
     if (senchoView !== null) {
       if (rootIdentity === undefined) rootIdentity = await identityOf(root.senchoPath);
-      relations.push(await relateWithIdentity(await canonicalOrSelf(senchoView), root.senchoPath, rootIdentity));
+      for (const spelling of await linkSpellings(senchoView)) {
+        // A chain too long to follow is not a path, so it cannot be placed.
+        relations.push(path.isAbsolute(spelling) ? await relateWithIdentity(spelling, root.senchoPath, rootIdentity) : 'unknown');
+      }
     }
     for (const relation of relations) {
       if (relation === 'unknown') unproven = true;
