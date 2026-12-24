@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import DockerController from '../services/DockerController';
 import { FileSystemService } from '../services/FileSystemService';
-import { OUTSIDE_IMAGE_TEXT, runtimeLabelReader } from '../services/shownRuntimeLabels';
+import { runtimeLabelReader, shownContainer } from '../services/shownRuntimeLabels';
 import { excludeSelfContainers } from '../helpers/excludeSelfContainers';
 import { requirePermission } from '../middleware/permissions';
 import { requireAdmin } from '../middleware/tierGates';
@@ -21,10 +21,9 @@ containersRouter.get('/', async (req: Request, res: Response) => {
       ? await dockerController.getAllContainers()
       : await dockerController.getRunningContainers();
     const readShownLabels = runtimeLabelReader(req.nodeId);
-    res.json(await Promise.all((await excludeSelfContainers(containers)).map(async (container) => {
-      const shown = await readShownLabels({ labels: container.Labels ?? {}, imageLabels: null });
-      return { ...container, Labels: shown.labels, ...(shown.outsideBuild ? { Command: OUTSIDE_IMAGE_TEXT } : {}) };
-    })));
+    res.json(await Promise.all((await excludeSelfContainers(containers)).map(async (container) => (
+      shownContainer(container, await readShownLabels({ labels: container.Labels ?? {}, imageLabels: null }))
+    ))));
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch containers' });
   }

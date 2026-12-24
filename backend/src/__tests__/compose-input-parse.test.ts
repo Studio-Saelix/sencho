@@ -1634,6 +1634,15 @@ describe('parseDeclaredInputs run inputs', () => {
             'base.yaml': JSON.stringify({ services: { base: { build: { context: './a/b/c', dockerfile: '../../Dockerfile' } } } }),
         }],
         ['a job', { 'compose.yaml': JSON.stringify({ jobs: { web: { triggers: [], build: { context: '/srv/app' } } } }) }],
+        // Compose starts these from the main project folder, whichever file they are in.
+        ...['github.com', 'git@x', 'service:x', 'target:x', 'docker-image://x'].map((name): [string, Record<string, string>] => [`an included file, in a folder that starts with ${name}`, {
+            'compose.yaml': JSON.stringify({ include: ['a/b/c/inc.yaml'] }),
+            'a/b/c/inc.yaml': service({ build: { context: `${name}/../../..` } }),
+        }]),
+        ['a file a service extends, in an additional context that starts with github.com', {
+            'compose.yaml': service({ extends: { file: 'a/b/base.yaml', service: 'web' } }),
+            'a/b/base.yaml': service({ build: { context: '.', additional_contexts: { conf: 'github.com/../..' } } }),
+        }],
     ])('counts a build input in %s', (_name, files) => {
         expect(runInputs(files)).toEqual(['build']);
     });

@@ -796,7 +796,7 @@ const NAMED_CONTEXT = /^(?:docker-image:\/\/|git@|github\.com\/|service:|target:
  * Whether a build folder is none of the host. A named one with `..` is read as
  * a path by some versions of Compose and the builder.
  */
-function isSuppliedContext(folder: string): boolean {
+export function isSuppliedContext(folder: string): boolean {
     return FETCHED_CONTEXT.test(folder)
         || (NAMED_CONTEXT.test(folder) && !folder.includes('..') && !isUnplaced(folder));
 }
@@ -820,7 +820,8 @@ function noteBuildInputs(build: unknown, additional: readonly string[], service:
     const record: Record<string, unknown> = isMapping(build) ? build : { context: build };
     const context = asString(record.context) ?? '.';
     const folders = [context, ...additional].filter((folder) => !isSuppliedContext(folder));
-    if (folders.some((folder) => canBeOutside(folder, ctx.runtimeProjectBase))) refs.runInputs.add('build');
+    // Compose passes the text of a named one on as it is, so nothing here says which folder it starts from.
+    if (folders.some((folder) => NAMED_CONTEXT.test(folder) || canBeOutside(folder, ctx.runtimeProjectBase))) refs.runInputs.add('build');
     // A build secret is a file or a variable of the host, which a build step can print.
     if (Array.isArray(record.secrets) && record.secrets.length > 0) refs.runInputs.add('build');
 

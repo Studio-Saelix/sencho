@@ -44,6 +44,22 @@ const OUTSIDE_LABELS = { 'canary.name': 'canary-value', 'traefik.http.routers.ca
 const OWN_LABELS = { 'own.inline': 'inline-value', 'own.file': 'cost $$5' };
 const IMAGE_ID = `sha256:${'a'.repeat(64)}`;
 
+/** What Docker keeps of a Dockerfile in an image: each instruction that can hold text. */
+const IMAGE_TEXT = {
+    Author: 'canary-author', Comment: 'canary-comment', DockerVersion: 'canary-version', Variant: 'canary-variant', FutureField: { text: 'canary-future' },
+    ContainerConfig: { Cmd: ['canary-step'] },
+    Config: {
+        Cmd: ['canary-command'], Entrypoint: ['/canary-entry'], Env: ['A=canary'], WorkingDir: '/canary-folder', User: 'canary-user', Volumes: { '/canary-volume': {} },
+        OnBuild: ['RUN canary-later'], Shell: ['/canary-shell'], Healthcheck: { Test: ['CMD-SHELL', 'canary-check'] }, FutureField: 'canary-future',
+    },
+};
+/** The mount that Docker lists for a VOLUME of an image, and those that a compose file declares. */
+const ANONYMOUS = { Type: 'volume', Name: 'b'.repeat(64), Source: '', Destination: '/canary-volume', Driver: 'local', Mode: '', RW: true, Propagation: '' };
+const DECLARED = [
+    { Type: 'volume', Name: 'data', Source: '/v/data', Destination: '/own-volume', Driver: 'local', Mode: 'z', RW: true, Propagation: '' },
+    { Type: 'bind', Source: '/srv/data', Destination: '/own-bind', Mode: '', RW: true, Propagation: 'rprivate' },
+];
+
 const compose = (lines: string[]) => ['services:', '  web:', '    image: nginx', ...lines.map((line) => `    ${line}`), ''].join('\n');
 const NAMING = compose([`label_file: [ ${LABEL_FILE}, ./own.labels ]`, `env_file: [ ${ENV_FILE}, ./own.env ]`, 'labels: { own.inline: inline-value }']);
 const HOST_BUILD = compose(['build: { context: ., dockerfile: /srv/app/Dockerfile }']);
@@ -61,6 +77,7 @@ describe('the views of a stack that names files outside the repository', () => {
     let nodeId: number;
     let containers: Array<{ Id: string; ImageID: string; Labels: Record<string, string> }> = [];
     let imageLabels: Record<string, string> = {};
+    let inspectStatus = 200;
     let inspectFails = false;
     let logged: string[] = [];
     let counter = 0;
@@ -82,7 +99,14 @@ describe('the views of a stack that names files outside the repository', () => {
                 return;
             }
             const container = containers.find(({ Id }) => url === `/containers/${Id}/json`);
-            const image = { Id: IMAGE_ID, Config: { Labels: imageLabels, Cmd: ['canary-command'], Env: ['A=canary'] } };
+            const image = {
+                Id: IMAGE_ID, RepoTags: ['app:1'], RepoDigests: [], Created: '2026-01-02T03:04:05Z', Size: 4321, Architecture: 'amd64', Os: 'linux',
+                RootFS: { Type: 'layers', Layers: [IMAGE_ID] }, ...IMAGE_TEXT, Config: { ...IMAGE_TEXT.Config, Labels: imageLabels },
+            };
+            if (inspectStatus !== 200 && /^\/images\/.+\/json$/.test(url)) {
+                res.writeHead(inspectStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify({ message: 'no answer' }));
+                return;
+            }
             const body: unknown = container ? { Id: container.Id, Image: container.ImageID, Config: { Labels: container.Labels }, State: {} }
                 : url === '/containers/json' ? containers
                     : /^\/images\/.+\/json$/.test(url) ? image
@@ -103,6 +127,7 @@ describe('the views of a stack that names files outside the repository', () => {
         containers = [];
         imageLabels = {};
         inspectFails = false;
+        inspectStatus = 200;
         logged = [];
         for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
             vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { logged.push(args.map((arg) => (typeof arg === 'string' ? arg : inspect(arg))).join(' ')); });
@@ -174,10 +199,14 @@ describe('the views of a stack that names files outside the repository', () => {
         return stackName;
     }
 
+    /** Without what the list says of the image, which has nothing to do with a label or env file. */
+    const withoutImageText = (text: string) => ['canary-command', 'canary-volume', 'canary-future'].reduce((left, part) => left.replaceAll(part, ''), text);
+
     /** A container of the stack, as Compose created it from the full model. */
     function run(stackName: string, extra: Record<string, string> = {}): void {
         containers = [{
             Id: 'c'.repeat(64), ImageID: IMAGE_ID, Names: ['/web'], Image: 'nginx', Command: 'canary-command', State: 'running', Status: 'Up', Created: 1,
+            Mounts: [ANONYMOUS, ...DECLARED], FutureField: 'canary-future',
             Labels: {
                 'com.docker.compose.project': stackName, 'com.docker.compose.service': 'web',
                 'com.docker.compose.project.working_dir': stackDir(stackName),
@@ -246,7 +275,7 @@ describe('the views of a stack that names files outside the repository', () => {
         for (const [route, method] of stackViews(stackName)) expect((await read(route, method)).text, route).not.toMatch(OUTSIDE_TEXT);
         for (const route of NODE_VIEWS) {
             const { text } = await read(route);
-            expect(text.replaceAll('canary-command', ''), route).not.toMatch(OUTSIDE_TEXT);
+            expect(withoutImageText(text), route).not.toMatch(OUTSIDE_TEXT);
             expect(text, route).toContain('inline-value');
             expect(text, route).toContain('cost $5');
         }
@@ -271,7 +300,7 @@ describe('the views of a stack that names files outside the repository', () => {
         await writePlain(stackName, compose(['labels: { own.inline: inline-value }']));
         for (const route of [`/api/stacks/${stackName}/label-inventory`, ...NODE_VIEWS]) {
             const { text } = await read(route);
-            expect(text.replaceAll('canary-command', ''), route).not.toMatch(OUTSIDE_TEXT);
+            expect(withoutImageText(text), route).not.toMatch(OUTSIDE_TEXT);
             expect(text, route).toContain('inline-value');
         }
     });
@@ -336,7 +365,7 @@ describe('the views of a stack that names files outside the repository', () => {
         run(stackName);
         const text = await start(stackName);
         expect(text).toContain(CONTAINER_START_FAILURE);
-        expect(text.replaceAll('canary-command', '')).not.toMatch(OUTSIDE_TEXT);
+        expect(withoutImageText(text)).not.toMatch(OUTSIDE_TEXT);
         // The container outlives the compose file that named the input.
         await writePlain(stackName, OWN_BUILD);
         expect(await start(stackName)).not.toContain('canary-user');
@@ -367,6 +396,165 @@ describe('the views of a stack that names files outside the repository', () => {
         const profile = await gitStack((name) => writePlain(name, HOST_PROFILE));
         run(profile);
         expect((await read('/api/system/container-labels')).text).toContain('canary-value');
+    });
+
+    /** The answer of every GET route for images, containers and what the node holds, for the listed container and its image. */
+    async function nodeAnswers(stackName: string): Promise<Map<string, string>> {
+        const { containersRouter, portsRouter } = await import('../routes/containers');
+        const { systemMaintenanceRouter } = await import('../routes/systemMaintenance');
+        const { socketRouter } = await import('../routes/socket');
+        const mounted = { '/api/containers': containersRouter, '/api/ports': portsRouter, '/api/system': systemMaintenanceRouter, '/api/socket': socketRouter };
+        const routes = Object.entries(mounted).flatMap(([base, router]) => router.stack
+            .flatMap(({ route }) => (route && (route as unknown as { methods: Record<string, boolean> }).methods.get ? [route.path] : []))
+            // The output of the program in the container, as a stream that does not end.
+            .filter((route) => route !== '/:id/logs')
+            .map((route) => `${base}${route === '/' ? '' : route}`));
+        expect(routes).toEqual(expect.arrayContaining(['/api/containers', '/api/system/images', '/api/system/images/:id', '/api/system/resources', '/api/socket/inventory']));
+        const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
+        const answers = new Map<string, string>();
+        for (const route of [
+            ...routes, '/api/fleet/container-labels', `/api/fleet/node/${nodeId}/stacks/${stackName}/containers`,
+            ...['containers', 'services', 'label-inventory', 'effective-anatomy', 'networking'].map((view) => `/api/stacks/${stackName}/${view}`),
+        ]) {
+            const url = route.replace(':id', IMAGE_ID.slice(7)) + (route === '/api/containers' ? '?all=true' : '');
+            answers.set(route, (await request(app).get(url).set('Authorization', `Bearer ${token}`)).text);
+        }
+        return answers;
+    }
+
+    it('shows no text of a Dockerfile outside the repository in any route for images and containers', async () => {
+        const host = await gitStack((name) => writePlain(name, HOST_BUILD));
+        const local = await localStack((name) => writePlain(name, HOST_BUILD));
+        const answersFor = async (stackName: string) => {
+            run(stackName);
+            imageLabels = { 'com.docker.compose.project': stackName, 'canary.label': 'canary-label' };
+            return nodeAnswers(stackName);
+        };
+        const answers = await answersFor(host);
+        for (const [route, text] of answers) expect(text, route).not.toMatch(OUTSIDE_TEXT);
+        const image = JSON.parse(answers.get('/api/system/images/:id')!) as { inspect: object };
+        expect(image.inspect).toEqual({
+            Id: IMAGE_ID, RepoTags: ['app:1'], RepoDigests: [], Created: '2026-01-02T03:04:05Z', Size: 4321, Architecture: 'amd64', Os: 'linux',
+            RootFS: { Type: 'layers', Layers: [IMAGE_ID] }, Config: { Labels: { 'com.docker.compose.project': host } },
+        });
+        const { OUTSIDE_IMAGE_TEXT } = await import('../services/shownRuntimeLabels');
+        const [listed] = JSON.parse(answers.get('/api/containers')!) as Array<{ Id: string; Mounts: object[] }>;
+        expect(listed.Mounts).toEqual([{ ...ANONYMOUS, Destination: OUTSIDE_IMAGE_TEXT }, ...DECLARED]);
+
+        const shown = await answersFor(local);
+        expect(shown.get('/api/system/images/:id')).toContain('canary-author');
+        expect(shown.get('/api/containers')).toContain('/canary-volume');
+    });
+
+    /** What Trivy writes about an image, in the places where each format and older versions put its labels. */
+    const SBOMS = {
+        'cyclonedx': {
+            bomFormat: 'CycloneDX',
+            metadata: { component: { name: 'app:1', properties: [
+                { name: 'aquasecurity:trivy:ImageID', value: IMAGE_ID }, { name: 'aquasecurity:trivy:Labels:canary.label', value: 'canary-label' },
+            ] } },
+            components: [{ name: 'openssl', version: '3.0.0', properties: [{ name: 'aquasecurity:trivy:PkgType', value: 'alpine' }] }],
+        },
+        'spdx-json': {
+            spdxVersion: 'SPDX-2.3',
+            packages: [
+                { name: 'app:1', primaryPackagePurpose: 'CONTAINER', annotations: [{ comment: `ImageID: ${IMAGE_ID}` }, { comment: 'Labels:canary.label: canary-label' }], attributionTexts: ['Size: 1', 'Labels:canary.label: canary-label'] },
+                { name: 'openssl', versionInfo: '3.0.0', annotations: [{ comment: 'PkgType: alpine' }] },
+            ],
+        },
+    };
+
+    it.each(['cyclonedx', 'spdx-json'] as const)('leaves the labels of an image that is built from outside the repository out of its %s SBOM', async (format) => {
+        const TrivyService = (await import('../services/TrivyService')).default;
+        vi.spyOn(TrivyService.getInstance(), 'isTrivyAvailable').mockReturnValue(true);
+        const made = JSON.stringify(SBOMS[format]);
+        vi.spyOn(TrivyService.getInstance(), 'generateSBOM').mockResolvedValue(made);
+        const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
+        const sbomOf = async (project?: string) => {
+            imageLabels = project ? { 'com.docker.compose.project': project } : {};
+            const res = await request(app).post('/api/security/sbom').set('Authorization', `Bearer ${token}`).send({ imageRef: 'app:1', format });
+            expect(res.status).toBe(200);
+            return res.text;
+        };
+        const host = await gitStack((name) => writePlain(name, HOST_BUILD));
+        const own = await gitStack((name) => writePlain(name, OWN_BUILD));
+        await read(`/api/stacks/${host}/label-inventory`);
+        const text = await sbomOf(host);
+        expect(text).not.toMatch(OUTSIDE_TEXT);
+        for (const part of [IMAGE_ID, 'openssl', '3.0.0', 'alpine']) expect(text).toContain(part);
+        expect(await sbomOf(own)).toBe(made);
+        expect(await sbomOf()).toBe(made);
+        // Nothing says which project built it, unless it is not on the node at all.
+        inspectStatus = 500;
+        expect(await sbomOf(own)).not.toMatch(OUTSIDE_TEXT);
+        inspectStatus = 404;
+        expect(await sbomOf(own)).toBe(made);
+    });
+
+    it('shows every label and error again after the compose folder was empty for a moment', async () => {
+        const stackName = await gitStack((name) => writePlain(name, compose(['build: .', 'labels: { own.inline: inline-value }'])));
+        run(stackName);
+        const composeDir = process.env.COMPOSE_DIR!;
+        await fsp.rename(composeDir, `${composeDir}.away`);
+        try {
+            await fsp.mkdir(composeDir);
+            const listed = (await read('/api/containers?all=true')).text;
+            expect(listed).toContain(`"com.docker.compose.project":"${stackName}"`);
+            expect(listed).not.toMatch(OUTSIDE_TEXT);
+        } finally {
+            await fsp.rmdir(composeDir);
+            await fsp.rename(`${composeDir}.away`, composeDir);
+        }
+        expect((await read('/api/containers?all=true')).text).toContain('canary-value');
+        expect(await start(stackName)).toContain('canary-user');
+    });
+
+    it('still leaves out the text of an image that a deleted stack left, and not the start error of a new stack with its name', async () => {
+        const { forgetOutsideInputs } = await import('../helpers/gitComposeOutput');
+        const stackName = await gitStack((name) => writePlain(name, HOST_BUILD));
+        await read(`/api/stacks/${stackName}/label-inventory`);
+        forgetOutsideInputs(stackName, nodeId);
+        await writePlain(stackName, OWN_BUILD);
+        run(stackName);
+        expect(await start(stackName)).toContain('canary-user');
+        imageLabels = { 'com.docker.compose.project': stackName };
+        expect((await read(`/api/system/images/${IMAGE_ID.slice(7)}`)).text).not.toMatch(OUTSIDE_TEXT);
+    });
+
+    it('leaves out a label that the project declares with another value', async () => {
+        const stackName = await gitStack(writeNaming);
+        run(stackName, { 'own.inline': 'canary-changed' });
+        const { text } = await read('/api/system/container-labels');
+        expect(text).not.toMatch(OUTSIDE_TEXT);
+        expect(text).toContain('cost $5');
+    });
+
+    it('knows the stack of a container by the folder it ran in when its project has another name', async () => {
+        const stackName = await gitStack(writeNaming);
+        run(stackName, { 'com.docker.compose.project': 'custom' });
+        expect((await read('/api/system/container-labels')).text).not.toMatch(OUTSIDE_TEXT);
+    });
+
+    it('takes a file in a folder whose name starts with that of the stack as an outside one', async () => {
+        const beside = (name: string) => `${stackDir(name)}x/outside.labels`;
+        const stackName = await gitStack((name) => write(name, compose([`label_file: [ "${beside(name)}" ]`]), {
+            labels: { ...OWN_LABELS, ...OUTSIDE_LABELS }, ownLabels: OWN_LABELS, environment: {}, ownEnvironment: {}, files: { label_file: [beside(name)] },
+        }));
+        const { text } = await read(`/api/stacks/${stackName}/label-inventory`);
+        expect(text).not.toMatch(OUTSIDE_TEXT);
+        expect(text).toContain(beside(stackName));
+    });
+
+    it('takes a file as one of the stack when the compose folder is a link', async () => {
+        const { NodeRegistry } = await import('../services/NodeRegistry');
+        const stackName = await gitStack(writeNaming);
+        const linked = path.join(tmpDir, 'linked');
+        await fsp.symlink(await fsp.realpath(process.env.COMPOSE_DIR!), linked);
+        vi.spyOn(NodeRegistry.getInstance(), 'getComposeDir').mockReturnValue(linked);
+        const { shownModel } = await import('../services/shownModel');
+        // Compose lists the files with the link resolved.
+        const shown = await shownModel(nodeId, stackName, await fsp.readFile(path.join(stackDir(stackName), 'full.json'), 'utf8'));
+        expect(shown.outsideFiles.map(({ path: file }) => file)).toEqual([ENV_FILE, LABEL_FILE]);
     });
 
     it('leaves out what an image and its container say of a build from outside the repository', async () => {

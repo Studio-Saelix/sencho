@@ -59,21 +59,23 @@ if grep -qs env_file: compose.yaml; then
   esac
 fi
 [ "$2" = version ] && reads=no
+if grep -qs 'services: \\[' compose.yaml; then echo "yaml: not a mapping" >&2; exit 1; fi
 # After a render, as when the file changes between the checks and the command.
 if grep -qs late "$bin/unreadable"; then case " $* " in *" config "*json*|*" --hash"*) reads=no ;; esac; fi
 if [ $reads = yes ] && [ -e "$bin/unreadable" ]; then echo "zorp <<${NAME}>>" >&2; exit 1; fi
 name=${OTHER_NAME}
 [ $reads = yes ] && name=${NAME}
-[ $warn = yes ] && echo "level=warning msg=\\"The \\\\\\"$name\\\\\\" variable is not set. Defaulting to a blank string.\\"" >&2
-case " $* " in *" pull "*|*" ps "*) [ -e "$bin/pulls" ] && exit 0 ;; esac
+[ $warn = yes ] && [ ! -e "$bin/says" ] && echo "level=warning msg=\\"The \\\\\\"$name\\\\\\" variable is not set. Defaulting to a blank string.\\"" >&2
+case " $* " in *" pull "*|*" ps "*|*" down "*) [ -e "$bin/pulls" ] && exit 0 ;; esac
 # These are opened by the command itself, so a check accepts the project. A start without a build quotes the image.
-if grep -qsE 'build:|seccomp' compose.yaml || [ -e "$bin/kept" ]; then
+if grep -qsE 'build:|seccomp|include:|extends:' compose.yaml || [ -e "$bin/kept" ]; then
   case " $* " in
     *" config "*|*" pull "*|*" ps "*) ;;
-    *) echo "#1 RUN cat ${RUN_TEXT}"; echo "${RUN_TEXT}" >&2; [ -e "$bin/succeeds" ] && exit 0 ;;
+    *) echo "#1 RUN cat ${RUN_TEXT}"; echo "${RUN_TEXT}" >&2; [ -e "$bin/succeeds" ] && exit 0; [ -e "$bin/says" ] && cat "$bin/says" >&2 && exit 1 ;;
   esac
 fi
 case " $* " in
+  *" --profile "*" config "*json*) if [ -e model.json ]; then cat model.json; else echo '{"name":"p","services":{}}'; fi ;;
   *" config "*json*) echo '{"name":"p","services":{"web":{"image":"nginx"}}}' ;;
   *" config "*) ;;
   *) echo "${REASON}" >&2; exit 1 ;;
@@ -537,6 +539,16 @@ describe('the output of Docker Compose for a Git project', () => {
         expect(kept()).not.toContain(RUN_TEXT);
     });
 
+    it.each([['build', 'restart', HOST_BUILD], ['build', 'start', HOST_BUILD], ['seccomp profile', 'restart', outsideInputs[5][1]], ['seccomp profile', 'start', outsideInputs[5][1]]] as const)(
+        'leaves out what Compose writes about a host %s when it runs %s', async (_name, action, compose) => {
+            const { stackName } = await applied(compose);
+            const { ws, text } = progress();
+            await expect(ComposeService.getInstance(nodeId).runCommand(stackName, action, ws)).rejects.toThrow(messages.RUN_INPUT_FAILURE);
+            expect(text()).toContain(messages.LEFT_OUT_STREAM['run-input']);
+            expect(text() + kept()).not.toContain(RUN_TEXT);
+        },
+    );
+
     it.each([['build', HOST_BUILD], ['seccomp profile', outsideInputs[5][1]]])(
         'leaves out the output of an action after the repository stops naming a host %s', async (_name, compose) => {
             const { stackName } = await applied(compose);
@@ -551,6 +563,131 @@ describe('the output of Docker Compose for a Git project', () => {
             });
         },
     );
+
+    const stackDir = (stackName: string) => path.join(process.env.COMPOSE_DIR!, stackName);
+    const write = (stackName: string, compose: string) => fsp.writeFile(path.join(stackDir(stackName), 'compose.yaml'), compose);
+    /** What Sencho has stored about the inputs of a stack. */
+    const recorded = (stackName: string) => DatabaseService.getInstance().getSystemState(`git_outside_inputs:${nodeId}:${stackName}`);
+    const OWN_BUILD = building('.');
+
+    /** Compose follows this path. Sencho does not. */
+    const UNREADABLE_BY_SENCHO = `include: [ "\${PART:-part}.yaml" ]\n${WEB}`;
+
+    it.each(['stack', 'decrypted'])('remembers a project that only Compose can read when a command creates from it, not when a view does: %s folder', async (folder) => {
+        const { stackName } = await applied(WEB);
+        await write(stackName, UNREADABLE_BY_SENCHO);
+        await call('get', stackName, 'env-inventory');
+        expect(recorded(stackName)).toBeNull();
+        const deploy = () => ComposeService.getInstance(nodeId).deployStack(stackName).then(() => '', (e: Error) => e.message);
+        const { runWithDecryptedComposeOutput } = await import('../helpers/decryptedComposeOutput');
+        const message = await (folder === 'decrypted' ? runWithDecryptedComposeOutput({ stackName, nodeId }, deploy) : deploy());
+        expect(message).not.toContain(RUN_TEXT);
+        expect(recorded(stackName)).toBe('label_file,build,seccomp');
+        // The containers hold what the project named, also after it changes.
+        await write(stackName, WEB);
+        await withFlag('kept', '', async () => expect(await deploy()).toContain(messages.RUN_INPUT_FAILURE));
+        expect(kept()).not.toContain(RUN_TEXT);
+    });
+
+    const included = (build: string) => ({ 'compose.yaml': 'include: [ a/b/c/part.yaml ]\n', 'a/b/c/part.yaml': building(build) });
+    const HOST_FOLDER = '/srv/app';
+    /** What Compose 5.8 renders for forms that the compose files do not show plainly. DIR is the stack folder. */
+    const rendered: Array<[string, string, Record<string, string>, object]> = [
+        ['a seccomp profile behind a merge key', 'seccomp',
+            { 'compose.yaml': 'x-a: &a\n  security_opt: [ "seccomp:../profile.json" ]\nservices:\n  web:\n    <<: *a\n    image: nginx\n' },
+            { security_opt: ['seccomp:../profile.json'] }],
+        ['a context that is reset', 'build',
+            { 'compose.yaml': building('{ context: !reset x, dockerfile: ../Dockerfile }') },
+            { build: { context: 'DIR', dockerfile: '../Dockerfile' } }],
+        ['a context that an override file resets', 'build',
+            { 'compose.yaml': building('{ context: x, dockerfile: ../Dockerfile }'), 'compose.override.yaml': 'services:\n  web:\n    build:\n      context: !reset x\n' },
+            { build: { context: 'DIR', dockerfile: '../Dockerfile' } }],
+        ['an empty context in an included file', 'build', included('{ context: "", dockerfile: ../Dockerfile }'), { build: { dockerfile: '../Dockerfile' } }],
+        ...['github.com', 'git@x', 'service:x'].map((name): [string, string, Record<string, string>, object] => [
+            `an included folder that starts with ${name}`, 'build',
+            included(`{ context: "${name}/../../../../.." }`), { build: { context: `${name}/../../../../..`, dockerfile: 'Dockerfile' } }]),
+        ['an extended folder that starts with github.com', 'build',
+            { 'compose.yaml': 'services:\n  web:\n    extends: { file: a/part.yaml, service: web }\n', 'a/part.yaml': building('{ context: "github.com/../../.." }') },
+            { build: { context: 'github.com/../../..', dockerfile: 'Dockerfile' } }],
+        ['an additional context that is only a variable', 'build',
+            { 'compose.yaml': building('{ context: ., additional_contexts: [ "${SOURCES}" ] }') },
+            { build: { context: 'DIR', dockerfile: 'Dockerfile', additional_contexts: { conf: HOST_FOLDER } } }],
+    ];
+
+    it.each(rendered)('leaves out the output of a deploy with %s, and remembers the %s', async (_name, input, files, service) => {
+        const { stackName } = await applied(WEB);
+        for (const [file, content] of Object.entries(files)) {
+            const target = path.join(stackDir(stackName), file);
+            await fsp.mkdir(path.dirname(target), { recursive: true });
+            await fsp.writeFile(target, content);
+        }
+        await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), JSON.stringify({ name: 'p', services: { web: { image: 'nginx', ...service } } })
+            .replaceAll('"DIR"', JSON.stringify(stackDir(stackName))));
+        // An update of Sencho itself runs outside this process, so it has only this answer.
+        expect(await messages.namesQuotableFile(stackName, nodeId)).toBe(true);
+        const { ws, text } = progress();
+        await expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(messages.RUN_INPUT_FAILURE);
+        const deploy = await call('post', stackName, 'deploy');
+        expect(deploy.text).toContain(messages.RUN_INPUT_FAILURE);
+        expect(deploy.text + text() + kept()).not.toContain(RUN_TEXT);
+        expect(recorded(stackName)?.split(',')).toContain(input);
+    });
+
+    it('takes everything as named when Compose accepts a project whose model cannot be read', async () => {
+        const { stackName } = await applied(WEB);
+        await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), 'not a model');
+        const { ws, text } = progress();
+        await withFlag('kept', '', () => expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(messages.RUN_INPUT_FAILURE));
+        expect(text() + kept()).not.toContain(RUN_TEXT);
+        expect(recorded(stackName)).toBe('build,seccomp');
+    });
+
+    it('remembers a project that Sencho cannot read only when Compose accepts it', async () => {
+        const { stackName } = await applied(WEB);
+        const command = { args: ['compose', 'up', '-d'], cwd: stackDir(stackName), nodeId };
+        const run = async () => messages.rememberUnreadProject(command, await messages.gitComposeCommand(command.args, command.cwd, nodeId));
+        await write(stackName, 'services: [\n');
+        await run();
+        expect(recorded(stackName)).toBeNull();
+        await write(stackName, UNREADABLE_BY_SENCHO);
+        await run();
+        expect(recorded(stackName)).toBe('label_file,build,seccomp');
+    });
+
+    it.each([
+        ['invalid mount config for type "bind": bind source path does not exist: /srv/data', 500, 'bind_path_missing', 'Create the missing host path'],
+        ['failed to resolve reference "registry.example.com/app:1"', 500, 'image_pull_failed', 'Check the image name and tag'],
+        ['Cannot connect to the Docker daemon at unix:///var/run/docker.sock.', 503, 'node_unreachable', 'Check that Docker is running'],
+        ['the step failed', 500, 'unknown', 'Run the same action with Docker Compose in the stack folder'],
+    ])('keeps the kind of a failure whose output is left out: %s', async (said, status, reason, suggestion) => {
+        const { stackName } = await applied(HOST_BUILD);
+        await withFlag('pulls', '', () => withFlag('says', said, async () => {
+            for (const action of ['deploy', 'update']) {
+                const res = await call('post', stackName, action);
+                expect(res.status, action).toBe(status);
+                expect(res.body.error, action).toContain(messages.RUN_INPUT_FAILURE);
+                expect(res.body.failure, action).toMatchObject({ reason, suggestion: expect.stringContaining(suggestion) });
+                expect(res.text, action).not.toContain(RUN_TEXT);
+            }
+        }));
+        expect(kept()).not.toContain(RUN_TEXT);
+        expect(kept()).not.toContain(said);
+    });
+
+    it('still says that the image held for a recovery is gone when the output is left out', async () => {
+        const { stackName } = await applied(HOST_BUILD);
+        const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+        const recovery = StackUpdateRecoveryService.getInstance();
+        const compensate = async () => {
+            const candidate = await recovery.captureCandidate({ nodeId, stackName, createdBy: 'test', operationKind: 'deployment' });
+            return recovery.compensateWithCandidate(candidate.id, (overridePath, invocation, overlay) =>
+                ComposeService.getInstance(nodeId).composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay));
+        };
+        await withFlag('says', 'Error response from daemon: No such image: sencho-rb/x/web:hold', () =>
+            expect(compensate()).rejects.toMatchObject({ code: 'HELD_IMAGE_MISSING' }));
+        expect(await compensate()).toBe(false);
+        expect(kept()).not.toContain(RUN_TEXT);
+    });
 
     it('shows the output of a build that stays in the repository, and of an action that opens no build input', async () => {
         const own = await applied(building('{ context: ., dockerfile: docker/Dockerfile }'));
@@ -567,6 +704,66 @@ describe('the output of Docker Compose for a Git project', () => {
         const { ws, text } = progress();
         await expect(ComposeService.getInstance(nodeId).deployStack(await localStack(HOST_BUILD), ws)).rejects.toThrow(REASON);
         expect(text()).toContain(RUN_TEXT);
+    });
+
+    async function expectVisibleError(stackName: string): Promise<void> {
+        const { ws, text } = progress();
+        await expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(REASON);
+        expect(text()).toContain(RUN_TEXT);
+        expect((await call('post', stackName, 'deploy')).text).toContain(REASON);
+        expect(recorded(stackName)).toBeNull();
+    }
+
+    it('knows whether a command outside Sencho can quote a file of a project', async () => {
+        const names = async (compose: string) => messages.namesQuotableFile((await applied(compose)).stackName, nodeId);
+        expect(await names(OWN_BUILD)).toBe(false);
+        expect(await names(HOST_BUILD)).toBe(true);
+        expect(await names(naming('env_file'))).toBe(true);
+        expect(await messages.namesQuotableFile(await localStack(HOST_BUILD), nodeId)).toBe(false);
+        const { stackName } = await applied(OWN_BUILD);
+        await write(stackName, 'services: [\n');
+        expect(await messages.namesQuotableFile(stackName, nodeId)).toBe(true);
+        expect(recorded(stackName)).toBeNull();
+    });
+
+    it('shows the output again once a mistake in the compose file is fixed', async () => {
+        const { stackName } = await applied(OWN_BUILD);
+        await write(stackName, 'services: [\n');
+        await call('get', stackName, 'env-inventory');
+        expect((await call('post', stackName, 'deploy')).status).not.toBe(200);
+        expect(recorded(stackName)).toBeNull();
+        await write(stackName, OWN_BUILD);
+        await expectVisibleError(stackName);
+    });
+
+    it('shows the output of a build in the repository when the compose folder is a link', async () => {
+        const { stackName } = await applied(OWN_BUILD);
+        const real = await fsp.realpath(process.env.COMPOSE_DIR!);
+        const linked = path.join(tmpDir, 'linked');
+        await fsp.symlink(real, linked);
+        const { NodeRegistry } = await import('../services/NodeRegistry');
+        vi.spyOn(NodeRegistry.getInstance(), 'getComposeDir').mockReturnValue(linked);
+        // Compose can write the folder with its links resolved.
+        await fsp.writeFile(path.join(real, stackName, 'model.json'), JSON.stringify({ services: { web: { build: { context: path.join(real, stackName), dockerfile: 'Dockerfile' } } } }));
+        const command = await messages.gitComposeCommand(['compose', 'up', '-d'], path.join(linked, stackName), nodeId);
+        expect(command.runInputs).toEqual([]);
+    });
+
+    it('shows the output of a new stack with the name of a deleted one that built from outside', async () => {
+        const { stackName } = await applied(HOST_BUILD);
+        expect(recorded(stackName)).toBe('build');
+        const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
+        const deleted = await withFlag('succeeds', '', () => withFlag('pulls', '', () =>
+            request(app).delete(`/api/stacks/${stackName}`).set('Authorization', `Bearer ${token}`)));
+        expect(deleted.status, deleted.text).toBe(200);
+        expect(recorded(stackName)).toBeNull();
+        commit(OWN_BUILD);
+        await GitSourceService.getInstance().createStackFromGit({
+            stackName, repoUrl: 'https://github.com/example/repo.git', branch: 'main', composePaths: ['compose.yaml'],
+            contextDir: null, syncEnv: false, envPath: null, authType: 'none', token: null,
+            autoApplyOnWebhook: false, autoDeployOnApply: false,
+        });
+        await expectVisibleError(stackName);
     });
 
     /** Run `fn` while each check or render hangs, with its time limit cut short. */

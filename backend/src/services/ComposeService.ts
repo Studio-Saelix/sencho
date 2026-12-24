@@ -52,8 +52,10 @@ import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import {
   gitComposeCommand,
   LEFT_OUT_STREAM,
+  LeftOutComposeError,
   leftOutMessage,
   leftOutReason,
+  rememberUnreadProject,
   shownComposeFailure,
 } from '../helpers/gitComposeOutput';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
@@ -1739,12 +1741,13 @@ export class ComposeService {
     }
 
     const inProject = { args, cwd, nodeId: this.nodeId, ...(env ? { env } : {}) };
-    const rule = await gitComposeCommand(command === 'docker' ? args : [], cwd, this.nodeId);
+    const rule = await gitComposeCommand(command === 'docker' ? args : [], cwd, this.nodeId, env);
     const spawnArgs = rule.fileKeys.length > 0 ? rule.spawnArgs : args;
     // The output goes to the progress stream as it comes, so whether it can be
     // shown is known before the command starts. The command runs either way: not
     // every action reads the files that Compose does not accept.
     const leaveOut = withholdOutput ? null : await leftOutReason(inProject, rule);
+    await rememberUnreadProject(inProject, rule);
 
     // The files this command opens are matched against a data restore's
     // directory fences here, whatever its caller asked earlier, and admitted
@@ -1881,6 +1884,8 @@ export class ComposeService {
           // Compose echoes interpolated values back, so the chunk is dropped
           // rather than filtered; the stall backstop still counts it as output.
           sendWithheldNotice();
+          // Read once the command has failed, for the kind of failure only.
+          if (leaveOut) errorLog += text;
         } else {
           errorLog += text;
           sendOutput(text);
@@ -1905,7 +1910,7 @@ export class ComposeService {
             void leftOutMessage(inProject, rule, leaveOut).then((text) => {
               const message = redactSensitiveText(text);
               sendOutput(`${message}\n`);
-              reject(new Error(message));
+              reject(new LeftOutComposeError(message, errorLog));
             });
           } else if (throwOnError) reject(new Error(
             withholdOutput

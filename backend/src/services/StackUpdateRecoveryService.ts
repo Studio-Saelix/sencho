@@ -63,7 +63,8 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { runAsGitProject } from '../helpers/gitComposeOutput';
+import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
+import { namesMissingImage } from './updateGuard/failureClassifier';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 
 export type { StackRecoveryReplicaCapture, StackRecoveryServiceCapture } from './recoveryServicesJson';
@@ -84,10 +85,7 @@ function isComposeOneOff(labels: Record<string, string> | undefined): boolean {
 }
 
 function isHeldRecoveryImageMissing(error: unknown): boolean {
-  const message = getErrorMessage(error, '');
-  if (/no such image/i.test(message)) return true;
-  return /sencho-rb\//i.test(message)
-    && /manifest unknown|repository does not exist|failed to resolve reference|pull access denied/i.test(message);
+  return leftOutComposeError(error)?.missingImage ?? namesMissingImage(getErrorMessage(error, ''));
 }
 
 function formatImagePlatform(inspect: {

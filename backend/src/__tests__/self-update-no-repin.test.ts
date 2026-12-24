@@ -34,7 +34,7 @@ vi.mock('../services/DatabaseService', () => ({
 vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 1 }) } }));
 vi.mock('../helpers/gitComposeOutput', async (original) => ({
   ...(await original<typeof import('../helpers/gitComposeOutput')>()),
-  gitProjectReads: async () => ({ fileKeys: [], hostFileKeys: [], runInputs: [] }),
+  namesQuotableFile: async () => false,
 }));
 // SelfUpdateService imports `fs` as a namespace; spying on the real ESM
 // namespace object throws ("Module namespace is not configurable"), so the

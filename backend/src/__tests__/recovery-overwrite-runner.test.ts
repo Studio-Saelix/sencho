@@ -389,6 +389,39 @@ describe('a staged overwrite that succeeds', () => {
   });
 });
 
+describe('a staged overwrite whose workload Docker does not start again', () => {
+  it.each(['after the swap', 'after a rollback'])('leaves out why when a stack from Git built from outside the repository: %s', async (when) => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const key = 'git_outside_inputs:1:built';
+    DatabaseService.getInstance().setSystemState(key, 'build');
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] } as never);
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [member] });
+    if (when === 'after a rollback') failStartedAtReadAfterFence(fake, 'c1');
+    const docker = fake.docker as unknown as { getContainer: (id: string) => { inspect: () => Promise<unknown> } };
+    const getContainer = docker.getContainer.bind(docker);
+    let refused = false;
+    docker.getContainer = (id: string) => {
+      const found = getContainer(id);
+      return {
+        ...found,
+        start: () => { refused = true; return Promise.reject(Object.assign(new Error('unable to find user zorp'), { statusCode: 500 })); },
+        inspect: () => (refused ? Promise.reject(new Error('no answer')) : found.inspect()),
+      };
+    };
+    try {
+      await run({ fake, helper: successHelper(), engine: scriptedEngine(), seeded });
+    } finally {
+      DatabaseService.getInstance().deleteSystemState(key);
+    }
+    expect(refused).toBe(true);
+    const text = logged.mock.calls.map((args) => format(...args)).join('\n');
+    expect(text).toContain('Docker could not start the container');
+    expect(text).not.toContain('zorp');
+  });
+});
+
 describe('a staged overwrite of a container another unsettled restore holds', () => {
   it.each([
     ['commits', { state: 'succeeded' }, 'committed'],

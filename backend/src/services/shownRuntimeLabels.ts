@@ -7,9 +7,10 @@
  * Compose or Sencho set it, the image has it, or the project declares it with
  * the same value outside such a file.
  */
+import type { ContainerInfo, ImageInspectInfo } from 'dockerode';
 import fs from 'fs';
 import path from 'path';
-import { anyRunInput, CONTAINER_START_FAILURE, deployedOutsideInputs, type OutsideInput } from '../helpers/gitComposeOutput';
+import { anyRunInput, CONTAINER_START_FAILURE, deletedStackBuiltFromOutside, deployedOutsideInputs, type OutsideInput } from '../helpers/gitComposeOutput';
 import type { ShownModel } from '../helpers/outsideServiceFiles';
 import { isManagedSenchoLabel, parseLabelEntries, unescapeRenderedDollar } from '../helpers/senchoLabels';
 import { getErrorMessage } from '../utils/errors';
@@ -148,35 +149,115 @@ export async function shownStartError(
 }
 
 interface InspectedImage {
-  inspect: { Config?: { Labels?: Record<string, string> | null } | null };
-  history: Array<{ CreatedBy?: string; Comment?: string }>;
+  inspect: ImageInspectInfo;
+  history: ImageLayer[];
+}
+
+interface ImageLayer {
+  Id: string;
+  Created: number;
+  CreatedBy: string;
+  Size: number;
+  Tags: string[] | null;
+  Comment: string;
+}
+
+/** Whether any stack from Git on the node, a deleted one too, can have built an image from outside its folder. */
+function anyOutsideBuild(nodeId: number): boolean {
+  return anyRunInput(nodeId, 'build') || deletedStackBuiltFromOutside(nodeId);
 }
 
 /**
  * Whether the project that built an image can have used a build input outside
- * its folder. A project that no stack has now can be a deleted or renamed one.
+ * its folder. A project that no stack has now can be a deleted or renamed one,
+ * and a stack can have the name of a deleted one.
  */
 async function builtFromOutside(project: string, nodeId: number): Promise<boolean> {
-  if (!anyRunInput(nodeId, 'build')) return false;
   const stacks = await FileSystemService.getInstance(nodeId).getStacks();
   const names = await DockerController.resolveProjectNameMap(stacks, NodeRegistry.getInstance().getComposeDir(nodeId), { nodeId });
   const stackName = names.get(project);
-  return stackName === undefined || (await deployedOutsideInputs(stackName, nodeId)).has('build');
+  if (stackName === undefined) return anyOutsideBuild(nodeId);
+  return deletedStackBuiltFromOutside(nodeId, stackName) || deletedStackBuiltFromOutside(nodeId, project)
+    || (await deployedOutsideInputs(stackName, nodeId)).has('build');
+}
+
+/** Whether an image with these labels can have been built from outside the repository. Compose labels each image it builds with its project. */
+async function isOutsideImage(nodeId: number, labels: Record<string, string> | null | undefined): Promise<boolean> {
+  const project = labels?.[`${COMPOSE_LABEL_PREFIX}project`];
+  return project !== undefined && builtFromOutside(project, nodeId);
 }
 
 /**
  * An image without the text of its Dockerfile, when a stack from Git built it
- * and can have used a build input outside its folder. Compose labels each image
- * it builds with its project.
+ * and can have used a build input outside its folder. Only the fields listed
+ * here are shown then, because Docker puts that text in most of the others.
  */
-export async function shownImage<T extends InspectedImage>(nodeId: number, image: T): Promise<T> {
-  const labels = image.inspect.Config?.Labels ?? {};
-  const project = labels[`${COMPOSE_LABEL_PREFIX}project`];
-  if (project === undefined || !await builtFromOutside(project, nodeId)) return image;
+export async function shownImage(nodeId: number, image: InspectedImage): Promise<{ inspect: Partial<ImageInspectInfo>; history: ImageLayer[] }> {
+  const { inspect, history } = image;
+  const labels = inspect.Config?.Labels ?? {};
+  if (!await isOutsideImage(nodeId, labels)) return image;
   const composeLabels = Object.fromEntries(Object.entries(labels).filter(([key]) => key.startsWith(COMPOSE_LABEL_PREFIX)));
+  const { Id, RepoTags, RepoDigests, Created, Size, Architecture, Os, RootFS } = inspect;
   return {
-    ...image,
-    inspect: { ...image.inspect, Config: { Labels: composeLabels } },
-    history: image.history.map((layer) => ({ ...layer, CreatedBy: OUTSIDE_IMAGE_TEXT, Comment: '' })),
+    inspect: { Id, RepoTags, RepoDigests, Created, Size, Architecture, Os, RootFS, Config: { Labels: composeLabels } as ImageInspectInfo['Config'] },
+    history: history.map((layer) => ({
+      Id: layer.Id, Created: layer.Created, Size: layer.Size, Tags: layer.Tags, CreatedBy: OUTSIDE_IMAGE_TEXT, Comment: '',
+    })),
   };
+}
+
+/** Docker names a volume like this when an image or a compose file asks for one without a name. */
+const ANONYMOUS_VOLUME = /^[0-9a-f]{64}$/;
+
+/** A listed container with the labels to show, and without what the image says when that can be text from outside the repository. */
+export function shownContainer(container: ContainerInfo, shown: ShownLabels): Partial<ContainerInfo> {
+  if (!shown.outsideBuild) return { ...container, Labels: shown.labels };
+  const { Id, Names, Image, ImageID, Created, Ports, State, Status, HostConfig, NetworkSettings, Mounts } = container;
+  return {
+    Id, Names, Image, ImageID, Created, Ports, State, Status, HostConfig, NetworkSettings,
+    Labels: shown.labels,
+    Command: OUTSIDE_IMAGE_TEXT,
+    Mounts: (Mounts ?? []).map((mount) => (
+      mount.Type === 'volume' && ANONYMOUS_VOLUME.test(mount.Name ?? '') ? { ...mount, Destination: OUTSIDE_IMAGE_TEXT } : mount
+    )),
+  };
+}
+
+/** What Trivy says of an image besides its labels. */
+const SBOM_IMAGE_FACTS: ReadonlySet<string> = new Set(['DiffID', 'ImageID', 'Reference', 'RepoDigest', 'RepoTag', 'SchemaVersion', 'Size']);
+const TRIVY_PROPERTY = 'aquasecurity:trivy:';
+
+type SbomRecord = Record<string, unknown>;
+const recordsOf = (value: unknown): SbomRecord[] => (
+  Array.isArray(value) ? value.filter((entry): entry is SbomRecord => typeof entry === 'object' && entry !== null) : []
+);
+const isImageFact = (text: unknown): boolean => typeof text === 'string' && SBOM_IMAGE_FACTS.has(text.split(':', 1)[0]);
+
+/**
+ * An SBOM that Trivy made, without the labels of the image when it can be built
+ * from outside the repository. Of what Trivy says of the image itself, only the
+ * facts listed above stay.
+ */
+export async function shownSbom(nodeId: number, imageRef: string, sbom: string): Promise<string> {
+  let outside: boolean;
+  try {
+    const { Config } = await DockerController.getInstance(nodeId).getDocker().getImage(imageRef).inspect();
+    outside = await isOutsideImage(nodeId, Config?.Labels);
+  } catch (error) {
+    // Compose did not build an image that is not on the node. Otherwise nothing says which project did.
+    outside = (error as { statusCode?: number } | null)?.statusCode !== 404 && anyOutsideBuild(nodeId);
+  }
+  if (!outside) return sbom;
+  const document = JSON.parse(sbom) as { metadata?: { component?: SbomRecord }; packages?: unknown };
+  const component = document.metadata?.component;
+  if (component) {
+    component.properties = recordsOf(component.properties)
+      .filter(({ name }) => typeof name === 'string' && name.startsWith(TRIVY_PROPERTY) && isImageFact(name.slice(TRIVY_PROPERTY.length)));
+  }
+  for (const image of recordsOf(document.packages).filter(({ primaryPackagePurpose }) => primaryPackagePurpose === 'CONTAINER')) {
+    image.annotations = recordsOf(image.annotations).filter(({ comment }) => isImageFact(comment));
+    // Where older versions of Trivy put them.
+    if (Array.isArray(image.attributionTexts)) image.attributionTexts = image.attributionTexts.filter(isImageFact);
+  }
+  return JSON.stringify(document, null, 2);
 }

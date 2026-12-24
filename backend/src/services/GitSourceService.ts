@@ -94,7 +94,7 @@ import { managedAreaBase } from './gitops/managedPaths';
 import { getRegistryDeliveryContext, getRegistryDeliveryLockContext } from '../helpers/registryDeliveryContext';
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
 import { runDockerCompose as spawnDockerCompose } from '../helpers/dockerComposeRunner';
-import { gitProjectReads, hostFileFailure, type ProjectReads } from '../helpers/gitComposeOutput';
+import { gitProjectReads, hostFileFailure, UNREAD_PROJECT, type ProjectReads } from '../helpers/gitComposeOutput';
 import { prepareComposeAdmission, type FsWorkLeaseLike } from '../helpers/composeArgvFence';
 import { getErrorMessage } from '../utils/errors';
 import {
@@ -2294,8 +2294,7 @@ export class GitSourceService {
      * that cannot be read the way Compose reads it.
      */
     async liveProjectReads(stackName: string, nodeId: number): Promise<ProjectReads> {
-        const both = ['env_file', 'label_file'] as const;
-        const everything: ProjectReads = { fileKeys: both, hostFileKeys: both, runInputs: ['build', 'seccomp'] };
+        const everything = UNREAD_PROJECT;
         try {
             const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
             // The name as the compose folder lists it, not as the caller spells it.

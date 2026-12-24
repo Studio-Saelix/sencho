@@ -5834,6 +5834,10 @@ stmt.run('gitops_schema_version', '1');
         this.db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)').run(key, value);
     }
 
+    public deleteSystemState(key: string): void {
+        this.db.prepare('DELETE FROM system_state WHERE key = ?').run(key);
+    }
+
     /**
      * The active hub operator key id the last boot ran with. Startup compares
      * it with the store's active id to detect a key store that was restored or

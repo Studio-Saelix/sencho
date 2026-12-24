@@ -15,7 +15,7 @@ import {
 } from '../helpers/selfUpdateEligibility';
 import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './DockerEndpointProvider';
 import { isDebugEnabled } from '../utils/debug';
-import { gitProjectReads, OWN_PROJECT_FAILURE } from '../helpers/gitComposeOutput';
+import { namesQuotableFile, OWN_PROJECT_FAILURE } from '../helpers/gitComposeOutput';
 import { NodeRegistry } from './NodeRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -1628,8 +1628,7 @@ class SelfUpdateService {
       const nodeId = NodeRegistry.getInstance().getLocalNodeId();
       if (nodeId === null) return OWN_PROJECT_FAILURE;
       for (const stackName of new Set([path.basename(workingDir), ...(project ? [project] : [])])) {
-        const { fileKeys, runInputs } = await gitProjectReads(stackName, nodeId);
-        if (fileKeys.length > 0 || runInputs.length > 0) return OWN_PROJECT_FAILURE;
+        if (await namesQuotableFile(stackName, nodeId)) return OWN_PROJECT_FAILURE;
       }
       return undefined;
     } catch (error) {

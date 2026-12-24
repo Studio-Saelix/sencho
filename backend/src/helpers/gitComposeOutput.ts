@@ -7,9 +7,16 @@ import type { RunInput } from '../types/gitProjectManifest';
 import { DatabaseService } from '../services/DatabaseService';
 import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
 import { NodeRegistry } from '../services/NodeRegistry';
+import { initialProjectDirectory } from '../services/rollbackInventory';
+import { getErrorMessage } from '../utils/errors';
+import { sanitizeForLog } from '../utils/safeLog';
 import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker } from './blueprintMarker';
+import { classifyFailure, namesMissingImage } from '../services/updateGuard/failureClassifier';
+import type { FailureClassification } from '../services/updateGuard/types';
 import { prepareComposeAdmission, spawnUnderLease } from './composeArgvFence';
 import { actionServices, composeActionIndex } from './composeInvocation';
+import { decryptedComposeOperation } from './decryptedComposeOutput';
+import { renderedRunInputs } from './renderedRunInputs';
 
 /**
  * What Sencho keeps of the output of Docker Compose for a project from Git.
@@ -30,7 +37,9 @@ import { actionServices, composeActionIndex } from './composeInvocation';
  *   profile, and what a Dockerfile says of the user and the command, each time
  *   it cannot start a container. When the project can name one outside the
  *   stack folder, or could before, the output of each command that builds,
- *   creates or starts is always left out.
+ *   creates or starts is always left out. Both the compose files, as Sencho
+ *   reads them, and the model that Compose renders right before such a command
+ *   say so; what neither can place counts as outside.
  *
  * In both cases Sencho says what to check instead. Any other output is shown as
  * it is. A project that does not come from Git is not affected.
@@ -53,7 +62,7 @@ export const UNCHECKED_PROJECT = 'Docker Compose failed, and Sencho could not fi
 
 /** A command failed that can open a build input or a seccomp profile outside the repository. */
 export const RUN_INPUT_FAILURE = 'Docker Compose failed. '
-  + 'Its message is left out, because this project uses or used a build input or a seccomp profile that can be outside the repository, and the message can quote it. '
+  + 'Its message is left out, because this project can use, or can have used, a build input or a seccomp profile from outside the repository, and the message can quote it. '
   + 'Run the same action with Docker Compose in the stack folder on the host to see why.';
 
 /** Docker did not start a container that can hold text from outside the repository. */
@@ -128,16 +137,32 @@ export interface ProjectReads {
    * and containers can still hold it.
    */
   runInputs: readonly RunInput[];
+  /**
+   * Set when the project could not be read. Every input is then listed, so
+   * nothing is quoted meanwhile, but none of them is known to be named.
+   */
+  unread?: true;
 }
+
+const RUN_INPUTS: readonly RunInput[] = ['build', 'seccomp'];
+
+/** A project that Sencho cannot read the way Compose reads it. */
+export const UNREAD_PROJECT: ProjectReads = {
+  fileKeys: ['env_file', 'label_file'], hostFileKeys: ['env_file', 'label_file'], runInputs: RUN_INPUTS, unread: true,
+};
 
 /** A project that names no such file. */
 const NO_READS: ProjectReads = { fileKeys: [], hostFileKeys: [], runInputs: [] };
 
-/** The files that the project of `stackName` names, when it is from Git. None for any other project. */
+/**
+ * The files that the project of `stackName` names, when it is from Git, as its
+ * compose files say. None for any other project.
+ */
 export async function gitProjectReads(stackName: string, nodeId: number): Promise<ProjectReads> {
   if (!await isGitProject(stackName, nodeId)) return NO_READS;
   const { GitSourceService } = await import('../services/GitSourceService');
   const reads = await GitSourceService.getInstance().liveProjectReads(stackName, nodeId);
+  if (reads.unread) return reads;
   const outside = rememberOutsideInputs(stackName, nodeId, reads);
   return { ...reads, runInputs: RUN_INPUTS.filter((input) => outside.has(input)) };
 }
@@ -145,9 +170,9 @@ export async function gitProjectReads(stackName: string, nodeId: number): Promis
 /** An input outside the stack folder whose text a container or an image keeps. */
 export type OutsideInput = 'label_file' | RunInput;
 
-const RUN_INPUTS: readonly RunInput[] = ['build', 'seccomp'];
-
 const outsideInputsKey = (stackName: string, nodeId: number): string => `git_outside_inputs:${nodeId}:${stackName}`;
+/** For the images that a deleted stack left behind. */
+const leftImagesKey = (stackName: string, nodeId: number): string => `git_outside_images:${nodeId}:${stackName}`;
 
 function parseOutsideInputs(stored: string | null): Set<OutsideInput> {
   const inputs = stored?.split(',') ?? [];
@@ -172,16 +197,37 @@ function rememberOutsideInputs(stackName: string, nodeId: number, reads: Project
   return known;
 }
 
+/**
+ * Forget what a deleted stack named, so that a new stack of the same name starts
+ * without it. The images that it built can still be on the node.
+ */
+export function forgetOutsideInputs(stackName: string, nodeId: number): void {
+  const db = DatabaseService.getInstance();
+  if (rememberedOutsideInputs(stackName, nodeId).has('build')) db.setSystemState(leftImagesKey(stackName, nodeId), 'build');
+  db.deleteSystemState(outsideInputsKey(stackName, nodeId));
+}
+
 /** What the containers and images of a stack from Git can hold from outside its folder. Empty for any other stack. */
 export async function deployedOutsideInputs(stackName: string, nodeId: number): Promise<ReadonlySet<OutsideInput>> {
   if (!await isGitProject(stackName, nodeId)) return new Set();
-  await gitProjectReads(stackName, nodeId);
-  return rememberedOutsideInputs(stackName, nodeId);
+  const reads = await gitProjectReads(stackName, nodeId);
+  return reads.unread ? new Set(['label_file', ...reads.runInputs]) : rememberedOutsideInputs(stackName, nodeId);
 }
 
-/** Whether any stack from Git on the node, a deleted one too, can have used such an input from outside its folder. */
+/** Whether any stack from Git on the node can have used such an input from outside its folder. */
 export function anyRunInput(nodeId: number, input: RunInput): boolean {
   return DatabaseService.getInstance().listSystemState(outsideInputsKey('', nodeId)).some((stored) => parseOutsideInputs(stored).has(input));
+}
+
+/**
+ * Whether a stack that is now deleted can have built an image from outside its
+ * folder: the one of that name, or any on the node when no name is given.
+ */
+export function deletedStackBuiltFromOutside(nodeId: number, stackName?: string): boolean {
+  const db = DatabaseService.getInstance();
+  return stackName === undefined
+    ? db.listSystemState(leftImagesKey('', nodeId)).length > 0
+    : db.getSystemState(leftImagesKey(stackName, nodeId)) !== null;
 }
 
 /** How to run one Compose command and what to keep of its output. */
@@ -192,6 +238,8 @@ export interface GitComposeCommand {
   fileKeys: readonly ServiceFileKey[];
   /** What this command can quote from outside the stack folder. */
   runInputs: readonly RunInput[];
+  /** The stack whose project Sencho could not read, when this command can build an image or create a container for it. */
+  unreadStack?: string;
 }
 
 /** The actions that can write text of each input. An image and a container keep it, so a start without a build can too. */
@@ -200,23 +248,46 @@ const QUOTED_BY: Readonly<Record<RunInput, ReadonlySet<string>>> = {
   seccomp: new Set(['create', 'restart', 'run', 'start', 'up']),
 };
 
+/** The actions that put text of an input in an image or a container. */
+const KEPT_BY: ReadonlySet<string> = new Set(['build', 'create', 'run', 'up']);
+
 function quotedRunInputs(args: readonly string[], runInputs: readonly RunInput[]): RunInput[] {
   const action = args[composeActionIndex(args)];
   return runInputs.filter((input) => QUOTED_BY[input].has(action));
 }
 
-/** The rule for `args`, a `docker` command that runs in `cwd`. */
-export async function gitComposeCommand(args: string[], cwd: string, nodeId: number): Promise<GitComposeCommand> {
+/** The rule for `args`, a `docker` command that runs in `cwd` with `env`, or with the environment of this process. */
+export async function gitComposeCommand(
+  args: string[],
+  cwd: string,
+  nodeId: number,
+  env?: Record<string, string | undefined>,
+): Promise<GitComposeCommand> {
   const plain: GitComposeCommand = { spawnArgs: args, fileKeys: [], runInputs: [] };
   if (args[0] !== 'compose' || args[composeActionIndex(args)] === 'version') return plain;
+  const action = args[composeActionIndex(args)];
+  const keeps = KEPT_BY.has(action);
+  const command = { args, cwd, nodeId, ...(env ? { env } : {}) };
+  // Compose runs in a folder of its own then, and none of its output is shown.
+  const decrypted = decryptedComposeOperation();
+  if (decrypted) {
+    const unread = keeps && (await commandReads(decrypted.stackName, command)).unread;
+    return unread ? { ...plain, unreadStack: decrypted.stackName } : plain;
+  }
   const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
   const stackDir = path.resolve(cwd);
   if (path.dirname(stackDir) !== composeDir) return plain;
-  const reads = await gitProjectReads(path.basename(stackDir), nodeId);
+  const stackName = path.basename(stackDir);
+  const reads = await (QUOTED_BY.build.has(action) ? commandReads(stackName, command) : gitProjectReads(stackName, nodeId));
   const runInputs = quotedRunInputs(args, reads.runInputs);
   // This flag leaves the env files unread. A label file is still read.
   const fileKeys = args.includes('--no-env-resolution') ? reads.fileKeys.filter((key) => key !== 'env_file') : reads.fileKeys;
-  return { spawnArgs: fileKeys.length === 0 ? args : ['--log-level', 'error', ...args], fileKeys, runInputs };
+  return {
+    spawnArgs: fileKeys.length === 0 ? args : ['--log-level', 'error', ...args],
+    fileKeys,
+    runInputs,
+    ...(reads.unread && keeps ? { unreadStack: stackName } : {}),
+  };
 }
 
 /** The command a check stands for. */
@@ -230,11 +301,13 @@ export interface ComposeCommandContext {
 
 const CHECK_TIMEOUT_MS = 30_000;
 
-/** `config --quiet` for the files and services of a command: null when Compose accepts them, else what it wrote. */
-async function checkProject(command: ComposeCommandContext, flags: readonly string[]): Promise<string | null> {
-  const action = composeActionIndex(command.args);
-  const services = command.args[action] === 'config' ? [] : actionServices(command.args);
-  const args = [...command.args.slice(0, action), 'config', '--quiet', ...flags, ...services];
+class CheckTimeoutError extends Error {}
+
+/** More than any model of a real project. */
+const MAX_MODEL_CHARS = 16 * 1024 * 1024;
+
+/** Run `config` with the files, folder and environment of a command. */
+async function runConfig(command: ComposeCommandContext, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
   // A stack runs in its own folder or in a decrypt overlay, nowhere else.
   // CodeQL credits one check on every path, and only outside a callback.
   const cwd = path.resolve(command.cwd);
@@ -249,12 +322,13 @@ async function checkProject(command: ComposeCommandContext, flags: readonly stri
   const admission = await prepareComposeAdmission({ cwd, args, env });
   const child = spawnUnderLease(admission, () => spawn('docker', ['--log-level', 'error', ...args], { cwd, env }));
   return new Promise((resolve, reject) => {
+    let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error('docker compose config timed out'));
+      reject(new CheckTimeoutError('docker compose config timed out'));
     }, CHECK_TIMEOUT_MS);
-    child.stdout.on('data', () => undefined);
+    child.stdout.on('data', (data: Buffer) => { if (stdout.length <= MAX_MODEL_CHARS) stdout += data.toString(); });
     child.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
     child.on('error', (err) => {
       clearTimeout(timer);
@@ -262,9 +336,97 @@ async function checkProject(command: ComposeCommandContext, flags: readonly stri
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve(code === 0 ? null : stderr.trim() || `docker compose config exited with code ${code}`);
+      resolve({ code, stdout, stderr });
     });
   });
+}
+
+/** `config --quiet` for the files and services of a command: null when Compose accepts them, else what it wrote. */
+async function checkProject(command: ComposeCommandContext, flags: readonly string[]): Promise<string | null> {
+  const action = composeActionIndex(command.args);
+  const services = command.args[action] === 'config' ? [] : actionServices(command.args);
+  const { code, stderr } = await runConfig(command, [...command.args.slice(0, action), 'config', '--quiet', ...flags, ...services]);
+  return code === 0 ? null : stderr.trim() || `docker compose config exited with code ${code}`;
+}
+
+/** The run inputs outside the stack folder in a rendered model. Null when it is not one. */
+async function runInputsOfModel(stackName: string, nodeId: number, rendered: string, cwd: string, projectDir: string): Promise<RunInput[] | null> {
+  const model: unknown = JSON.parse(rendered);
+  if (typeof model !== 'object' || model === null) return null;
+  // A decrypted project runs in a folder of its own, and can still name its stack folder.
+  const folders = [path.resolve(cwd), path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName)];
+  const roots = [...folders, ...await Promise.all(folders.map((dir) => fsPromises.realpath(dir).catch(() => dir)))];
+  return renderedRunInputs(model, { roots, projectDir });
+}
+
+/**
+ * Whether Compose can quote a file of this project when a command runs on it
+ * outside Sencho. True when the project cannot be read.
+ */
+export async function namesQuotableFile(stackName: string, nodeId: number): Promise<boolean> {
+  if (!await isGitProject(stackName, nodeId)) return false;
+  const { fileKeys, runInputs } = await gitProjectReads(stackName, nodeId);
+  if (fileKeys.length > 0 || runInputs.length > 0) return true;
+  const { ComposeService } = await import('../services/ComposeService');
+  const { rendered } = await ComposeService.getInstance(nodeId).renderConfig(stackName, { allProfiles: true, noEnvResolution: true });
+  if (rendered === null) return true;
+  const stackDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName);
+  return (await runInputsOfModel(stackName, nodeId, rendered, stackDir, stackDir))?.length !== 0;
+}
+
+/**
+ * The run inputs outside the stack folder in the model that Compose renders for
+ * a command, with every profile, because a service can build one that the command
+ * does not name. Null when there is no such model.
+ */
+async function modelRunInputs(stackName: string, command: ComposeCommandContext): Promise<RunInput[] | null> {
+  const args = ['compose', '--profile', '*', ...command.args.slice(1, composeActionIndex(command.args)), 'config', '--format', 'json', '--no-env-resolution'];
+  try {
+    const { code, stdout } = await runConfig(command, args);
+    if (code !== 0 || stdout.length > MAX_MODEL_CHARS) return null;
+    return await runInputsOfModel(stackName, command.nodeId, stdout, command.cwd, initialProjectDirectory(command.args, command.cwd));
+  } catch (error) {
+    console.warn('[GitComposeOutput] Could not read the model of %s: %s', sanitizeForLog(stackName), error instanceof SyntaxError ? 'not JSON' : sanitizeForLog(getErrorMessage(error, 'unknown')));
+    return null;
+  }
+}
+
+/**
+ * What the project of a command that builds, creates or starts names: what its
+ * compose files say and what Compose makes of them. `unread` when one of the two
+ * is missing for a project that Compose can still accept.
+ */
+async function commandReads(stackName: string, command: ComposeCommandContext): Promise<ProjectReads> {
+  if (!await isGitProject(stackName, command.nodeId)) return NO_READS;
+  const reads = await gitProjectReads(stackName, command.nodeId);
+  if (reads.unread || RUN_INPUTS.every((input) => reads.runInputs.includes(input))) return reads;
+  const rendered = await modelRunInputs(stackName, command);
+  if (rendered === null) {
+    // Compose does not run the command for a project that it refuses.
+    const refused = await checkProject(command, []).then((message) => message !== null, () => false);
+    return refused ? reads : { ...reads, runInputs: RUN_INPUTS, unread: true };
+  }
+  const known = rememberOutsideInputs(stackName, command.nodeId, { ...reads, runInputs: [...reads.runInputs, ...rendered] });
+  return { ...reads, runInputs: RUN_INPUTS.filter((input) => known.has(input)) };
+}
+
+/**
+ * Remember the inputs of a project that Sencho could not read, right before a
+ * command builds or creates from it. Compose runs the command only for a project
+ * it accepts, so nothing is remembered for one it refuses: a mistake in a compose
+ * file, or a folder that is not there for a moment, ends with its cause.
+ */
+export async function rememberUnreadProject(command: ComposeCommandContext, { unreadStack }: GitComposeCommand): Promise<void> {
+  if (unreadStack === undefined) return;
+  try {
+    if (await checkProject(command, []) !== null) return;
+  } catch (error) {
+    // Compose can still accept the project after a check that took too long.
+    if (!(error instanceof CheckTimeoutError)) return;
+  }
+  // What could not be read a moment ago can be there now.
+  const reads = await commandReads(unreadStack, command);
+  if (reads.unread) rememberOutsideInputs(unreadStack, command.nodeId, reads);
 }
 
 /**
@@ -320,4 +482,30 @@ export async function shownComposeFailure(
 ): Promise<string> {
   const reason = await leftOutReason(command, rule);
   return reason === null ? message : leftOutMessage(command, rule, reason);
+}
+
+/** A failed command whose output is left out, with what the output says about the cause: fixed words only. */
+export class LeftOutComposeError extends Error {
+  readonly failure: FailureClassification;
+  readonly missingImage: boolean;
+
+  constructor(message: string, output: string) {
+    super(message);
+    this.name = 'LeftOutComposeError';
+    const failure = classifyFailure(output);
+    this.failure = failure.reason === 'unknown' ? UNKNOWN_LEFT_OUT_FAILURE : failure;
+    this.missingImage = namesMissingImage(output);
+  }
+}
+
+const UNKNOWN_LEFT_OUT_FAILURE: FailureClassification = {
+  reason: 'unknown',
+  label: 'Unclassified failure',
+  suggestion: 'Run the same action with Docker Compose in the stack folder on the host to see the full error.',
+};
+
+/** The error of a command whose output is left out, itself or inside the error of a failed operation. */
+export function leftOutComposeError(error: unknown): LeftOutComposeError | null {
+  const cause = (error as { originalError?: unknown } | null | undefined)?.originalError ?? error;
+  return cause instanceof LeftOutComposeError ? cause : null;
 }
