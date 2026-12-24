@@ -68,6 +68,7 @@ export class GitStackScope {
     this.readBlueprints();
     this.readPullWebhooks();
     this.readSourceRequests();
+    this.readRecoveryPoints();
     for (const node of nodes) {
       if (node.type !== 'remote') this.readBlueprintMarkers(node.compose_dir || process.env.COMPOSE_DIR || '/app/compose');
     }
@@ -171,10 +172,17 @@ export class GitStackScope {
     }
   }
 
+  /** A recovery point names the Git commit its stack ran, also on a node where another instance placed the stack. */
+  private readRecoveryPoints(): void {
+    const rows = this.db.prepare(`SELECT DISTINCT node_id, stack_name FROM stack_update_recovery_generations
+      WHERE gitops_generation_id IS NOT NULL`).all() as Array<{ node_id: number; stack_name: string }>;
+    for (const row of rows) this.add(row.node_id, row.stack_name);
+  }
+
   /**
-   * A stack another instance placed here from Git. Only its marker file says so:
-   * a rollout names the application, and a drift repair the rollout it restores.
-   * An Inline Blueprint writes neither.
+   * A stack another instance placed here from Git, by its marker file. A rollout
+   * names the application, and so does a drift repair, or it names the rollout
+   * it restores. An Inline Blueprint writes neither.
    */
   private readBlueprintMarkers(composeDir: string): void {
     let entries: fs.Dirent[];

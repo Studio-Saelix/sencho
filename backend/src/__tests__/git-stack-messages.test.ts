@@ -138,6 +138,7 @@ beforeEach(() => {
   for (const table of [
     'notification_history', 'gitops_settled_outbox', 'gitops_history', 'gitops_applications', 'stack_git_sources', 'blueprint_deployments',
     'blueprints', 'webhook_executions', 'webhooks', 'scheduled_task_runs', 'scheduled_tasks', 'audit_log',
+    'stack_update_recovery_generations',
   ]) sql().prepare(`DELETE FROM ${table}`).run();
   // The audit log reaches back to before anything these tests store.
   audit('POST', '/api/auth/login', null, { at: 0 });
@@ -197,6 +198,22 @@ describe('stack actions', () => {
     expect([placed, repaired].map(alertText)).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
     expect(alertText(inline)).toBe(OUTPUT);
     expect(alertText(linked)).toBe(OUTPUT);
+  });
+
+  it('recognizes a stack by a recovery point that names the commit it ran', async () => {
+    for (const [stackName, generation] of [['recovered', 'gen-hub'], ['by-hand', null]] as const) {
+      db().insertStackUpdateRecoveryGeneration({
+        id: `point-${stackName}`, node_id: localId, stack_name: stackName, status: 'superseded', phase: 'immediate_verified', is_current: 0,
+        backup_slot_id: null, content_path: null, operation_kind: null, override_path: null, services_json: '[]', health_gate_id: null, gate_retain_until: null,
+        artifact_expires_at: null, operation_lease_expires_at: null, created_at: 1, updated_at: 1, created_by: null,
+        artifacts_retired: 0, released_at: null, released_by: null, gitops_generation_id: generation,
+      });
+    }
+    const recovered = notify('deploy_failure', OUTPUT, 'recovered');
+    const byHand = notify('deploy_failure', OUTPUT, 'by-hand');
+    await restartForTheFirstTime();
+    expect(alertText(recovered)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect(alertText(byHand)).toBe(OUTPUT);
   });
 
   it('looks for placed stacks again when the compose directory was not there', async () => {
