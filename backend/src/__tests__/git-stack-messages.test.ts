@@ -20,6 +20,7 @@ const TEXT = 'MESSAGE_TEXT_7f3a';
 let dataDir: string;
 let DatabaseService: typeof DatabaseServiceClass;
 let messages: typeof import('../services/gitStackMessages');
+let compaction: typeof import('../services/databaseCompaction');
 let store: typeof import('../services/gitops/store');
 let transitions: typeof import('../services/gitops/transitions');
 let outbox: typeof import('../services/gitops/outbox');
@@ -44,6 +45,7 @@ async function restart(): Promise<void> {
 /** Put the database back to before the step ran, with the entries written so far. */
 async function restartForTheFirstTime(): Promise<void> {
   sql().prepare('DELETE FROM system_state WHERE key IN (?, ?)').run(messages.ENTRIES_MARKER, messages.FILES_MARKER);
+  sql().prepare('DELETE FROM system_state WHERE key = ?').run(messages.PLACED_PENDING);
   await restart();
 }
 
@@ -104,9 +106,17 @@ function task(name: string, action: string, target: string | null, nodeId: numbe
   };
 }
 
+function audit(method: string, requestPath: string, nodeId: number | null, extra: { status?: number; at?: number; summary?: string } = {}): void {
+  db().insertAuditLog({
+    timestamp: extra.at ?? 1, username: 'admin', method, path: requestPath, status_code: extra.status ?? 200,
+    node_id: nodeId, ip_address: '127.0.0.1', summary: extra.summary ?? '',
+  });
+  db().flushAuditLogBuffer();
+}
+
 function webhookRun(nodeId: number | null, stackName: string, action: string, status: 'success' | 'failure', error: string) {
   const id = db().addWebhook({ node_id: nodeId, name: `${stackName}-${action}`, stack_name: stackName, action: action as never, secret: 's', enabled: true } as never);
-  const run = db().addWebhookExecution({ webhook_id: id, action, status, trigger_source: 'test', duration_ms: 1, error, executed_at: 1 } as never);
+  const run = db().addWebhookExecution({ webhook_id: id, action, status, trigger_source: 'test', duration_ms: 1, error, executed_at: Date.now() + 1000 } as never);
   return () => one('SELECT error FROM webhook_executions WHERE id = ?', run);
 }
 
@@ -114,6 +124,7 @@ beforeAll(async () => {
   dataDir = await setupTestDb();
   ({ DatabaseService } = await import('../services/DatabaseService'));
   messages = await import('../services/gitStackMessages');
+  compaction = await import('../services/databaseCompaction');
   store = await import('../services/gitops/store');
   transitions = await import('../services/gitops/transitions');
   outbox = await import('../services/gitops/outbox');
@@ -128,6 +139,8 @@ beforeEach(() => {
     'notification_history', 'gitops_settled_outbox', 'gitops_history', 'gitops_applications', 'stack_git_sources', 'blueprint_deployments',
     'blueprints', 'webhook_executions', 'webhooks', 'scheduled_task_runs', 'scheduled_tasks', 'audit_log',
   ]) sql().prepare(`DELETE FROM ${table}`).run();
+  // The audit log reaches back to before anything these tests store.
+  audit('POST', '/api/auth/login', null, { at: 0 });
   for (const name of ['image-operations', 'image-operation-current.json', 'endpoint-provider']) {
     fs.rmSync(path.join(dataDir, name), { recursive: true, force: true });
   }
@@ -167,7 +180,8 @@ describe('stack actions', () => {
   it('recognizes a stack another instance placed here from Git by its marker file', async () => {
     for (const [name, marker] of [
       ['placed', { blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' }],
-      ['inline', { blueprintId: 5, revision: 2, lastApplied: 1, generationId: 'gen' }],
+      ['repaired', { blueprintId: 6, revision: 2, lastApplied: 1, generationId: 'gen', rolloutGenerationId: 'rollout', artifactSetId: 'set' }],
+      ['inline', { blueprintId: 5, revision: 2, lastApplied: 1, generationId: 'gen', artifactSetId: 'set' }],
     ] as const) {
       fs.mkdirSync(path.join(dataDir, 'compose', name));
       fs.writeFileSync(path.join(dataDir, 'compose', name, '.blueprint.json'), JSON.stringify(marker));
@@ -177,11 +191,35 @@ describe('stack actions', () => {
     fs.symlinkSync('../placed/.blueprint.json', path.join(dataDir, 'compose', 'linked', '.blueprint.json'));
     const linked = notify('deploy_failure', OUTPUT, 'linked');
     const placed = notify('deploy_failure', OUTPUT, 'placed');
+    const repaired = notify('deploy_failure', OUTPUT, 'repaired');
     const inline = notify('deploy_failure', OUTPUT, 'inline');
     await restartForTheFirstTime();
-    expect(alertText(placed)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect([placed, repaired].map(alertText)).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
     expect(alertText(inline)).toBe(OUTPUT);
     expect(alertText(linked)).toBe(OUTPUT);
+  });
+
+  it('looks for placed stacks again when the compose directory was not there', async () => {
+    const compose = path.join(dataDir, 'compose');
+    fs.mkdirSync(path.join(compose, 'placed'));
+    fs.writeFileSync(path.join(compose, 'placed', '.blueprint.json'), JSON.stringify({ blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' }));
+    fs.renameSync(compose, `${compose}-away`);
+    const old = notify('deploy_failure', OUTPUT, 'placed');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await restartForTheFirstTime();
+    expect(warn.mock.calls.flat().join(' ')).toContain('Could not read a compose directory: ENOENT');
+    warn.mockRestore();
+    expect(alertText(old)).toBe(OUTPUT);
+    expect(db().getSystemState(messages.PLACED_PENDING)).not.toBeNull();
+
+    // An entry from after the first run is not touched when the folder is back.
+    const later = notify('deploy_failure', OUTPUT, 'placed');
+    sql().prepare('UPDATE notification_history SET timestamp = ? WHERE id = ?').run(Date.now() + 60_000, later);
+    fs.renameSync(`${compose}-away`, compose);
+    await restart();
+    expect(alertText(old)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect(alertText(later)).toBe(OUTPUT);
+    expect(db().getSystemState(messages.PLACED_PENDING)).toBeNull();
   });
 
   it('replaces webhook failures by the node and stack they ran on', async () => {
@@ -208,18 +246,58 @@ describe('stack actions', () => {
     expect([plain(), elsewhere()]).toEqual([OUTPUT, OUTPUT]);
   });
 
+  it('recognizes a stack on another node from a pull of its source or a request about it', async () => {
+    const pulled = webhookRun(remoteId, 'pulled', 'deploy', 'failure', OUTPUT);
+    const hook = one<number>("SELECT id FROM webhooks WHERE stack_name = 'pulled'");
+    db().addWebhookExecution({ webhook_id: hook, action: 'git-pull', status: 'success', trigger_source: 'test', duration_ms: 1, error: null, executed_at: Date.now() + 2000 } as never);
+    const sourceless = webhookRun(remoteId, 'sourceless', 'deploy', 'failure', OUTPUT);
+    db().addWebhookExecution({ webhook_id: one('SELECT MAX(id) FROM webhooks'), action: 'git-pull', status: 'failure', trigger_source: 'test', duration_ms: 1, error: 'No Git source configured for this stack', executed_at: Date.now() + 2000 } as never);
+    audit('PUT', '/api/stacks/requested/git-source', remoteId);
+    audit('POST', '/api/stacks/refused/git-source/apply', remoteId, { status: 404 });
+    audit('POST', '/api/stacks/browsed/git-source/browse', remoteId);
+    audit('POST', '/api/stacks/unlinked/git-source/pull', localId);
+    audit('POST', '/api/stacks/elsewhere/git-source/pull', 9999);
+    const errors = ['requested', 'refused', 'browsed'].map(name => task(`Start ${name}`, 'auto_start', name, remoteId, { error: OUTPUT }).error);
+    const local = notify('deploy_failure', OUTPUT, 'unlinked');
+    const other = notify('deploy_failure', OUTPUT, 'elsewhere');
+
+    await restartForTheFirstTime();
+
+    expect([pulled(), errors[0](), alertText(local)]).toEqual(Array(3).fill(messages.REMOVED_COMPOSE_MESSAGE));
+    expect([sourceless(), errors[1](), errors[2]()]).toEqual(Array(3).fill(OUTPUT));
+    // A request on a node that is gone says nothing about a local stack of that name.
+    expect(alertText(other)).toBe(OUTPUT);
+  });
+
+  it('counts the runs of a webhook edited since as runs of a Git stack', async () => {
+    gitSource('shop');
+    const moved = webhookRun(localId, 'shop', 'deploy', 'failure', OUTPUT);
+    const skipped = webhookRun(localId, 'shop', 'deploy', 'failure', 'Skipped "shop": another operation (update) is already in progress.');
+    const untouched = webhookRun(localId, 'plain', 'deploy', 'failure', OUTPUT);
+    sql().prepare("UPDATE webhooks SET stack_name = 'plain', updated_at = ? WHERE stack_name = 'shop'").run(Date.now() + 5000);
+    await restartForTheFirstTime();
+    expect(moved()).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect(skipped()).toContain('another operation');
+    expect(untouched()).toBe(OUTPUT);
+  });
+
+  it('leaves the runs of an edited webhook alone where no stack comes from Git', async () => {
+    const moved = webhookRun(localId, 'one', 'deploy', 'failure', OUTPUT);
+    sql().prepare("UPDATE webhooks SET stack_name = 'two', updated_at = ?").run(Date.now() + 5000);
+    await restartForTheFirstTime();
+    expect(moved()).toBe(OUTPUT);
+  });
+
   it('replaces the reason of a failed mesh redeploy in the audit log', async () => {
     gitSource('shop');
-    const audit = (stack: string, nodeId: number) => db().insertAuditLog({
-      timestamp: 1, username: 'admin', method: 'POST', path: `/api/mesh/nodes/${nodeId}/stacks/${stack}/redeploy`, status_code: 500,
-      node_id: nodeId, ip_address: '127.0.0.1', summary: `Sencho Mesh: redeploy failed for ${stack}: ${OUTPUT}`,
+    const redeploy = (stack: string, nodeId: number) => audit('POST', `/api/mesh/nodes/${nodeId}/stacks/${stack}/redeploy`, nodeId, {
+      status: 500, summary: `Sencho Mesh: redeploy failed for ${stack}: ${OUTPUT}`,
     });
-    audit('shop', localId);
-    audit('plain', localId);
-    audit('shop', remoteId);
-    db().flushAuditLogBuffer();
+    redeploy('shop', localId);
+    redeploy('plain', localId);
+    redeploy('shop', remoteId);
     await restartForTheFirstTime();
-    expect(sql().prepare('SELECT summary FROM audit_log ORDER BY id').pluck().all()).toEqual([
+    expect(sql().prepare("SELECT summary FROM audit_log WHERE path LIKE '/api/mesh/%' ORDER BY id").pluck().all()).toEqual([
       `Sencho Mesh: redeploy failed for shop: ${messages.REMOVED_COMPOSE_MESSAGE}`,
       `Sencho Mesh: redeploy failed for plain: ${OUTPUT}`,
       `Sencho Mesh: redeploy failed for shop: ${OUTPUT}`,
@@ -274,6 +352,62 @@ describe('scheduled tasks', () => {
   });
 });
 
+describe('scheduled tasks edited after they ran', () => {
+  // Runs start at 1 and end at 2; the alert follows, and the edit comes last.
+  const edit = (name: string, target: string, action: string) => {
+    const id = one<number>('SELECT id FROM scheduled_tasks WHERE name = ?', name);
+    sql().prepare('UPDATE scheduled_tasks SET target_id = ?, action = ? WHERE id = ?').run(target, action, id);
+    audit('PUT', `/api/scheduled-tasks/${id}`, localId, { at: 100 });
+  };
+  const failed = (name: string, action: string, stack: string) => {
+    const run = task(name, action, stack, localId, { error: OUTPUT });
+    const id = notify('system', `Scheduled task "${name}" (${action}) failed: ${OUTPUT}`, stack, { actor: 'system:scheduler' });
+    sql().prepare('UPDATE notification_history SET timestamp = 3 WHERE id = ?').run(id);
+    return { ...run, id };
+  };
+
+  it('follows the stack and action the alert of the same failure names', async () => {
+    gitSource('shop');
+    const away = failed('Moved away', 'auto_start', 'shop');
+    edit('Moved away', 'plain', 'auto_start');
+    const here = failed('Moved here', 'auto_start', 'plain');
+    edit('Moved here', 'shop', 'auto_start');
+    const changed = failed('Changed action', 'auto_start', 'shop');
+    edit('Changed action', 'shop', 'scan');
+
+    await restartForTheFirstTime();
+
+    for (const run of [away, changed]) {
+      expect([run.error(), run.last()]).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
+      expect(alertText(run.id)).toMatch(new RegExp(`failed: ${messages.REMOVED_COMPOSE_MESSAGE}$`));
+    }
+    expect([here.error(), here.last()]).toEqual([OUTPUT, OUTPUT]);
+    expect(alertText(here.id)).toContain(TEXT);
+  });
+
+  it('counts a run as one of a Git stack when no alert names its stack', async () => {
+    gitSource('shop');
+    const moved = task('Moved', 'auto_start', 'shop', localId, { error: OUTPUT });
+    edit('Moved', 'plain', 'scan');
+    const report = (shop: string) => `Stack "shop" failed: ${shop}\nStack "plain" failed: ${OUTPUT}`;
+    const update = task('Update', 'update', 'shop', localId, { error: report(OUTPUT), output: report(OUTPUT) });
+    edit('Update', 'plain', 'scan');
+    await restartForTheFirstTime();
+    expect([moved.error(), moved.last()]).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
+    expect([update.error(), update.last(), update.output()]).toEqual(Array(3).fill(report(messages.REMOVED_COMPOSE_MESSAGE)));
+  });
+
+  it('treats a run from before the audit log starts as edited', async () => {
+    sql().prepare('UPDATE audit_log SET timestamp = 50').run();
+    const alone = task('Alone', 'auto_start', 'plain', localId, { error: OUTPUT });
+    await restartForTheFirstTime();
+    expect(alone.error()).toBe(OUTPUT);
+    gitSource('shop');
+    await restartForTheFirstTime();
+    expect(alone.error()).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+  });
+});
+
 describe('GitOps entries', () => {
   it('replaces the message in settled results and keeps the outcome readable', async () => {
     const { parseReconcileResultPayload } = await import('../services/gitops/outcomes');
@@ -289,6 +423,7 @@ describe('GitOps entries', () => {
     const failed = settle(`The source applied, but the deploy failed: ${OUTPUT}`);
     const invalid = settle(`Candidate validation failed: ${OUTPUT}`);
     const fixed = settle('No Direct stack is bound to this application.');
+    const typed = settle('Reconciliation is suspended: Validation failed: ask the network team');
     const payload = (id: string) => parseReconcileResultPayload(JSON.parse(one('SELECT after_json FROM gitops_history WHERE operation_id = ?', id)));
     const alert = (id: string) => one('SELECT message FROM notification_history WHERE gitops_operation_id = ?', id);
     const before = { failed: payload(failed), fixed: payload(fixed), alert: alert(fixed) };
@@ -299,6 +434,8 @@ describe('GitOps entries', () => {
     expect(payload(failed)).toEqual({ ...before.failed, reason: `The source applied, but the deploy failed: ${messages.REMOVED_COMPOSE_MESSAGE}` });
     expect(payload(invalid)?.reason).toBe(`Candidate validation failed: ${messages.REMOVED_COMPOSE_MESSAGE}`);
     expect(payload(fixed)).toEqual(before.fixed);
+    expect(payload(typed)?.reason).toBe('Reconciliation is suspended: Validation failed: ask the network team');
+    expect(alert(typed)).toContain('Validation failed: ask the network team');
     expect(alert(failed)).toBe(`GitOps recovery_required for shop: The source applied, but the deploy failed: ${messages.REMOVED_COMPOSE_MESSAGE}`);
     expect(alert(fixed)).toBe(before.alert);
     expect(sql().prepare('SELECT payload_json FROM gitops_settled_outbox').pluck().all().join()).not.toContain(TEXT);
@@ -322,11 +459,17 @@ describe('GitOps entries', () => {
     const held = blueprint('fleet-web', true);
     const reviewed = blueprint('fleet-db', true);
     const tx = transitions.GitOpsTransitions.getInstance();
-    const typed = 'Maintenance: Deploy to node 3 failed: ask the network team';
+    const typed = 'Deploy to node 2 failed: waiting for the new disk';
     const hold = envelope();
     tx.rolloutPaused(held.applicationId, null, `The rollout could not advance: Deploy to node ${localId} failed: ${OUTPUT}`, hold, 'system');
-    tx.rolloutPaused(reviewed.applicationId, null, typed, envelope(), 'operator');
+    const own = envelope();
+    tx.rolloutPaused(reviewed.applicationId, null, typed, own, 'operator');
     outbox.repairGitOpsOutbox();
+    const pauseOf = (id: string) => one('SELECT after_json FROM gitops_history WHERE operation_id = ?', id);
+    const ownBefore = pauseOf(own.operationId);
+    // Holds whose history was cleaned up are told apart by who placed them.
+    const orphan = (actor: string) => notify('gitops_rollout_paused', `GitOps rollout paused for Blueprint "old": Deploy to node 2 failed: ${OUTPUT}`, undefined, { actor });
+    const orphans = [orphan('admin'), orphan('system:rollout-dispatch')];
 
     await restartForTheFirstTime();
 
@@ -335,7 +478,11 @@ describe('GitOps entries', () => {
     expect(reason(held.applicationId)).toBe(cleared);
     expect(reason(reviewed.applicationId)).toBe(typed);
     expect(JSON.parse(one('SELECT after_json FROM gitops_history WHERE operation_id = ?', hold.operationId))).toMatchObject({ pauseReason: cleared, pauseOrigin: 'system' });
-    expect(sql().prepare("SELECT message FROM notification_history WHERE category = 'gitops_rollout_paused' ORDER BY message").pluck().all()).toEqual([
+    expect(pauseOf(own.operationId)).toBe(ownBefore);
+    expect(sql().prepare('SELECT payload_json FROM gitops_settled_outbox').pluck().all().join()).toContain(typed);
+    expect(alertText(orphans[0])).toContain(TEXT);
+    expect(alertText(orphans[1])).toBe(`GitOps rollout paused for Blueprint "old": Deploy to node 2 failed: ${messages.REMOVED_COMPOSE_MESSAGE}`);
+    expect(sql().prepare("SELECT message FROM notification_history WHERE category = 'gitops_rollout_paused' AND message NOT LIKE '%\"old\"%' ORDER BY message").pluck().all()).toEqual([
       `GitOps rollout paused for Blueprint "fleet-db": ${typed}`,
       `GitOps rollout paused for Blueprint "fleet-web": ${cleared}`,
     ]);
@@ -409,6 +556,40 @@ describe('operation files', () => {
     expect(files.map(read)).toEqual(before);
   });
 
+  it('replaces the other files when one cannot be read, and that one on a later start', async () => {
+    gitSource('sencho-self');
+    seed('sencho-self');
+    write('endpoint-provider/stray', 'not a folder');
+    const open = fs.openSync;
+    const locked = path.join(dataDir, files[0]);
+    const denied = vi.spyOn(fs, 'openSync').mockImplementation(((file: string, ...rest: [number]) => {
+      if (file === locked) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return open(file, ...rest);
+    }) as never);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await restartForTheFirstTime();
+    } finally {
+      denied.mockRestore();
+      warn.mockRestore();
+    }
+    expect(files.slice(1).map(read).join()).not.toContain(TEXT);
+    expect(read(files[0])).toContain(TEXT);
+    expect(db().getSystemState(messages.FILES_MARKER)).toBeNull();
+    await restart();
+    expect(read(files[0])).not.toContain(TEXT);
+    expect(db().getSystemState(messages.FILES_MARKER)).not.toBeNull();
+  });
+
+  it('does not go by the time of a file on the first run', async () => {
+    gitSource('sencho-self');
+    seed('sencho-self');
+    const later = new Date(Date.now() + 3_600_000);
+    for (const file of files) fs.utimesSync(path.join(dataDir, file), later, later);
+    await restartForTheFirstTime();
+    expect(files.map(read).join()).not.toContain(TEXT);
+  });
+
   it('starts when a file cannot be rewritten, and finishes on the next start without touching newer files', async () => {
     gitSource('sencho-self');
     seed('sencho-self');
@@ -466,25 +647,15 @@ describe('running once', () => {
     expect([alertText(alert), run()]).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
   });
 
-  it('compacts the file on the next start when it could not at first', async () => {
+  it('compacts the file for a Git stack whose entries were already deleted', async () => {
     gitSource('shop');
     for (let i = 0; i < 40; i++) notify('deploy_failure', `${OUTPUT}\n${TEXT.repeat(60)}`, 'shop');
-    const exec = Database.prototype.exec;
-    const full = vi.spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database.Database, source: string) {
-      if (source === 'VACUUM') throw Object.assign(new Error('database or disk is full'), { code: 'SQLITE_FULL' });
-      return exec.call(this, source);
-    });
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    try {
-      await restartForTheFirstTime();
-      expect(db().getSystemState(messages.COMPACT_PENDING)).not.toBeNull();
-    } finally {
-      full.mockRestore();
-      warn.mockRestore();
-    }
-    await restart();
-    expect(db().getSystemState(messages.COMPACT_PENDING)).toBeNull();
-    expect(fs.readFileSync(path.join(dataDir, 'sencho.db')).includes(TEXT)).toBe(false);
+    sql().prepare('DELETE FROM notification_history').run();
+    const file = path.join(dataDir, 'sencho.db');
+    expect(fs.readFileSync(file).includes(TEXT)).toBe(true);
+    await restartForTheFirstTime();
+    compaction.compactDatabaseIfRequested(sql());
+    expect(fs.readFileSync(file).includes(TEXT)).toBe(false);
   });
 
   it('keeps no copy of the text in the database file and logs none of it', async () => {
@@ -498,6 +669,7 @@ describe('running once', () => {
     expect(fs.readFileSync(file).includes(TEXT)).toBe(true);
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     await restartForTheFirstTime();
+    compaction.compactDatabaseIfRequested(sql());
     const logged = log.mock.calls.flat().join(' ');
     log.mockRestore();
     close();
