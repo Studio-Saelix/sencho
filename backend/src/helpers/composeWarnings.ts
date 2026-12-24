@@ -23,9 +23,10 @@ export function runWithoutComposeWarnings<T>(fn: () => T): T {
 export async function composeSpawnArgs(args: string[], stackName: string, nodeId: number): Promise<string[]> {
   if (args[0] !== 'compose') return args;
   if (storage.getStore() !== true) {
-    if (!DatabaseService.getInstance().getGitSource(stackName)) return args;
+    const source = DatabaseService.getInstance().getGitSource(stackName);
+    if (!source) return args;
     const { GitSourceService } = await import('../services/GitSourceService');
-    if (!await GitSourceService.getInstance().namesServiceFiles(stackName, nodeId)) return args;
+    if (!await GitSourceService.getInstance().namesServiceFiles(source.stack_name, nodeId)) return args;
   }
   return ['--log-level', 'error', ...args];
 }

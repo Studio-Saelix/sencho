@@ -2335,7 +2335,8 @@ export class GitSourceService {
             return refusal === null ? fileKeys : both;
         } catch (err) {
             console.warn(
-                `[GitSource] Could not list the env and label files of ${sanitizeForLog(stackName)}:`,
+                '[GitSource] Could not list the env and label files of %s: %s',
+                sanitizeForLog(stackName),
                 sanitizeForLog(getErrorMessage(err, 'unknown')),
             );
             return both;

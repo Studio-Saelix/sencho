@@ -243,6 +243,21 @@ describe('a deploy of a Git project that fails after its check passed', () => {
         expect(kept()).not.toContain(NAME);
     });
 
+    it('leaves warnings out when a rollout is rolled back', async () => {
+        const { stackName } = await earlierRollout();
+        const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+        const recovery = StackUpdateRecoveryService.getInstance();
+        const candidate = await recovery.captureCandidate({
+            nodeId, stackName, createdBy: 'blueprint-rollout', operationKind: 'deployment',
+            gitopsBinding: { gitops_generation_id: 'earlier', gitops_artifact_set_id: null, gitops_source_acceptance_ref: null },
+        });
+        const restored = await recovery.compensateWithCandidate(candidate.id, (overridePath, invocation, overlay) =>
+            ComposeService.getInstance(nodeId).composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay));
+        expect(restored).toBe(false);
+        expect(logged.join('\n')).toContain(REASON);
+        expect(kept()).not.toContain(NAME);
+    });
+
     it('checks the project a rollout replaces before it is captured', async () => {
         const { stackName, dir } = await earlierRollout();
         await fsp.writeFile(path.join(tmpDir, 'bin', 'unreadable'), '');

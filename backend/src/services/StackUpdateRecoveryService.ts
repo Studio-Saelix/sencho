@@ -63,6 +63,7 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { runWithoutComposeWarnings } from '../helpers/composeWarnings';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 
 export type { StackRecoveryReplicaCapture, StackRecoveryServiceCapture } from './recoveryServicesJson';
@@ -1430,12 +1431,18 @@ export class StackUpdateRecoveryService {
       // pointer. A restore driven some other way resolves the same, and binding
       // on that would claim a workload nobody launched.
       let composeResult: ComposeMutationResult | void;
+      const overridePath = row.override_path;
+      const up = () => composeUp(
+        overridePath,
+        restoredInvocation,
+        recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
+      );
       try {
-        composeResult = await composeUp(
-          row.override_path,
-          restoredInvocation,
-          recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
-        );
+        // A restored Blueprint rollout has no Git source on this node, so the
+        // generation says that the project is from Git.
+        const quiet = row.gitops_generation_id
+          && await (await import('./GitSourceService')).GitSourceService.getInstance().namesServiceFiles(row.stack_name, row.node_id);
+        composeResult = await (quiet ? runWithoutComposeWarnings(up) : up());
       } finally {
         if (recoveryOverlay) {
           const { destroyGitOpsOverlay } = await import('./gitops/sops/prepareOverlay');
