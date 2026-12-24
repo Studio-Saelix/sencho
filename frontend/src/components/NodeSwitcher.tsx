@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 import { useNodes, type Node, type NodeMode } from '@/context/NodeContext';
 import { formatTimeAgo } from '@/lib/relativeTime';
 import { isValidVersion } from '@/lib/version';
@@ -100,7 +101,8 @@ export function NodeSwitcher({ onManageNodes, compact = false }: NodeSwitcherPro
     return (
         <Popover open={open} onOpenChange={setOpen}>
             <PopoverTrigger asChild>
-                <button type="button" className={compact ? 'text-left' : 'w-full'} aria-label="Switch node">
+                {/* The phone chip sits at the top of the screen, so its hit area leans downward. */}
+                <button type="button" className={compact ? hitTarget('extend', 'text-left max-md:after:top-[calc(50%_-_18px)] max-md:after:bottom-[calc(50%_-_26px)]') : 'w-full'} aria-label="Switch node">
                     {trigger}
                 </button>
             </PopoverTrigger>
@@ -197,7 +199,7 @@ export function NodeSwitcher({ onManageNodes, compact = false }: NodeSwitcherPro
                             setOpen(false);
                             onManageNodes();
                         }}
-                        className="flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-stat-value transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+                        className="max-md:min-h-11 flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-stat-value transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
                     >
                         <Settings2 className="h-4 w-4 text-stat-icon" strokeWidth={1.5} />
                         <span className="flex-1 truncate">Manage nodes</span>

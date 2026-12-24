@@ -48,3 +48,5 @@ trivy image --vex sencho.openvex.json --severity HIGH,CRITICAL saelix/sencho:<ta
 ```
 
 CycloneDX SBOM (`sbom.cdx.json`), SPDX SBOM (`sbom.spdx.json`), and the VEX document (`sencho.openvex.json`) are attached to every GitHub Release as downloadable assets and as cosign attestations on the image digest.
+
+The recovery helper image (`saelix/sencho-recovery-helper`) is signed the same way. From 0.100.0 on it also carries its own SBOM and VEX attestations, and the same files are attached to each GitHub Release as `sencho-recovery-helper.*` assets.

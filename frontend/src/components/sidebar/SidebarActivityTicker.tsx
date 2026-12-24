@@ -157,7 +157,7 @@ export function SidebarActivityTicker({ summary, onAction }: SidebarActivityTick
       data-state={summary.kind}
       data-testid="activity-ticker"
       className={cn(
-        'w-full flex flex-col gap-0.5 px-4 py-2 border-t border-glass-border text-left',
+        'w-full flex flex-col gap-0.5 px-4 py-2 border-t border-glass-border text-left max-md:min-h-11 max-md:justify-center',
         'bg-sidebar/80',
         isClickable && 'hover:bg-glass-highlight cursor-pointer',
         !isClickable && 'cursor-default',

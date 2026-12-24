@@ -590,7 +590,7 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
             type="button"
             data-testid="drift-retry-btn"
             onClick={() => setReloadKey(k => k + 1)}
-            className="font-mono text-[10px] uppercase tracking-wide text-destructive hover:underline"
+            className={hitTarget('grow', 'font-mono text-[10px] uppercase tracking-wide text-destructive hover:underline')}
           >
             retry
           </button>

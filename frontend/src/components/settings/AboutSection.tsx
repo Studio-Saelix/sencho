@@ -121,7 +121,7 @@ export function AboutSection() {
                         <button
                             type="button"
                             onClick={() => void copyImageId()}
-                            className="text-xs font-mono bg-muted px-2 py-1 rounded cursor-pointer text-stat-value hover:text-brand transition-colors"
+                            className={hitTarget('grow', 'text-xs font-mono bg-muted px-2 py-1 rounded cursor-pointer text-stat-value hover:text-brand transition-colors')}
                         >
                             {copied ? 'Copied' : imageIdLabel}
                         </button>

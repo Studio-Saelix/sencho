@@ -2,6 +2,7 @@ import { Sparkles } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
 import { useWhatsNewPreference } from '@/hooks/useWhatsNewPreference';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 interface WhatsNewTriggerProps {
   onClick: () => void;
@@ -27,7 +28,7 @@ export function WhatsNewTrigger({ onClick }: WhatsNewTriggerProps) {
             onClick={onClick}
             aria-label="What's new"
             // Matches the sibling search trigger in the same TopBar cluster.
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-foreground/80 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            className={hitTarget('grow', 'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-foreground/80 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background')}
           >
             <Sparkles
               className={cn('h-4 w-4', hasUnseen && 'animate-whats-new-breathe')}

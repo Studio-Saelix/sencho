@@ -312,7 +312,7 @@ export function StackList(props: StackListProps & StackListBulkProps) {
             <button
               type="button"
               onClick={() => setFailedNodesExpanded(prev => !prev)}
-              className="w-full mx-4 mb-2 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.06em] text-warning hover:text-warning/80 cursor-pointer"
+              className="max-md:min-h-11 w-full mx-4 mb-2 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.06em] text-warning hover:text-warning/80 cursor-pointer"
               style={{ width: 'calc(100% - 2rem)' }}
               aria-expanded={failedNodesExpanded}
               title={formatFailedNodesTooltip(remoteFailedNodes)}
@@ -346,7 +346,7 @@ export function StackList(props: StackListProps & StackListBulkProps) {
                   key={`${nodeId}:${file}`}
                   type="button"
                   onClick={() => onSelectRemoteFile(nodeId, file)}
-                  className="w-full text-left justify-start rounded-lg mb-1 cursor-pointer hover:bg-glass-highlight px-2 py-1.5 flex items-center gap-2"
+                  className="w-full text-left justify-start rounded-lg mb-1 cursor-pointer hover:bg-glass-highlight px-2 py-1.5 flex items-center gap-2 max-md:min-h-11"
                 >
                   <span className={`font-mono text-[10px] shrink-0 w-5 ${statusColor(status, false)}`}>
                     {statusText(status)}
