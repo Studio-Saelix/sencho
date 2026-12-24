@@ -306,15 +306,20 @@ class CheckTimeoutError extends Error {}
 /** More than any model of a real project. */
 const MAX_MODEL_CHARS = 16 * 1024 * 1024;
 
+/** A stack runs in its own folder or in a decrypt overlay, nowhere else. */
+function stackFolder(dir: string, nodeId: number): string {
+  const folder = path.resolve(dir);
+  const composeBase = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
+  const secretsBase = path.resolve(gitSecretsAreaBase());
+  // CodeQL credits one check on every path, and only outside a callback.
+  const allowedRoot = folder.startsWith(composeBase + path.sep) ? composeBase : secretsBase;
+  if (!folder.startsWith(allowedRoot + path.sep)) throw new Error('Invalid stack path');
+  return folder;
+}
+
 /** Run `config` with the files, folder and environment of a command. */
 async function runConfig(command: ComposeCommandContext, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  // A stack runs in its own folder or in a decrypt overlay, nowhere else.
-  // CodeQL credits one check on every path, and only outside a callback.
-  const cwd = path.resolve(command.cwd);
-  const composeBase = path.resolve(NodeRegistry.getInstance().getComposeDir(command.nodeId));
-  const secretsBase = path.resolve(gitSecretsAreaBase());
-  const allowedRoot = cwd.startsWith(composeBase + path.sep) ? composeBase : secretsBase;
-  if (!cwd.startsWith(allowedRoot + path.sep)) throw new Error('Invalid stack path');
+  const cwd = stackFolder(command.cwd, command.nodeId);
   const env = command.env ?? {
     ...process.env,
     PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
@@ -354,7 +359,8 @@ async function runInputsOfModel(stackName: string, nodeId: number, rendered: str
   const model: unknown = JSON.parse(rendered);
   if (typeof model !== 'object' || model === null) return null;
   // A decrypted project runs in a folder of its own, and can still name its stack folder.
-  const folders = [path.resolve(cwd), path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName)];
+  const ownFolder = path.join(NodeRegistry.getInstance().getComposeDir(nodeId), stackName);
+  const folders = [stackFolder(cwd, nodeId), stackFolder(ownFolder, nodeId)];
   const roots = [...folders, ...await Promise.all(folders.map((dir) => fsPromises.realpath(dir).catch(() => dir)))];
   return renderedRunInputs(model, { roots, projectDir });
 }
