@@ -2155,11 +2155,18 @@ export class ComposeService {
         confirmed: new Set(options?.confirmContainers ?? []),
       }, render);
       await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
-      // By id and before the down: a plain `down` leaves one-off containers and
-      // services the file no longer declares, and the next deploy would be
-      // refused for them again.
-      if (confirmed.length > 0) await DockerController.getInstance(this.nodeId).removeConfirmedContainers(confirmed);
-      await this.execute('docker', composeArgs, stackDir, ws);
+      // Admitted before the removal, so a data restore refuses the take down
+      // with every container still there.
+      const lease = await admitComposeProcess({ cwd: stackDir, args: composeArgs });
+      try {
+        // By id and before the down: a plain `down` leaves one-off containers and
+        // services the file no longer declares, and the next deploy would be
+        // refused for them again.
+        if (confirmed.length > 0) await DockerController.getInstance(this.nodeId).removeConfirmedContainers(confirmed);
+        await this.execute('docker', composeArgs, stackDir, ws, undefined, undefined, undefined, undefined, lease);
+      } finally {
+        lease.release();
+      }
     });
   }
 

@@ -359,4 +359,64 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(ids(stack)).toEqual([]);
     expect(volumeExists(stack)).toBe(false);
   });
+
+  it('judges a container by the record when its decrypt folder was left behind, cleaned up at startup, or goes with the stack', async () => {
+    const stack = newProject('claimleftover');
+    const stackDir = path.join(composeDir, stack);
+    fs.mkdirSync(stackDir);
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), compose('mine'));
+    const db = DatabaseService.getInstance();
+    // A deploy whose process ends before it can remove the folder. Another value
+    // each time, so Compose recreates the container from the new folder.
+    const deployAndLeave = async (value: string) => {
+      fs.writeFileSync(path.join(stackDir, 'compose.yaml'), compose(value));
+      const binding = { applicationId: 'app', commitSha: 'c', generationId: 'g', operationId: randomUUID(), stackName: stack, nodeId };
+      const overlayDir = await GitOpsDecryptOverlay.getInstance()
+        .buildFromTree({ sourceRoot: stackDir, binding, inputs: [], identityByRecipient: new Map() });
+      CacheService.getInstance().flush();
+      await ComposeService.getInstance(nodeId).deployStack(stack, undefined, false, { source: 'git_apply', actor: 'test', overlayDir });
+      GitOpsDecryptOverlay.resetForTests();
+      expect(docker('inspect', '-f', '{{index .Config.Labels "com.docker.compose.project.working_dir"}}', only(stack))).toBe(overlayDir);
+      return overlayDir;
+    };
+
+    // Recorded: its own with the folder there and once startup removed it.
+    const first = await deployAndLeave('one');
+    writeData(only(stack), 'mine');
+    expect(fs.existsSync(first)).toBe(true);
+    const second = await deployAndLeave('two');
+    expect(await GitOpsDecryptOverlay.getInstance().sweepLeftovers()).toMatchObject({ status: 'swept', removed: 2, failed: 0 });
+    expect(fs.existsSync(second)).toBe(false);
+    expect((await call('post', `${stack}/deploy`)).status).toBe(200);
+
+    // Not recorded, folder still there: no action takes the container and a
+    // refused delete leaves the folder.
+    const third = await deployAndLeave('three');
+    db.deleteStackDecryptOverlays(nodeId, stack);
+    const kept = only(stack);
+    docker('stop', '-t', '1', kept);
+    for (const [method, url] of [['post', `${stack}/down`], ['post', `${stack}/deploy`], ['delete', stack]] as const) {
+      const res = await call(method, url);
+      expect(res.status, `${method} ${url}: ${JSON.stringify(res.body)}`).toBe(409);
+      expect(res.body.error).toMatch(/a decrypt folder this installation has no record of creating/);
+      expect(res.body.confirmContainers).toBeUndefined();
+    }
+    expect(only(stack)).toBe(kept);
+    expect(fs.existsSync(third)).toBe(true);
+
+    // Startup removes the folder, not the need to ask whose the container is.
+    expect(await GitOpsDecryptOverlay.getInstance().sweepLeftovers()).toMatchObject({ status: 'swept', removed: 1, failed: 0 });
+    expect((await call('delete', stack)).status).toBe(409);
+    expect(only(stack)).toBe(kept);
+    await takeDownConfirming(stack, [kept]);
+
+    // A delete of the stack's own container takes the folder and the record along.
+    const last = await deployAndLeave('four');
+    expect(readData(stack)).toBe('mine');
+    const deleted = await call('delete', stack);
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+    expect(ids(stack)).toEqual([]);
+    expect(fs.existsSync(last)).toBe(false);
+    expect(db.hasStackDecryptOverlay(nodeId, stack, path.basename(last))).toBe(false);
+  });
 });

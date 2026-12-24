@@ -384,6 +384,44 @@ describe('a Compose process is admitted by the files it opens, and held until it
     });
   });
 
+  describe('a take down admits its down before it removes the containers the operator confirmed', () => {
+    function stubTakeDown(svc: ComposeService, atClaim: () => void) {
+      const inner = svc as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      vi.spyOn(inner, 'assertDockerEndpointSafe').mockResolvedValue(undefined);
+      vi.spyOn(inner, 'assertNoHookVolumeCleanup').mockResolvedValue(undefined);
+      vi.spyOn(inner, 'assertStackActionProjectClaimSafe').mockImplementation(async () => { atClaim(); return ['old']; });
+      vi.spyOn(inner, 'supersedeGatesForContainerOp').mockResolvedValue(undefined);
+      return {
+        execute: vi.spyOn(inner, 'execute').mockResolvedValue(undefined),
+        removed: vi.spyOn(DockerController.prototype, 'removeConfirmedContainers').mockResolvedValue(undefined),
+      };
+    }
+
+    it('removes none of them when a restore takes one of its files during the claim check', async () => {
+      const svc = ComposeService.getInstance(NODE);
+      const { execute, removed } = stubTakeDown(svc, () => holdFence());
+      const error = await refusal(svc.runDown('app', { confirmContainers: ['old'] }));
+      expect(isDataRestoreFenceError(error), String(error)).toBe(true);
+      expect(removed).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(fsWorkInFlightCountForTests()).toBe(0);
+    });
+
+    it('holds the lease from the removal through the down, and releases it after', async () => {
+      const svc = ComposeService.getInstance(NODE);
+      const { execute, removed } = stubTakeDown(svc, () => undefined);
+      removed.mockImplementation(async () => {
+        holdFence();
+        await expect(waitForFsWorkOn(fences[0], 20)).resolves.toBe(false);
+      });
+      await svc.runDown('app', { confirmContainers: ['old'] });
+      expect(removed).toHaveBeenCalledWith(['old']);
+      expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['down']));
+      expect(execute.mock.calls[0][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
+      expect(fsWorkInFlightCountForTests()).toBe(0);
+    });
+  });
+
   describe('a single-service restore admits its up before it retags the recovery image', () => {
     function stubRestorePreliminaries(svc: ComposeService): { execute: ReturnType<typeof vi.spyOn>; fenceAtLastCheck: () => void } {
       const inner = svc as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
