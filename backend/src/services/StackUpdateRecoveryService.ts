@@ -32,6 +32,7 @@ import {
   parseServicesJsonStrict,
   scrapeRollbackTagsLenient,
   UNSETTLED_STATES,
+  unsettledServicesOf,
   type StackRecoveryReplicaCapture,
   type StackRecoveryServiceCapture,
 } from './recoveryServicesJson';
@@ -66,7 +67,7 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
-import { uncertainBackupError } from '../helpers/uncertainBackupError';
+import { unfinishedStackError, unsettledServicesError } from '../helpers/uncertainBackupError';
 import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker, type BlueprintMarker } from '../helpers/blueprintMarker';
 import { PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
 import { COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
@@ -512,6 +513,9 @@ export class StackUpdateRecoveryService {
         ...captured.keys(), ...live.entries.map((entry) => entry.relativePath), ...live.ownedUncapturedRelativePaths,
       ]);
       for (const name of COMPOSE_ROOT_FILENAMES) paths.delete(name);
+      // A restore leaves alone what the capture left out, such as a link to a
+      // file several stacks share.
+      for (const rel of manifest.uncapturedRelativePaths ?? []) paths.delete(rel);
       for (const rel of paths) {
         if (await RollbackGenerationStore.liveFileSha256(nodeId, stackName, rel) !== (captured.get(rel) ?? null)) return true;
       }
@@ -971,13 +975,29 @@ export class StackUpdateRecoveryService {
     }
   }
 
-  /** Whether a Blueprint manages the stack; a marker that cannot be read counts as one. */
-  private async isBlueprintStack(nodeId: number, stackName: string): Promise<boolean> {
+  /**
+   * Whether the stack was last brought by a rollout, which can be rolled back by
+   * version. An Inline Blueprint names none in its marker. A marker that cannot
+   * be read counts as one of a rollout.
+   */
+  private async isRolloutStack(nodeId: number, stackName: string): Promise<boolean> {
     try {
-      return await this.readBlueprintMarker(nodeId, stackName) !== null;
+      return (await this.readBlueprintMarker(nodeId, stackName))?.generationId !== undefined;
     } catch {
       return true;
     }
+  }
+
+  /**
+   * Whether the operation that took or restored this point ended half way, so
+   * the stack may hold parts of two versions. Once a whole-stack up has gone
+   * through, it holds one, except where that operation had replaced the files
+   * and ended before it started Compose: then the point has the only copy.
+   */
+  private isLeftHalfWay(point: StackUpdateRecoveryGenerationRow): boolean {
+    if (point.phase === 'handoff_committed') return true;
+    return (point.phase !== 'immediate_verified' || point.status === 'recovery_required')
+      && DatabaseService.getInstance().isComposeRunOpen(point.node_id, point.stack_name);
   }
 
   /** Whether the stack's compose file is still the one this point captured. */
@@ -996,9 +1016,10 @@ export class StackUpdateRecoveryService {
    * Shares captureCandidate with deploy/update (files, holds, override), then
    * hands off immediately without compose or a runtime probe.
    *
-   * Refused where it would replace the point of an earlier version by one of an
-   * uncertain state: on a Blueprint stack while a Compose run has not finished,
-   * and wherever the new point names no version and the current one does.
+   * Refused where it would replace a point a rollout can be rolled back to by
+   * one of an uncertain state: the stack is between two versions, or a service
+   * is down that nobody is known to have stopped. What decides is how the stack
+   * is now. A stack that runs is never refused.
    */
   public async captureCurrentBackup(input: Omit<CaptureStackUpdateInput, 'operationKind'>): Promise<StackUpdateRecoveryGenerationRow> {
     const current = this.getCurrent(input.nodeId, input.stackName);
@@ -1016,17 +1037,16 @@ export class StackUpdateRecoveryService {
       }
     }
 
-    if (DatabaseService.getInstance().isComposeRunOpen(input.nodeId, input.stackName)
-      && await this.isBlueprintStack(input.nodeId, input.stackName)) {
-      throw uncertainBackupError(input.stackName);
-    }
+    const isProtected = !!current?.gitops_generation_id && await this.isRolloutStack(input.nodeId, input.stackName);
+    if (isProtected && this.isLeftHalfWay(current)) throw unfinishedStackError(input.stackName);
 
     const row = await this.captureCandidate({
       ...input,
       operationKind: 'manual_backup',
     });
     try {
-      if (current?.gitops_generation_id && !row.gitops_generation_id) throw uncertainBackupError(input.stackName);
+      const unsettled = unsettledServicesOf(row.services_json);
+      if (isProtected && unsettled.length > 0) throw unsettledServicesError(input.stackName, unsettled);
       if (!this.markAcquired(row.id)) {
         throw new Error('Could not acquire the backup generation');
       }

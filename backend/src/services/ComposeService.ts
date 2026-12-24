@@ -87,7 +87,6 @@ import {
   WITHHELD_DECRYPTED_REQUIRED_ENV_OUTPUT,
 } from '../helpers/decryptedComposeOutput';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
-import { UNSETTLED_STATES } from './recoveryServicesJson';
 import {
   DockerEndpointProtectedError,
   evaluateDockerEndpointGuard,
@@ -2074,20 +2073,6 @@ export class ComposeService {
     if (!wasOpen) db.closeComposeRun(this.nodeId, stackName);
   }
 
-  /**
-   * Close the record of a whole-stack up that went through. Compose can exit
-   * successfully and leave a container that never started, so the record stays
-   * while one is not settled.
-   */
-  private closeSettledComposeRun(
-    stackName: string,
-    containers: ReadonlyArray<{ State?: string; Labels?: Record<string, string> }>,
-  ): void {
-    const unsettled = containers.some((container) => UNSETTLED_STATES.has(container.State ?? '')
-      && container.Labels?.['com.docker.compose.oneoff'] !== 'True');
-    if (!unsettled) DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName);
-  }
-
   private createContainerCrashError(exitCode: number): Error {
     return new Error(
       `CONTAINER_CRASHED\nExit Code: ${exitCode}\nContainer exited after deployment. Check container logs for details.`
@@ -2961,7 +2946,7 @@ export class ComposeService {
         }
       }
 
-      this.closeSettledComposeRun(stackName, containers);
+      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName);
       if (atomic && recoverySvc && recoveryId) {
         if (!recoverySvc.markImmediateVerified(recoveryId)) {
           console.warn(
@@ -4091,7 +4076,7 @@ export class ComposeService {
         }
       }
 
-      this.closeSettledComposeRun(stackName, containers);
+      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName);
       if (!recoverySvc.markImmediateVerified(candidate.id)) {
         console.warn(
           '[ComposeService] Could not CAS immediate_verified for recovery %s',

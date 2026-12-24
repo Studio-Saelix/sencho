@@ -131,9 +131,14 @@ export function parseServicesJson(raw: string): StackRecoveryServiceCapture[] {
 /** States of a container that does not run although nobody stopped it. */
 export const UNSETTLED_STATES: ReadonlySet<string> = new Set(['created', 'restarting', 'removing']);
 
+/** The services that did not run at this capture although nobody is known to have stopped them. */
+export function unsettledServicesOf(servicesJson: string): string[] {
+  return parseServicesJson(servicesJson).filter((svc) => svc.unsettled).map((svc) => svc.serviceName);
+}
+
 /** Why a point names no version, for an answer that refuses it; null when its services were as they should be. */
 export function unsettledPointReason(servicesJson: string): string | null {
-  const names = parseServicesJson(servicesJson).filter((svc) => svc.unsettled).map((svc) => svc.serviceName);
+  const names = unsettledServicesOf(servicesJson);
   if (names.length === 0) return null;
   return `The recovery point was taken while a service was not running normally (${names.join(', ')}), so it does not stand for a version. `
     + 'The stack\'s own Rollback can still restore it.';

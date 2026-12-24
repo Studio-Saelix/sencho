@@ -258,11 +258,10 @@ function isSameVersion(onDisk: BlueprintMarker | null, applied: BlueprintMarker)
         && onDisk.applicationId === applied.applicationId;
 }
 
-/** Say in the failure of an apply that nothing was put back, and what the operator can do. */
-function noteFilesLeftAsFound(error: unknown): void {
+/** Say in the failure of an apply that nothing was put back and why, and what the operator can do. */
+function noteNothingPutBack(error: unknown, why: string): void {
     if (!(error instanceof Error)) return;
-    error.message += '\nThe files of the stack were changed since its recovery point was taken, so they were left as they are and nothing was put back. '
-        + "Use the stack's Rollback to go back to that point.";
+    error.message += `\n${why}, so nothing was put back. Use the stack's Rollback to go back to its recovery point.`;
 }
 
 /**
@@ -1746,19 +1745,21 @@ export class BlueprintService {
                             && current !== undefined
                             && current.status !== 'restored_current'
                             && !await fs.hasAlternateRootComposeFiles(stackName);
-                        if (reapplies && DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName)) {
-                            // What runs was left by a run that did not finish, so
-                            // there is no state to go back to if this one fails.
-                            // A capture refuses this too: the files may be half restored.
-                            await recoverySvc.assertNoBlockingRestoreIntent(nodeId, stackName);
-                        } else {
-                            const candidate = await recoverySvc.captureCandidate({
-                                nodeId,
-                                stackName,
-                                createdBy: BLUEPRINT_ROLLOUT_CAPTURE,
-                                operationKind: 'deployment',
-                                gitopsBinding: options.recoveryBinding,
-                            });
+                        const candidate = await recoverySvc.captureCandidate({
+                            nodeId,
+                            stackName,
+                            createdBy: BLUEPRINT_ROLLOUT_CAPTURE,
+                            operationKind: 'deployment',
+                            gitopsBinding: options.recoveryBinding,
+                        }).catch((error: unknown) => {
+                            // A run that was cut short can leave containers of
+                            // two images in one service, which no capture can
+                            // hold. Applying the version again repairs that.
+                            if (reapplies && (error as { code?: string }).code === 'MIXED_REPLICA_IMAGES'
+                                && DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName)) return null;
+                            throw error;
+                        });
+                        if (candidate) {
                             if (!recoverySvc.markAcquired(candidate.id)) {
                                 await recoverySvc.abandon(candidate.id);
                                 throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
@@ -1871,7 +1872,9 @@ export class BlueprintService {
                         && await this.filesChangedSinceCapture(recoveryId);
                     if (leftAsFound) {
                         previousComposeContent = null;
-                        noteFilesLeftAsFound(err);
+                        noteNothingPutBack(err, 'The files of the stack were changed since its recovery point was taken');
+                    } else if (reapplies && recoveryId === null) {
+                        noteNothingPutBack(err, 'An earlier operation that did not finish had left containers of two images');
                     }
                     if (recoveryId !== null && !handedOff) {
                         if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);

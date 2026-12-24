@@ -1147,23 +1147,24 @@ describe('ComposeService - the record that a Compose run has begun', () => {
     await vi.advanceTimersByTimeAsync(3100);
     return outcome;
   };
-  const container = (State: string, labels: Record<string, string> = {}) => ({ Id: `c-${State}`, State, Labels: labels });
+  const container = (State: string) => ({ Id: `c-${State}`, State, Labels: {} });
 
   describe.each(STACK_RUNTIME_WRITES)('$label', ({ write }) => {
     it.each([
-      ['closes it when the services run', [container('running')], false],
-      ['closes it when a one-time job has finished', [container('running'), container('exited')], false],
-      ['keeps it while a container never started', [container('running'), container('created')], true],
-      ['keeps it while a container keeps restarting', [container('restarting')], true],
-      ['does not count a one-off run', [container('created', { 'com.docker.compose.oneoff': 'True' })], false],
-    ])('%s', async (_what, containers, stays) => {
+      ['the services run', [container('running')]],
+      ['a one-time job has finished', [container('running'), container('exited')]],
+      // The record says that a run was cut short or failed. This one was not,
+      // and a capture sees the state of such a container itself.
+      ['a container never started', [container('running'), container('created')]],
+      ['a container is between two restarts', [container('restarting')]],
+    ])('closes it when the up went through and %s', async (_what, containers) => {
       const openAtStart = spawns();
       mockContainerInspect.mockResolvedValue({ State: { ExitCode: 0 } });
       mockListContainers.mockResolvedValue(containers);
       composeRun.open = true;
       expect(await settle(write(ComposeService.getInstance(1)))).toBe(true);
       expect(openAtStart).toEqual([true]);
-      expect(composeRun.open).toBe(stays);
+      expect(composeRun.open).toBe(false);
     });
 
     it('keeps it when the up fails', async () => {

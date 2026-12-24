@@ -7115,9 +7115,9 @@ stmt.run('gitops_schema_version', '1');
     /**
      * Record that a Compose run which touches this stack's containers begins.
      * The record outlives the process, so one that is still open says that a run
-     * was cut short, failed, or left a service that never started: a service
-     * that is down may then be down because of it. Returns whether an earlier
-     * run had left it open.
+     * was cut short or failed. By itself that says nothing about how the stack
+     * is now: it only means that a service that is down may be down because of
+     * that run. Returns whether an earlier run had left it open.
      */
     public openComposeRun(nodeId: number, stackName: string): boolean {
         const wasOpen = this.isComposeRunOpen(nodeId, stackName);

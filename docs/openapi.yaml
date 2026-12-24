@@ -7279,7 +7279,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: One or more snapshot files for the stack could not be decrypted.
+          description: One or more snapshot files for the stack could not be decrypted, or the backup taken before the restore would replace the recovery point of a version while the last deployment or rollback did not finish or a service is not running normally.
           content:
             application/json:
               schema:
@@ -7290,7 +7290,7 @@ paths:
                     type: string
                   code:
                     type: string
-                    enum: [SNAPSHOT_FILE_UNAVAILABLE]
+                    enum: [SNAPSHOT_FILE_UNAVAILABLE, RECOVERY_POINT_UNCERTAIN]
         "500":
           $ref: "#/components/responses/InternalError"
   /api/scheduled-tasks:
