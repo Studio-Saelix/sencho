@@ -304,8 +304,9 @@ export type SharedRender = () => Promise<RenderOutcome>;
 /**
  * A service that only an image step has. Its volume does not exist, so an `up`
  * with this file stops where Compose looks for external volumes: after every
- * image is fetched or built, and before any container is touched. It is a
- * volume because on a Swarm node Compose goes on when a network is missing.
+ * image is fetched or built, and before any container is touched. Older Compose
+ * versions (5.1, not the 5.8 Sencho ships) prepare the networks before that. It
+ * is a volume because on a Swarm node Compose goes on when a network is missing.
  */
 function imageStepOverride(marker: string): string {
   return JSON.stringify({

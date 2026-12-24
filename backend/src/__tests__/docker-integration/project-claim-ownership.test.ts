@@ -529,23 +529,34 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     docker('image', 'rm', '-f', other);
   });
 
-  it('uses the image that is here for the platform a service asks for, on every deploy', async () => {
+  // Compose 5.8 uses that image. Compose 5.1 asks the registry for it, so an up fails there, and so does a deploy.
+  it('uses the image that is here for the platform a service asks for on every deploy, as a plain up does', async () => {
     const stack = newProject('claimheld');
     const [source, image] = ['busybox:1.32', `localhost:1/${stack}:1`];
     docker('pull', '-q', source);
     docker('pull', '-q', '--platform', 'linux/386', source);
     docker('tag', source, image);
+    const yaml = compose('mine').replace(`image: ${IMAGE}`, `image: ${image}\n    platform: linux/386`);
+    const plain = newProject('claimplain');
+    let runs = true;
+    try {
+      startElsewhere(plain, yaml);
+    } catch (error) {
+      expect(String(error)).toContain(`failed to resolve reference "${image}"`);
+      runs = false;
+    }
     fs.mkdirSync(path.join(composeDir, stack));
-    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'),
-      compose('mine').replace(`image: ${IMAGE}`, `image: ${image}\n    platform: linux/386`));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), yaml);
     const pulled = await pullsDuring(image, async () => {
       for (let i = 0; i < 2; i += 1) {
         const deployed = await call('post', `${stack}/deploy`);
-        expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+        expect(deployed.status, JSON.stringify(deployed.body)).toBe(runs ? 200 : 500);
       }
     });
     expect(pulled).toBe(0);
-    docker('rm', '-f', only(stack));
+    expect(ids(stack)).toHaveLength(runs ? 1 : 0);
+    const started = [...ids(plain), ...ids(stack)];
+    if (started.length > 0) docker('rm', '-f', ...started);
     docker('image', 'rm', '-f', image, source);
   });
 
