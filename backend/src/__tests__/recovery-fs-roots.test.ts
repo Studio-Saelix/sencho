@@ -367,6 +367,15 @@ describe('nested mounts', () => {
     expect(helper.runs[0].mounts.source).toBe(root);
   });
 
+  it('keeps every space character of a mount path as the helper reported it', async () => {
+    const real = dir('nested-spaces');
+    const stat = fs.statSync(real, { bigint: true });
+    const root = hostRoots.ProvenHostRoot.mint(real, stat.dev.toString(), stat.ino.toString());
+    const mounts = ['\u3000', '\u00a0'].flatMap((space) => [`photos${space}2026`, `${space}photos`, `photos${space}`, space]);
+    const exclusions = await roots.nestedMountExclusions({ runner: fakeHelper({ mounts }).runner, operationId: 'op', root });
+    expect(exclusions).toEqual(mounts.map((mount) => ({ path: mount, reason: 'nested_mount' })));
+  });
+
   it('fails a list that was truncated, because an unknown mount set cannot be described', async () => {
     const real = dir('nested-truncated');
     const stat = fs.statSync(real, { bigint: true });
