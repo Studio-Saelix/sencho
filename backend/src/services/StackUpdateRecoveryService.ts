@@ -465,9 +465,9 @@ export class StackUpdateRecoveryService {
    * written. It is dropped only when the stack has a newer point, which it must
    * not supersede. One whose operation replaced no file is kept only if a
    * container it captured was replaced, and never over a point that was
-   * restored since: that restore replaced the containers. Returns whether it
-   * was dropped. A candidate whose stack is busy, or that could not be settled,
-   * is left for the next sweep.
+   * restored since, or whose restore did not finish: that restore replaced the
+   * containers. Returns whether it was dropped. A candidate whose stack is busy,
+   * or that could not be settled, is left for the next sweep.
    */
   private async settleLeftoverCandidate(
     row: StackUpdateRecoveryGenerationRow,
@@ -485,7 +485,8 @@ export class StackUpdateRecoveryService {
         async () => {
           if (this.get(row.id)?.status !== 'candidate') return false;
           const restoredSince = reapplied
-            && this.getCurrent(row.node_id, row.stack_name)?.status === 'restored_current';
+            && (this.getCurrent(row.node_id, row.stack_name)?.status === 'restored_current'
+              || await this.getHalfRestoredCurrent(row.node_id, row.stack_name) !== null);
           if (restoredSince || this.hasNewerPoint(row)) {
             // An open restore still needs what this generation holds.
             if (await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, contentPath)) return false;
@@ -547,6 +548,27 @@ export class StackUpdateRecoveryService {
     if (!await this.hasMark(current, 'files-replaced') && !await this.hasMark(current, 'reapplied')) return null;
     await this.assertNoBlockingRestoreIntent(nodeId, stackName);
     return current;
+  }
+
+  /**
+   * The current point, when a restore of it was cut short or failed. What runs
+   * since is a mix of two versions, or nothing, so an apply of the version the
+   * node already had takes no point of it: this one stays the way back. Null
+   * when what it holds is no longer complete.
+   */
+  public async getHalfRestoredCurrent(
+    nodeId: number,
+    stackName: string,
+  ): Promise<StackUpdateRecoveryGenerationRow | null> {
+    const current = this.getCurrent(nodeId, stackName);
+    if (current?.status !== 'recovery_required' || current.phase !== 'immediate_verified' || !current.content_path) return null;
+    const complete = await RollbackGenerationStore.verifyGenerationContent(nodeId, stackName, current.content_path);
+    return complete ? current : null;
+  }
+
+  /** The version the node had runs again, so the point `getHalfRestoredCurrent` returned needs no attention. */
+  public settleHalfRestored(id: string): void {
+    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, { status: 'active' });
   }
 
   /** Take up a point `getUnfinishedCurrent` returned, for the apply that now starts Compose. */
@@ -937,6 +959,10 @@ export class StackUpdateRecoveryService {
     const restored = last.status === 'restored_current';
     // The rollout that took this point finished, and wrote the marker.
     if (!restored && last.created_by === BLUEPRINT_ROLLOUT_CAPTURE) return fromMarker;
+    // A release deletes what the point held, the note that the marker was
+    // outdated included. The row still names another version than the marker,
+    // or none, so the marker proves nothing.
+    if (!restored && last.released_at !== null) return unproven;
     if (!restored && !await this.hasMark(last, 'marker-outdated')) {
       // A backup or an update brings no version, so it cannot disagree with a
       // marker that was right. Earlier releases named such a point after the

@@ -988,6 +988,112 @@ describe('POST /api/gitops/applications/:id/rollout/rollback', () => {
     expect(res.body.code).toBe('NO_FAILED_TARGETS');
   });
 
+  describe('a target recorded on the selected generation', () => {
+    /** Both nodes acknowledged the generation; `then` is what the second one was asked next. */
+    async function seedAcknowledged(then: (args: {
+      transitions: import('../services/gitops/transitions').GitOpsTransitions;
+      seeded: Seeded;
+      nodeId: number;
+      start: () => void;
+      ack: () => void;
+      envelope: () => { operationId: string; actor: string; trigger: string; at: number };
+    }) => void) {
+      const seeded = seedGitManagedBlueprint({ nodeCount: 2 });
+      await authorizeRollout(seeded);
+      const transitions = (await import('../services/gitops/transitions')).GitOpsTransitions.getInstance();
+      let at = Date.now();
+      const envelope = () => ({ operationId: randomUUID(), actor: 'tester', trigger: 'test', at: at += 1 });
+      const request_ = { applicationId: seeded.applicationId, intentRevisionId: seeded.intentId, rolloutCandidateId: seeded.candidateId };
+      const start = (nodeId: number) => { transitions.blueprintDeployStarted({ ...request_, nodeId, envelope: envelope() }); };
+      const ack = (nodeId: number) => {
+        transitions.blueprintAckRecorded({ ...request_, nodeId, legacyAppliedRevision: 1, envelope: envelope() });
+      };
+      for (const nodeId of seeded.nodeIds) {
+        start(nodeId);
+        ack(nodeId);
+        insertRecoveryPoint(seeded, nodeId, seeded.generationId);
+      }
+      const nodeId = seeded.nodeIds[1];
+      then({ transitions, seeded, nodeId, start: () => start(nodeId), ack: () => ack(nodeId), envelope });
+      // The record still names the generation the node had before.
+      expect(GitOpsStore.getInstance().getTarget(seeded.applicationId, nodeId)!.applied_generation_id).toBe(seeded.generationId);
+      vi.spyOn(StackUpdateRecoveryService.getInstance(), 'compensateWithCandidateOutcome').mockResolvedValue({ rolledBack: true });
+      return seeded;
+    }
+    const rollBack = (seeded: Seeded, scope: Record<string, unknown>) => request(app)
+      .post(`/api/gitops/applications/bp:${seeded.blueprintId}/rollout/rollback`)
+      .set('Cookie', adminCookie)
+      .send({ generationId: seeded.generationId, scope });
+    const failed: Parameters<typeof seedAcknowledged>[0] = ({ transitions, seeded, nodeId, start, envelope }) => {
+      start();
+      transitions.blueprintDeployFailed({ applicationId: seeded.applicationId, nodeId, failureClass: 'timeout', envelope: envelope() });
+    };
+
+    it.each<[string, Parameters<typeof seedAcknowledged>[0]]>([
+      ['failed', failed],
+      ['was interrupted', ({ transitions, seeded, start, envelope }) => {
+        start();
+        transitions.interruptActiveOperations(seeded.applicationId, envelope());
+      }],
+      ['was acknowledged after the request had been replaced', ({ seeded, start, ack }) => {
+        start();
+        const replacement = `intent-${randomUUID().slice(0, 8)}`;
+        GitOpsStore.getInstance().insertIntentRevision(intentRow(replacement, seeded.applicationId, seeded.blueprintId, seeded.stackName));
+        DatabaseService.getInstance().getDb()
+          .prepare('UPDATE gitops_applications SET intent_revision_id = ? WHERE id = ?').run(replacement, seeded.applicationId);
+        ack();
+      }],
+    ])('is asked when its last deploy %s, for one target and for all changed ones', async (_why, then) => {
+      const one = await seedAcknowledged(then);
+      const single = await rollBack(one, { kind: 'target', nodeId: one.nodeIds[1] });
+      expect(single.status, JSON.stringify(single.body)).toBe(200);
+      expect(single.body).toMatchObject({ ok: true, results: [{ nodeId: one.nodeIds[1], status: 'restored' }], skipped: [] });
+
+      const all = await seedAcknowledged(then);
+      const res = await rollBack(all, { kind: 'all_changed' });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.results).toMatchObject([{ nodeId: all.nodeIds[1], status: 'restored' }]);
+      expect(res.body.skipped).toEqual([
+        { nodeId: all.nodeIds[0], code: 'TARGET_ALREADY_CURRENT', reason: 'It already runs the selected generation.' },
+      ]);
+    });
+
+    it('is asked when its last deploy failed, for the failed targets', async () => {
+      const seeded = await seedAcknowledged(failed);
+      const res = await rollBack(seeded, { kind: 'failed' });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.results).toMatchObject([{ nodeId: seeded.nodeIds[1], status: 'restored' }]);
+    });
+
+    it('is refused as already current once its last deploy finished', async () => {
+      const seeded = await seedAcknowledged(({ start, ack }) => { start(); ack(); });
+      const res = await rollBack(seeded, { kind: 'target', nodeId: seeded.nodeIds[1] });
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('TARGET_ALREADY_CURRENT');
+      const all = await rollBack(seeded, { kind: 'all_changed' });
+      expect(all.status).toBe(409);
+      expect(all.body.skipped).toHaveLength(2);
+    });
+  });
+
+  it('names the services a restore leaves stopped', async () => {
+    const seeded = seedGitManagedBlueprint();
+    await authorizeRollout(seeded);
+    insertRecoveryPoint(seeded, seeded.nodeIds[0], seeded.generationId);
+    DatabaseService.getInstance().getDb()
+      .prepare('UPDATE stack_update_recovery_generations SET services_json = ? WHERE node_id = ?')
+      .run(JSON.stringify([{
+        serviceName: 'worker', scale: 0, hasBuild: false, declaredImageRef: 'worker:1', referenceKind: 'moving_tag', replicas: [],
+      }]), seeded.nodeIds[0]);
+    vi.spyOn(StackUpdateRecoveryService.getInstance(), 'compensateWithCandidateOutcome').mockResolvedValue({ rolledBack: true });
+    const res = await request(app)
+      .post(`/api/gitops/applications/bp:${seeded.blueprintId}/rollout/rollback`)
+      .set('Cookie', adminCookie)
+      .send({ generationId: seeded.generationId, scope: { kind: 'all_changed' } });
+    expect(res.status).toBe(200);
+    expect(res.body.results).toMatchObject([{ status: 'restored', stoppedServices: ['worker'] }]);
+  });
+
   it('refuses a generation another application owns', async () => {
     const seeded = seedGitManagedBlueprint();
     await authorizeRollout(seeded);

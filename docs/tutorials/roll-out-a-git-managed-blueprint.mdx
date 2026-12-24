@@ -162,7 +162,7 @@ This tutorial does not cover sources that fetch or apply on their own, the place
     </Tip>
   </Step>
   <Step title="Roll back the node that changed">
-    Open **⋯** in **Rollout controls** and select **Roll back rollout**. **Generation to restore** is preselected with the generation that ran before the bad commit. It matches the **Accepted generation** you saw in the placement preview. Leave **Targets** on **All changed targets**. A node already running the selected generation is skipped, so only Local is restored.
+    Open **⋯** in **Rollout controls** and select **Roll back rollout**. **Generation to restore** is preselected with the generation that ran before the bad commit. It matches the **Accepted generation** you saw in the placement preview. Leave **Targets** on **All changed targets**. A node whose last deployment finished with the selected generation is skipped and listed in the result, so only Local is restored.
 
     <Frame caption="The rollback dialog. It restores the project files Sencho captured before the rollout, not application data.">
       <img src="/images/tutorials/roll-out-a-git-managed-blueprint/roll-back-rollout-dialog.png" alt="Roll back the rollout dialog with Generation to restore set to the earlier generation ID, Targets set to All changed targets, and a note that rollback restores the authored project and not application data." />

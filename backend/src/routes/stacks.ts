@@ -77,6 +77,7 @@ import { UpdateGuardService, SingleServiceUpdateReadinessError } from '../servic
 import { HealthGateService } from '../services/HealthGateService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
+import { stoppedServicesOf } from '../services/recoveryServicesJson';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import { requirePermission, checkPermission } from '../middleware/permissions';
 import { requireAdmin, requireUserSession } from '../middleware/tierGates';
@@ -3831,10 +3832,14 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // rollback requires this to equal the generation it asked for, so a
       // node that ignored the request cannot be reported as a restore.
       markCommunitySupportMilestone(res, 'recovery');
+      const stoppedServices = stoppedServicesOf(currentGen.services_json);
       res.json({
-        message: 'Stack rolled back from recovery generation.',
+        message: 'Stack rolled back from recovery generation.'
+          + (stoppedServices.length > 0 ? ` Not running when captured, so left stopped: ${stoppedServices.join(', ')}.` : ''),
+        note: 'The restored files are the ones captured, including edits made on the node before the capture.',
         recoveryId: currentGen.id,
         gitopsGenerationId: currentGen.gitops_generation_id ?? null,
+        ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
         ...policyEvidenceFor(res),
       });
       notifyActionSuccess('deploy_success', `${stackName} rolled back`, stackName, req.user?.username ?? 'system');

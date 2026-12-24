@@ -120,6 +120,11 @@ export function parseServicesJson(raw: string): StackRecoveryServiceCapture[] {
   return parsed.ok ? parsed.services : [];
 }
 
+/** The services a restore of this capture leaves stopped, because none of their containers ran. */
+export function stoppedServicesOf(servicesJson: string): string[] {
+  return parseServicesJson(servicesJson).filter((svc) => svc.scale === 0).map((svc) => svc.serviceName);
+}
+
 export function collectImageIds(services: StackRecoveryServiceCapture[]): string[] {
   const ids = new Set<string>();
   for (const svc of services) {

@@ -544,6 +544,72 @@ describe('a repeat apply that fails or is cut short', () => {
   });
 });
 
+/** Sencho stops while the stack's own rollback has taken the old container away, and starts again. */
+async function stopDuringRollback(partial: () => void) {
+  await new Promise<void>((reached) => {
+    world.up = () => { partial(); reached(); return new Promise(() => undefined); };
+    void rollBack().then(() => undefined);
+  });
+  const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+  // The process that drove the restore is gone.
+  vi.spyOn(RollbackGenerationStore, 'isRestoreInFlight').mockReturnValue(false);
+  (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
+  await recovery.reconcileInterruptedRestoresAtStartup();
+}
+
+describe.each<[string, Apply]>([
+  ['the control instance itself', onControlInstance],
+  ['a remote node', onRemoteNode],
+])('sending a version again to %s after its rollback was cut short', (_where, apply) => {
+  const cutShort = async () => {
+    await applies(apply, 'B', 'A');
+    const point = current()!.id;
+    await stopDuringRollback(() => {
+      world.containers = [{ id: 'half-made', image: 'sha256:web:A', config: 'half-made', state: 'exited' }];
+    });
+    expect(current()).toMatchObject({ id: point, status: 'recovery_required' });
+    expect(fileText('compose.yaml')).toBe(compose('B'));
+    return point;
+  };
+
+  it('keeps the earlier point when the apply fails, and a rollback starts what it holds', async () => {
+    const point = await cutShort();
+    world.up = async () => { world.containers = []; throw new Error('up failed'); };
+    expect((await apply('B', 'B')).ok).toBe(false);
+    expect(current()?.id).toBe(point);
+    expect(candidates()).toEqual([]);
+    await expectRollbackReturnsA();
+    expect(world.containers).toMatchObject([{ state: 'running' }]);
+  });
+
+  it('keeps the earlier point when the apply succeeds, and names the version of the next one', async () => {
+    const point = await cutShort();
+    await applies(apply, 'B', 'B');
+    expect(current()).toMatchObject({ id: point, gitops_generation_id: 'A', status: 'active', phase: 'immediate_verified' });
+    await applies(apply, 'C', 'B');
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+  });
+
+  it('takes a point when what the earlier one holds is no longer complete', async () => {
+    const point = await cutShort();
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    await fsPromises.rm(RollbackGenerationStore.getGenerationDir(nodeId, STACK, point), { recursive: true });
+    await applies(apply, 'B', 'B');
+    expect(current()?.id).not.toBe(point);
+  });
+});
+
+it('says which services a rollback leaves stopped because they were stopped when captured', async () => {
+  world.containers[0].state = 'exited';
+  await applies(onRemoteNode, 'B', 'A');
+  world.up = async () => { world.containers = []; };
+  const res = await rollBack('A');
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  expect(res.body).toMatchObject({ stoppedServices: ['web'] });
+  expect(res.body.message).toMatch(/Not running when captured, so left stopped: web\./);
+  expect(res.body.note).toMatch(/including edits made on the node before the capture/);
+});
+
 /** What the operator is answered when they name a version, and what the node then has. */
 async function rollBackTo(version: string) {
   const res = await rollBack(version);
@@ -590,6 +656,39 @@ describe.each<[string, Apply]>([
     await applies(apply, 'C', 'B', compose('B'));
     expect(current()?.id).not.toBe(point);
     expect(await rollBackTo('A')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('B') });
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+  });
+
+  it('does not name the version the marker kept when a backup taken after a rollback was released', async () => {
+    await applies(apply, 'B', 'A');
+    expect((await rollBack('A')).status).toBe(200);
+    await backup();
+    expect(await recovery.releaseGeneration(current()!.id, 'operator')).toMatchObject({ ok: true });
+    await applies(apply, 'C', 'B');
+    expect(await rollBackTo('B')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('C') });
+    expect((await rollBack()).body).toMatchObject({ gitopsGenerationId: null });
+    expect(fileText('compose.yaml')).toBe(compose('A'));
+  });
+
+  it('does not name the version the marker kept when a backup taken after a stop was released', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'C', 'B', () => composeUp([]));
+    await backup();
+    expect(await recovery.releaseGeneration(current()!.id, 'operator')).toMatchObject({ ok: true });
+    await applies(apply, 'D', 'B');
+    expect(await rollBackTo('B')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('D') });
+    expect((await rollBack()).body).toMatchObject({ gitopsGenerationId: null });
+    expect(fileText('compose.yaml')).toBe(compose('C'));
+  });
+
+  it.each([
+    ['the point of the last rollout', async () => undefined],
+    ['a backup taken after the last rollout', async () => { await backup(); }],
+  ])('still names the version after %s was released', async (_what, prepare) => {
+    await applies(apply, 'B', 'A');
+    await prepare();
+    expect(await recovery.releaseGeneration(current()!.id, 'operator')).toMatchObject({ ok: true });
+    await applies(apply, 'C', 'A');
     expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
   });
 

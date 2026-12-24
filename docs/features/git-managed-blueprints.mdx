@@ -137,19 +137,23 @@ The rollout can also react to health outcomes on its own; see [Health rollout po
 
 ## Roll back a rollout
 
-Every Git-managed rollout deploy captures the node's previous project as a recovery generation before it applies anything. **Roll back rollout** lists the application's earlier generations, newest first, and asks for a scope: one target, the targets recorded as failed, unreachable, or stale, or every changed target. A target already running the selected generation is skipped.
+Every Git-managed rollout deploy captures the node's previous project as a recovery generation before it applies anything. **Roll back rollout** lists the application's earlier generations, newest first, and asks for a scope: one target, the targets recorded as failed, unreachable, or stale, or every changed target. A target is skipped only when its last deployment is known to have finished with the selected generation. If that deployment failed, was cut short, or never reported back, the target is included and its node decides what it can restore. The result lists every skipped target with the reason.
 
 Each node in the scope must hold a recovery generation that names the selected application generation. **Roll back rollout** uses only the node's current recovery generation. That is the one captured before the latest rollout that changed something on the node, unless a later stack backup, deploy, or update on that node captured a newer one. An older selection has nothing to restore from and is reported as a failed target; the rollout then reads as a partially failed rollback, not a completion.
 
 A rollout can bring a node the version it already runs, because you authorized that version again or because Sencho sent a rollout again after a restart. If the node holds a recovery generation, it keeps it, so the previous version stays available. If the rollout replaces the project's Compose file or one of its containers, the node takes a new one, which holds the version it was already running, and the earlier version can no longer be restored. This happens, for example, after someone edited the Compose file, or an env value a service uses, on the node.
 
-A recovery generation captured right after a rollout that was cut short on the node, for example by a restart of Sencho there, names no application generation, because the node cannot tell which version it holds. **Roll back rollout** refuses it. The stack's own **Rollback** still restores it.
+A recovery generation captured right after a rollout that was cut short on the node, for example by a restart of Sencho there, names no application generation, because the node cannot tell which version it holds. The same applies after a stack **Rollback** or a rollout that was cut short, if you back up the stack and then release that backup's recovery generation: the next one names no application generation either. **Roll back rollout** refuses such a generation. The stack's own **Rollback** still restores it.
+
+If a stack **Rollback** is cut short on the node and a rollout then brings the version the node had before it, the node keeps the recovery generation the rollback was restoring, whether that rollout succeeds or fails. You can run the stack's **Rollback** again.
 
 - In a rollback you start, a target refused before the restore changes anything stays failed on its own row but does not hold the application. The next successful deploy to that target retires the stale failure.
 - A rollback you start holds automated work only if it may have changed a target. A roll back decided by the [health rollout policy](/features/health-rollout-policy) holds the rollout until it finishes, even when the node refused it before changing anything.
 - A target can have one rollback at a time. Another request is refused until the restore finishes.
 
-Rollback restores the authored project. It does not restore application data, and a locally built image is rebuilt from its authored inputs unless the node's recovery generation still holds the previous image. The per-target result states what happened.
+Rollback restores the authored project as the node held it when the recovery generation was captured. That includes edits someone made to its files on the node before the capture, so the restored files can differ from the commit. A service that was stopped at the capture is left stopped, and the result names it.
+
+Rollback does not restore application data, and a locally built image is rebuilt from its authored inputs unless the node's recovery generation still holds the previous image. The per-target result states what happened.
 
 A Blueprint with drift mode **Enforce** keeps enforcing its current revision and will re-apply the accepted generation on the next reconciliation after a rollback. Switch it to Observe or Suggest while the rollback should stand.
 

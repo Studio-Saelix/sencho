@@ -1709,6 +1709,8 @@ export class BlueprintService {
                 let tookUpUnfinished = false;
                 // Set for an apply that has no file to change.
                 let reapplies = false;
+                // The current point, when this apply keeps it and takes none.
+                let keptPointId: string | null = null;
                 let upStarted = false;
                 let handOffRecovery: (() => void) | undefined;
                 if (options.captureRecovery === true && !createdStack) {
@@ -1742,34 +1744,42 @@ export class BlueprintService {
                             && current !== undefined
                             && current.status !== 'restored_current'
                             && !await fs.hasAlternateRootComposeFiles(stackName);
-                        const candidate = await recoverySvc.captureCandidate({
-                            nodeId,
-                            stackName,
-                            createdBy: BLUEPRINT_ROLLOUT_CAPTURE,
-                            operationKind: 'deployment',
-                            gitopsBinding: options.recoveryBinding,
-                        });
-                        if (!recoverySvc.markAcquired(candidate.id)) {
-                            await recoverySvc.abandon(candidate.id);
-                            throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
+                        // A rollback that did not finish left a mix of two
+                        // versions, or nothing, running. A point of that would
+                        // replace the one that can still finish it.
+                        if (reapplies) {
+                            keptPointId = (await recoverySvc.getHalfRestoredCurrent(nodeId, stackName))?.id ?? null;
                         }
-                        recoveryId = candidate.id;
-                        // The handoff supersedes the stack's previous rollback
-                        // point, so the deploy runs it only when nothing can refuse
-                        // it any more. Until then the row is a candidate the catch
-                        // below abandons; after it, the row is the stack's current
-                        // point and the catch compensates it.
-                        handOffRecovery = () => {
-                            upStarted = true;
-                            if (reapplies) return;
-                            if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
-                                throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
+                        if (keptPointId === null) {
+                            const candidate = await recoverySvc.captureCandidate({
+                                nodeId,
+                                stackName,
+                                createdBy: BLUEPRINT_ROLLOUT_CAPTURE,
+                                operationKind: 'deployment',
+                                gitopsBinding: options.recoveryBinding,
+                            });
+                            if (!recoverySvc.markAcquired(candidate.id)) {
+                                await recoverySvc.abandon(candidate.id);
+                                throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
                             }
-                            handedOff = true;
-                            if (!recoverySvc.markReconciling(candidate.id)) {
-                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
-                            }
-                        };
+                            recoveryId = candidate.id;
+                            // The handoff supersedes the stack's previous rollback
+                            // point, so the deploy runs it only when nothing can refuse
+                            // it any more. Until then the row is a candidate the catch
+                            // below abandons; after it, the row is the stack's current
+                            // point and the catch compensates it.
+                            handOffRecovery = () => {
+                                upStarted = true;
+                                if (reapplies) return;
+                                if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
+                                    throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
+                                }
+                                handedOff = true;
+                                if (!recoverySvc.markReconciling(candidate.id)) {
+                                    throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                                }
+                            };
+                        }
                     }
                 }
                 let composeWritten = false;
@@ -1832,6 +1842,10 @@ export class BlueprintService {
                     // verified then leaves an unfinished apply, which a repeat
                     // takes up, and not a finished one under the old marker.
                     await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
+                    if (keptPointId !== null) {
+                        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+                        StackUpdateRecoveryService.getInstance().settleHalfRestored(keptPointId);
+                    }
                     if (recoveryId !== null && (!reapplies || await this.settleReapplied(recoveryId, stackName))) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                         if (!StackUpdateRecoveryService.getInstance().markImmediateVerified(recoveryId)) {
