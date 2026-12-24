@@ -31,6 +31,34 @@ async function expectNoViolations(page: Page, minimumControls: number): Promise<
   expect(report.violations, formatViolations(report)).toEqual([]);
 }
 
+// What a finger reaches: walk outwards from the centre with elementFromPoint,
+// so a CSS transform that shrinks the element shows up as a smaller area.
+function hitSize(locator: Locator): Promise<{ width: number; height: number }> {
+  return locator.evaluate((el) => {
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    const own = (n: Element | null) => !!n && (n === el || el.contains(n));
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    let x0 = Math.floor(cx);
+    let x1 = x0;
+    while (x0 > 0 && x1 - x0 < 80 && own(document.elementFromPoint(x0 - 1, cy))) x0 -= 1;
+    while (x1 < innerWidth - 1 && x1 - Math.floor(cx) < 80 && own(document.elementFromPoint(x1 + 1, cy))) x1 += 1;
+    let y0 = Math.floor(cy);
+    let y1 = y0;
+    while (y0 > 0 && y1 - y0 < 80 && own(document.elementFromPoint(cx, y0 - 1))) y0 -= 1;
+    while (y1 < innerHeight - 1 && y1 - Math.floor(cy) < 80 && own(document.elementFromPoint(cx, y1 + 1))) y1 += 1;
+    return { width: x1 - x0 + 1, height: y1 - y0 + 1 };
+  });
+}
+
+async function expectTapReach(locator: Locator, name: string): Promise<void> {
+  const { width, height } = await hitSize(locator);
+  const size = `${name} answers on ${width} x ${height}`;
+  expect(width, size).toBeGreaterThanOrEqual(MIN_HIT_PX);
+  expect(height, size).toBeGreaterThanOrEqual(MIN_HIT_PX);
+}
+
 test.describe('hit-target check (fixtures)', () => {
   test.use({ viewport: PHONE_VIEWPORT });
 
@@ -150,6 +178,43 @@ test.describe('hit-target check (phone screens)', () => {
       expect(measured?.effective.width, `row checkbox hit area ${size}, expected ${MIN_HIT_PX} x ${MIN_HIT_PX}`).toBeGreaterThanOrEqual(MIN_HIT_PX - 0.01);
       expect(measured?.effective.height, `row checkbox hit area ${size}, expected ${MIN_HIT_PX} x ${MIN_HIT_PX}`).toBeGreaterThanOrEqual(MIN_HIT_PX - 0.01);
       expect(report.violations, formatViolations(report)).toEqual([]);
+      // Selecting a row shows the bulk bar, whose clear button sits at the screen edge.
+      await checkbox.click();
+      await expectTapReach(page.getByRole('button', { name: 'Clear selection' }), 'Clear selection');
+      await expectNoViolations(page, 8);
+    } finally {
+      await page.evaluate(async (name) => {
+        await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      }, STACK);
+    }
+  });
+
+  test('stacks screen: the Git pending-change button and the row menu each answer on 44px', async ({ page }) => {
+    await page.route('**/api/git-sources', (route) =>
+      route.fulfill({ json: [{ stack_name: STACK, pending_commit_sha: 'a'.repeat(40) }] }),
+    );
+    await loginAs(page);
+    await page.evaluate(async (name) => {
+      await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      await fetch('/api/stacks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ stackName: name }),
+      });
+    }, STACK);
+    try {
+      await page.reload();
+      await waitForStacksLoaded(page);
+      const pending = page.getByTestId('stack-trailing-git-pending');
+      const menu = page.getByRole('button', { name: `Actions for ${STACK}`, exact: true });
+      await expect(pending).toBeVisible();
+      // 14.08px is the root size at the smallest Text size setting.
+      for (const rootPx of [16, 14.08]) {
+        await page.addStyleTag({ content: `html { font-size: ${rootPx}px !important; }` });
+        await expectTapReach(pending, `pending-change button at ${rootPx}px`);
+        await expectTapReach(menu, `row menu at ${rootPx}px`);
+      }
     } finally {
       await page.evaluate(async (name) => {
         await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
@@ -328,26 +393,6 @@ test.describe('hit-target check (phone screens)', () => {
 
   test('notification route and mute rule switches, Appearance slider and label swatch have a 44px hit area', async ({ page }) => {
     await loginAs(page);
-    // What a finger reaches: walk outwards from the centre with elementFromPoint,
-    // so a CSS transform that shrinks the element shows up as a smaller area.
-    const hitSize = (locator: Locator) =>
-      locator.evaluate((el) => {
-        el.scrollIntoView({ block: 'center' });
-        const r = el.getBoundingClientRect();
-        const own = (n: Element | null) => !!n && (n === el || el.contains(n));
-        const cx = r.left + r.width / 2;
-        const cy = r.top + r.height / 2;
-        let x0 = Math.floor(cx);
-        let x1 = x0;
-        while (x0 > 0 && x1 - x0 < 80 && own(document.elementFromPoint(x0 - 1, cy))) x0 -= 1;
-        while (x1 < innerWidth - 1 && x1 - Math.floor(cx) < 80 && own(document.elementFromPoint(x1 + 1, cy))) x1 += 1;
-        let y0 = Math.floor(cy);
-        let y1 = y0;
-        while (y0 > 0 && y1 - y0 < 80 && own(document.elementFromPoint(cx, y0 - 1))) y0 -= 1;
-        while (y1 < innerHeight - 1 && y1 - Math.floor(cy) < 80 && own(document.elementFromPoint(cx, y1 + 1))) y1 += 1;
-        return { width: x1 - x0 + 1, height: y1 - y0 + 1 };
-      });
-
     const routeId = await page.evaluate(async () => {
       const res = await fetch('/api/notification-routes', {
         method: 'POST',

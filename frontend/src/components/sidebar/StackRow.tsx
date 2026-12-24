@@ -171,7 +171,10 @@ export function StackRow(props: StackRowProps) {
       <span className="flex-1 truncate font-mono text-sm min-w-0">{displayName}</span>
 
       {/* Trailing: confirmed update > partial incomplete > failed > git pending */}
-      <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0" data-testid="stack-row-trailing">
+      {/* On phones the pending-change button and the kebab each have a 44px hit
+          area, so their centres need 44px between them, also at the smallest
+          Text size. The margin applies only when the slot holds the button. */}
+      <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0 max-md:has-[button]:mr-[21px]" data-testid="stack-row-trailing">
         {confirmedUpdate ? (
           <RowTooltip
             trigger={(
