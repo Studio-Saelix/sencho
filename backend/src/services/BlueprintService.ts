@@ -440,6 +440,8 @@ export class BlueprintService {
                 return { status: 'name_conflict', error: 'name_conflict' };
             }
             const markerContent = JSON.stringify(args.marker, null, 2);
+            // Enforce puts an Inline Blueprint back through here too, and its marker names no application.
+            const fromGit = args.marker.applicationId !== undefined;
             if (args.node.type === 'local') {
                 const outcome = await this.applyLocalUnderLock(
                     args.node.id,
@@ -449,7 +451,7 @@ export class BlueprintService {
                     args.auditPath,
                     {
                         allowGitManaged: true,
-                        fromGit: true,
+                        fromGit,
                         digestPins: args.digestPins,
                         captureRecovery: args.captureRecovery,
                         recoveryBinding: args.recoveryBinding,
@@ -464,6 +466,7 @@ export class BlueprintService {
                     args.node,
                     args.composeContent,
                     markerContent,
+                    fromGit,
                     args.digestPins,
                     args.captureRecovery === true,
                     args.recoveryBinding,
@@ -535,6 +538,7 @@ export class BlueprintService {
         node: Node,
         composeContent: string,
         markerContent: string,
+        fromGit: boolean,
         digestPins?: DigestPinsMap,
         captureRecovery = false,
         recoveryBinding?: GitOpsRecoveryCapture,
@@ -547,7 +551,7 @@ export class BlueprintService {
             stackName: blueprint.name,
             composeContent,
             markerContent,
-            allowGitManagedContent: true,
+            ...(fromGit ? { allowGitManagedContent: true } : {}),
         };
         if (digestPins) {
             await this.assertRemoteSupportsDigestPins(node);

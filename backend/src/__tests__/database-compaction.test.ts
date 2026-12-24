@@ -15,7 +15,9 @@ let resetPassword: typeof import('../cli/resetPassword').resetPassword;
 
 const database = (): Database.Database => DatabaseService.getInstance().getDb();
 const pending = () => DatabaseService.getInstance().getSystemState(compaction.COMPACT_PENDING) !== null;
-const freePages = () => database().pragma('freelist_count', { simple: true }) as number;
+const pragma = (name: string) => database().pragma(name, { simple: true }) as number;
+const freePages = () => pragma('freelist_count');
+const usedBytes = () => (pragma('page_count') - freePages()) * pragma('page_size');
 
 beforeAll(async () => {
   dataDir = await setupTestDb();
@@ -65,9 +67,8 @@ describe('database compaction', () => {
 
   it('does not start without room for it, and tries again on the next start', () => {
     const real = fs.statfsSync;
-    const size = (database().pragma('page_count', { simple: true }) as number) * (database().pragma('page_size', { simple: true }) as number);
     // Room for one copy only, on the disk that holds both folders.
-    vi.spyOn(fs, 'statfsSync').mockImplementation(((folder: string) => ({ ...real(folder), bsize: 1, bavail: size * 1.5 })) as never);
+    vi.spyOn(fs, 'statfsSync').mockImplementation(((folder: string) => ({ ...real(folder), bsize: 1, bavail: usedBytes() * 1.5 })) as never);
     vi.stubEnv('SQLITE_TMPDIR', dataDir);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     compaction.compactDatabaseIfRequested(database());
@@ -79,6 +80,17 @@ describe('database compaction', () => {
     vi.unstubAllEnvs();
     compaction.compactDatabaseIfRequested(database());
     expect(pending()).toBe(false);
+  });
+
+  it('asks only for the room that the stored data needs', () => {
+    database().exec('CREATE TABLE filler (data BLOB); INSERT INTO filler VALUES (zeroblob(40000000)); DROP TABLE filler');
+    const room = usedBytes() * 2.5;
+    expect(room).toBeLessThan(pragma('page_count') * pragma('page_size'));
+    const real = fs.statfsSync;
+    vi.spyOn(fs, 'statfsSync').mockImplementation(((folder: string) => ({ ...real(folder), bsize: 1, bavail: room })) as never);
+    compaction.compactDatabaseIfRequested(database());
+    expect(pending()).toBe(false);
+    expect(freePages()).toBe(0);
   });
 
   it('leaves a rebuild that fails for the next start', () => {

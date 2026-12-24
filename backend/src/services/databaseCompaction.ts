@@ -33,10 +33,11 @@ function sqliteTempDir(): string {
 /**
  * The first folder without room for a rebuild, or `null`. A rebuild writes a
  * copy to the temporary folder and then a journal next to the database, each up
- * to the size of the database, and both at once when they share a disk.
+ * to the size of what the database holds, and both at once when they share a disk.
  */
 function folderWithoutRoom(db: Database.Database): { folder: string; needed: number; free: number } | null {
-  const pages = db.pragma('page_count', { simple: true }) as number;
+  // Pages that hold nothing are not written.
+  const pages = (db.pragma('page_count', { simple: true }) as number) - (db.pragma('freelist_count', { simple: true }) as number);
   const size = pages * (db.pragma('page_size', { simple: true }) as number) * SPACE_MARGIN;
   const data = path.dirname(db.name);
   const temporary = sqliteTempDir();

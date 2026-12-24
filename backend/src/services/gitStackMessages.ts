@@ -25,7 +25,7 @@ export const FILES_MARKER = 'git_stack_message_files_removed';
 export const PLACED_PENDING = 'git_stack_messages_placed_pending';
 
 /** Sentences Sencho writes where a Compose message can also stand. */
-const FIXED_FAILURE = /^(?:Skipped ".*": another operation \(|Stack ".*" not found$|Node for webhook ".*" was not found$)/;
+const FIXED_FAILURE = /^(?:Server restarted during execution$|Skipped ".*": another operation \(|Stack ".*" not found$|Node for webhook ".*" was not found$)/;
 
 /**
  * What Sencho writes in front of a Compose message on a Git or GitOps entry.
@@ -231,9 +231,9 @@ function removeFromGitResults(db: Database.Database): number {
 function removeFromBlueprints(db: Database.Database, scope: GitStackScope): number {
   const deployments = rewrite(
     db, 'blueprint_deployments', 'last_error',
-    (db.prepare(`SELECT id, last_error AS text, blueprint_id FROM blueprint_deployments
+    (db.prepare(`SELECT id, last_error AS text, blueprint_id, node_id FROM blueprint_deployments
       WHERE last_error IS NOT NULL AND last_error != '' AND status != 'name_conflict'`)
-      .all() as Array<TextRow & { blueprint_id: number }>).filter(row => scope.blueprintIds.has(row.blueprint_id)),
+      .all() as Array<TextRow & { blueprint_id: number; node_id: number }>).filter(row => scope.hasBlueprint(row.blueprint_id, row.node_id)),
     row => (row.text.startsWith('withdraw failed: ')
       ? withoutMessage(row.text, 'withdraw failed: '.length)
       : removeFailure(row.text)),
@@ -278,16 +278,19 @@ function removeFromWebhookRuns(db: Database.Database, scope: GitStackScope, unti
     // What a pull says in front of the message is only ever written for a Git stack.
     if (run.action === 'git-pull') return removeGitMessage(run.text);
     const edited = run.updated_at >= run.executed_at - (run.duration_ms ?? 0);
-    const ofGitStack = edited ? !scope.empty : scope.has(run.node_id || null, run.stack_name);
+    const ofGitStack = edited ? scope.countsUnplaced : scope.has(run.node_id || null, run.stack_name);
     return ofGitStack ? removeFailure(run.text) : run.text;
   });
 }
+
+/** The audit entry of a failed mesh redeploy, as a condition on `audit_log`. */
+const FAILED_MESH_REDEPLOY = "path LIKE '/api/mesh/nodes/%/redeploy' AND summary LIKE 'Sencho Mesh: redeploy failed for %'";
 
 function removeFromMeshRedeploys(db: Database.Database, scope: GitStackScope, until: number): number {
   return rewrite(
     db, 'audit_log', 'summary',
     db.prepare(`SELECT id, summary AS text, node_id FROM audit_log
-      WHERE path LIKE '/api/mesh/nodes/%/redeploy' AND summary LIKE 'Sencho Mesh: redeploy failed for %' AND timestamp <= ?`)
+      WHERE ${FAILED_MESH_REDEPLOY} AND timestamp <= ?`)
       .all(until) as Array<TextRow & { node_id: number | null }>,
     (row) => {
       const match = /^Sencho Mesh: redeploy failed for ([^:\s]+): /.exec(row.text);
@@ -347,9 +350,14 @@ class TaskHistory {
     return at < this.auditSince || (this.lastEdit.get(task.id) ?? 0) >= at;
   }
 
+  /** The target of a task as it is now. A task on a container has none: a container can share the name of a stack. */
+  private currentTargets(task: Task): TaskTarget[] {
+    return task.target_type === 'container' ? [] : [{ action: task.action, target_id: task.target_id, node: task.node_id }];
+  }
+
   /** The targets of a run, or `null` when nothing stored says what they were. */
   targetsOf(task: Task, startedAt: number, endedAt: number): TaskTarget[] | null {
-    if (!this.mayBeEditedSince(task, startedAt)) return [{ action: task.action, target_id: task.target_id, node: task.node_id }];
+    if (!this.mayBeEditedSince(task, startedAt)) return this.currentTargets(task);
     const named = (this.alertsByTaskName.get(task.name) ?? [])
       .filter(alert => alert.timestamp >= startedAt && alert.timestamp <= endedAt + ALERT_DELAY_MS)
       .map(alert => ({ action: alert.action, target_id: alert.stackName, node: 'any' as const }));
@@ -361,7 +369,7 @@ class TaskHistory {
     const owners = this.tasks.filter(t => t.name === name && t.action === action && t.target_id === alert.stack_name
       && !this.mayBeEditedSince(t, alert.timestamp - ALERT_DELAY_MS));
     return owners.length > 0
-      ? owners.map(t => ({ action, target_id: t.target_id, node: t.node_id }))
+      ? owners.flatMap(t => this.currentTargets(t))
       : [{ action, target_id: alert.stack_name, node: 'any' }];
   }
 }
@@ -377,7 +385,7 @@ function removeFromTaskFailure(text: string, targets: TaskTarget[] | null, scope
   // Nothing says which stack or action this was. A report names its stacks; any
   // other text counts as the message of a Git stack when there is any.
   if (UPDATE_REPORT_LINE.test(text)) return removeFromUpdateReport(text, 'any', scope);
-  return scope.empty ? text : removeTaskFailure(text);
+  return scope.countsUnplaced ? removeTaskFailure(text) : text;
 }
 
 interface TaskRun { id: number; task_id: number; started_at: number; completed_at: number | null; error: string | null; output: string | null }
@@ -446,6 +454,7 @@ function writeState(db: Database.Database, key: string): void {
 /** Whether anything is stored that only the name of its stack can place. */
 function hasFailuresByName(db: Database.Database): boolean {
   return db.prepare(`SELECT 1 FROM notification_history WHERE category = 'deploy_failure' OR message LIKE 'Scheduled task "%'
+    UNION ALL SELECT 1 FROM audit_log WHERE ${FAILED_MESH_REDEPLOY}
     UNION ALL SELECT 1 FROM webhook_executions WHERE error IS NOT NULL
     UNION ALL SELECT 1 FROM scheduled_task_runs WHERE error IS NOT NULL OR output IS NOT NULL
     UNION ALL SELECT 1 FROM scheduled_tasks WHERE last_error IS NOT NULL LIMIT 1`).get() !== undefined;
@@ -457,8 +466,8 @@ function hasFailuresByName(db: Database.Database): boolean {
  * The marker commits with the rows, so an interrupted run leaves neither and
  * the next start does the whole step again, and an entry written after it is
  * never looked at. When the stacks another instance placed here could not all
- * be read, a later start looks for theirs again, among the entries stored
- * before the first run.
+ * be read, a later start looks for theirs again, and for nothing else, among
+ * the entries stored before the first run.
  */
 function removeStoredMessages(db: Database.Database, scope: GitStackScope, firstRunAt: number | null): void {
   const changed = db.transaction(() => {
@@ -597,8 +606,8 @@ export function removeStoredGitStackMessages(db: Database.Database, dataDir: str
   const filesDone = readState(db, FILES_MARKER) !== null;
   if (entriesDone && filesDone) return;
 
-  const scope = new GitStackScope(db);
   const firstRunAt = firstRun === null ? null : Date.parse(firstRun);
-  if (!entriesDone) removeStoredMessages(db, scope, firstRunAt);
+  const scope = new GitStackScope(db);
+  if (!entriesDone) removeStoredMessages(db, firstRunAt === null ? scope : new GitStackScope(db, true), firstRunAt);
   if (!filesDone && removeFromOperationFiles(dataDir, scope, firstRunAt ?? Infinity)) writeState(db, FILES_MARKER);
 }

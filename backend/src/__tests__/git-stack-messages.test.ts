@@ -12,7 +12,7 @@ import fs from 'fs';
 import path from 'path';
 import type { DatabaseService as DatabaseServiceClass } from '../services/DatabaseService';
 import { cleanupTestDb, setupTestDb } from './helpers/setupTestDb';
-import { blueprintApplicationFixture, directApplicationFixture } from './helpers/gitopsFixtures';
+import { blueprintApplicationFixture, directApplicationFixture, generationFixture, intentFixture } from './helpers/gitopsFixtures';
 
 const OUTPUT = 'yaml: line 3: could not find expected value: MESSAGE_TEXT_7f3a\nservice "web" refers to undefined network MESSAGE_TEXT_7f3a';
 const TEXT = 'MESSAGE_TEXT_7f3a';
@@ -24,6 +24,7 @@ let compaction: typeof import('../services/databaseCompaction');
 let store: typeof import('../services/gitops/store');
 let transitions: typeof import('../services/gitops/transitions');
 let outbox: typeof import('../services/gitops/outbox');
+let producers: typeof import('../services/gitops/blueprintDeploymentProducers');
 let localId: number;
 let remoteId: number;
 
@@ -78,11 +79,28 @@ function blueprint(name: string, git: boolean): { id: number; applicationId: str
     drift_mode: 'observe', classification: 'stateless', classification_reasons: [], enabled: true, created_by: 'admin',
   });
   const applicationId = `app-${name}`;
+  store.GitOpsStore.getInstance().insertIntentRevision(intentFixture(`intent-${name}`, applicationId, row.id, name));
   store.GitOpsStore.getInstance().insertApplication({
-    ...blueprintApplicationFixture(applicationId, row.id),
+    ...blueprintApplicationFixture(applicationId, row.id), intent_revision_id: `intent-${name}`,
     ...(git ? { target_mode: 'blueprint' as const, configured_repo_url: 'https://github.com/example/repo.git' } : {}),
   });
   return { id: row.id, applicationId };
+}
+
+/** Send a Blueprint to a node and record the answer, as a deploy does. */
+function deployBlueprint(id: number, nodeId: number, answer: 'deploy_ack' | 'deploy_fail' | 'name_conflict', error?: string): void {
+  const status = { deploy_ack: 'active', deploy_fail: 'failed', name_conflict: 'name_conflict' } as const;
+  producers.commitBlueprintDeploymentCause('deploy_start', id, nodeId, { status: 'deploying' }, 'admin');
+  producers.commitBlueprintDeploymentCause(answer, id, nodeId, { status: status[answer], last_error: error ?? null }, 'admin');
+}
+
+function recoveryPoint(stackName: string, generation: string | null): void {
+  db().insertStackUpdateRecoveryGeneration({
+    id: `point-${stackName}`, node_id: localId, stack_name: stackName, status: 'superseded', phase: 'immediate_verified', is_current: 0,
+    backup_slot_id: null, content_path: null, operation_kind: null, override_path: null, services_json: '[]', health_gate_id: null, gate_retain_until: null,
+    artifact_expires_at: null, operation_lease_expires_at: null, created_at: 1, updated_at: 1, created_by: null,
+    artifacts_retired: 0, released_at: null, released_by: null, gitops_generation_id: generation,
+  });
 }
 
 let operation = 0;
@@ -128,6 +146,7 @@ beforeAll(async () => {
   store = await import('../services/gitops/store');
   transitions = await import('../services/gitops/transitions');
   outbox = await import('../services/gitops/outbox');
+  producers = await import('../services/gitops/blueprintDeploymentProducers');
   localId = db().getLocalNodeId() as number;
   remoteId = db().addNode({ name: 'edge', type: 'remote', compose_dir: '/app/compose', is_default: false, api_url: 'http://192.168.1.50:1852', api_token: 't' });
 });
@@ -138,7 +157,7 @@ beforeEach(() => {
   for (const table of [
     'notification_history', 'gitops_settled_outbox', 'gitops_history', 'gitops_applications', 'stack_git_sources', 'blueprint_deployments',
     'blueprints', 'webhook_executions', 'webhooks', 'scheduled_task_runs', 'scheduled_tasks', 'audit_log',
-    'stack_update_recovery_generations',
+    'stack_update_recovery_generations', 'gitops_generations', 'gitops_intent_revisions', 'gitops_target_current',
   ]) sql().prepare(`DELETE FROM ${table}`).run();
   // The audit log reaches back to before anything these tests store.
   audit('POST', '/api/auth/login', null, { at: 0 });
@@ -170,9 +189,9 @@ describe('stack actions', () => {
     expect(kept.map(row)).toEqual(keptBefore);
   });
 
-  it('recognizes a stack whose source was removed from what GitOps and the activity kept', async () => {
+  it('recognizes a stack whose source was removed from what GitOps and the audit log kept', async () => {
     store.GitOpsStore.getInstance().insertApplication({ ...directApplicationFixture('app-old', 'unlinked'), lifecycle_status: 'detached' });
-    notify('git_unlinked', 'Git source removed.', 'older');
+    audit('PUT', '/api/stacks/older/git-source', localId);
     const ids = [notify('deploy_failure', OUTPUT, 'unlinked'), notify('deploy_failure', OUTPUT, 'older')];
     await restartForTheFirstTime();
     expect(ids.map(alertText)).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
@@ -201,19 +220,44 @@ describe('stack actions', () => {
   });
 
   it('recognizes a stack by a recovery point that names the commit it ran', async () => {
-    for (const [stackName, generation] of [['recovered', 'gen-hub'], ['by-hand', null]] as const) {
-      db().insertStackUpdateRecoveryGeneration({
-        id: `point-${stackName}`, node_id: localId, stack_name: stackName, status: 'superseded', phase: 'immediate_verified', is_current: 0,
-        backup_slot_id: null, content_path: null, operation_kind: null, override_path: null, services_json: '[]', health_gate_id: null, gate_retain_until: null,
-        artifact_expires_at: null, operation_lease_expires_at: null, created_at: 1, updated_at: 1, created_by: null,
-        artifacts_retired: 0, released_at: null, released_by: null, gitops_generation_id: generation,
-      });
-    }
-    const recovered = notify('deploy_failure', OUTPUT, 'recovered');
-    const byHand = notify('deploy_failure', OUTPUT, 'by-hand');
+    store.GitOpsStore.getInstance().insertGeneration(generationFixture('gen-own', 'app-gone'));
+    recoveryPoint('recovered', 'gen-own');
+    recoveryPoint('placed', 'gen-hub');
+    recoveryPoint('by-hand', null);
+    const [recovered, placed, byHand] = ['recovered', 'placed', 'by-hand'].map(name => notify('deploy_failure', OUTPUT, name));
     await restartForTheFirstTime();
-    expect(alertText(recovered)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect([recovered, placed].map(alertText)).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
     expect(alertText(byHand)).toBe(OUTPUT);
+  });
+
+  it('leaves an Inline Blueprint alone after a recovery point that names its own generation', async () => {
+    const { inlineBlueprintSource } = await import('../services/gitops/generationSource');
+    const inline = blueprint('inline-web', false);
+    const renamed = blueprint('renamed-web', false);
+    store.GitOpsStore.getInstance().insertGeneration({ ...generationFixture('gen-inline', inline.applicationId), repo_url: inlineBlueprintSource(inline.id) });
+    store.GitOpsStore.getInstance().insertGeneration(generationFixture('gen-before-detach', renamed.applicationId));
+    recoveryPoint('inline-web', 'gen-inline');
+    recoveryPoint('renamed-web', 'gen-before-detach');
+    const alerts = ['inline-web', 'renamed-web'].map(name => notify('deploy_failure', OUTPUT, name));
+    const moved = webhookRun(localId, 'plain', 'deploy', 'failure', OUTPUT);
+    sql().prepare('UPDATE webhooks SET updated_at = ?').run(Date.now() + 5000);
+    await restartForTheFirstTime();
+    expect([...alerts.map(alertText), moved()]).toEqual(Array(3).fill(OUTPUT));
+  });
+
+  it('does not take a stack for one from Git because an attempt with Git failed on it', async () => {
+    // A create from Git that failed or never finished leaves its name free.
+    const failedCreate = { failure_stage: 'create' as const, lifecycle_status: 'deleted' as const };
+    store.GitOpsStore.getInstance().insertApplication({ ...directApplicationFixture('app-failed', 'failed-create'), ...failedCreate });
+    store.GitOpsStore.getInstance().insertApplication({ ...directApplicationFixture('app-stuck', 'stuck-create'), lifecycle_status: 'creating' });
+    notify('git_pull_failed', 'Git pull failed for pulled', 'pulled');
+    for (const request of ['dismiss-pending', 'suspend', 'resume', 'retry', 'webhook-pull']) audit('POST', `/api/stacks/asked/git-source/${request}`, localId);
+    audit('DELETE', '/api/stacks/asked/git-source', localId);
+    // A Blueprint from Git is refused by a node that has a stack of that name.
+    deployBlueprint(blueprint('taken', true).id, localId, 'name_conflict', 'A stack named "taken" already exists on this node and is not managed by Sencho.');
+    const alerts = ['failed-create', 'stuck-create', 'pulled', 'asked', 'taken'].map(name => notify('deploy_failure', OUTPUT, name));
+    await restartForTheFirstTime();
+    expect(alerts.map(alertText)).toEqual(Array(5).fill(OUTPUT));
   });
 
   it('looks for placed stacks again when the compose directory was not there', async () => {
@@ -236,6 +280,56 @@ describe('stack actions', () => {
     await restart();
     expect(alertText(old)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
     expect(alertText(later)).toBe(OUTPUT);
+    expect(db().getSystemState(messages.PLACED_PENDING)).toBeNull();
+  });
+
+  it('replaces nothing of an ordinary stack that was changed after the first start, when it looks again', async () => {
+    gitSource('shop');
+    const folder = path.join(dataDir, 'compose', 'neighbour');
+    fs.mkdirSync(folder);
+    const open = fs.openSync;
+    const denied = vi.spyOn(fs, 'openSync').mockImplementation(((file: string, ...rest: [number]) => {
+      if (file.startsWith(folder)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return open(file, ...rest);
+    }) as never);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const hook = webhookRun(localId, 'plain', 'deploy', 'failure', OUTPUT);
+    const start = task('Start plain', 'auto_start', 'plain', localId, { error: OUTPUT });
+    const alert = notify('deploy_failure', OUTPUT, 'plain');
+    try {
+      sql().prepare('UPDATE webhook_executions SET executed_at = ?').run(Date.now());
+      sql().prepare('UPDATE webhooks SET updated_at = 1').run();
+      await restartForTheFirstTime();
+      expect(db().getSystemState(messages.PLACED_PENDING)).not.toBeNull();
+      const kept = [hook(), start.error(), start.last(), alertText(alert)];
+      expect(kept).toEqual(Array(4).fill(OUTPUT));
+
+      sql().prepare('UPDATE webhooks SET enabled = 0, updated_at = ?').run(Date.now() + 5000);
+      audit('PUT', `/api/scheduled-tasks/${one<number>('SELECT id FROM scheduled_tasks')}`, localId, { at: Date.now() });
+      gitSource('plain');
+      await restart();
+      expect(db().getSystemState(messages.PLACED_PENDING)).not.toBeNull();
+      expect([hook(), start.error(), start.last(), alertText(alert)]).toEqual(kept);
+    } finally {
+      denied.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('looks again for a failed mesh redeploy of a placed stack', async () => {
+    const compose = path.join(dataDir, 'compose');
+    fs.mkdirSync(path.join(compose, 'placed'));
+    fs.writeFileSync(path.join(compose, 'placed', '.blueprint.json'), JSON.stringify({ blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' }));
+    fs.renameSync(compose, `${compose}-away`);
+    audit('POST', `/api/mesh/nodes/${localId}/stacks/placed/redeploy`, localId, { status: 500, summary: `Sencho Mesh: redeploy failed for placed: ${OUTPUT}` });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await restartForTheFirstTime();
+    warn.mockRestore();
+    const summary = () => one("SELECT summary FROM audit_log WHERE path LIKE '/api/mesh/%'");
+    expect(summary()).toContain(TEXT);
+    fs.renameSync(`${compose}-away`, compose);
+    await restart();
+    expect(summary()).toBe(`Sencho Mesh: redeploy failed for placed: ${messages.REMOVED_COMPOSE_MESSAGE}`);
     expect(db().getSystemState(messages.PLACED_PENDING)).toBeNull();
   });
 
@@ -269,6 +363,12 @@ describe('stack actions', () => {
     db().addWebhookExecution({ webhook_id: hook, action: 'git-pull', status: 'success', trigger_source: 'test', duration_ms: 1, error: null, executed_at: Date.now() + 2000 } as never);
     const sourceless = webhookRun(remoteId, 'sourceless', 'deploy', 'failure', OUTPUT);
     db().addWebhookExecution({ webhook_id: one('SELECT MAX(id) FROM webhooks'), action: 'git-pull', status: 'failure', trigger_source: 'test', duration_ms: 1, error: 'No Git source configured for this stack', executed_at: Date.now() + 2000 } as never);
+    // A pull that failed, one that is only set up, and one from before the webhook was moved here say nothing.
+    const pullFails = webhookRun(remoteId, 'pull-fails', 'git-pull', 'failure', 'connect ECONNREFUSED');
+    const pullFailsDeploy = task('Start pull-fails', 'auto_start', 'pull-fails', remoteId, { error: OUTPUT }).error;
+    webhookRun(remoteId, 'moved-here', 'git-pull', 'success', 'Pending update ready at abc1234.');
+    sql().prepare("UPDATE webhooks SET updated_at = ? WHERE stack_name = 'moved-here'").run(Date.now() + 5000);
+    const movedHere = task('Start moved-here', 'auto_start', 'moved-here', remoteId, { error: OUTPUT }).error;
     audit('PUT', '/api/stacks/requested/git-source', remoteId);
     audit('POST', '/api/stacks/refused/git-source/apply', remoteId, { status: 404 });
     audit('POST', '/api/stacks/browsed/git-source/browse', remoteId);
@@ -281,7 +381,8 @@ describe('stack actions', () => {
     await restartForTheFirstTime();
 
     expect([pulled(), errors[0](), alertText(local)]).toEqual(Array(3).fill(messages.REMOVED_COMPOSE_MESSAGE));
-    expect([sourceless(), errors[1](), errors[2]()]).toEqual(Array(3).fill(OUTPUT));
+    expect([sourceless(), errors[1](), errors[2](), pullFailsDeploy(), movedHere()]).toEqual(Array(5).fill(OUTPUT));
+    expect(pullFails()).toBe('connect ECONNREFUSED');
     // A request on a node that is gone says nothing about a local stack of that name.
     expect(alertText(other)).toBe(OUTPUT);
   });
@@ -342,6 +443,27 @@ describe('scheduled tasks', () => {
     expect([plain.error(), remote.error(), remote.last()]).toEqual([OUTPUT, OUTPUT, OUTPUT]);
     expect(alertText(alert)).toBe(`Scheduled task "Start shop" (auto_start) failed: ${messages.REMOVED_COMPOSE_MESSAGE}`);
     expect(alertText(remoteAlert)).toContain(TEXT);
+  });
+
+  it('leaves a task on a container alone when a Git stack has the same name', async () => {
+    gitSource('shop');
+    const stop = task('Stop container', 'auto_stop', 'shop', localId, { error: OUTPUT });
+    sql().prepare("UPDATE scheduled_tasks SET target_type = 'container'").run();
+    const alert = notify('system', `Scheduled task "Stop container" (auto_stop) failed: ${OUTPUT}`, 'shop', { actor: 'system:scheduler' });
+    await restartForTheFirstTime();
+    expect([stop.error(), stop.last()]).toEqual([OUTPUT, OUTPUT]);
+    expect(alertText(alert)).toContain(TEXT);
+  });
+
+  it('keeps the reason of a run that a restart of Sencho cut off', async () => {
+    gitSource('shop');
+    const start = task('Start shop', 'auto_start', 'shop', localId, {});
+    sql().prepare("UPDATE scheduled_task_runs SET status = 'running'").run();
+    db().markStaleRunsAsFailed();
+    const reason = start.error();
+    await restartForTheFirstTime();
+    expect(reason).toBeTruthy();
+    expect(start.error()).toBe(reason);
   });
 
   it('replaces only the Git stacks inside the report of an update of several stacks', async () => {
@@ -511,10 +633,18 @@ describe('Blueprint deployments', () => {
     const git = blueprint('fleet-web', true);
     const inline = blueprint('inline-web', false);
     const conflict = blueprint('fleet-db', true);
-    db().upsertDeployment({ blueprint_id: git.id, node_id: localId, status: 'failed', last_error: OUTPUT });
+    const first = blueprint('fleet-new', true);
+    deployBlueprint(git.id, localId, 'deploy_ack');
+    deployBlueprint(git.id, localId, 'deploy_fail', OUTPUT);
+    deployBlueprint(git.id, remoteId, 'deploy_ack');
     db().upsertDeployment({ blueprint_id: git.id, node_id: remoteId, status: 'failed', last_error: `withdraw failed: ${OUTPUT}` });
-    db().upsertDeployment({ blueprint_id: inline.id, node_id: localId, status: 'failed', last_error: OUTPUT });
-    db().upsertDeployment({ blueprint_id: conflict.id, node_id: localId, status: 'name_conflict', last_error: 'A stack named "fleet-db" already exists on this node and is not managed by Sencho.' });
+    deployBlueprint(first.id, localId, 'deploy_fail', OUTPUT);
+    deployBlueprint(inline.id, localId, 'deploy_ack');
+    deployBlueprint(inline.id, localId, 'deploy_fail', OUTPUT);
+    deployBlueprint(conflict.id, localId, 'name_conflict', 'A stack named "fleet-db" already exists on this node and is not managed by Sencho.');
+    // This error is from before the Blueprint was connected to Git.
+    const connected = blueprint('fleet-old', true);
+    db().upsertDeployment({ blueprint_id: connected.id, node_id: localId, status: 'failed', last_error: OUTPUT });
     const fix = (name: string) => notify('blueprint_drift_correction_failed', `Auto-fix for "${name}" on node "edge" failed: ${OUTPUT}`, name);
     const alerts = [fix('fleet-web'), fix('inline-web')];
     const redeploy = notify('deploy_failure', OUTPUT, 'fleet-web');
@@ -523,12 +653,29 @@ describe('Blueprint deployments', () => {
 
     const errorOf = (blueprintId: number, nodeId: number) => db().getDeployment(blueprintId, nodeId)?.last_error;
     expect(errorOf(git.id, localId)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect(errorOf(first.id, localId)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect(errorOf(connected.id, localId)).toBe(OUTPUT);
     expect(errorOf(git.id, remoteId)).toBe(`withdraw failed: ${messages.REMOVED_COMPOSE_MESSAGE}`);
     expect(errorOf(inline.id, localId)).toBe(OUTPUT);
     expect(errorOf(conflict.id, localId)).toContain('already exists on this node');
     expect(alertText(alerts[0])).toBe(`Auto-fix for "fleet-web" on node "edge" failed: ${messages.REMOVED_COMPOSE_MESSAGE}`);
     expect(alertText(alerts[1])).toContain(TEXT);
     expect(alertText(redeploy)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+  });
+});
+
+describe('a Blueprint that was detached from Git', () => {
+  it('still counts where it ran while it came from Git, and nowhere else', async () => {
+    const detached = blueprint('fleet-web', true);
+    deployBlueprint(detached.id, localId, 'deploy_ack');
+    sql().prepare("UPDATE gitops_applications SET target_mode = 'inline_blueprint', configured_repo_url = NULL WHERE id = ?").run(detached.applicationId);
+    deployBlueprint(detached.id, remoteId, 'deploy_fail', OUTPUT);
+    const here = notify('deploy_failure', OUTPUT, 'fleet-web');
+    const there = task('Start edge', 'auto_start', 'fleet-web', remoteId, { error: OUTPUT });
+    await restartForTheFirstTime();
+    expect(alertText(here)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect(there.error()).toBe(OUTPUT);
+    expect(db().getDeployment(detached.id, remoteId)?.last_error).toBe(OUTPUT);
   });
 });
 
