@@ -107,6 +107,8 @@ Events without an associated stack (system-level notifications) are kept up to 1
 
 Cleanup runs on the same schedule as container-metrics cleanup, so retention applies even on long-running instances.
 
+A failed action of a stack from Git can read `The Compose message for this entry is no longer stored.` The entry keeps its time, stack, and outcome. To see what Docker Compose reports now, run the action again. Scheduled task runs and webhook history can show the same sentence.
+
 ## Accessing the Activity tab
 
 1. Click any stack in the left sidebar to open it.
