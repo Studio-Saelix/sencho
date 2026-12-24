@@ -2330,6 +2330,51 @@ describe('Rollback from the stack menu', () => {
     expect(editorState.setOriginalContent).not.toHaveBeenCalled();
     expect(editorState.setBackupInfo).not.toHaveBeenCalled();
   });
+
+  const restoredContent = 'services:\n  web:\n    image: nginx:1.27\n';
+  const restoredBackup = { exists: true, timestamp: 1700000000000 };
+
+  function restoredStackResponse(url: string): Response {
+    if (url.endsWith('/backup')) return okJson(restoredBackup);
+    if (url === '/stacks/web.yml') return new Response(restoredContent, { status: 200 });
+    return okJson([]);
+  }
+
+  it('shows the restored content and backup details when the stack is still open', async () => {
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => restoredStackResponse(String(url)));
+    const { result, editorState } = setup({ activeNode: { id: 7, name: 'Remote', type: 'remote' } as ActiveNode });
+    await act(async () => { await result.current.rollbackStack(); });
+
+    expect(editorState.setContent).toHaveBeenCalledWith(restoredContent);
+    expect(editorState.setOriginalContent).toHaveBeenCalledWith(restoredContent);
+    expect(editorState.setBackupInfo).toHaveBeenCalledWith(restoredBackup);
+    expect(apiFetch).toHaveBeenCalledWith('/stacks/web.yml', expect.objectContaining({ nodeId: 7 }));
+    expect(apiFetch).toHaveBeenCalledWith('/stacks/web.yml/backup', expect.objectContaining({ nodeId: 7 }));
+  });
+
+  it('leaves the editor alone when a stack of the same name is open on another node', async () => {
+    let finishRollback: () => void = () => {};
+    vi.mocked(apiFetch).mockImplementation((url: string) => (
+      String(url).includes('/rollback')
+        ? new Promise<Response>((resolve) => { finishRollback = () => resolve(okJson({})); })
+        : Promise.resolve(restoredStackResponse(String(url)))
+    ));
+    const { result, rerender, activeNodeHolder, editorState, stackListState } = setup();
+    const rollback = result.current.rollbackStack();
+    expect(rollbackCalls()).toEqual([{ url: '/stacks/web.yml/rollback', nodeId: 1 }]);
+
+    activeNodeHolder.current = { id: 2, name: 'Remote', type: 'remote' } as ActiveNode;
+    rerender();
+    await act(async () => {
+      finishRollback();
+      await rollback;
+    });
+
+    expect(stackListState.recordActionSuccess).toHaveBeenCalledWith('web.yml');
+    expect(editorState.setContent).not.toHaveBeenCalled();
+    expect(editorState.setOriginalContent).not.toHaveBeenCalled();
+    expect(editorState.setBackupInfo).not.toHaveBeenCalled();
+  });
 });
 
 describe('useStackActions.attemptLeaveEditor (mobile back / nav guard)', () => {
