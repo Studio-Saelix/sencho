@@ -1003,7 +1003,9 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
 
     // A node in proxy mode is only reachable at its address.
     const nextMode = updates.mode ?? existingNode.mode;
-    if (updates.api_url === '' && existingNode.type === 'remote' && nextMode !== 'pilot_agent') {
+    const lacksAddress = updates.api_url === ''
+      || (existingNode.mode === 'pilot_agent' && !(updates.api_url ?? existingNode.api_url));
+    if (existingNode.type === 'remote' && nextMode !== 'pilot_agent' && lacksAddress) {
       return res.status(400).json({ error: API_URL_REQUIRED_MESSAGE });
     }
 

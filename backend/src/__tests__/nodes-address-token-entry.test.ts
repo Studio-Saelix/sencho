@@ -244,9 +244,12 @@ describe('PUT /api/nodes/:id with an empty address', () => {
     expect(stored()).toEqual(before);
   });
 
-  it('is refused when a Pilot Agent node switches to proxy mode', async () => {
+  it.each([
+    ['an empty address', { mode: 'proxy', api_url: '', api_token: ENTERED_TOKEN }],
+    ['no address', { mode: 'proxy' }],
+  ])('is refused when a Pilot Agent node switches to proxy mode with %s', async (_label, body) => {
     DatabaseService.getInstance().updateNode(nodeId, { mode: 'pilot_agent', api_url: '' });
-    const res = await save({ mode: 'proxy', api_url: '', api_token: ENTERED_TOKEN });
+    const res = await save(body);
     expect(res.status).toBe(400);
     expect(stored()).toMatchObject({ mode: 'pilot_agent', api_token: SAVED_TOKEN });
   });
