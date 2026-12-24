@@ -590,6 +590,20 @@ describe.each<[string, Apply]>([
     expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
   });
 
+  it('refuses the apply while the file restore of the earlier point is still open', async () => {
+    const point = await cutShort();
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    vi.spyOn(RollbackGenerationStore, 'hasPendingRestoreIntent').mockResolvedValue(true);
+    const up = vi.fn(async () => undefined);
+    world.up = up;
+    const outcome = await apply('B', 'B');
+    expect(outcome.ok, JSON.stringify(outcome)).toBe(false);
+    expect(JSON.stringify(outcome)).toMatch(/interrupted restore in progress/);
+    expect(up).not.toHaveBeenCalled();
+    expect(world.containers).toMatchObject([{ id: 'half-made' }]);
+    expect(current()).toMatchObject({ id: point, status: 'recovery_required' });
+  });
+
   it('takes a point when what the earlier one holds is no longer complete', async () => {
     const point = await cutShort();
     const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');

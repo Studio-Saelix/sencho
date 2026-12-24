@@ -1749,6 +1749,8 @@ export class BlueprintService {
                         // replace the one that can still finish it.
                         if (reapplies) {
                             keptPointId = (await recoverySvc.getHalfRestoredCurrent(nodeId, stackName))?.id ?? null;
+                            // A capture refuses this too: the files may be half restored.
+                            if (keptPointId !== null) await recoverySvc.assertNoBlockingRestoreIntent(nodeId, stackName);
                         }
                         if (keptPointId === null) {
                             const candidate = await recoverySvc.captureCandidate({
