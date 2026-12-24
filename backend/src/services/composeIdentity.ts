@@ -283,9 +283,13 @@ export async function readComposeProjectIdentity(
     // Compose runs in the stack folder and reads its own working directory with
     // links followed, so a folder that is a link gives the name of its target. A
     // `--project-directory` keeps the name it is given.
-    projectDir = projectDirFlag !== null
-      ? path.resolve(projectDirFlag)
-      : await fs.realpath(stackDir).catch(() => stackDir);
+    if (projectDirFlag !== null) {
+      projectDir = path.resolve(projectDirFlag);
+    } else {
+      // Canonical js/path-injection barrier inline with the realpath sink.
+      if (!stackDir.startsWith(baseDir + path.sep)) return { project: null, unknown: true };
+      projectDir = await fs.realpath(stackDir).catch(() => stackDir);
+    }
     authoredFiles = flagValues(fileArgs, ['-f', '--file']).map((file) => path.resolve(projectDir, file));
   } catch {
     return { project: null, unknown: true };

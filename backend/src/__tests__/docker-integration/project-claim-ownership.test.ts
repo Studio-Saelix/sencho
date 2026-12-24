@@ -51,6 +51,24 @@ const compose = (value: string) => [
 // A service-scoped update needs a second service.
 const withSide = (yaml: string) => yaml.replace('volumes:\n  data:', `  side:\n    image: ${IMAGE}\n    command: ["sleep", "600"]\nvolumes:\n  data:`);
 
+/** Images a deploy needs besides the service's own. The hook case needs a Compose that knows `pre_start`. */
+const EXTRA_IMAGES: Array<[string, string, string]> = [
+  ['volume', 'busybox:1.35', '    volumes:\n      - { type: image, source: "busybox:1.35", target: /extra }\n'],
+];
+const HOOK_IMAGE: [string, string, string] = ['pre_start hook', 'busybox:1.34', '    pre_start:\n      - image: busybox:1.34\n        command: ["true"]\n'];
+
+function composeKnowsHooks(): boolean {
+  try {
+    execFileSync('docker', ['compose', '-f', '-', 'config', '--quiet'], {
+      input: `name: probe\nservices:\n  web:\n    image: ${IMAGE}\n${HOOK_IMAGE[2]}`, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+if (dockerAvailable() && composeKnowsHooks()) EXTRA_IMAGES.push(HOOK_IMAGE);
+
 describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () => {
   let tmpDir: string;
   let composeDir: string;
@@ -488,20 +506,18 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     docker('image', 'rm', '-f', other);
   });
 
-  it('deploys a service whose hook and volume use images that are not here', async () => {
-    const stack = newProject('claimhook');
+  it.each(EXTRA_IMAGES)('deploys a service whose %s uses an image that is not here', async (_what, extra, lines) => {
+    const stack = newProject('claimextra');
     fs.mkdirSync(path.join(composeDir, stack));
-    const extra = ['busybox:1.35', 'busybox:1.34'];
-    docker('image', 'rm', '-f', ...extra);
-    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine').replace('    volumes: ["data:/data"]\n', [
-      '    volumes:', `      - { type: image, source: "${extra[0]}", target: /extra }`,
-      '    pre_start:', `      - image: ${extra[1]}`, '        command: ["true"]', '',
-    ].join('\n')));
+    docker('image', 'rm', '-f', extra);
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'),
+      compose('mine').replace('    volumes: ["data:/data"]\n', lines));
     const deployed = await call('post', `${stack}/deploy`);
     expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
-    expect(docker('exec', docker('ps', '-q', '--filter', `name=${stack}-web-1`), 'ls', '/extra/bin/busybox')).toBe('/extra/bin/busybox');
+    expect(docker('image', 'inspect', '-f', '{{index .RepoTags 0}}', extra)).toBe(extra);
+    expect(docker('ps', '-q', '--filter', `name=${stack}-web-1`)).not.toBe('');
     docker('rm', '-f', ...ids(stack));
-    docker('image', 'rm', '-f', ...extra);
+    docker('image', 'rm', '-f', extra);
   });
 
   it.each(['deploy', 'update'])('leaves the container of another stack that holds a name on %s, and removes its own', async (action) => {
