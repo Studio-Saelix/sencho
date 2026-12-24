@@ -38,6 +38,11 @@ vi.mock('util', () => ({ promisify: () => mockExecFileAsync }));
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: { getInstance: () => ({ getGlobalSettings: () => ({ prune_on_update: '1' }) }) },
 }));
+vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 1 }) } }));
+vi.mock('../helpers/gitComposeOutput', async (original) => ({
+  ...(await original<typeof import('../helpers/gitComposeOutput')>()),
+  gitServiceFileKeys: async () => [],
+}));
 
 import SelfUpdateService from '../services/SelfUpdateService';
 import { patchComposeServiceImage } from '../helpers/selfUpdateCompose';

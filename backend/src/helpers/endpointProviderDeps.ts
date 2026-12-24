@@ -70,7 +70,7 @@ export function buildDeps(
         timeout: HELPER_COMPOSE_TIMEOUT_MS,
         maxBuffer: 20 * 1024 * 1024,
       }, (error, stdout, stderr) => {
-        resolve({ ok: !error, output: error ? `${stderr}`.trim() || errorText(error) : `${stdout}` });
+        resolve({ ok: !error, output: error ? plan.composeFailureText ?? (`${stderr}`.trim() || errorText(error)) : `${stdout}` });
       });
     }),
     readJson: async (path) => {

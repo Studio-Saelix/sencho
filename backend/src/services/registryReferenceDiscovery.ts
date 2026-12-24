@@ -426,6 +426,7 @@ async function renderComposeEffectiveModel(
   projectDir: string,
   composeFiles: string[],
   envVars: Record<string, string>,
+  fromGit: boolean,
 ): Promise<string | null> {
   // The canonical base is computed inline, in the same scope as the spawn
   // cwd sink, so one containment boundary covers both the child's working
@@ -535,7 +536,8 @@ async function renderComposeEffectiveModel(
         code,
         timedOut,
         capped,
-        stderr: sanitizeForLog(stderr.trim()),
+        // For a project from Git the text is left out: it can quote an env or label file.
+        ...(fromGit ? {} : { stderr: sanitizeForLog(stderr.trim()) }),
       });
       finish(null);
     });
@@ -563,12 +565,15 @@ async function renderComposeEffectiveModel(
  * files to scan (for multi-file Git candidates), each relative to the project
  * dir; otherwise the default root compose names apply. The per-file existence
  * guard is unchanged so an absent file is a no-op, never a throw.
+ *
+ * `fromGit` leaves the message of a failed render out of the log.
  */
 export async function discoverRegistryReferences(
   projectDir: string,
   envVars: Record<string, string> = {},
   service?: string,
   composeFiles?: string[],
+  fromGit = false,
 ): Promise<RegistryReferenceDiscoveryResult> {
   const acc: ReferenceAccumulator = { hosts: new Set(), pullRefs: new Set() };
 
@@ -594,7 +599,7 @@ export async function discoverRegistryReferences(
   }
 
   if (service && existingComposeNames.length > 0) {
-    const rendered = await renderComposeEffectiveModel(projectDir, existingComposeNames, envVars);
+    const rendered = await renderComposeEffectiveModel(projectDir, existingComposeNames, envVars, fromGit);
     if (rendered !== null) {
       const images = extractServiceImagesFromRenderedConfig(rendered)
         .filter(entry => entry.service === service)

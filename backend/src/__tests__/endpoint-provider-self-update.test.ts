@@ -10,9 +10,10 @@ import path from 'path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DockerEndpointProvider } from '../services/DockerEndpointProvider';
 
-const { mockExecFile, mockExecFileAsync, mockResolveProvider } = vi.hoisted(() => ({
+const { mockExecFile, mockExecFileAsync, mockFileKeys, mockResolveProvider } = vi.hoisted(() => ({
   mockExecFile: vi.fn(),
   mockExecFileAsync: vi.fn(),
+  mockFileKeys: vi.fn(),
   mockResolveProvider: vi.fn(),
 }));
 
@@ -21,8 +22,14 @@ vi.mock('util', () => ({ promisify: () => mockExecFileAsync }));
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: { getInstance: () => ({ getGlobalSettings: () => ({ prune_on_update: '1' }) }) },
 }));
+vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 1 }) } }));
+vi.mock('../helpers/gitComposeOutput', async (original) => ({
+  ...(await original<typeof import('../helpers/gitComposeOutput')>()),
+  gitServiceFileKeys: mockFileKeys,
+}));
 vi.mock('../services/DockerEndpointProvider', () => ({ resolveDockerEndpointProvider: mockResolveProvider }));
 
+import { OWN_PROJECT_FAILURE } from '../helpers/gitComposeOutput';
 import SelfUpdateService, { buildEndpointProviderHelperArgs, parseStageResult, type EndpointProviderRequest } from '../services/SelfUpdateService';
 
 const OP = '3f2b8c1e-5a4d-4e7f-9b2a-1c3d5e7f9a0b';
@@ -73,6 +80,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   fs.rmSync(handoffDir, { recursive: true, force: true });
   mockResolveProvider.mockResolvedValue(resolved());
+  mockFileKeys.mockResolvedValue([]);
 });
 
 describe('getEndpointProviderOption', () => {
@@ -330,6 +338,27 @@ describe('triggerComposeReapply with the Docker endpoint', () => {
     expect(instance.getLastErrorCode()).toBe('endpoint_provider_refused');
     expect(dockerCalls().some(args => args.includes('replace'))).toBe(false);
     expect(mockExecFile).not.toHaveBeenCalled();
+  });
+
+  it.each(['reapply', 'endpoint'])('leaves out what Compose says of a project from Git that names an env or label file: %s', async (kind) => {
+    mockFileKeys.mockImplementation(async (stackName: string) => (stackName === 'stack' ? ['env_file'] : []));
+    mockExecFileAsync.mockRejectedValue(Object.assign(new Error('exit 1'), { stderr: 'zorp <<line-of-the-file>>' }));
+    const instance = service();
+    await instance.triggerComposeReapply(kind === 'endpoint' ? { endpointProvider: request } : {});
+    expect(instance.getLastError()).toContain(OWN_PROJECT_FAILURE);
+    expect(instance.getLastError()).not.toContain('line-of-the-file');
+  });
+
+  it('hands both helpers the text to say in place of what Compose writes', async () => {
+    mockFileKeys.mockResolvedValue(['env_file']);
+    mockExecFileAsync.mockImplementation(async (_cmd: string, args: string[]) => {
+      if (args.includes('stage')) return { stdout: JSON.stringify({ ok: true, providerImage: 'p:2', previousImageId: 'sha256:old', previousImageRef: 'p:1' }), stderr: '' };
+      return { stdout: '', stderr: '' };
+    });
+    await service().triggerComposeReapply({ endpointProvider: request });
+    expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).composeFailureText).toBe(OWN_PROJECT_FAILURE);
+    await service().triggerComposeReapply();
+    expect((mockExecFile.mock.calls[0][1] as string[]).join(' ')).toContain(OWN_PROJECT_FAILURE);
   });
 
   it('marks a Compose validation refusal before an endpoint reapply as endpoint_provider_refused', async () => {

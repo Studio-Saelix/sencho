@@ -49,7 +49,13 @@ import {
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
-import { composeSpawnArgs } from '../helpers/composeWarnings';
+import {
+  canQuoteServiceFile,
+  gitComposeCommand,
+  LEFT_OUT_STREAM,
+  shownComposeFailure,
+  unacceptedProjectMessage,
+} from '../helpers/gitComposeOutput';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { randomUUID } from 'crypto';
 import { GitOpsStore } from './gitops/store';
@@ -277,13 +283,17 @@ function renderErrorLine(stderr: string): string {
 }
 
 /** What `renderConfig` answers for one render. */
-type RenderOutcome = {
+export type RenderOutcome = {
   rendered: string | null;
   stderr: string;
   code: number | null;
   timedOut: boolean;
   withheld?: boolean;
   refusal?: string;
+  /** A service env file is not on disk. Told apart here, because `stderr` can hold Sencho's words. */
+  missingEnvFile?: boolean;
+  /** `stderr` holds no warnings: the project is from Git and names an env or label file. */
+  warningsLeftOut?: boolean;
 };
 
 /**
@@ -1329,7 +1339,9 @@ export class ComposeService {
       // A file the render names is under a data restore's fence: that is the
       // answer, not a hash the guard could not compute.
       if (isDataRestoreFenceError(error)) throw error;
-      console.warn('[ComposeService] config hash for %s/%s unavailable:', sanitizeForLog(stackName), sanitizeForLog(service), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      // A decrypt overlay holds plaintext secrets, which Compose can quote.
+      const reason = stackDirOverride ? WITHHELD_DECRYPTED_COMPOSE_OUTPUT : getErrorMessage(error, 'unknown');
+      console.warn('[ComposeService] config hash for %s/%s unavailable:', sanitizeForLog(stackName), sanitizeForLog(service), sanitizeForLog(reason));
       return null;
     }
   }
@@ -1432,9 +1444,8 @@ export class ComposeService {
   /**
    * Render/validate the exact Compose invocation used by mutating operations
    * (authored files, env pins, and generated Mesh override) before capture.
-   * `withoutEnvFiles` leaves the service env files unread.
    */
-  public async validateExactComposeInvocation(stackName: string, opts: { withoutEnvFiles?: boolean } = {}): Promise<void> {
+  public async validateExactComposeInvocation(stackName: string): Promise<void> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
     }
@@ -1443,8 +1454,7 @@ export class ComposeService {
     if (!stackDir.startsWith(baseResolved + path.sep)) {
       throw new Error('Invalid stack path');
     }
-    const action = ['config', '--quiet', ...(opts.withoutEnvFiles ? ['--no-env-resolution'] : [])];
-    const args = await this.authoredComposeArgs(stackName, action);
+    const args = await this.authoredComposeArgs(stackName, ['config', '--quiet']);
     await this.execute('docker', args, stackDir, undefined, true);
   }
 
@@ -1728,9 +1738,13 @@ export class ComposeService {
       throw new Error('OPERATION_ABORTED: client disconnected');
     }
 
-    const spawnArgs = command === 'docker'
-      ? await composeSpawnArgs(args, path.basename(cwd), this.nodeId)
-      : args;
+    const inProject = { args, cwd, nodeId: this.nodeId, ...(env ? { env } : {}) };
+    const rule = await gitComposeCommand(command === 'docker' ? args : [], cwd, this.nodeId);
+    const spawnArgs = rule.fileKeys.length > 0 ? rule.spawnArgs : args;
+    // The output goes to the progress stream as it comes, so whether it can be
+    // shown is known before the command starts. The command runs either way: not
+    // every action reads the files that Compose does not accept.
+    const leaveOut = !withholdOutput && await canQuoteServiceFile(inProject, rule);
 
     // The files this command opens are matched against a data restore's
     // directory fences here, whatever its caller asked earlier, and admitted
@@ -1775,7 +1789,7 @@ export class ComposeService {
       const sendWithheldNotice = () => {
         if (withheldNoticeSent) return;
         withheldNoticeSent = true;
-        sendOutput(WITHHELD_DECRYPTED_COMPOSE_STREAM);
+        sendOutput(leaveOut ? LEFT_OUT_STREAM : WITHHELD_DECRYPTED_COMPOSE_STREAM);
       };
 
       const terminateChild = (error: Error) => {
@@ -1863,7 +1877,7 @@ export class ComposeService {
 
       const onData = (data: Buffer) => {
         const text = data.toString();
-        if (withholdOutput) {
+        if (withholdOutput || leaveOut) {
           // Compose echoes interpolated values back, so the chunk is dropped
           // rather than filtered; the stall backstop still counts it as output.
           sendWithheldNotice();
@@ -1887,7 +1901,13 @@ export class ComposeService {
             return;
           }
           if (code === 0) resolve();
-          else if (throwOnError) reject(new Error(
+          else if (throwOnError && leaveOut) {
+            void unacceptedProjectMessage(inProject, rule).then((text) => {
+              const message = redactSensitiveText(text);
+              sendOutput(`${message}\n`);
+              reject(new Error(message));
+            });
+          } else if (throwOnError) reject(new Error(
             withholdOutput
               ? WITHHELD_DECRYPTED_COMPOSE_OUTPUT
               : redactSensitiveText(errorLog.trim()) || `Command failed with code ${code}`,
@@ -4472,7 +4492,7 @@ export class ComposeService {
         // safe for a teardown that keeps volumes, never for one that removes
         // them, so a volume-removing teardown still refuses.
         if (options?.removeVolumes) return first;
-        if (first.rendered !== null || first.refusal !== undefined || !isMissingEnvFileRender(first.stderr)) {
+        if (first.rendered !== null || first.refusal !== undefined || !first.missingEnvFile) {
           return first;
         }
         const retry = await renderWithoutEnvFiles();
@@ -4660,9 +4680,11 @@ export class ComposeService {
   }
 
   private async captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
-    const admission = await prepareComposeAdmission({ cwd, args: ['compose', ...args] });
+    const inProject = { args: ['compose', ...args], cwd, nodeId: this.nodeId };
+    const rule = await gitComposeCommand(inProject.args, cwd, this.nodeId);
+    const admission = await prepareComposeAdmission({ cwd, args: inProject.args });
     return new Promise((resolve, reject) => {
-      const child = spawnUnderLease(admission, () => spawn('docker', ['compose', ...args], {
+      const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
         cwd,
         env: {
           ...process.env,
@@ -4701,7 +4723,10 @@ export class ComposeService {
       });
       child.on('close', (code) => {
         if (code === 0) finish(null);
-        else finish(new Error(stderr.trim() || `docker compose ${args.join(' ')} failed with code ${code}`));
+        else {
+          void shownComposeFailure(inProject, rule, stderr.trim() || `docker compose ${args.join(' ')} failed with code ${code}`)
+            .then((message) => finish(new Error(message)));
+        }
       });
     });
   }
@@ -4734,8 +4759,10 @@ export class ComposeService {
       cwd: stackDir,
       invocation: renderArgs,
     });
-    const admission = await prepareComposeAdmission({ cwd: stackDir, args: [...renderArgs, 'config'] });
-    const child = spawnUnderLease(admission, () => spawn('docker', [...renderArgs, 'config'], {
+    const inProject = { args: [...renderArgs, 'config'], cwd: stackDir, nodeId: this.nodeId };
+    const rule = await gitComposeCommand(inProject.args, stackDir, this.nodeId);
+    const admission = await prepareComposeAdmission({ cwd: stackDir, args: inProject.args });
+    const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
       cwd: stackDir,
       env: {
         ...process.env,
@@ -4796,10 +4823,23 @@ export class ComposeService {
       child.on('close', (code) => {
         if (capped) return;
         if (code === 0) finish(null);
-        else finish(new Error(stderr.trim() || `docker compose config exited with code ${code}`));
+        else {
+          void shownComposeFailure(inProject, rule, stderr.trim() || `docker compose config exited with code ${code}`)
+            .then((message) => finish(new Error(message)));
+        }
       });
       child.on('error', (err) => finish(err));
     });
+  }
+
+  /**
+   * What Compose warns about in the compose files alone, for a render that left
+   * its warnings out: those of a render that leaves the service env files
+   * unread. Null when there is none, because the project reads a label file.
+   */
+  public async composeFileWarnings(stackName: string): Promise<string | null> {
+    const withoutEnvFiles = await this.renderConfig(stackName, { noEnvResolution: true });
+    return withoutEnvFiles.rendered === null || withoutEnvFiles.warningsLeftOut ? null : withoutEnvFiles.stderr;
   }
 
   /**
@@ -4850,7 +4890,7 @@ export class ComposeService {
        * only needs the teardown model. */
       noEnvResolution?: boolean;
     },
-  ): Promise<{ rendered: string | null; stderr: string; code: number | null; timedOut: boolean; withheld?: boolean; refusal?: string }> {
+  ): Promise<RenderOutcome> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
     }
@@ -4946,8 +4986,11 @@ export class ComposeService {
     // The render opens the same files a mutation would, so a data restore's
     // directory fence refuses it (a typed rejection every mutating caller
     // passes on) or waits for it, as for any Compose process.
+    const inProject = { args: composeArgs, cwd: cwdResolved, nodeId: this.nodeId };
+    const rule = await gitComposeCommand(composeArgs, cwdResolved, this.nodeId);
+    const leftOut = rule.fileKeys.length > 0;
     const admission = await prepareComposeAdmission({ cwd: cwdResolved, args: composeArgs });
-    const child = spawnUnderLease(admission, () => spawn('docker', composeArgs, {
+    const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
       cwd: cwdResolved,
       env: {
         ...process.env,
@@ -4963,7 +5006,7 @@ export class ComposeService {
       let capped = false;
       let settled = false;
       const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, TIMEOUT_MS);
-      const finish = (result: { rendered: string | null; stderr: string; code: number | null; timedOut: boolean; withheld?: boolean }) => {
+      const finish = (result: RenderOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -4991,10 +5034,14 @@ export class ComposeService {
           // into that one withheld result.
           const rendered = code === 0 && !timedOut && !capped ? stdout : null;
           finish({ rendered, stderr: '', code, timedOut, withheld: true });
-        } else if (timedOut) finish({ rendered: null, stderr: stderr.trim() || 'docker compose config timed out', code, timedOut: true });
+        } else if (timedOut) finish({ rendered: null, stderr: (!leftOut && stderr.trim()) || 'docker compose config timed out', code, timedOut: true });
         else if (capped) finish({ rendered: null, stderr: 'Rendered model exceeded the size limit', code, timedOut: false });
-        else if (code === 0) finish({ rendered: stdout, stderr, code, timedOut: false });
-        else finish({ rendered: null, stderr: stderr.trim() || `docker compose config failed with code ${code}`, code, timedOut: false });
+        else if (code === 0) finish({ rendered: stdout, stderr, code, timedOut: false, ...(leftOut ? { warningsLeftOut: true } : {}) });
+        else {
+          const missingEnvFile = isMissingEnvFileRender(stderr);
+          void shownComposeFailure(inProject, rule, stderr.trim() || `docker compose config failed with code ${code}`)
+            .then((message) => finish({ rendered: null, stderr: message, code, timedOut: false, ...(missingEnvFile ? { missingEnvFile } : {}) }));
+        }
       });
     });
   }

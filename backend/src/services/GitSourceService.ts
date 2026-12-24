@@ -94,8 +94,8 @@ import { managedAreaBase } from './gitops/managedPaths';
 import { getRegistryDeliveryContext, getRegistryDeliveryLockContext } from '../helpers/registryDeliveryContext';
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
 import { runDockerCompose as spawnDockerCompose } from '../helpers/dockerComposeRunner';
+import { hostFileFailure } from '../helpers/gitComposeOutput';
 import { prepareComposeAdmission, type FsWorkLeaseLike } from '../helpers/composeArgvFence';
-import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { getErrorMessage } from '../utils/errors';
 import {
     assertComposeInputsWithinExpansionLimits,
@@ -734,31 +734,6 @@ export const WITHHELD_DECRYPTED_DIAGNOSTIC = 'Compose validation failed. The dia
  * its message has the reason.
  */
 export const WITHHELD_STAGED_REFUSAL = `${WITHHELD_DECRYPTED_DIAGNOSTIC} Pull the source again to see the reason.`;
-
-/** Compose accepts the project once it leaves the service env files unread. */
-export const UNREADABLE_ENV_FILE = 'Docker Compose could not read an env_file of this project. '
-    + 'Check that each env_file exists and that each line in it is KEY=value. '
-    + 'The message from Docker Compose is left out, because it can quote the file.';
-
-/** Compose does not accept a project that reads a label file. */
-export const UNREADABLE_PROJECT = 'Docker Compose did not accept this project. '
-    + 'Check that each env_file and label_file exists and that each line in it is KEY=value, then check the compose files. '
-    + 'The message from Docker Compose is left out, because it can quote one of those files.';
-
-/**
- * What to say when Compose does not accept a project that can read env or label
- * files from outside the repository. Compose quotes such a file in its message,
- * so the message is not used, whatever it says. `checkWithoutEnvFiles` runs the
- * same check with the env files unread and returns its message, or null when
- * Compose accepts the project; there is no such run for label files.
- */
-async function hostFileFailure(
-    keys: readonly ServiceFileKey[],
-    checkWithoutEnvFiles: () => Promise<string | null>,
-): Promise<string> {
-    if (keys.includes('label_file')) return UNREADABLE_PROJECT;
-    return await checkWithoutEnvFiles() ?? UNREADABLE_ENV_FILE;
-}
 
 /**
  * Extract just the hostname for log lines so we never echo a full
@@ -2316,7 +2291,7 @@ export class GitSourceService {
      * can be one the repository does not hold, an optional one for example. Both
      * keys are returned for a folder that cannot be read the way Compose reads it.
      */
-    private async liveServiceFileKeys(stackName: string, nodeId: number): Promise<readonly ServiceFileKey[]> {
+    async liveServiceFileKeys(stackName: string, nodeId: number): Promise<readonly ServiceFileKey[]> {
         const both = ['env_file', 'label_file'] as const;
         try {
             const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
@@ -2343,30 +2318,14 @@ export class GitSourceService {
         }
     }
 
-    /** Whether the stack folder names an env or label file, or cannot be read to tell. */
-    async namesServiceFiles(stackName: string, nodeId: number): Promise<boolean> {
-        return (await this.liveServiceFileKeys(stackName, nodeId)).length > 0;
-    }
-
     /**
      * Check the stack folder with the invocation a rollback capture and a
-     * deploy use, when it names env or label files. Those steps report what
-     * Compose says, so a project that Compose does not accept stops here, with
-     * a message that quotes no file.
+     * deploy use, when it names env or label files, so a project that Compose
+     * does not accept stops before them.
      */
     private async assertServiceFilesReadable(stackName: string, nodeId: number): Promise<void> {
-        const keys = await this.liveServiceFileKeys(stackName, nodeId);
-        if (keys.length === 0) return;
-        const compose = ComposeService.getInstance(nodeId);
-        try {
-            await compose.validateExactComposeInvocation(stackName);
-        } catch (err) {
-            if (isDataRestoreFenceError(err) || err instanceof ComposeExpansionRefusal) throw err;
-            // eslint-disable-next-line preserve-caught-error -- a cause is logged with the error, and it holds the message that is left out
-            throw new Error(await hostFileFailure(keys, () => compose
-                .validateExactComposeInvocation(stackName, { withoutEnvFiles: true })
-                .then(() => null, (rerunErr: unknown) => getErrorMessage(rerunErr, 'docker compose config failed'))));
-        }
+        if ((await this.liveServiceFileKeys(stackName, nodeId)).length === 0) return;
+        await ComposeService.getInstance(nodeId).validateExactComposeInvocation(stackName);
     }
 
     /**

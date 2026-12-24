@@ -21,6 +21,7 @@ import {
 } from '../helpers/registryEnvelopeSeal';
 import { attestationJtiFromToken } from '../helpers/registryDeliveryEvidence';
 import { classifyRegistryDeliveryOp, type RegistryDeliveryStage } from '../helpers/registryOpClassifier';
+import { isGitProject } from '../helpers/gitComposeOutput';
 import { prepareSourceForDiscover, resolveBlueprintPostApplyDiscovery, type RegistryDeliverySourceKind } from '../helpers/registryDeliveryPrepare';
 import { PreparedSourceStore } from './preparedSourceStore';
 import { hashPullRefList, hashSelectionInputs } from '../helpers/registryDeliveryHashes';
@@ -241,6 +242,7 @@ export class RegistryDeliveryService {
         selection.envVars,
         request.service,
         selection.composeFiles,
+        entry.sourceKind === 'git-candidate' || await isGitProject(request.stack ?? request.stackName ?? '', nodeId),
       );
       referencedHosts = discovery.referencedHosts;
       rawPullRefs = discovery.referencedPullRefs;
@@ -286,6 +288,7 @@ export class RegistryDeliveryService {
         selection.envVars,
         request.service,
         selection.composeFiles,
+        await isGitProject(request.stack, nodeId),
       );
       referencedHosts = discovery.referencedHosts;
       rawPullRefs = discovery.referencedPullRefs;

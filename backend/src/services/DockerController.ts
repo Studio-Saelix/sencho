@@ -6,7 +6,7 @@ import { isIP } from 'node:net';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isSecretVolume, isSecretVolumeRef, SecretVolumeProtectedError, secretVolumeAccessMessage } from '../helpers/secretVolume';
 import { parseComposeYaml } from '../helpers/composeInputParse';
-import { composeSpawnArgs } from '../helpers/composeWarnings';
+import { gitComposeCommand, shownComposeFailure } from '../helpers/gitComposeOutput';
 import WebSocket from 'ws';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -4890,18 +4890,24 @@ class DockerController {
     // `compose ps` loads the project's files, so a data restore's directory
     // fence refuses it or waits for it, as for every Compose process.
     const { prepareComposeAdmission } = await import('../helpers/composeArgvFence');
-    const spawnArgs = await composeSpawnArgs(psArgs, stackName, this.nodeId);
+    const rule = await gitComposeCommand(psArgs, stackDir, this.nodeId);
     const lease = (await prepareComposeAdmission({ cwd: stackDir, args: psArgs })).admit();
     let stdout: string;
     let stderr: string;
     try {
-      ({ stdout, stderr } = await execFileAsync('docker', spawnArgs, {
+      ({ stdout, stderr } = await execFileAsync('docker', rule.spawnArgs, {
         cwd: stackDir,
         env: {
           ...process.env,
           PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
         }
       }));
+    } catch (error) {
+      if (rule.fileKeys.length === 0) throw error;
+      const said = (error as { stderr?: string }).stderr?.trim() || getErrorMessage(error, 'docker compose ps failed');
+      const command = { args: psArgs, cwd: stackDir, nodeId: this.nodeId };
+      // eslint-disable-next-line preserve-caught-error -- a cause is logged with the error, and it holds the message that is left out
+      throw new Error(await shownComposeFailure(command, rule, said));
     } finally {
       lease.release();
     }

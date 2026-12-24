@@ -1,8 +1,9 @@
 /**
- * What a failed deploy of a Git project keeps of Compose's output. `docker` is
- * a script whose checks pass and whose other commands fail, and which writes a
- * warning unless it is asked for errors only; the Docker daemon is a server with nothing
- * on it, and the Git transport is a stub. Everything between them is real.
+ * What Sencho keeps of Compose's output for a Git project. `docker` is a script
+ * that reads the env and label files for the commands Compose reads them for.
+ * It writes a warning unless it is asked for errors only, and fails every
+ * command that is not a check. The Docker daemon is a server with nothing on
+ * it, and the Git transport is a stub. Everything between them is real.
  */
 import { promises as fsp } from 'fs';
 import http from 'http';
@@ -42,12 +43,23 @@ const REASON = 'pull access denied for nginx';
 const DOCKER = `#!/bin/sh
 warn=yes
 if [ "$1" = --log-level ]; then [ "$2" = error ] && warn=no; shift 2; fi
-name=${OTHER_NAME}
-grep -q _file: compose.yaml && name=${NAME}
-[ $warn = yes ] && echo "zorp <<$name>>" >&2
-if [ -e "$(dirname "$0")/unreadable" ]; then
-  case " $* " in *" --no-env-resolution "*) exit 0 ;; *" config "*) echo "zorp <<${NAME}>>" >&2; exit 1 ;; esac
+bin=$(dirname "$0")
+echo "$*" >> "$bin/argv"
+reads=no
+grep -qs label_file: compose.yaml && reads=yes
+if grep -qs env_file: compose.yaml; then
+  case " $* " in
+    *" --no-env-resolution "*) ;;
+    *" config "*|*" up "*|*" create "*) reads=yes ;;
+  esac
 fi
+[ "$2" = version ] && reads=no
+# After a render, as when the file changes between the checks and the command.
+if grep -qs late "$bin/unreadable"; then case " $* " in *" config "*json*|*" --hash"*) reads=no ;; esac; fi
+if [ $reads = yes ] && [ -e "$bin/unreadable" ]; then echo "zorp <<${NAME}>>" >&2; exit 1; fi
+name=${OTHER_NAME}
+[ $reads = yes ] && name=${NAME}
+[ $warn = yes ] && echo "level=warning msg=\\"The \\\\\\"$name\\\\\\" variable is not set. Defaulting to a blank string.\\"" >&2
 case " $* " in
   *" config "*json*) echo '{"name":"p","services":{"web":{"image":"nginx"}}}' ;;
   *" config "*) ;;
@@ -58,13 +70,13 @@ const WEB = 'services:\n  web:\n    image: nginx\n';
 const OUTSIDE = '/srv/app/outside.env';
 const naming = (key: string) => `${WEB}    ${key}: ${OUTSIDE}\n`;
 
-describe('a deploy of a Git project that fails after its check passed', () => {
+describe('the output of Docker Compose for a Git project', () => {
     let tmpDir: string;
     let daemon: http.Server;
     const original = { PATH: process.env.PATH, DOCKER_HOST: process.env.DOCKER_HOST };
     let app: import('express').Express;
     let GitSourceService: typeof import('../services/GitSourceService').GitSourceService;
-    let UNREADABLE_ENV_FILE: string;
+    let messages: typeof import('../helpers/gitComposeOutput');
     let ComposeService: typeof import('../services/ComposeService').ComposeService;
     let BlueprintService: typeof import('../services/BlueprintService').BlueprintService;
     let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
@@ -88,7 +100,8 @@ describe('a deploy of a Git project that fails after its check passed', () => {
         await new Promise<void>((resolve) => { daemon.listen(0, '127.0.0.1', resolve); });
         process.env.DOCKER_HOST = `tcp://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
         ({ app } = await import('../index'));
-        ({ GitSourceService, UNREADABLE_ENV_FILE } = await import('../services/GitSourceService'));
+        ({ GitSourceService } = await import('../services/GitSourceService'));
+        messages = await import('../helpers/gitComposeOutput');
         ({ ComposeService } = await import('../services/ComposeService'));
         ({ BlueprintService } = await import('../services/BlueprintService'));
         ({ DatabaseService } = await import('../services/DatabaseService'));
@@ -125,6 +138,17 @@ describe('a deploy of a Git project that fails after its check passed', () => {
             return { commitSha: sha, dir };
         });
         return sha;
+    }
+
+    /** Run `fn` while Compose cannot parse the env and label files. */
+    async function unreadable<T>(fn: () => Promise<T>, when: 'always' | 'late' = 'always'): Promise<T> {
+        const flag = path.join(tmpDir, 'bin', 'unreadable');
+        await fsp.writeFile(flag, when);
+        try {
+            return await fn();
+        } finally {
+            await fsp.rm(flag);
+        }
     }
 
     function kept(): string {
@@ -214,15 +238,12 @@ describe('a deploy of a Git project that fails after its check passed', () => {
     });
 
     it('checks a rollout on the node that deploys it', async () => {
-        await fsp.writeFile(path.join(tmpDir, 'bin', 'unreadable'), '');
-        try {
-            expect(await blueprintOutcome(naming('env_file'))).toEqual({ status: 'failed', error: UNREADABLE_ENV_FILE, code: undefined });
+        await unreadable(async () => {
+            expect(await blueprintOutcome(naming('env_file'))).toEqual({ status: 'failed', error: messages.UNREADABLE_ENV_FILE, code: undefined });
             const remote = await applyLocal(`warn-remote-${counter}`, naming('env_file'), { allowGitManagedContent: true });
-            expect(remote.body.error).toBe(UNREADABLE_ENV_FILE);
+            expect(remote.body.error).toBe(messages.UNREADABLE_ENV_FILE);
             expect(kept()).not.toContain(NAME);
-        } finally {
-            await fsp.rm(path.join(tmpDir, 'bin', 'unreadable'));
-        }
+        });
     });
 
     /** A stack of an earlier rollout that names a host file. */
@@ -260,20 +281,177 @@ describe('a deploy of a Git project that fails after its check passed', () => {
 
     it('checks the project a rollout replaces before it is captured', async () => {
         const { stackName, dir } = await earlierRollout();
-        await fsp.writeFile(path.join(tmpDir, 'bin', 'unreadable'), '');
-        try {
+        await unreadable(async () => {
             const remote = await applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true });
-            expect(remote.body.error).toBe(UNREADABLE_ENV_FILE);
+            expect(remote.body.error).toBe(messages.UNREADABLE_ENV_FILE);
             expect(kept()).not.toContain(NAME);
             expect(await fsp.readFile(path.join(dir, 'compose.yaml'), 'utf8')).toBe(naming('env_file'));
-        } finally {
-            await fsp.rm(path.join(tmpDir, 'bin', 'unreadable'));
-        }
+        });
     });
 
     it('shows warnings when the project names no env or label file', async () => {
         const { result } = await applied(`# next\n${WEB}`);
         expect(JSON.stringify(result)).toContain(REASON);
         expect(JSON.stringify(result)).toContain(OTHER_NAME);
+    });
+
+    /** Call a stack route as an admin. */
+    function call(method: 'get' | 'post', stackName: string, route: string) {
+        const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
+        return request(app)[method](`/api/stacks/${stackName}/${route}`).set('Authorization', `Bearer ${token}`).send(method === 'post' ? {} : undefined);
+    }
+
+    /** A stack folder that no Git source and no rollout put there. */
+    async function localStack(compose: string): Promise<string> {
+        const stackName = `warn-local-${++counter}`;
+        const dir = path.join(process.env.COMPOSE_DIR!, stackName);
+        await fsp.mkdir(dir);
+        await fsp.writeFile(path.join(dir, 'compose.yaml'), compose);
+        return stackName;
+    }
+
+    const unreadableMessage = (key: string) => (key === 'env_file' ? messages.UNREADABLE_ENV_FILE : messages.UNREADABLE_PROJECT);
+
+    it.each(keys)('says what to check when an action reads a host %s that Compose cannot parse', async (key) => {
+        const { stackName } = await applied(naming(key));
+        await unreadable(async () => {
+            const deploy = await call('post', stackName, 'deploy');
+            expect(deploy.body.error).toContain(unreadableMessage(key));
+            const answers = [JSON.stringify(deploy.body)];
+            for (const route of [
+                'update', 'pull-images', 'services/web/update', 'down', 'restart', 'stop', 'start', 'rollback', 'backup',
+                'update-preview', 'preflight/run', 'drift/recheck',
+            ]) {
+                const res = await call('post', stackName, route);
+                expect(res.text, route).not.toContain('Cannot ');
+                answers.push(res.text);
+            }
+            for (const route of ['env-inventory', 'update-readiness', 'rollback-readiness', 'update-preview', 'preflight']) {
+                const res = await call('get', stackName, route);
+                expect(res.text, route).not.toContain('Cannot ');
+                answers.push(res.text);
+            }
+            for (const answer of answers) expect(answer).not.toContain(NAME);
+        });
+        expect(kept()).not.toContain(NAME);
+    });
+
+    it.each(keys)('says so in the progress stream when it leaves out what Compose writes about a host %s', async (key) => {
+        const { stackName } = await applied(naming(key));
+        const sent: string[] = [];
+        const ws = { readyState: WebSocket.OPEN, send: (text: string) => { sent.push(text); } } as unknown as WebSocket;
+        await unreadable(() => expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(unreadableMessage(key)), 'late');
+        const stream = sent.join('');
+        expect(stream.split(messages.LEFT_OUT_STREAM)).toHaveLength(2);
+        expect(stream).toContain(unreadableMessage(key));
+        expect(stream).not.toContain(NAME);
+    });
+
+    it.each(keys)('says what to check when the project itself is validated: %s', async (key) => {
+        const { stackName } = await applied(naming(key));
+        await unreadable(() => expect(ComposeService.getInstance(nodeId).validateExactComposeInvocation(stackName))
+            .rejects.toThrow(unreadableMessage(key)));
+    });
+
+    it('checks the services that the command names', async () => {
+        const { stackName } = await applied(naming('env_file'));
+        const argv = path.join(tmpDir, 'bin', 'argv');
+        await fsp.rm(argv);
+        await expect(ComposeService.getInstance(nodeId).updateService(stackName, 'web', false)).rejects.toThrow(REASON);
+        expect(await fsp.readFile(argv, 'utf8')).toMatch(/config --quiet web\n/);
+    });
+
+    it('shows what Compose writes about a stack that is not from Git', async () => {
+        const stackName = await localStack(naming('env_file'));
+        await unreadable(async () => {
+            const sent: string[] = [];
+            const ws = { readyState: WebSocket.OPEN, send: (text: string) => { sent.push(text); } } as unknown as WebSocket;
+            await expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(NAME);
+            expect(sent.join('')).toContain(NAME);
+            await expect(ComposeService.getInstance(nodeId).validateExactComposeInvocation(stackName)).rejects.toThrow(NAME);
+        }, 'late');
+    });
+
+    /** A project whose compose file names a variable without a value, and, with a default, the one in the host file. */
+    const withVariable = (compose: string) => compose.replace('image: nginx\n', `image: nginx\n    command: \${${OTHER_NAME}} \${${NAME}:-default}\n`);
+
+    interface Report {
+        findings: Array<{ ruleId: string; title: string }>;
+        coverage: { state: string; skipped: Array<{ ruleId: string; missing: string[] }> };
+    }
+    async function preflight(stackName: string) {
+        const res = await call('post', stackName, 'preflight/run');
+        expect(res.status).toBe(200);
+        const report = res.body as Report;
+        const gaps = report.coverage.skipped.filter(({ missing }) => missing.includes('env-file-variables')).map(({ ruleId }) => ruleId);
+        return { unset: report.findings.filter(({ ruleId }) => ruleId === 'env-unset'), gaps, state: report.coverage.state };
+    }
+
+    it('leaves the variables in a host env_file out of Compose Doctor, and says so', async () => {
+        const { stackName } = await applied(withVariable(naming('env_file')));
+        const { unset, gaps, state } = await preflight(stackName);
+        // The compose files are still checked.
+        expect(unset.map(({ title }) => title)).toEqual([`Unset variable ${OTHER_NAME}`]);
+        expect(gaps).toEqual(['env-unset', 'env-literal-dollar']);
+        expect(state).toBe('partial');
+    });
+
+    it('checks no variables in Compose Doctor when the project reads a label file, and says so', async () => {
+        const { stackName } = await applied(withVariable(naming('label_file')));
+        const { unset, gaps, state } = await preflight(stackName);
+        expect(unset).toEqual([]);
+        expect(gaps).toEqual(['env-unset', 'env-literal-dollar']);
+        expect(state).toBe('partial');
+    });
+
+    it('checks every variable in Compose Doctor when a Git project names no such file, or the stack is not from Git', async () => {
+        const { stackName } = await applied(withVariable(`# next\n${WEB}`));
+        for (const name of [stackName, await localStack(withVariable(WEB))]) {
+            const { unset, gaps } = await preflight(name);
+            expect(JSON.stringify(unset)).toContain(OTHER_NAME);
+            expect(gaps).toEqual([]);
+        }
+        const { gaps } = await preflight(await localStack(naming('env_file')));
+        expect(gaps).toEqual([]);
+    });
+
+    it.each(keys)('counts only a variable of the compose files as missing in the environment inventory: %s', async (key) => {
+        const { stackName } = await applied(withVariable(naming(key)));
+        const res = await call('get', stackName, 'env-inventory');
+        const items = (res.body as { items: Array<{ key: string; status: string }> }).items;
+        expect(items.filter((item) => item.status === 'missing').map((item) => item.key)).toEqual([OTHER_NAME]);
+    });
+
+    it('says what to check when the project a rollback replaces cannot be read', async () => {
+        const { stackName } = await earlierRollout();
+        const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+        const { restoreTargetToGeneration } = await import('../services/gitops/rolloutRecovery');
+        const recovery = StackUpdateRecoveryService.getInstance();
+        const candidate = await recovery.captureCandidate({
+            nodeId, stackName, createdBy: 'blueprint-rollout', operationKind: 'deployment',
+            gitopsBinding: { gitops_generation_id: 'earlier', gitops_artifact_set_id: null, gitops_source_acceptance_ref: null },
+        });
+        vi.spyOn(recovery, 'getCurrent').mockReturnValue(candidate);
+        await unreadable(async () => {
+            const local = await restoreTargetToGeneration({
+                app: { id: 'app' } as never, stackName, nodeId, generationId: 'earlier', actor: 'test', role: 'admin', scopedActions: [],
+            });
+            const route = await call('post', stackName, 'rollback');
+            for (const text of [JSON.stringify(local), route.text]) {
+                expect(text).toContain(messages.UNREADABLE_ENV_FILE);
+                expect(text).not.toContain(NAME);
+            }
+        });
+        expect(kept()).not.toContain(NAME);
+    });
+
+    it('knows a finished rollout by its marker', async () => {
+        const { stackName, dir } = await earlierRollout();
+        const deploy = () => ComposeService.getInstance(nodeId).deployStack(stackName).then(() => '', (e: Error) => e.message);
+        await unreadable(async () => {
+            expect(await deploy()).toContain(NAME);
+            await fsp.writeFile(path.join(dir, '.blueprint.json'), JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 1, applicationId: 'app' }));
+            expect(await deploy()).toContain(messages.UNREADABLE_ENV_FILE);
+        });
     });
 });

@@ -72,14 +72,18 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
 
   // Render the effective model: the authoritative injected-key set and the
   // unset/missing-required signal. Failure path materializes no values.
-  const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
+  const composeService = ComposeService.getInstance(nodeId);
+  const result = await composeService.renderConfig(stackName);
   const missingRequired = new Set(parseMissingRequiredVars(result.stderr));
   let renderable = false;
+  let warningsRead = false;
   let unsetVars = new Set<string>();
   const effectiveKeys = new Set<string>();
   const effectiveKeysByService = new Map<string, Set<string>>();
   if (result.rendered !== null) {
-    const rawUnset = parseUnsetEnvVars(result.stderr);
+    const warnings = result.warningsLeftOut ? await composeService.composeFileWarnings(stackName) : result.stderr;
+    warningsRead = warnings !== null;
+    const rawUnset = parseUnsetEnvVars(warnings ?? '');
     const envFileKeys: string[] = [];
     for (const file of sources.envFiles) {
       if (!file.resolvedPath || file.existence !== 'present') continue;
@@ -183,11 +187,12 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
     }
 
     // Compose's own resolution is authoritative for unset/empty required vars; the
-    // heuristic only fills in when the model could not be rendered for other reasons.
+    // heuristic only fills in when the model could not be rendered for other
+    // reasons, or when its warnings are not read.
     const refUndefinedUnshelled = usedForInterpolation && !hasDefault && !alternate && locationCount === 0 && !shellHas(key);
     const missing = missingRequired.has(key)
       || (renderable && unsetVars.has(key))
-      || (!renderable && refUndefinedUnshelled);
+      || (!(renderable && warningsRead) && refUndefinedUnshelled);
     const unpersisted = usedForInterpolation && locationCount === 0 && !missing && shellHas(key);
     const unused = dotenvKeys.has(key) && !usedForInterpolation && !injected;
 

@@ -225,6 +225,9 @@ export interface PreflightContext {
    *  resolution failed or a file is unreadable; it gates the env rules so the
    *  gap is reported as partial coverage instead of a silent pass. */
   envContextAvailable: boolean;
+  /** False when the variables inside the env and label files were left out, so
+   *  the unset-variable data covers the compose files at most. */
+  envFileVariablesChecked: boolean;
   /** True when this stack is the running Sencho instance on the node. */
   isSelfStack: boolean;
   /** True when the stack is opted into Sencho Mesh, so its services join the

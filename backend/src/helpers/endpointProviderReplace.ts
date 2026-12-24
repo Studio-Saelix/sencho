@@ -89,6 +89,8 @@ export interface ProviderReplacePlan {
   pruneOnUpdate: boolean;
   providerReadySeconds: number;
   ackSeconds: number;
+  /** Said in place of what Compose writes when a command fails, for a project from Git. */
+  composeFailureText?: string;
 }
 
 export type StageResult =

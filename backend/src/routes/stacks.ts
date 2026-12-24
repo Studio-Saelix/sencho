@@ -60,6 +60,7 @@ import {
   type DriftFindingFacts,
 } from '../services/driftDismissals';
 import { MAX_TARGET_COUNT, readDismissalMode } from '../helpers/dismissalMode';
+import { runAsGitProject } from '../helpers/gitComposeOutput';
 import { ComposeDoctorService } from '../services/ComposeDoctorService';
 import { RULE_IDS, isPreflightNoteFinding } from '../services/preflight/rules';
 import { parseServiceImages, isPreflightAckActive } from '../utils/preflight-ack-filter';
@@ -3691,10 +3692,13 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
   // The live root and overrides are asked here, never a COMPOSE_FILE
   // selection.
   let recoveryUp = false;
+  let fromRollout = false;
   try {
     const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
     // `getCurrent` answers undefined, not null, when no generation is current.
-    recoveryUp = Boolean(StackUpdateRecoveryService.getInstance().getCurrent(req.nodeId, stackName));
+    const current = StackUpdateRecoveryService.getInstance().getCurrent(req.nodeId, stackName);
+    recoveryUp = Boolean(current);
+    fromRollout = Boolean(current?.gitops_generation_id);
     await FileSystemService.getInstance(req.nodeId).refuseIfComposeFenced(stackName, { pinsComposeFiles: recoveryUp });
   } catch (error) {
     if (isDataRestoreFenceError(error)) {
@@ -3705,7 +3709,9 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     res.status(500).json({ error: getErrorMessage(error, 'Rollback failed.'), failureClass: 'pre_mutation' });
     return;
   }
-  if (await refuseIfDockerEndpoint(req, res, stackName, { kind: 'update' }, { pinsComposeFiles: recoveryUp })) return;
+  if (await runAsGitProject(fromRollout, stackName, () => (
+    refuseIfDockerEndpoint(req, res, stackName, { kind: 'update' }, { pinsComposeFiles: recoveryUp })
+  ))) return;
   // Rollback restores files and re-deploys, so it must hold the same per-stack
   // lock deploy/update use. Without it a rollback racing an in-flight deploy
   // would mutate the compose files and run a second `docker compose up` against

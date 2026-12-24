@@ -395,11 +395,11 @@ describe('Git source compose file shape', () => {
         type Key = 'env_file' | 'label_file';
         const service = (body: string) => `services:\n  web:\n    image: nginx\n${body}`;
         const envFilesUnread = (args: string[]) => args.includes('--no-env-resolution');
-        let messages: typeof import('../services/GitSourceService');
+        let messages: typeof import('../helpers/gitComposeOutput');
         let logged: string[];
 
         beforeAll(async () => {
-            messages = await import('../services/GitSourceService');
+            messages = await import('../helpers/gitComposeOutput');
         });
 
         beforeEach(() => {
@@ -531,8 +531,24 @@ describe('Git source compose file shape', () => {
         describe('in the stack folder', () => {
             let ComposeService: typeof import('../services/ComposeService').ComposeService;
 
+            const originalPath = process.env.PATH;
+
             beforeAll(async () => {
                 ({ ComposeService } = await import('../services/ComposeService'));
+                // Here `docker` accepts no project whose service files it reads, and quotes a file.
+                const bin = path.join(tmpDir, 'bin');
+                await fsp.mkdir(bin);
+                await fsp.writeFile(path.join(bin, 'docker'), [
+                    '#!/bin/sh',
+                    'case " $* " in *" --no-env-resolution "*) grep -q label_file: *.yaml || exit 0 ;; esac',
+                    `echo "zorp <<${QUOTED}>>" >&2; exit 1`,
+                    '',
+                ].join('\n'), { mode: 0o755 });
+                process.env.PATH = `${bin}${path.delimiter}${originalPath}`;
+            });
+
+            afterAll(() => {
+                process.env.PATH = originalPath;
             });
 
             /** An apply over a stack that runs `applied`. */
@@ -556,9 +572,6 @@ describe('Git source compose file shape', () => {
                     message: 'UNREADABLE_ENV_FILE' as const,
                 },
             ])('keeps the message of Docker Compose out of the rollback capture: $name', async ({ applied, message }) => {
-                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockImplementation(async (_stack, opts) => {
-                    if (!opts?.withoutEnvFiles) throw new Error(`zorp <<${QUOTED}>>`);
-                });
                 expect(await applyOver(applied)).toContain(messages[message]);
                 expectNothingKept();
             });
@@ -566,9 +579,6 @@ describe('Git source compose file shape', () => {
             it('keeps the message out of a deploy that reads an override file', async () => {
                 const stackName = `shape-deploy-${counter}`;
                 commit({ 'compose.yaml': WEB, 'compose.override.yaml': `services:\n  web:\n    env_file: ${OUTSIDE}\n` });
-                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockImplementation(async (_stack, opts) => {
-                    if (!opts?.withoutEnvFiles) throw new Error(`zorp <<${QUOTED}>>`);
-                });
                 vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
                     rendered: null, stderr: 'required variable NAME_IN_THE_FILE is missing a value', code: 1, timedOut: false,
                 });
@@ -581,7 +591,6 @@ describe('Git source compose file shape', () => {
             });
 
             it('treats a folder it cannot read like one that names both kinds of file', async () => {
-                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
                 const error = await applyOver(WEB, (dir) => fsp.writeFile(path.join(dir, '.env'), 'COMPOSE_FILE=other.yaml\n'));
                 expect(error).toContain(messages.UNREADABLE_PROJECT);
                 expectNothingKept();
@@ -592,7 +601,6 @@ describe('Git source compose file shape', () => {
                 commit({ 'compose.yaml': WEB });
                 await create(stackName);
                 await fsp.writeFile(path.join(process.env.COMPOSE_DIR!, stackName, 'compose.yaml'), utf16le(WEB));
-                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
                 await expect(GitSourceService.getInstance().assertDeployFilesReadable(stackName, NodeRegistry.getInstance().getDefaultNodeId()))
                     .rejects.toThrow(messages.UNREADABLE_PROJECT);
             });
@@ -601,7 +609,6 @@ describe('Git source compose file shape', () => {
                 const stackName = `shape-files-${counter}`;
                 commit({ 'compose.yaml': WEB, 'extra.yaml': `services:\n  web:\n    label_file: ${OUTSIDE}\n` });
                 await create(stackName, { composePaths: ['compose.yaml', 'extra.yaml'] });
-                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
                 await expect(GitSourceService.getInstance().assertDeployFilesReadable(stackName, NodeRegistry.getInstance().getDefaultNodeId()))
                     .rejects.toThrow(messages.UNREADABLE_PROJECT);
             });
@@ -610,7 +617,7 @@ describe('Git source compose file shape', () => {
                 const stackName = `shape-encrypted-${counter}`;
                 commit({ 'compose.yaml': service(`    label_file: ${OUTSIDE}\n`) });
                 await create(stackName);
-                const exact = vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error('refused'));
+                const exact = vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation');
                 const check = () => GitSourceService.getInstance().assertDeployFilesReadable(stackName, NodeRegistry.getInstance().getDefaultNodeId());
                 await expect(check()).rejects.toThrow(messages.UNREADABLE_PROJECT);
                 exact.mockClear();
@@ -625,7 +632,7 @@ describe('Git source compose file shape', () => {
                 expect(exact).not.toHaveBeenCalled();
             });
 
-            it('gives the reason of a refusal that Sencho wrote, and no cause with its own message', async () => {
+            it('gives the reason of a refusal that Sencho wrote', async () => {
                 const stackName = `shape-reasons-${counter}`;
                 commit({ 'compose.yaml': service(`    label_file: ${OUTSIDE}\n`) });
                 await create(stackName);
@@ -637,7 +644,7 @@ describe('Git source compose file shape', () => {
                     exact.mockRejectedValue(own);
                     expect(await refusal()).toBe(own);
                 }
-                exact.mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
+                exact.mockRestore();
                 const error = await refusal();
                 expect(error?.message).toBe(messages.UNREADABLE_PROJECT);
                 expect(error?.cause).toBeUndefined();

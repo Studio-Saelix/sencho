@@ -63,7 +63,7 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { runWithoutComposeWarnings } from '../helpers/composeWarnings';
+import { runAsGitProject } from '../helpers/gitComposeOutput';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 
 export type { StackRecoveryReplicaCapture, StackRecoveryServiceCapture } from './recoveryServicesJson';
@@ -1259,7 +1259,11 @@ export class StackUpdateRecoveryService {
       throw error;
     }
     try {
-      return await this.compensateUnderFileLease(generationId, row, composeUp, policyOptions);
+      // A restored Blueprint rollout has no Git source on this node, so the
+      // generation says that the project is from Git.
+      return await runAsGitProject(Boolean(row.gitops_generation_id), row.stack_name, () => (
+        this.compensateUnderFileLease(generationId, row, composeUp, policyOptions)
+      ));
     } finally {
       lease.release();
     }
@@ -1431,18 +1435,12 @@ export class StackUpdateRecoveryService {
       // pointer. A restore driven some other way resolves the same, and binding
       // on that would claim a workload nobody launched.
       let composeResult: ComposeMutationResult | void;
-      const overridePath = row.override_path;
-      const up = () => composeUp(
-        overridePath,
-        restoredInvocation,
-        recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
-      );
       try {
-        // A restored Blueprint rollout has no Git source on this node, so the
-        // generation says that the project is from Git.
-        const quiet = row.gitops_generation_id
-          && await (await import('./GitSourceService')).GitSourceService.getInstance().namesServiceFiles(row.stack_name, row.node_id);
-        composeResult = await (quiet ? runWithoutComposeWarnings(up) : up());
+        composeResult = await composeUp(
+          row.override_path,
+          restoredInvocation,
+          recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
+        );
       } finally {
         if (recoveryOverlay) {
           const { destroyGitOpsOverlay } = await import('./gitops/sops/prepareOverlay');

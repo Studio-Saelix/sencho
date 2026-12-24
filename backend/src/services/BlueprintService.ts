@@ -28,7 +28,7 @@ import { getRegistryDeliveryLockContext } from '../helpers/registryDeliveryConte
 import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { runWithoutComposeWarnings } from '../helpers/composeWarnings';
+import { runAsGitProject } from '../helpers/gitComposeOutput';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -387,7 +387,11 @@ export class BlueprintService {
             blueprint,
             node,
             composeContent,
-            marker: this.buildMarker(blueprint, binding),
+            marker: {
+                ...this.buildMarker(blueprint, binding),
+                // On the node, this says that the project is from Git.
+                ...(app.target_mode === 'blueprint' ? { applicationId: app.id } : {}),
+            },
             auditPath: `/api/blueprints/${blueprint.id}/enforce-reapply`,
             digestPins,
         });
@@ -1670,7 +1674,7 @@ export class BlueprintService {
         const fs = FileSystemService.getInstance(nodeId);
         const gitSources = options.fromGit ? (await import('./GitSourceService')).GitSourceService.getInstance() : null;
         let policyEvidence: AllowedPolicyEvidence | undefined;
-        const lock = await StackOpLockService.getInstance().runExclusive(
+        const lock = await runAsGitProject(options.fromGit === true, stackName, () => StackOpLockService.getInstance().runExclusive(
             nodeId, stackName, 'deploy', 'system',
             async () => {
                 let createdStack = false;
@@ -1793,7 +1797,7 @@ export class BlueprintService {
                     });
                     const applyGate = await assertPolicyGateAllows(stackName, nodeId, applyPolicyOptions);
                     ({ policyEvidence } = applyGate);
-                    const deploy = () => ComposeService.getInstance(nodeId).deployStack(
+                    await ComposeService.getInstance(nodeId).deployStack(
                         stackName,
                         undefined,
                         false,
@@ -1812,7 +1816,6 @@ export class BlueprintService {
                             applyGate.noPullOnUp,
                         ),
                     );
-                    await (await gitSources?.namesServiceFiles(stackName, nodeId) ? runWithoutComposeWarnings(deploy) : deploy());
                     if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                         if (!StackUpdateRecoveryService.getInstance().markImmediateVerified(recoveryId)) {
@@ -1843,10 +1846,8 @@ export class BlueprintService {
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
                                 async (overridePath, invocation, overlay) => {
-                                    const up = () => ComposeService.getInstance(nodeId)
+                                    await ComposeService.getInstance(nodeId)
                                         .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
-                                    // The restored project can name other files than the new one.
-                                    await (options.fromGit ? runWithoutComposeWarnings(up) : up());
                                 },
                             );
                             // The compose file this apply found is not the
@@ -1907,7 +1908,7 @@ export class BlueprintService {
                 }
             },
             getRegistryDeliveryLockContext(),
-        );
+        ));
         return lock.ran ? { ran: true, ...(policyEvidence ? { policyEvidence } : {}) } : { ran: false, existingAction: lock.existing.action };
     }
 

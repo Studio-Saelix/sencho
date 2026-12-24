@@ -410,6 +410,7 @@ export class ComposeDoctorService {
     let model: EffectiveModel | null = null;
     let unsetEnvVars: string[] = [];
     let literalDollarWarnings: LiteralDollarWarning[] = [];
+    let envFileVariablesChecked = true;
     let missingEnvFiles: MissingEnvFile[] = [];
 
     // The env context is the resolved env sources plus the key names of every
@@ -436,12 +437,17 @@ export class ComposeDoctorService {
     const envContextAvailable = envContext !== null;
 
     try {
-      const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
+      const composeService = ComposeService.getInstance(nodeId);
+      const result = await composeService.renderConfig(stackName);
       if (result.rendered !== null) {
         // Unset-variable warnings come from stderr and do not depend on the
         // model parsing, so capture them before attempting the parse, so a parse
         // failure does not also suppress the env-unset findings.
-        const rawUnset = parseUnsetEnvVars(result.stderr);
+        // For a project from Git, the variables inside its env and label files
+        // are not among them: a name there can be part of a value.
+        envFileVariablesChecked = !result.warningsLeftOut;
+        const warnings = result.warningsLeftOut ? await composeService.composeFileWarnings(stackName) : result.stderr;
+        const rawUnset = parseUnsetEnvVars(warnings ?? '');
         if (envContext) {
           const classified = classifyUnsetEnvVars(rawUnset, envContext.sources, envContext.fileKeys);
           unsetEnvVars = classified.intentional;
@@ -518,6 +524,7 @@ export class ComposeDoctorService {
       hasAccessUrls,
       exposureAvailable,
       envContextAvailable,
+      envFileVariablesChecked,
       isSelfStack: selfStack,
       meshManaged,
       healthchecks,

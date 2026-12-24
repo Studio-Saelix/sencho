@@ -363,10 +363,11 @@ describe('git-source apply recovery (R1)', () => {
     expect(mockAbandon).not.toHaveBeenCalled();
   });
 
-  it('does not repeat what Compose says of the applied files when it does not accept them', async () => {
+  it('does not deploy the applied files when Compose does not accept them', async () => {
+    const { UNREADABLE_PROJECT } = await import('../helpers/gitComposeOutput');
     // The check before the capture passes; the one before the deploy fails.
-    mockValidateExact.mockResolvedValueOnce(undefined).mockRejectedValue(new Error('zorp <<line-of-the-file>>'));
-    const { GitSourceService, UNREADABLE_PROJECT } = await import('../services/GitSourceService');
+    mockValidateExact.mockResolvedValueOnce(undefined).mockRejectedValue(new Error(UNREADABLE_PROJECT));
+    const { GitSourceService } = await import('../services/GitSourceService');
     const svc = GitSourceService.getInstance();
     stubApplyPath(svc as never);
 

@@ -12,6 +12,7 @@ export type EvidenceRequirement =
   | 'source'
   | 'effective-model'
   | 'env-context'
+  | 'env-file-variables'
   | 'node-state'
   | 'exposure-context'
   | 'compose-version';
@@ -29,6 +30,7 @@ export const REQUIREMENT_LABEL: Record<EvidenceRequirement, string> = {
   source: 'compose file unreadable',
   'effective-model': 'rendered model unavailable',
   'env-context': 'env files unreadable',
+  'env-file-variables': 'variables in env and label files left out',
   'node-state': 'node state unavailable',
   'exposure-context': 'exposure settings unreadable',
   'compose-version': 'Compose version unknown',

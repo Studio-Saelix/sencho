@@ -15,6 +15,8 @@ import {
 } from '../helpers/selfUpdateEligibility';
 import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './DockerEndpointProvider';
 import { isDebugEnabled } from '../utils/debug';
+import { gitServiceFileKeys, OWN_PROJECT_FAILURE } from '../helpers/gitComposeOutput';
+import { NodeRegistry } from './NodeRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import {
@@ -201,7 +203,8 @@ export function buildComposeReadArgs(workingDir: string, imageName: string, conf
  * update never runs. The recreate writes the error file only on failure; the
  * optional prune request marker runs only on success, so the branches never
  * overlap. The helper never prunes: the new gateway process consumes the marker
- * so the verified prune can read rollback holds.
+ * so the verified prune can read rollback holds. `composeFailureText` replaces
+ * what Compose writes when the recreate fails.
  */
 export function buildSelfUpdateComposeCmd(
   fFlags: string[],
@@ -214,6 +217,7 @@ export function buildSelfUpdateComposeCmd(
   successMarkerContent = '{"ok":true}',
   pruneMarkerFile = POST_UPDATE_PRUNE_FILE,
   prunePendingFile = POST_UPDATE_PRUNE_PENDING_FILE,
+  composeFailureText?: string,
 ): string {
   // --no-deps: only Sencho is recreated, never a dependency Compose would
   // otherwise restart with it (such as the proxy carrying the Docker API).
@@ -232,6 +236,7 @@ export function buildSelfUpdateComposeCmd(
       : []),
     recreate,
     'ec=$?',
+    ...(composeFailureText ? [`if [ $ec -ne 0 ]; then echo ${shQuote(composeFailureText)} > ${stderrTmp}; fi`] : []),
     `if [ $ec -ne 0 ]; then { echo "exit=$ec"; cat ${stderrTmp}; } > ${errorFile} 2>/dev/null; fi`,
     ...(pruneOnUpdate
       ? [`if [ $ec -ne 0 ]; then rm -f ${shQuote(prunePendingFile)} 2>/dev/null || true; fi`]
@@ -1306,7 +1311,7 @@ class SelfUpdateService {
       await this.runEndpointProviderReplacement(env, options.endpointProvider, 'update', composeCopy ?? null);
       return;
     }
-    this.spawnHelper(env, this.helperEnvKeys(env), composeCopy, options?.successMarkerFile, options?.successMarkerContent);
+    await this.spawnHelper(env, this.helperEnvKeys(env), composeCopy, options?.successMarkerFile, options?.successMarkerContent);
   }
 
   /**
@@ -1348,7 +1353,8 @@ class SelfUpdateService {
     } catch (error) {
       const stderr = (error as { stderr?: Buffer | string })?.stderr?.toString().trim();
       const stdout = (error as { stdout?: Buffer | string })?.stdout?.toString().trim();
-      const detail = stderr || stdout || (error as Error).message || 'Compose configuration validation failed.';
+      const detail = await this.composeFailureText()
+        ?? (stderr || stdout || (error as Error).message || 'Compose configuration validation failed.');
       if (options?.endpointProvider) {
         this.refuseEndpointProviderReplacement(`Nothing was stopped. ${detail}`);
       } else {
@@ -1364,7 +1370,7 @@ class SelfUpdateService {
       await this.runEndpointProviderReplacement(env, options.endpointProvider, 'reapply', null);
       return;
     }
-    this.spawnHelper(env, envKeys, undefined, options?.successMarkerFile, options?.successMarkerContent, false);
+    await this.spawnHelper(env, envKeys, undefined, options?.successMarkerFile, options?.successMarkerContent, false);
   }
 
   /** Whether Update and Reapply can also recreate the container carrying this node's Docker API. */
@@ -1488,6 +1494,7 @@ class SelfUpdateService {
       pruneOnUpdate: mode === 'update' && DatabaseService.getInstance().getGlobalSettings()['prune_on_update'] === '1',
       providerReadySeconds: PROVIDER_READY_SECONDS,
       ackSeconds: PROVIDER_ACK_SECONDS,
+      composeFailureText: await this.composeFailureText(),
     };
 
     try {
@@ -1609,20 +1616,35 @@ class SelfUpdateService {
   }
 
   /**
+   * What to say when Compose fails for Sencho's own project, or undefined when
+   * its message can be shown: it can quote an env or label file, and for a
+   * project from Git Sencho does not repeat such a file.
+   */
+  private async composeFailureText(): Promise<string | undefined> {
+    const { project, workingDir } = this.composeContext!;
+    const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+    for (const stackName of new Set([path.basename(workingDir), ...(project ? [project] : [])])) {
+      if ((await gitServiceFileKeys(stackName, nodeId)).length > 0) return OWN_PROJECT_FAILURE;
+    }
+    return undefined;
+  }
+
+  /**
    * Spawn the "last breath" helper container that recreates Sencho (and, when a
    * repin is staged, copies the rewritten compose file onto the host first).
    * Runs attached (no -d): if the recreate fails before it kills us, execFile's
    * callback receives the helper's exit code and stderr directly.
    */
-  private spawnHelper(
+  private async spawnHelper(
     env: NodeJS.ProcessEnv,
     envKeys: ReadonlyArray<string>,
     composeCopy?: ComposeCopy,
     successMarkerFile?: string,
     successMarkerContent?: string,
     pruneOnUpdateOverride?: boolean,
-  ): void {
+  ): Promise<void> {
     if (!this.composeContext) return;
+    const composeFailureText = await this.composeFailureText();
     const { workingDir, configFiles, serviceName, imageName, dataDirHost, hostBindMounts } = this.composeContext;
 
     console.log('[SelfUpdate] Spawning updater container... (last breath)');
@@ -1646,6 +1668,9 @@ class SelfUpdateService {
       composeCopy,
       successMarkerFile,
       successMarkerContent,
+      undefined,
+      undefined,
+      composeFailureText,
     );
     const args = buildSelfUpdateRunArgs({ workingDir, imageName, dataDirHost, hostBindMounts, repinWritable: !!composeCopy, envKeys }, composeCmd);
 

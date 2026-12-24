@@ -294,6 +294,8 @@ describe('runtime repair reads the target\'s acknowledged generation', () => {
       deploySpy.mock.calls[0]?.[0]?.composeContent,
       'a repair must restore the generation the target acknowledged, not the newest accepted one',
     ).toBe(OLD_COMPOSE);
+    // The marker keeps saying which application the project comes from.
+    expect(deploySpy.mock.calls[0]?.[0]?.marker.applicationId).toBe(fixture.appId);
   });
 
   it('holds without deploying once the target\'s rollout generation is superseded', async () => {
