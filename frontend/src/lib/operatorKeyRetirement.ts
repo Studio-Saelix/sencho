@@ -7,26 +7,13 @@
  */
 export type RetirementState = 'enforced' | 'pending' | 'cannot_enforce' | 'unknown';
 
-export interface RetirementNodeEntry {
-    nodeId: number;
-    name: string;
-    state: RetirementState;
-}
-
-export interface HubKeyView {
-    kid: string;
-    fingerprint: string;
-    retiredAt: number | null;
-    active: boolean;
-    nodes: RetirementNodeEntry[];
-}
-
 export interface RetiredKeyOnNode {
     kid: string;
-    fingerprint: string;
-    retiredAt: number | null;
     state: RetirementState;
 }
+
+/** The first Pilot release that stops accepting a retired hub key. */
+export const MIN_PILOT_RETIREMENT_VERSION = '0.98.7';
 
 const STATES: ReadonlySet<string> = new Set(['enforced', 'pending', 'cannot_enforce', 'unknown']);
 
@@ -35,49 +22,13 @@ function parseState(value: unknown): RetirementState {
     return typeof value === 'string' && STATES.has(value) ? (value as RetirementState) : 'unknown';
 }
 
-function parseNodes(value: unknown): RetirementNodeEntry[] {
-    if (!Array.isArray(value)) return [];
-    return value.flatMap((entry): RetirementNodeEntry[] => {
-        const item = entry as Partial<RetirementNodeEntry> | null;
-        if (!item || typeof item !== 'object' || typeof item.nodeId !== 'number') return [];
-        return [{
-            nodeId: item.nodeId,
-            name: typeof item.name === 'string' ? item.name : '',
-            state: parseState(item.state),
-        }];
-    });
-}
-
-/** Read the key listing, or throw when the response is not a key listing at all. */
-export function parseHubKeyListing(body: unknown): HubKeyView[] {
-    const keys = (body as { keys?: unknown } | null)?.keys;
-    if (!Array.isArray(keys)) throw new Error('The hub returned an unreadable key listing.');
-    return keys.flatMap((raw): HubKeyView[] => {
-        const key = raw as Partial<HubKeyView> | null;
+/** Read the retired keys the hub lists for one node. */
+export function parseRetiredKeys(value: readonly unknown[]): RetiredKeyOnNode[] {
+    return value.flatMap((raw): RetiredKeyOnNode[] => {
+        const key = raw as Partial<RetiredKeyOnNode> | null;
         if (!key || typeof key !== 'object' || typeof key.kid !== 'string') return [];
-        return [{
-            kid: key.kid,
-            fingerprint: typeof key.fingerprint === 'string' ? key.fingerprint : '',
-            retiredAt: typeof key.retiredAt === 'number' ? key.retiredAt : null,
-            active: key.active === true,
-            nodes: parseNodes(key.nodes),
-        }];
+        return [{ kid: key.kid, state: parseState(key.state) }];
     });
-}
-
-/**
- * Each retired key as it stands on one node. A node the hub did not list for a
- * retired key is `unknown`: silence is never evidence that the key is refused.
- */
-export function retiredKeysOnNode(keys: readonly HubKeyView[], nodeId: number): RetiredKeyOnNode[] {
-    return keys
-        .filter((key) => key.retiredAt !== null)
-        .map((key) => ({
-            kid: key.kid,
-            fingerprint: key.fingerprint,
-            retiredAt: key.retiredAt,
-            state: key.nodes.find((entry) => entry.nodeId === nodeId)?.state ?? 'unknown',
-        }));
 }
 
 export const RETIREMENT_STATE_LABEL: Record<RetirementState, string> = {
@@ -104,7 +55,7 @@ export function retirementStateLine(state: RetirementState, nodeMode?: string | 
             return 'This node can enforce the retirement but still trusts the key. It stops at the next authenticated connect.';
         case 'cannot_enforce':
             return nodeMode === 'pilot_agent'
-                ? 'This node cannot retire keys and still accepts this key. Update the node, then reconnect it.'
+                ? pilotCannotEnforceLine('this key')
                 : `This node runs a version that cannot receive a retirement from the hub, so it still accepts this key. Update the node to 0.100.0 or later and the hub sends it the retirement. Until then, remove the retired pin on the node itself with DELETE /api/operator-trust/trusted-hubs/${kid ?? '<kid>'}.`;
         case 'unknown':
             if (nodeMode === 'proxy') {
@@ -112,6 +63,14 @@ export function retirementStateLine(state: RetirementState, nodeMode?: string | 
             }
             return 'The hub has no report from this node yet, so it cannot say whether the node still accepts this key.';
     }
+}
+
+/** The Fleet card status for a Pilot that cannot stop accepting a retired hub key. */
+export const PILOT_CANNOT_ENFORCE_LABEL = 'Key retirement cannot be enforced';
+
+/** `accepted` names what the node still accepts: one key in the panel, a count on the card. */
+export function pilotCannotEnforceLine(accepted: string): string {
+    return `This node has not confirmed that it can retire keys, so it still accepts ${accepted}. Update it to ${MIN_PILOT_RETIREMENT_VERSION} or later if it is older, and reconnect it.`;
 }
 
 /** An update is the remedy for any node that cannot enforce retirement, Pilot or proxy. */

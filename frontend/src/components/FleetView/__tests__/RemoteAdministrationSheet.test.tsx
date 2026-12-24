@@ -37,6 +37,7 @@ function identity(overrides: Partial<OperatorIdentityView> = {}): OperatorIdenti
         activeKid: ACTIVE_KID,
         activeFingerprint: ACTIVE_FP,
         retiredKids: ['hk_retired'],
+        retiredKeys: [],
         state: 'pinned',
         ...overrides,
     };
@@ -102,24 +103,12 @@ function reads(identityBody: OperatorIdentityView, pinBody: OperatorPinView | nu
 
 const RETIRED_KID = 'hk_fedcba9876543210fedcba9876543210';
 
-function readsWithKeys(keys: unknown[] | null, identityBody: OperatorIdentityView = identity()) {
-    apiFetchMock.mockImplementation((url: string) => {
-        if (url.endsWith('/operator-identity')) return json(200, identityBody);
-        if (url.endsWith('/operator-trust/hub-keys')) {
-            return keys === null ? json(500, { error: 'boom' }) : json(200, { activeKid: ACTIVE_KID, keys });
-        }
-        return json(404, { error: 'not found' });
-    });
+function readsWithKeys(retiredKeys: unknown[]) {
+    reads(identity({ retiredKeys: retiredKeys as OperatorIdentityView['retiredKeys'] }));
 }
 
-function retiredKey(state: unknown, nodes?: unknown[]) {
-    return {
-        kid: RETIRED_KID,
-        fingerprint: ACTIVE_FP,
-        retiredAt: REPORTED_AT,
-        active: false,
-        nodes: nodes ?? [{ nodeId: NODE.id, name: NODE.name, state }],
-    };
+function retiredKey(state: unknown) {
+    return { kid: RETIRED_KID, state };
 }
 
 function renderPanel(overrides: Partial<React.ComponentProps<typeof RemoteAdministrationSheet>> = {}) {
@@ -470,24 +459,18 @@ describe('RemoteAdministrationSheet', () => {
             expect(row).not.toHaveTextContent(/refused|enforced by|no longer trusts/i);
         });
 
-        it('reads a node the hub did not list, and an unrecognised state, as unknown', async () => {
-            readsWithKeys([
-                retiredKey('enforced', [{ nodeId: 99, name: 'other', state: 'enforced' }]),
-                { ...retiredKey('totally_new'), kid: 'hk_00000000000000000000000000000001' },
-            ]);
+        it('reads an unrecognised state as unknown', async () => {
+            readsWithKeys([retiredKey('totally_new')]);
             renderPanel();
-            await waitFor(() => expect(screen.getAllByTestId('retired-key-row')).toHaveLength(2));
-            for (const row of screen.getAllByTestId('retired-key-row')) {
-                expect(row).toHaveAttribute('data-state', 'unknown');
-            }
-            expect(screen.getByTestId('retired-key-summary')).toHaveTextContent('may still accept 2 retired hub keys');
+            expect(await screen.findByTestId('retired-key-row')).toHaveAttribute('data-state', 'unknown');
+            expect(screen.getByTestId('retired-key-summary')).toHaveTextContent('may still accept 1 retired hub key');
         });
 
         it('tells a Pilot that cannot enforce to update then reconnect, and offers the update', async () => {
             readsWithKeys([retiredKey('cannot_enforce')]);
             renderPanel({ onUpdateNode: vi.fn() });
             const row = await screen.findByTestId('retired-key-row');
-            expect(row).toHaveTextContent('Update the node, then reconnect it.');
+            expect(row).toHaveTextContent('This node has not confirmed that it can retire keys, so it still accepts this key. Update it to 0.98.7 or later if it is older, and reconnect it.');
             expect(screen.getByTestId('retired-key-update')).toBeInTheDocument();
         });
 
@@ -530,12 +513,21 @@ describe('RemoteAdministrationSheet', () => {
             expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
         });
 
-        it('ignores the active key and shows nothing when no key is retired', async () => {
-            readsWithKeys([{ kid: ACTIVE_KID, fingerprint: ACTIVE_FP, retiredAt: null, active: true, nodes: [] }]);
+        it('shows nothing when no key is retired', async () => {
+            readsWithKeys([]);
             renderPanel();
             await screen.findByTestId('operator-active-kid');
-            await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/operator-trust/hub-keys', expect.anything()));
             expect(screen.queryByTestId('retired-key-states')).not.toBeInTheDocument();
+        });
+
+        it('needs no more than the node read that every node manager has', async () => {
+            // Every other request answers as it does for someone who is not an admin.
+            apiFetchMock.mockImplementation((url: string) => url === `/nodes/${NODE.id}/operator-identity`
+                ? json(200, identity({ retiredKeys: [{ kid: RETIRED_KID, state: 'cannot_enforce' }] }))
+                : json(403, { error: 'Admin access required.' }));
+            renderPanel();
+            expect(await screen.findByTestId('retired-key-row')).toHaveTextContent('Cannot be enforced');
+            expect(screen.queryByText(/could not read/i)).not.toBeInTheDocument();
         });
 
         it('offers the existing update action for a node that is behind and not for one that is current', async () => {
@@ -553,14 +545,14 @@ describe('RemoteAdministrationSheet', () => {
             expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
         });
 
-        it('says a failed read is not a pass and retries on demand', async () => {
+        it('shows no key state at all when the read fails, and shows it after a retry', async () => {
             const user = userEvent.setup();
-            readsWithKeys(null);
+            apiFetchMock.mockImplementation(() => json(500, { error: 'boom' }));
             renderPanel();
-            const error = await screen.findByTestId('retired-key-error');
-            expect(error).toHaveTextContent('This is not a pass');
+            await waitFor(() => expect(screen.getByTestId('status-answer')).toHaveAttribute('data-state', 'load_failed'));
+            expect(screen.queryByTestId('retired-key-states')).not.toBeInTheDocument();
             readsWithKeys([retiredKey('pending')]);
-            await user.click(within(error).getByRole('button', { name: /retry/i }));
+            await user.click(screen.getByRole('button', { name: /retry/i }));
             expect(await screen.findByTestId('retired-key-row')).toHaveAttribute('data-state', 'pending');
         });
 

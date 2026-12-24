@@ -280,6 +280,27 @@ export async function handlePilotTunnel(
   }
 
   acceptUpgrade(pilotTunnelWss, req, socket, head, async (ws) => {
+    // Taken with the keyring below, before anything is awaited: the hub reads it
+    // back as the moment that decides which keys this connect delivered.
+    const reportedAt = Date.now();
+    // Persist the key ids this connect reported, for the hub's advisory pin
+    // state. The values stay on the row after disconnect, matching
+    // `pilot_last_seen`; a later connect that sends no header clears them.
+    const storeKeyReport = () => {
+      try {
+        db.updateNode(decoded.nodeId!, {
+          operator_reported_key_ids: reportedKids === null ? null : reportedKids.join(','),
+          operator_reported_at: reportedKids === null ? null : reportedAt,
+          // Null beside a reported trusted list is meaningful: the agent sent
+          // no retired header, so it cannot enforce retirement.
+          operator_reported_retired_key_ids: reportedKids === null || reportedRetiredKids === null
+            ? null
+            : reportedRetiredKids.join(','),
+        });
+      } catch (error) {
+        console.error('[Pilot] Failed to persist reported operator key ids:', getErrorMessage(error, 'unknown'));
+      }
+    };
     try {
       ws.send(encodePilotJsonFrame({
         t: 'hello',
@@ -362,10 +383,16 @@ export async function handlePilotTunnel(
         } catch (error) {
           console.error('[Pilot] Failed to record the credential delivery failure:', getErrorMessage(error, 'unknown'));
         }
+      } else {
+        // The keyring may have gone out before the frame that failed.
+        storeKeyReport();
       }
       try { ws.close(1011, 'hello failed'); } catch { /* ignore */ }
       return;
     }
+
+    // Stored whether or not the tunnel registers: the node has the keyring now.
+    storeKeyReport();
 
     try {
       await PilotTunnelManager.getInstance().registerTunnel(
@@ -376,22 +403,6 @@ export async function handlePilotTunnel(
       );
       // Only a registered tunnel makes an earlier refusal history; one that hit the capacity limit did not connect.
       PilotEnrollmentAttempts.getInstance().clear(decoded.nodeId!);
-      // Persist the key ids this connect reported, for the hub's advisory pin
-      // state. The values stay on the row after disconnect, matching
-      // `pilot_last_seen`; a later connect that sends no header clears them.
-      try {
-        db.updateNode(decoded.nodeId!, {
-          operator_reported_key_ids: reportedKids === null ? null : reportedKids.join(','),
-          operator_reported_at: reportedKids === null ? null : Date.now(),
-          // Null beside a reported trusted list is meaningful: the agent sent
-          // no retired header, so it cannot enforce retirement.
-          operator_reported_retired_key_ids: reportedKids === null || reportedRetiredKids === null
-            ? null
-            : reportedRetiredKids.join(','),
-        });
-      } catch (error) {
-        console.error('[Pilot] Failed to persist reported operator key ids:', getErrorMessage(error, 'unknown'));
-      }
       // Verification is this connection and nothing else: the credential the
       // hub just accepted carried the current generation and the pilot-tunnel
       // audience. Persist that so an offline node keeps reading as current.
