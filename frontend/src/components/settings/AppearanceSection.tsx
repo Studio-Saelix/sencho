@@ -9,6 +9,7 @@ import { useDensity } from '@/hooks/use-density';
 import type { Density } from '@/hooks/use-density';
 import { useSidebarLayout, SIDEBAR_WIDTH, type SidebarMode } from '@/hooks/use-sidebar-layout';
 import { useAnatomyLayout, ANATOMY_WIDTH, type AnatomyMode } from '@/hooks/use-anatomy-layout';
+import { chosenPaneWidth } from '@/hooks/use-pane-layout-preference';
 import { useLogChipColorMode, type LogChipColorMode } from '@/hooks/use-log-chip-color-mode';
 import { useTopNavLabels } from '@/hooks/use-top-nav-labels';
 import { useTopNavAlign, type TopNavAlign } from '@/hooks/use-top-nav-align';
@@ -196,6 +197,12 @@ export function AppearanceSection({
         // eslint-disable-next-line react-hooks/set-state-in-effect -- re-sync the draft from the shared preference (reset, hydration, another tab)
         setAnatomyWidthDraft(anatomyWidth);
     }, [anatomyWidth]);
+    const anatomyEvenSplit = anatomyWidth === ANATOMY_WIDTH.default && anatomyWidthDraft === ANATOMY_WIDTH.default;
+    const commitAnatomyWidth = (picked: number): void => {
+        const next = chosenPaneWidth(picked, ANATOMY_WIDTH.default);
+        setAnatomyWidthDraft(next);
+        setAnatomyWidth(next);
+    };
     const [topNavLabels, setTopNavLabels] = useTopNavLabels();
     const [topNavAlign, setTopNavAlign] = useTopNavAlign();
     const [topNavMode, setTopNavMode] = useTopNavMode();
@@ -507,7 +514,7 @@ export function AppearanceSection({
             <SettingsSection title="Sidebar layout" kicker="your account">
                 <SettingsField
                     label="Sidebar mode"
-                    helper="Fixed keeps the stacks sidebar at a set width. Resizable makes the divider between the sidebar and the workspace draggable, on desktop, between 248 and 440 px. Reset sidebar layout restores Fixed and the default width."
+                    helper="Resizable, the default, makes the divider between the sidebar and the workspace draggable, on desktop, between 248 and 440 px. Fixed keeps the stacks sidebar at a set width."
                     align="start"
                 >
                     <SegmentedControl
@@ -541,7 +548,7 @@ export function AppearanceSection({
 
                 <SettingsField
                     label="Reset sidebar layout"
-                    helper="Restore the Fixed mode and default width; other appearance preferences are untouched."
+                    helper="Restore Resizable mode and the default width; other appearance preferences are untouched."
                     align="start"
                 >
                     <SettingsSecondaryButton type="button" onClick={resetSidebarLayout} aria-label="Reset sidebar layout">
@@ -554,7 +561,7 @@ export function AppearanceSection({
             <SettingsSection title="Stack detail layout" kicker="your account">
                 <SettingsField
                     label="Anatomy panel mode"
-                    helper="Fixed keeps the Stack details panes evenly divided. On desktop, Resizable keeps both panes at least 320 px wide, with a 4096 px Anatomy preference ceiling."
+                    helper="Resizable, the default, lets you drag the divider between the Stack details panes on desktop, keeping both at least 320 px wide, with a 4096 px Anatomy preference ceiling. Fixed keeps them evenly divided."
                     align="start"
                 >
                     <SegmentedControl
@@ -565,7 +572,7 @@ export function AppearanceSection({
                     />
                 </SettingsField>
 
-                <SettingsField label="Anatomy panel width" helper="Preferred Anatomy panel width while Resizable is active. Available Stack details space determines the live maximum.">
+                <SettingsField label="Anatomy panel width" helper="Preferred Anatomy panel width while Resizable is active. At the default, the two panes split evenly. Available Stack details space determines the live maximum.">
                     <div className="flex items-center gap-3">
                         <Slider
                             value={[anatomyWidthDraft]}
@@ -574,18 +581,19 @@ export function AppearanceSection({
                             step={PANE_WIDTH_STEP}
                             disabled={anatomyMode !== 'resizable'}
                             onValueChange={([v]) => setAnatomyWidthDraft(v)}
-                            onValueCommit={([v]) => setAnatomyWidth(v)}
+                            onValueCommit={([v]) => commitAnatomyWidth(v)}
                             aria-label="Anatomy panel width"
+                            thumbValueText={anatomyEvenSplit ? 'Even split' : undefined}
                         />
-                        <span className="w-16 shrink-0 text-right font-mono text-xs tabular-nums text-stat-subtitle">
-                            {anatomyWidthDraft} px
+                        <span className="w-20 shrink-0 text-right font-mono text-xs tabular-nums text-stat-subtitle">
+                            {anatomyEvenSplit ? 'Even split' : `${anatomyWidthDraft} px`}
                         </span>
                     </div>
                 </SettingsField>
 
                 <SettingsField
                     label="Reset Anatomy panel layout"
-                    helper="Restore Fixed mode and the default width; other appearance preferences are untouched."
+                    helper="Restore Resizable mode and the even split; other appearance preferences are untouched."
                     align="start"
                 >
                     <SettingsSecondaryButton type="button" onClick={resetAnatomyLayout} aria-label="Reset Anatomy panel layout">
