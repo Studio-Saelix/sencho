@@ -9,7 +9,7 @@ import { EventEmitter } from 'events';
 import os from 'os';
 import path from 'path';
 import type WebSocket from 'ws';
-import { WITHHELD_DECRYPTED_COMPOSE_OUTPUT } from '../helpers/decryptedComposeOutput';
+import { runWithDecryptedComposeOutput, WITHHELD_DECRYPTED_COMPOSE_OUTPUT } from '../helpers/decryptedComposeOutput';
 import { WITHHELD_DECRYPTED_RENDER_OUTPUT, WITHHELD_DECRYPTED_REQUIRED_ENV_OUTPUT } from '../helpers/decryptedComposeOutput';
 import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
 
@@ -1840,6 +1840,18 @@ describe('ComposeService - same-named Compose project', () => {
       expect(shown).toContain('Image nginx:1 Pulled');
       expect(shown).not.toContain(marker());
       expect(shown).not.toContain('Command exited with code 1');
+    });
+
+    it.each([
+      ['json', (name: string) => `{"error":true,"message":"external volume \\"${name}\\" not found"}\n`],
+      ['tty', (name: string) => `\u001b[?25h\u001b[0Gexternal volume "${name}" not found\r\n`],
+    ])('takes the stop after the images for what it is with %s progress, also when the output is withheld', async (_mode, stop) => {
+      compose({ step: () => [stop(marker()), 1] });
+      const ws = createMockWs();
+      await deploy(ws);
+      await runWithDecryptedComposeOutput({ stackName: 'my-stack', nodeId: 1 }, () => deploy(ws));
+      expect(commands().filter((line) => line === UP)).toHaveLength(2);
+      expect(ws.send.mock.calls.map(([text]) => String(text)).join('')).not.toContain(marker());
     });
 
     it.each([

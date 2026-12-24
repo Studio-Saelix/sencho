@@ -1003,7 +1003,9 @@ export class ComposeService {
       await this.execute(
         'docker', [...prefix, 'up', '--no-start', '--no-recreate', ...pullFlags], stackDir, ws, true,
         selected ? { ...env, COMPOSE_FILE: `${selected.files}${selected.separator}${file}`, COMPOSE_PATH_SEPARATOR: selected.separator } : env,
-        getComposeStallTimeoutMs(), undefined, undefined, `external volume "${marker}" not found`,
+        getComposeStallTimeoutMs(), undefined, undefined,
+        // With `COMPOSE_PROGRESS=json` the message is in a JSON string, with its quotes escaped.
+        new RegExp(`external volume \\\\?"${marker}\\\\?" not found`),
       );
     } finally {
       await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -1835,10 +1837,10 @@ export class ComposeService {
      */
     admitted?: FsWorkLeaseLike,
     /**
-     * Text of the failure this command is meant to end with. A non-zero exit
-     * after it counts as success, and its line is not shown.
+     * The failure this command is meant to end with. A non-zero exit after it
+     * counts as success, and its line is not shown.
      */
-    expectedFailure?: string,
+    expectedFailure?: RegExp,
   ): Promise<void> {
     const deliveryAbortSignal = getRegistryDeliveryContext()?.abortSignal;
     const effectiveAbortSignal = abortSignal ?? deliveryAbortSignal;
@@ -1984,10 +1986,11 @@ export class ComposeService {
 
       const onData = (data: Buffer) => {
         let text = data.toString();
+        // Before anything below withholds or changes the output.
         if (expectedFailure) {
           outputTail = (outputTail + text).slice(-4096);
-          endedAsExpected ||= outputTail.includes(expectedFailure);
-          text = text.split('\n').filter((line) => !line.includes(expectedFailure)).join('\n');
+          endedAsExpected ||= expectedFailure.test(outputTail);
+          text = text.split('\n').filter((line) => !expectedFailure.test(line)).join('\n');
         }
         if (withholdOutput) {
           // Compose echoes interpolated values back, so the chunk is dropped
