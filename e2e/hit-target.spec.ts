@@ -185,6 +185,96 @@ test.describe('hit-target check (phone screens)', () => {
     }
   });
 
+  test('stack detail: container view toggles and failed-read retries are 44px', async ({ page }) => {
+    // Two containers and three failed reads put the data-dependent actions on screen.
+    const container = (n: number) => ({ Id: `hit${n}`, Names: [`/${STACK}-web-${n}`], State: 'running', Status: 'Up 1 minute' });
+    await page.route(`**/api/stacks/${STACK}/containers*`, (route) => route.fulfill({ json: [container(1), container(2)] }));
+    for (const read of ['drift', 'dossier', 'storage']) {
+      await page.route(`**/api/stacks/${STACK}/${read}`, (route) => route.fulfill({ status: 500, json: { error: 'unavailable' } }));
+    }
+    // A same-tag rebuild puts the tappable hint in the update banner.
+    await page.route(`**/api/stacks/${STACK}/update-preview*`, (route) => route.fulfill({
+      json: {
+        stack_name: STACK,
+        images: [{
+          service: 'web', image: 'nginx', current_tag: '1.27', next_tag: null, has_update: true,
+          digest_update: true, tag_update: false, semver_bump: 'none', update_kind: 'digest',
+        }],
+        summary: {
+          has_update: true, primary_image: 'nginx', current_tag: '1.27', next_tag: null, semver_bump: 'none',
+          update_kind: 'digest', blocked: false, blocked_reason: null, check_status: 'ok',
+        },
+        build_services: [],
+        rollback_target: null,
+      },
+    }));
+    await loginAs(page);
+    await page.evaluate(async (name) => {
+      await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      await fetch('/api/stacks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ stackName: name }),
+      });
+    }, STACK);
+    try {
+      await page.goto(`/nodes/local/stacks/${STACK}`);
+      const segment = (name: RegExp) => page.getByRole('tab', { name }).or(page.getByRole('button', { name })).first();
+      await segment(/^health$/i).click();
+      await expect(page.getByRole('button', { name: 'Compact view' })).toBeVisible();
+      await expectNoViolations(page, 8);
+      await segment(/^compose$/i).click();
+      await expect(page.getByTestId('digest-rebuild-hint')).toBeVisible();
+      await expectNoViolations(page, 8);
+      for (const read of ['drift', 'dossier', 'storage']) {
+        await page.getByRole('tab', { name: new RegExp(`^${read}$`, 'i') }).click();
+        await expect(page.getByTestId(`${read}-retry-btn`)).toBeVisible();
+        const report = await measureHitTargets(page);
+        // A toast about the failed read floats over the panel until it times out;
+        // it is not part of the layout under test.
+        const inLayout = report.violations.filter((v) => !v.label.includes('Dismiss notification'));
+        expect(inLayout, formatViolations(report)).toEqual([]);
+      }
+    } finally {
+      await page.evaluate(async (name) => {
+        await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      }, STACK);
+    }
+  });
+
+  test('resources: the stack chips and severity badge on a shared image row are 44px', async ({ page }) => {
+    await page.route('**/api/security/image-summaries*', (route) => route.fulfill({
+      json: {
+        'nginx:1.27': {
+          image_ref: 'nginx:1.27', highest_severity: 'CRITICAL', scanned_at: 1, scan_id: 1,
+          total: 1, critical: 1, high: 0, medium: 0, low: 0, unknown: 0, fixable: 0,
+          secret_count: 0, misconfig_count: 0,
+        },
+      },
+    }));
+    await page.route('**/api/system/resources*', (route) => route.fulfill({
+      json: {
+        images: [{
+          Id: `sha256:${'a'.repeat(64)}`, RepoTags: ['nginx:1.27'], Size: 1024, Containers: 1,
+          usedByStacks: [STACK, `${STACK}-two`], managedBy: STACK, managedStatus: 'managed', isSencho: false, rollbackProtected: false,
+        }],
+        volumes: [],
+        networks: [],
+      },
+    }));
+    await loginAs(page);
+    await page.goto('/nodes/local/resources');
+    const first = page.getByRole('button', { name: STACK, exact: true });
+    // The image table scrolls sideways on a phone; bring the chips into view.
+    await first.scrollIntoViewIfNeeded();
+    await expect(page.getByRole('button', { name: /critical/i })).toBeVisible();
+    const report = await measureHitTargets(page);
+    const inRow = (label: string) => label.includes(STACK) || /critical/i.test(label);
+    expect(report.measured.filter((m) => inRow(m.label))).toHaveLength(3);
+    expect(report.violations.filter((v) => inRow(v.label)), formatViolations(report)).toEqual([]);
+  });
+
   test('Support Sencho card: dismiss, open and snooze actions are 44px', async ({ page }) => {
     const supportState = (userId: number) => ({
       userId, campaignId: 'hit-target', enabled: true, eligible: true, eligibleAt: 1, status: 'active',

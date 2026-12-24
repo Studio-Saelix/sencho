@@ -197,7 +197,7 @@ export function NodeSwitcher({ onManageNodes, compact = false }: NodeSwitcherPro
                             setOpen(false);
                             onManageNodes();
                         }}
-                        className="flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-stat-value transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+                        className="max-md:min-h-11 flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-stat-value transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
                     >
                         <Settings2 className="h-4 w-4 text-stat-icon" strokeWidth={1.5} />
                         <span className="flex-1 truncate">Manage nodes</span>

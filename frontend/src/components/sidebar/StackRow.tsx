@@ -14,6 +14,7 @@ import { openGitOpsWorkplace } from '@/components/gitops/portfolio/portfolioNavi
 import { SOURCE_STATE_LOOKUP } from '@/lib/gitopsState';
 import type { GitOpsSourceStatus } from '@/types/gitops';
 import { cardActionLabel } from '@/lib/a11yLabels';
+import { hitTarget } from '@/lib/hit-target';
 
 interface StackRowProps {
   file: string;
@@ -204,6 +205,7 @@ export function StackRow(props: StackRowProps) {
                   openGitOpsWorkplace(gitNodeId != null ? { nodeId: gitNodeId, stack: file } : undefined);
                 }}
                 aria-label={cardActionLabel('Open this stack in the GitOps portfolio', displayName)}
+                className={hitTarget('extend')}
               >
                 <GitBranch className="w-3 h-3 text-brand" strokeWidth={1.5} />
               </button>

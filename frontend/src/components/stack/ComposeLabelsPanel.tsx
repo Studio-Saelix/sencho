@@ -34,6 +34,7 @@ import {
 import { SourceLocationLink } from '@/components/ui/source-location-link';
 import type { AuthoredLocation } from '@/lib/authoredLocation';
 import { SENCHO_LABELS_V1_CAPABILITY, SENCHO_LABEL_DETECTION_CAPABILITY, SENCHO_LABEL_POLICY_CAPABILITY } from '@/lib/capabilities';
+import { hitTarget } from '@/lib/hit-target';
 
 const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
 const CARD_CLASS = 'rounded-lg border border-muted px-3 py-2.5';
@@ -161,7 +162,7 @@ function LabelRow({
         <span className="text-[11px] text-stat-subtitle">{NOTIFY_ROUTE_MATCH_COPY}</span>
       )}
       {label.redacted && isAdmin && onReveal && (
-        <button type="button" onClick={onReveal} className="font-mono text-[10px] uppercase text-brand hover:underline">
+        <button type="button" onClick={onReveal} className={hitTarget('grow', 'font-mono text-[10px] uppercase text-brand hover:underline')}>
           Reveal
         </button>
       )}

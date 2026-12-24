@@ -702,7 +702,7 @@ function ModeRail({
                         disabled={disabled}
                         onClick={() => onModeChange(m.id)}
                         className={cn(
-                            'relative flex items-center justify-center gap-2 px-4 py-2.5',
+                            'relative flex items-center justify-center gap-2 px-4 py-2.5 max-md:min-h-11',
                             'font-mono text-[10px] uppercase tracking-[0.18em]',
                             'transition-colors disabled:cursor-not-allowed disabled:opacity-50',
                             'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand focus-visible:ring-inset',

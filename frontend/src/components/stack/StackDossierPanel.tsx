@@ -342,7 +342,7 @@ export default function StackDossierPanel({ stackName, anatomy, canEdit }: Stack
               type="button"
               data-testid="dossier-retry-btn"
               onClick={() => setReloadKey(k => k + 1)}
-              className="font-mono text-[10px] uppercase tracking-wide text-destructive hover:underline"
+              className={hitTarget('grow', 'font-mono text-[10px] uppercase tracking-wide text-destructive hover:underline')}
             >
               retry
             </button>

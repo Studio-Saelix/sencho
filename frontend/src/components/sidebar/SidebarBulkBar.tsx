@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type { BulkAction } from '@/hooks/useBulkStackActions';
+import { hitTarget } from '@/lib/hit-target';
 
 interface SidebarBulkBarProps {
   selectedCount: number;
@@ -19,7 +20,7 @@ export function SidebarBulkBar({ selectedCount, onAction, onClear, actionsReady 
         <button
           type="button"
           onClick={onClear}
-          className="text-stat-icon hover:text-foreground transition-colors"
+          className={hitTarget('extend', 'text-stat-icon hover:text-foreground transition-colors')}
           aria-label="Clear selection"
         >
           <X className="w-3.5 h-3.5" />

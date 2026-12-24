@@ -448,7 +448,7 @@ export function NodeManager() {
                         {summary.next_run_at && (
                           <TooltipProvider>
                             <Tooltip>
-                              <TooltipTrigger>
+                              <TooltipTrigger className={hitTarget('grow', 'max-md:inline-flex max-md:items-center')}>
                                 <span className="text-xs text-muted-foreground">
                                   next {formatTimeUntil(summary.next_run_at)}
                                 </span>

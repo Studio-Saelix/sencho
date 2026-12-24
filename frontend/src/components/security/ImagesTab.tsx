@@ -27,6 +27,7 @@ import {
 } from './imagesTargeting';
 import { SCAN_COVERAGE_NOTE } from '@/lib/scanCoverage';
 import type { ImageExposureContext, ScanSummary, ScanDetailTab, ScannerKind } from '@/types/security';
+import { hitTarget } from '@/lib/hit-target';
 // Mobile severity chips. 'FIXABLE' is a phone-only pseudo-filter (the desktop
 // Combobox never emits it), so the shared filter logic treats it specially.
 const MOBILE_FILTER_CHIPS: ImageFilterChip[] = [
@@ -57,7 +58,7 @@ function SortHead({ label, k, sortKey, sortDir, onSort, className }: {
 }) {
   return (
     <TableHead className={cn('text-[10px] uppercase tracking-[0.18em] cursor-pointer select-none', className)}>
-      <button type="button" onClick={() => onSort(k)} className="inline-flex items-center gap-1 hover:text-stat-value">
+      <button type="button" onClick={() => onSort(k)} className={hitTarget('grow', 'inline-flex items-center gap-1 hover:text-stat-value')}>
         {label}
         {sortKey === k && (sortDir === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />)}
       </button>
@@ -109,8 +110,10 @@ function IntentEvidenceLine({ line }: { line: string | null }) {
   );
 }
 
-const CLEAR_BTN_CLASS =
-  'text-xs font-medium text-brand hover:underline whitespace-nowrap shrink-0';
+const CLEAR_BTN_CLASS = hitTarget(
+  'grow',
+  'text-xs font-medium text-brand hover:underline whitespace-nowrap shrink-0',
+);
 
 function TargetingClearButton({ onClear }: { onClear?: () => void }) {
   if (!onClear) return null;
@@ -563,7 +566,7 @@ export function ImagesTab({
                 <TableRow key={s.image_ref} className="hover:bg-muted/30 transition-colors">
                   <TableCell className="font-mono text-xs truncate max-w-[280px]">
                     <div className="flex items-center gap-2 min-w-0">
-                      <button type="button" className="hover:text-brand truncate block text-left min-w-0" onClick={() => onInspect(s.scan_id, 'vulns', inspectDriversFor(s.image_ref))}>
+                      <button type="button" className="hover:text-brand truncate block text-left min-w-0 max-md:min-h-11" onClick={() => onInspect(s.scan_id, 'vulns', inspectDriversFor(s.image_ref))}>
                         {s.image_ref}
                       </button>
                       {s.publicly_exposed === true ? (
@@ -581,7 +584,7 @@ export function ImagesTab({
                     <button
                       type="button"
                       onClick={() => onInspect(s.scan_id, 'vulns', inspectDriversFor(s.image_ref))}
-                      className="font-mono tabular-nums text-xs text-stat-subtitle text-left hover:text-stat-value transition-colors"
+                      className={hitTarget('grow', 'font-mono tabular-nums text-xs text-stat-subtitle text-left hover:text-stat-value transition-colors')}
                     >
                       {s.critical > 0 && <span className="text-destructive mr-2">{s.critical}C</span>}
                       {s.high > 0 && <span className="text-warning mr-2">{s.high}H</span>}

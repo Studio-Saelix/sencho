@@ -8,6 +8,7 @@ import { apiFetch } from '@/lib/api';
 import { extractHighlights } from '@/lib/releaseHighlights';
 import { formatVersion } from '@/lib/version';
 import { useWhatsNewPreference } from '@/hooks/useWhatsNewPreference';
+import { hitTarget } from '@/lib/hit-target';
 
 interface WhatsNewModalProps {
   open: boolean;
@@ -21,7 +22,7 @@ type ReleaseNotesResult = { version: string } & (
 );
 
 // font-sans/normal-case/tracking-normal reset ModalFooter's inherited kicker styling (font-mono uppercase tracking-[0.22em]) so the footer link reads as a link, not a label.
-const linkClassName = 'inline-flex items-center gap-1 text-xs text-brand hover:underline font-sans normal-case tracking-normal';
+const linkClassName = hitTarget('grow', 'inline-flex items-center gap-1 text-xs text-brand hover:underline font-sans normal-case tracking-normal');
 
 interface ReleaseNotesBodyProps {
   /** The lookup for the running version; null while it loads. */
