@@ -7,7 +7,6 @@ import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import type { GitOpsPortfolioFilters } from '@/types/gitopsPortfolio';
-import { hitTarget } from '@/lib/hit-target';
 
 interface NodeOption {
   id: number;
@@ -302,7 +301,7 @@ function ScopeChip({ label, removeLabel, onRemove }: { label: string; removeLabe
         type="button"
         onClick={onRemove}
         aria-label={removeLabel}
-        className={hitTarget('grow', 'flex h-6 w-6 items-center justify-center rounded-sm hover:bg-brand/10')}
+        className="flex h-6 w-6 items-center justify-center rounded-sm hover:bg-brand/10"
       >
         <X className="h-3.5 w-3.5" strokeWidth={1.5} />
       </button>

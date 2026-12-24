@@ -45,7 +45,7 @@ export function RecoveryChip({
                 <button
                     type="button"
                     data-testid="recovery-chip"
-                    className="max-md:min-h-11 inline-flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs text-destructive transition-colors hover:bg-destructive/10"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs text-destructive transition-colors hover:bg-destructive/10"
                 >
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
                     <span className="font-medium">{capitalize(result.action)} failed</span>

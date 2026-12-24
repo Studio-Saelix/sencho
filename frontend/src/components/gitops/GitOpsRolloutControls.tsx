@@ -479,8 +479,8 @@ function HealthPolicyDialog({
                 onClick={() => setSelected(policy)}
                 aria-pressed={policy === shown}
                 className={policy === shown
-                  ? 'w-full rounded-sm border border-foreground/40 bg-foreground/5 px-2.5 py-2 text-left font-mono text-[11px] text-foreground max-md:min-h-11'
-                  : 'w-full rounded-sm border border-transparent px-2.5 py-2 text-left font-mono text-[11px] text-stat-subtitle max-md:min-h-11'}
+                  ? 'w-full rounded-sm border border-foreground/40 bg-foreground/5 px-2.5 py-2 text-left font-mono text-[11px] text-foreground'
+                  : 'w-full rounded-sm border border-transparent px-2.5 py-2 text-left font-mono text-[11px] text-stat-subtitle'}
               >
                 {HEALTH_ROLLOUT_POLICY_STATE[policy].label}
               </button>

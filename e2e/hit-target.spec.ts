@@ -180,8 +180,18 @@ test.describe('hit-target check (phone screens)', () => {
       expect(report.violations, formatViolations(report)).toEqual([]);
       // Selecting a row shows the bulk bar, whose clear button sits at the screen edge.
       await checkbox.click();
-      await expectTapReach(page.getByRole('button', { name: 'Clear selection' }), 'Clear selection');
       await expectNoViolations(page, 8);
+      const clear = page.getByRole('button', { name: 'Clear selection' });
+      for (const width of [320, 390, 430]) {
+        await page.setViewportSize({ width, height: PHONE_VIEWPORT.height });
+        // The list reflows a moment after a live resize; wait for the button to reach the new right edge.
+        await expect.poll(async () => {
+          const box = await clear.boundingBox();
+          const gap = box ? width - (box.x + box.width) : -1;
+          return gap >= 0 && gap < 40;
+        }).toBe(true);
+        await expectTapReach(clear, `Clear selection at ${width} wide`);
+      }
     } finally {
       await page.evaluate(async (name) => {
         await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
@@ -338,6 +348,71 @@ test.describe('hit-target check (phone screens)', () => {
     const inRow = (label: string) => label.includes(STACK) || /critical/i.test(label);
     expect(report.measured.filter((m) => inRow(m.label))).toHaveLength(3);
     expect(report.violations.filter((v) => inRow(v.label)), formatViolations(report)).toEqual([]);
+  });
+
+  test('stacks and home headers: the node chip answers on 44px', async ({ page }) => {
+    // The chip is a button only once there is a second node to switch to.
+    const node = (id: number, name: string, type: string) => ({
+      id, name, type, mode: 'proxy', compose_dir: '/app/compose', is_default: id === 1, status: 'online', api_url: '',
+    });
+    await page.route(/\/api\/nodes(?:\?|$)/, (route) => route.fulfill({ json: [node(1, 'Local', 'local'), node(2, 'lab', 'remote')] }));
+    await loginAs(page);
+    const chip = page.getByRole('button', { name: 'Switch node' });
+    await expectTapReach(chip, 'node chip on Stacks');
+    await page.getByRole('navigation', { name: 'Primary mobile' }).getByRole('button', { name: 'Home' }).click();
+    await expectTapReach(chip, 'node chip on Home');
+  });
+
+  test("console top bar: the What's new button answers on 44px", async ({ page }) => {
+    // Only a published release offers the button.
+    await page.route('**/api/build-info', (route) => route.fulfill({
+      json: { version: '1.0.0', channel: 'stable', imageChannel: 'stable', imageRef: null, imageId: null, revision: null, restricted: false },
+    }));
+    await loginAs(page);
+    await page.goto('/nodes/local/host-console');
+    await expectTapReach(page.getByRole('button', { name: "What's new" }), "What's new");
+  });
+
+  test('resources rollback tab: a short stack name answers on 44px', async ({ page }) => {
+    await page.route('**/api/system/rollback/generations', (route) => route.fulfill({
+      json: [{
+        id: 'g1', shortId: 'g1', stackName: 'a', status: 'active', isCurrent: true, phase: 'ready',
+        createdAt: 1, artifactExpiresAt: null, createdBy: null, operationKind: null, releasable: false,
+      }],
+    }));
+    await loginAs(page);
+    await page.goto('/nodes/local/resources');
+    await page.getByRole('tab', { name: /^rollback/i }).click();
+    await expectTapReach(page.getByRole('button', { name: 'a', exact: true }), 'stack name link');
+  });
+
+  test('minimized deploy: the progress pill answers on 44px', async ({ page }) => {
+    await page.addInitScript(() => window.localStorage.setItem('sencho.deploy-feedback.style', 'modal'));
+    await page.route('**/api/stacks/statuses*', (route) => route.fulfill({ json: { [STACK]: { status: 'exited' } } }));
+    await page.route(`**/api/stacks/${STACK}/containers*`, (route) => route.fulfill({ json: [] }));
+    // The deploy is left unanswered, so it stays in progress and nothing is started.
+    await page.route(`**/api/stacks/${STACK}/deploy*`, () => {});
+    await loginAs(page);
+    await page.evaluate(async (name) => {
+      await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      await fetch('/api/stacks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ stackName: name }),
+      });
+    }, STACK);
+    try {
+      await page.goto(`/nodes/local/stacks/${STACK}`);
+      await page.getByTestId('stack-deploy-button').click();
+      await page.getByTitle('Minimize').click();
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      await expectTapReach(page.getByTestId('deploy-feedback-pill'), 'deploy pill');
+    } finally {
+      await page.evaluate(async (name) => {
+        await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      }, STACK);
+    }
   });
 
   test('Support Sencho card: dismiss, open and snooze actions are 44px', async ({ page }) => {

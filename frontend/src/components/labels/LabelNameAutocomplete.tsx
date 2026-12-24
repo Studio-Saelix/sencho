@@ -88,7 +88,7 @@ export function LabelNameAutocomplete({
                     type="button"
                     onMouseDown={(e) => { e.preventDefault(); onChange(s.name); setOpen(false); }}
                     title={nodes.join(', ')}
-                    className="max-md:min-h-11 flex w-full flex-col gap-0.5 rounded-sm px-2 py-1.5 font-mono text-xs text-stat-value hover:bg-accent hover:text-accent-foreground"
+                    className="flex w-full flex-col gap-0.5 rounded-sm px-2 py-1.5 font-mono text-xs text-stat-value hover:bg-accent hover:text-accent-foreground"
                   >
                     <span className="flex w-full items-center gap-2">
                       <span className="flex-1 min-w-0 truncate text-left">{s.name}</span>

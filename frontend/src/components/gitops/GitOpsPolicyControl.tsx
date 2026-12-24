@@ -194,8 +194,8 @@ export default function GitOpsPolicyControl({
                   aria-pressed={value === selected}
                   disabled={pending}
                   className={value === selected
-                    ? 'w-full rounded-sm border border-foreground/40 bg-foreground/5 px-2.5 py-2 text-left font-mono text-[11px] text-foreground max-md:min-h-11'
-                    : 'w-full rounded-sm border border-transparent px-2.5 py-2 text-left font-mono text-[11px] text-stat-subtitle max-md:min-h-11'}
+                    ? 'w-full rounded-sm border border-foreground/40 bg-foreground/5 px-2.5 py-2 text-left font-mono text-[11px] text-foreground'
+                    : 'w-full rounded-sm border border-transparent px-2.5 py-2 text-left font-mono text-[11px] text-stat-subtitle'}
                 >
                   {policyValueLabel(domain, value)}
                 </button>
@@ -207,7 +207,7 @@ export default function GitOpsPolicyControl({
               type="button"
               onClick={() => setOpen(false)}
               disabled={pending}
-              className="max-md:min-h-11 rounded-md border border-card-border px-3 py-1.5 font-mono text-[11px] uppercase tracking-wide text-foreground/80"
+              className="rounded-md border border-card-border px-3 py-1.5 font-mono text-[11px] uppercase tracking-wide text-foreground/80"
             >
               Cancel
             </button>
@@ -216,7 +216,7 @@ export default function GitOpsPolicyControl({
               onClick={() => void handleConfirm()}
               disabled={pending || selected === current}
               data-testid="gitops-policy-confirm"
-              className="max-md:min-h-11 rounded-md bg-brand px-3 py-1.5 font-mono text-[11px] uppercase tracking-wide text-brand-foreground disabled:opacity-50"
+              className="rounded-md bg-brand px-3 py-1.5 font-mono text-[11px] uppercase tracking-wide text-brand-foreground disabled:opacity-50"
             >
               {pending ? 'Saving…' : 'Save policy'}
             </button>
