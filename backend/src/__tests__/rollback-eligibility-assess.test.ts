@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mockInspectByRef = vi.fn(async (_ref: string) => ({ Id: 'ok' }));
+const mockInspectByRef = vi.fn(async (_ref: string) => ({ Id: 'sha256:aaa' }));
 
 vi.mock('../services/DockerController', () => ({
   default: {
@@ -77,7 +77,7 @@ function baseRow(over: Partial<StackUpdateRecoveryGenerationRow> = {}): StackUpd
 describe('assessGenerationEligibility', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockInspectByRef.mockResolvedValue({ Id: 'ok' });
+    mockInspectByRef.mockResolvedValue({ Id: IMAGE_ID });
   });
 
   it('prohibits structurally malformed services_json such as [{}]', async () => {
@@ -89,7 +89,7 @@ describe('assessGenerationEligibility', () => {
       if (ref === HOLD_TAG) {
         throw Object.assign(new Error('No such image'), { statusCode: 404 });
       }
-      return { Id: 'ok' };
+      return { Id: IMAGE_ID };
     });
 
     await expect(assessGenerationEligibility(baseRow())).resolves.toBe('eligible_with_warning');
@@ -107,8 +107,10 @@ describe('assessGenerationEligibility', () => {
     expect(enforcePolicyForImageRefs).toHaveBeenCalledWith(
       'my-stack',
       1,
-      expect.any(Array),
+      [IMAGE_ID],
       expect.objectContaining({ actor: 'rollback-eligibility', recordAllowedEvidence: false }),
+      undefined,
+      true,
     );
   });
 

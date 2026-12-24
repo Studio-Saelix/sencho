@@ -3,6 +3,7 @@ import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import DockerController from './DockerController';
+import { capturedImageScanTarget } from './capturedImageTarget';
 import { ComposeService } from './ComposeService';
 import { FileSystemService } from './FileSystemService';
 import { HealthGateService } from './HealthGateService';
@@ -878,20 +879,7 @@ export class StackUpdateOrchestrator {
       // Corrupt snapshot: fall back to the majority image id below.
     }
     const withDigest = replicas.find(r => r.imageId === recovery.majority_image_id && r.repoDigest);
-    if (withDigest?.repoDigest) {
-      const resolvedId = await this.resolveImageId(nodeId, withDigest.repoDigest);
-      if (resolvedId === recovery.majority_image_id) return withDigest.repoDigest;
-    }
-    return recovery.majority_image_id;
-  }
-
-  private async resolveImageId(nodeId: number, ref: string): Promise<string | null> {
-    try {
-      const inspect = await DockerController.getInstance(nodeId).getDocker().getImage(ref).inspect();
-      return inspect.Id ?? null;
-    } catch {
-      return null;
-    }
+    return capturedImageScanTarget(nodeId, recovery.majority_image_id, withDigest?.repoDigest);
   }
 
   private async imageIsLocal(nodeId: number, imageId: string): Promise<boolean> {

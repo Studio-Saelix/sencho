@@ -7,19 +7,20 @@
  * read-only readiness. A restore decides posture in its own policy gate.
  */
 import type { StackUpdateRecoveryGenerationRow } from './DatabaseService';
-import DockerController from './DockerController';
+import { inspectLocalImage, resolveHeldImageTargets } from './capturedImageTarget';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import {
   collectImageIds,
   collectRollbackTags,
   parseServicesJsonStrict,
+  type StackRecoveryServiceCapture,
 } from './recoveryServicesJson';
 import { RollbackGenerationStore } from './RollbackGenerationStore';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 
 type HeldImagesParse =
-  | { ok: true; ids: string[]; rollbackTags: string[] }
+  | { ok: true; services: StackRecoveryServiceCapture[]; ids: string[]; rollbackTags: string[] }
   | { ok: false };
 
 function parseHeldImageState(servicesJson: string): HeldImagesParse {
@@ -27,6 +28,7 @@ function parseHeldImageState(servicesJson: string): HeldImagesParse {
   if (!parsed.ok) return { ok: false };
   return {
     ok: true,
+    services: parsed.services,
     ids: collectImageIds(parsed.services),
     rollbackTags: collectRollbackTags(parsed.services),
   };
@@ -93,23 +95,6 @@ async function checkGenerationIntegrity(
   }
 }
 
-async function inspectImagePresent(
-  docker: ReturnType<ReturnType<typeof DockerController.getInstance>['getDocker']>,
-  ref: string,
-): Promise<boolean> {
-  try {
-    await docker.getImage(ref).inspect();
-    return true;
-  } catch (error) {
-    const status = (error as { statusCode?: number }).statusCode;
-    const message = getErrorMessage(error, '').toLowerCase();
-    if (status === 404 || message.includes('no such image') || message.includes('not found')) {
-      return false;
-    }
-    throw error;
-  }
-}
-
 /**
  * Held recovery launch requires both underlying image ids and opaque rollback
  * tags used by the recovery override to still resolve locally.
@@ -122,9 +107,8 @@ async function checkHeldImagesPresent(
   const refs = [...new Set([...held.ids, ...held.rollbackTags])];
   if (refs.length === 0) return true;
   try {
-    const docker = DockerController.getInstance(row.node_id).getDocker();
     for (const ref of refs) {
-      if (!(await inspectImagePresent(docker, ref))) return false;
+      if (!(await inspectLocalImage(row.node_id, ref))) return false;
     }
     return true;
   } catch (error) {
@@ -137,21 +121,23 @@ async function checkHeldImagesPresent(
   }
 }
 
+/** Asks what the restore itself asks, so readiness and rollback cannot disagree. */
 async function checkSecurityPostureBlocked(
   row: StackUpdateRecoveryGenerationRow,
   held: HeldImagesParse,
 ): Promise<boolean | null> {
   if (!held.ok) return null;
-  const refs = [...new Set([...held.ids, ...held.rollbackTags])];
-  if (refs.length === 0) return false;
   try {
-    const gate = await enforcePolicyForImageRefs(row.stack_name, row.node_id, refs, {
+    const targets = await resolveHeldImageTargets(row.node_id, held.services);
+    if (!targets.ok) return targets.reason === 'mismatch' ? true : null;
+    if (targets.refs.length === 0) return false;
+    const gate = await enforcePolicyForImageRefs(row.stack_name, row.node_id, targets.refs, {
       bypass: false,
       actor: 'rollback-eligibility',
       auditMethod: 'GET',
       auditPath: '/api/stacks/rollback-eligibility',
       recordAllowedEvidence: false,
-    });
+    }, undefined, true);
     return !gate.ok;
   } catch (error) {
     console.warn(

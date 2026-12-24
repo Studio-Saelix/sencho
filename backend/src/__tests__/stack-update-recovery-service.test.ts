@@ -19,6 +19,7 @@ const mockGetImage = vi.fn((ref: string) => ({
   tag: mockTag,
   remove: mockRemove,
   inspect: vi.fn().mockResolvedValue({
+    Id: 'sha256:abc',
     RepoDigests: ['nginx@sha256:digest'],
     Os: 'linux',
     Architecture: 'amd64',
@@ -951,7 +952,7 @@ describe('StackUpdateRecoveryService', () => {
     vi.mocked(enforcePolicyForImageRefs).mockResolvedValueOnce({
       ok: false,
       bypassed: false,
-      violations: [{ imageRef: 'sencho-rb/aaaaaaaaaaaa/web:hold', reasons: ['critical'] }] as never,
+      violations: [{ imageRef: 'sha256:abc', reasons: ['critical'] }] as never,
       policy: { name: 'block-crit' } as never,
       evidence: { outcome: 'block', summary: 'scan failed', records: [], applications: [] } as never,
     });
@@ -1005,7 +1006,7 @@ describe('StackUpdateRecoveryService', () => {
         referenceKind: 'moving_tag',
         replicas: [{
           containerId: 'c1',
-          imageId: 'sha256:held',
+          imageId: 'sha256:abc',
           repoDigest: null,
           state: 'running',
           rollbackTag: 'sencho-rb/aaaaaaaaaaaa/web:hold',
@@ -1040,7 +1041,7 @@ describe('StackUpdateRecoveryService', () => {
       // it carries the decision the block dialog renders.
       failureClass: 'pre_mutation',
       policy: { name: 'block-crit' },
-      violations: [expect.objectContaining({ imageRef: 'sencho-rb/aaaaaaaaaaaa/web:hold' })],
+      violations: [expect.objectContaining({ imageRef: 'sha256:abc' })],
       evidence: { outcome: 'block' },
     });
     expect(restoreSpy).not.toHaveBeenCalled();
@@ -1050,8 +1051,10 @@ describe('StackUpdateRecoveryService', () => {
     expect(enforcePolicyForImageRefs).toHaveBeenCalledWith(
       'my-stack',
       1,
-      ['sencho-rb/aaaaaaaaaaaa/web:hold'],
+      ['sha256:abc'],
       expect.objectContaining({ actor: 'admin', onAllowed }),
+      undefined,
+      true,
     );
   });
 

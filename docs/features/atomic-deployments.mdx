@@ -17,6 +17,8 @@ The same recovery generation powers the **Rollback** action in the stack editor,
 
 If the rollback itself fails (for example, a held image is missing, or the file restore is blocked by filesystem permissions), Sencho streams `=== Rollback failed. Manual intervention may be required ===`. The recovery generation remains available so you can retry or recover manually.
 
+An automatic rollback follows your [deploy enforcement policy](/features/deploy-enforcement), evaluated on the captured images it would run. If the policy blocks one of them, the previous version is not started, and the error shows why the deploy or update failed followed by why the rollback did not run.
+
 ## Which operations are protected
 
 Atomic deployments wrap:

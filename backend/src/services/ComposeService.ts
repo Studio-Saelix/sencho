@@ -196,7 +196,7 @@ export class ComposeRollbackError extends Error {
    */
   public gitopsDeployOperationId?: string;
 
-  /** `rollbackRefusal` is why the Docker endpoint guard refused the rollback; it is part of the message. */
+  /** `rollbackRefusal` is why a guard or the deploy policy refused the rollback; it is part of the message. */
   constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackRefusal?: string) {
     super(
       getErrorMessage(originalError, 'Compose operation failed')
@@ -222,6 +222,10 @@ function isNonFatalCompensationError(error: unknown): boolean {
   return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
 }
 
+function isRollbackProhibitedError(error: unknown): error is Error {
+  return error instanceof Error && (error as { code?: string }).code === 'ROLLBACK_PROHIBITED';
+}
+
 async function compensateOrSwallow(
   compensate: () => Promise<boolean>,
   onRefused?: (message: string) => void,
@@ -231,12 +235,15 @@ async function compensateOrSwallow(
   } catch (compError) {
     // The Docker endpoint guard, the project claim guard, or a data restore's
     // fence on a compose file the recovery up names, refused that up before
-    // Compose ran: the failed operation's own error is what the caller must
-    // see, with the reason the rollback did not happen.
+    // Compose ran, or the recovery service prohibited the rollback (policy,
+    // integrity, held images) before any file moved: the failed operation's own
+    // error is what the caller must see, with the reason the rollback did not
+    // happen.
     if (
       compError instanceof DockerEndpointProtectedError
       || compError instanceof ComposeProjectClaimError
       || isDataRestoreFenceError(compError)
+      || isRollbackProhibitedError(compError)
     ) {
       onRefused?.(compError.message);
       return false;

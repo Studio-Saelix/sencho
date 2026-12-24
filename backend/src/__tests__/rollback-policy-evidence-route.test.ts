@@ -65,6 +65,7 @@ vi.mock('../services/ComposeService', async () => {
 
 const GEN_ID = '11111111-1111-4111-8111-111111111111';
 const HOLD_TAG = 'sencho-rb/aaaaaaaaaaaa/web:hold';
+const HELD_ID = `sha256:${'a'.repeat(64)}`;
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -98,7 +99,7 @@ async function insertGeneration(servicesJson?: string): Promise<void> {
       hasBuild: false,
       declaredImageRef: 'nginx:latest',
       referenceKind: 'moving_tag',
-      replicas: [{ containerId: 'c1', imageId: 'sha256:held', repoDigest: null, state: 'running', rollbackTag: HOLD_TAG }],
+      replicas: [{ containerId: 'c1', imageId: HELD_ID, repoDigest: null, state: 'running', rollbackTag: HOLD_TAG }],
     }]),
     health_gate_id: null, gate_retain_until: null,
     artifact_expires_at: null, operation_lease_expires_at: null, created_at: Date.now(),
@@ -119,7 +120,7 @@ beforeAll(async () => {
 
   const DockerController = (await import('../services/DockerController')).default;
   vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
-    getImage: () => ({ inspect: vi.fn().mockResolvedValue({ Id: 'present' }) }),
+    getImage: () => ({ inspect: vi.fn().mockResolvedValue({ Id: HELD_ID }) }),
   } as never);
 
   const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
@@ -244,7 +245,7 @@ describe('rollback when the scan of the held image fails (the shipped default is
       policy: { name: 'rollback-gate' },
       evidence: {
         outcome: 'block',
-        applications: [expect.objectContaining({ rule: 'security_scan_failure=block', target: HOLD_TAG })],
+        applications: [expect.objectContaining({ rule: 'security_scan_failure=block', target: HELD_ID })],
       },
     });
     expect(restoreFromContext).not.toHaveBeenCalled();

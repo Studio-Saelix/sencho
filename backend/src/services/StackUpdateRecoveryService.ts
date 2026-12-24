@@ -26,7 +26,6 @@ import {
   resolveComposeProjectContextForGeneration,
 } from './composeProjectContext';
 import {
-  collectImageIds,
   collectRollbackTags,
   parseServicesJsonStrict,
   scrapeRollbackTagsLenient,
@@ -38,6 +37,7 @@ import type { ComposeMutationResult } from './ComposeService';
 import { HealthGateService } from './HealthGateService';
 import type { HealthRunReservation } from './gitops/transitions';
 import { assessGenerationEligibility } from './rollbackEligibility';
+import { resolveHeldImageTargets } from './capturedImageTarget';
 import { enforcePolicyForImageRefs, type PolicyEnforcementOptions } from './PolicyEnforcement';
 import { describePolicyBlock } from '../helpers/policyGate';
 import type { GitSourceAppliedSpec } from './DatabaseService';
@@ -1372,28 +1372,22 @@ export class StackUpdateRecoveryService {
           { code: 'ROLLBACK_PROHIBITED' },
         );
       }
-      const rollbackTags = collectRollbackTags(servicesParsed.services);
-      const heldRefs = rollbackTags.length > 0
-        ? rollbackTags
-        : collectImageIds(servicesParsed.services);
-      if (heldRefs.length === 0 && servicesParsed.services.some((s) => s.scale > 0)) {
-        throw Object.assign(
-          new Error('Recovery generation has no held image references for running services'),
-          { code: 'ROLLBACK_PROHIBITED' },
-        );
+      const held = await resolveHeldImageTargets(row.node_id, servicesParsed.services);
+      if (!held.ok) {
+        throw Object.assign(new Error(held.error), { code: 'ROLLBACK_PROHIBITED' });
       }
 
-      // Evaluate current policy against the exact held images rollback will launch
-      // (opaque tags / image ids), not the restored authored moving tags. This runs
-      // before any file moves, so a refusal changes nothing.
-      const gate = await enforcePolicyForImageRefs(row.stack_name, row.node_id, heldRefs, {
+      // Evaluate current policy against the exact captured images rollback will
+      // launch, not the opaque held tags or the restored authored moving tags. This
+      // runs before any file moves, so a refusal changes nothing.
+      const gate = await enforcePolicyForImageRefs(row.stack_name, row.node_id, held.refs, {
         bypass: policyOptions?.bypass ?? false,
         actor: policyOptions?.actor ?? 'recovery-compensate',
         ip: policyOptions?.ip,
         auditMethod: policyOptions?.auditMethod ?? 'POST',
         auditPath: policyOptions?.auditPath ?? '/api/stacks/rollback',
         onAllowed: policyOptions?.onAllowed,
-      });
+      }, undefined, true);
       if (!gate.ok) {
         throw Object.assign(
           new Error(describePolicyBlock(gate.policy, gate.violations, 'rollback', gate.evidence)),
