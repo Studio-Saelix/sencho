@@ -93,7 +93,8 @@ vi.mock('child_process', async () => {
             if (instead) await instead();
             else if (args.includes('stop')) world.containers.forEach((c) => { c.state = 'exited'; });
             else composeUp(args);
-          } catch {
+          } catch (error) {
+            child.stderr.emit('data', Buffer.from((error as Error).message));
             code = 1;
           }
         }
@@ -267,10 +268,10 @@ async function expectRollbackReturnsA() {
 }
 
 /** Sencho stops while its `up` runs, and starts again. */
-async function stopDuringUp(apply: Apply, version: string, running: string, partial: () => void = () => undefined) {
+async function stopDuringUp(apply: Apply, version: string, running: string, partial: () => void = () => undefined, content?: string) {
   await new Promise<void>((reached) => {
     world.up = () => { partial(); reached(); return new Promise(() => undefined); };
-    void apply(version, running);
+    void apply(version, running, content);
   });
   (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
   const { BlueprintService } = await import('../services/BlueprintService');
@@ -904,6 +905,41 @@ describe.each<[string, Apply]>([
     await recovery.reconcileInterruptedRestoresAtStartup();
     await applies(apply, 'D', 'B');
     expect(await rollBackTo('C')).toEqual({ status: 200, code: undefined, compose: compose('C') });
+  });
+});
+
+describe.each<[string, Apply]>([
+  ['the control instance itself', onControlInstance],
+  ['a remote node', onRemoteNode],
+])('what Compose says about a project of %s that builds from outside the repository', (_where, apply) => {
+  const outside = (version: string) => `${compose(version)}    build: /srv/outside\n`;
+  const quotesTheFile = async () => { throw new Error('unknown instruction: TOKEN=quoted-line'); };
+  const LEFT_OUT = 'Its message is left out, because this project can use';
+
+  it('is left out when an apply fails and nothing is put back', async () => {
+    await applies(apply, 'B', 'A', outside('B'));
+    await stopDuringUp(apply, 'B', 'B', () => {
+      world.containers.push({ ...world.containers[0], id: 'successor', image: 'sha256:moved', config: 'moved', state: 'created' });
+    }, outside('B'));
+    world.up = quotesTheFile;
+    const { error } = await apply('B', 'B', outside('B'));
+    expect(error).toContain(LEFT_OUT);
+    expect(error).toMatch(/so nothing was put back\. Use the stack's Rollback/);
+    expect(error).not.toContain('quoted-line');
+  });
+
+  it('is left out when the Rollback to a point that names no version fails', async () => {
+    await applies(apply, 'B', 'A', outside('B'));
+    await stopDuringUp(apply, 'C', 'B', () => composeUp([]), outside('C'));
+    await applies(apply, 'D', 'B');
+    expect(current()).toMatchObject({ gitops_generation_id: null });
+    world.up = quotesTheFile;
+    const logs = [vi.spyOn(console, 'warn'), vi.spyOn(console, 'error')];
+    const res = await rollBack();
+    expect(res.status).toBe(500);
+    const written = JSON.stringify([res.body, ...logs.map((log) => log.mock.calls)]);
+    expect(written).toContain(LEFT_OUT);
+    expect(written).not.toContain('quoted-line');
   });
 });
 
