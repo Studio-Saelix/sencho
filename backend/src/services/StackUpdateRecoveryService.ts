@@ -566,7 +566,11 @@ export class StackUpdateRecoveryService {
     return complete ? current : null;
   }
 
-  /** The version the node had runs again, so the point `getHalfRestoredCurrent` returned needs no attention. */
+  /**
+   * Close the restore that `getHalfRestoredCurrent` found unfinished: an apply of
+   * the version the node had has gone through since. That does not prove that its
+   * containers run. The point stays the current one either way.
+   */
   public settleHalfRestored(id: string): void {
     DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, { status: 'active' });
   }

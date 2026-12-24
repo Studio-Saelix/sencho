@@ -207,14 +207,19 @@ describe('resolveRollbackTargets', () => {
     if (!resolved.ok) expect(resolved.code).toBe('ROLLBACK_UNAVAILABLE');
   });
 
-  /** Record that the target's last deploy finished on `gen-restore`, with the row as given. */
-  function finishedOn(app: GitOpsApplicationRow, nodeId: number, row: Partial<GitOpsTargetCurrentRow> = {}): void {
+  /** Record that the target's last operation finished on `gen-restore`, with the row as given. */
+  function finishedOn(
+    app: GitOpsApplicationRow,
+    nodeId: number,
+    row: Partial<GitOpsTargetCurrentRow> = {},
+    last: { stage: 'blueprint_ack_recorded' | 'recovery_succeeded'; proven: boolean } = { stage: 'blueprint_ack_recorded', proven: true },
+  ): void {
     const store = GitOpsStore.getInstance();
     store.upsertTarget({ ...store.getTarget(app.id, nodeId)!, applied_generation_id: 'gen-restore', ...row });
     insertHistory(DatabaseService.getInstance().getDb(), {
       application: store.getApplication(app.id)!, nodeId, dedupeTarget: `node:${nodeId}`, operationId: `op-${nodeId}`,
-      stage: 'blueprint_ack_recorded', outcome: 'committed', trigger: 'test', actor: 'tester',
-      before: {}, after: { proven: true }, commitSha: null, at: Date.now(),
+      stage: last.stage, outcome: 'committed', trigger: 'test', actor: 'tester',
+      before: {}, after: { proven: last.proven }, commitSha: null, at: Date.now(),
     });
   }
 
@@ -256,6 +261,7 @@ describe('resolveRollbackTargets', () => {
   });
 
   it.each([
+    ['it finished on another version', { applied_generation_id: 'gen-other' }],
     ['a deploy is still running', { active_operation_stage: 'blueprint_deploy_started' }],
     ['a restore of it failed', { recovery_phase: 'failed' }],
   ] as const)('does not take a target as current when %s', (_why, state) => {
@@ -264,6 +270,19 @@ describe('resolveRollbackTargets', () => {
     const store = GitOpsStore.getInstance();
     finishedOn(app, 1, state);
     const row = store.getApplication(app.id)!;
+    for (const scope of [{ kind: 'all_changed' }, { kind: 'target', nodeId: 1 }] as const) {
+      expect(resolveRollbackTargets(row, scope, 'gen-restore')).toEqual({ ok: true, nodeIds: [1], skipped: [] });
+    }
+  });
+
+  it.each([
+    'blueprint_ack_recorded',
+    'recovery_succeeded',
+  ] as const)('does not take a target as current when its last %s was recorded without proof', (stage) => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1]);
+    finishedOn(app, 1, {}, { stage, proven: false });
+    const row = GitOpsStore.getInstance().getApplication(app.id)!;
     for (const scope of [{ kind: 'all_changed' }, { kind: 'target', nodeId: 1 }] as const) {
       expect(resolveRollbackTargets(row, scope, 'gen-restore')).toEqual({ ok: true, nodeIds: [1], skipped: [] });
     }

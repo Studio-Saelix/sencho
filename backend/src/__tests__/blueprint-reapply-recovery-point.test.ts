@@ -604,6 +604,25 @@ describe.each<[string, Apply]>([
     expect(current()).toMatchObject({ id: point, status: 'recovery_required' });
   });
 
+  it('does not let a point left by an earlier apply replace the one the rollback was restoring', async () => {
+    await applies(apply, 'B', 'A');
+    const point = current()!.id;
+    // Docker cannot be read at either start, so the leftover waits for the next sweep.
+    await stopDuringUp(apply, 'B', 'B', () => { world.listFails = true; });
+    world.listFails = false;
+    await stopDuringRollback(() => {
+      world.containers = [{ id: 'half-made', image: 'sha256:web:A', config: 'half-made', state: 'exited' }];
+      world.listFails = true;
+    });
+    expect(current()).toMatchObject({ id: point, status: 'recovery_required' });
+    expect(candidates()).toHaveLength(1);
+    world.listFails = false;
+    await recovery.reconcileInterruptedRestoresAtStartup();
+    expect(candidates()).toEqual([]);
+    expect(current()).toMatchObject({ id: point, status: 'recovery_required' });
+    await expectRollbackReturnsA();
+  });
+
   it('takes a point when what the earlier one holds is no longer complete', async () => {
     const point = await cutShort();
     const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
@@ -670,6 +689,27 @@ describe.each<[string, Apply]>([
     await applies(apply, 'C', 'B', compose('B'));
     expect(current()?.id).not.toBe(point);
     expect(await rollBackTo('A')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('B') });
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+  });
+
+  it('takes a point of the restored version when the one it left comes back with the same compose file', async () => {
+    await applies(apply, 'B', 'A');
+    await applies(apply, 'C', 'B', compose('B'));
+    const point = current()!.id;
+    expect((await rollBack('B')).status).toBe(200);
+    // Compose finds nothing to replace, so the containers do not show the change.
+    world.up = async () => undefined;
+    await applies(apply, 'C', 'B', compose('B'));
+    expect(current()).toMatchObject({ gitops_generation_id: 'B', status: 'active' });
+    expect(current()?.id).not.toBe(point);
+  });
+
+  it('takes a point of the running version when the stack holds none', async () => {
+    await applies(apply, 'B', 'A');
+    expect(await recovery.releaseGeneration(current()!.id, 'operator')).toMatchObject({ ok: true });
+    expect(current()).toBeUndefined();
+    await applies(apply, 'B', 'B');
+    expect(current()).toMatchObject({ gitops_generation_id: 'B', status: 'active' });
     expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
   });
 
