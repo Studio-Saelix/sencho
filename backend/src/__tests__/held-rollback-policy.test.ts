@@ -21,7 +21,7 @@ import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJs
 const { restoreFromContext, project } = vi.hoisted(() => ({
   restoreFromContext: vi.fn(),
   /** What Compose answers for the project files: each service's platform, and the project environment. */
-  project: { services: {} as Record<string, { platform?: string }>, environment: '', fails: false },
+  project: { services: {} as Record<string, { platform?: string }>, environment: '', fails: false, stderr: '', output: null as string | null },
 }));
 
 vi.mock('../services/composeProjectContext', async () => {
@@ -41,8 +41,9 @@ vi.mock('child_process', async () => {
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
       setImmediate(() => {
         child.stdout.emit('data', Buffer.from(
-          args.includes('--environment') ? project.environment : JSON.stringify({ services: project.services }),
+          args.includes('--environment') ? project.environment : project.output ?? JSON.stringify({ services: project.services }),
         ));
+        if (project.fails) child.stderr.emit('data', Buffer.from(project.stderr));
         child.emit('close', project.fails && args.includes('config') ? 1 : 0);
       });
       return child;
@@ -188,7 +189,7 @@ beforeEach(() => {
   scanned.length = 0;
   variants.clear();
   listsVariants = true;
-  Object.assign(project, { services: {}, environment: '', fails: false });
+  Object.assign(project, { services: {}, environment: '', fails: false, stderr: '', output: null });
   for (const imageId of [PASSING, BLOCKED, OTHER]) local.set(imageId, imageId);
   restoreFromContext.mockReset().mockResolvedValue(undefined);
   m.db.updateGlobalSettings({ security_scanner_unavailable: 'block', security_scan_failure: 'block', deploy_block_honor_suppressions: '1' });
@@ -411,6 +412,26 @@ describe('services that share one image ID on different platforms', () => {
     m.db.updateGlobalSettings({ security_scan_failure: 'warn' });
     expect(await panel()).not.toBe('prohibited');
     expect(await rollback()).toEqual({ rolledBack: true });
+  });
+
+  it.each<[string, () => void, string]>([
+    ['Compose quotes a line of an env file', () => {
+      Object.assign(project, { fails: true, stderr: 'failed to read .env: line 2: unexpected character "\\n" in variable name "hunter2-value"' });
+    }, 'could not render'],
+    ['Compose names a required variable', () => {
+      Object.assign(project, { fails: true, stderr: 'required variable DB_PASS is missing a value: hunter2-value' });
+    }, 'DB_PASS'],
+    ['the output is not a project', () => { project.output = 'hunter2-value'; }, 'could not render'],
+  ])('never repeats project file content when %s', async (_name, arrange, reason) => {
+    const logged = (['error', 'warn', 'log', 'info'] as const).map((level) => vi.spyOn(console, level));
+    point();
+    arrange();
+    expect(await panel()).toBe('prohibited');
+    const outcome = await rollback();
+    expect(outcome).toMatchObject({ policy: true, why: expect.stringContaining(reason) });
+    const said = JSON.stringify([outcome, logged.map((spy) => spy.mock.calls.map((call) => call.map(String)))]);
+    expect(said).toContain('could not be established');
+    expect(said).not.toContain('hunter2');
   });
 
   it('reads the captured files when the daemon cannot list the variants it holds', async () => {

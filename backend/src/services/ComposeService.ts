@@ -3402,7 +3402,8 @@ export class ComposeService {
    * project-wide `DOCKER_DEFAULT_PLATFORM`, which `up` applies and `config` does
    * not show. Null leaves the choice to the daemon. `source` reads a captured
    * file set, through the invocation it was captured with, instead of the live
-   * project.
+   * project. A failure names missing variables at most: Compose errors can
+   * quote file content, and callers record and show the message.
    */
   public async servicePlatforms(
     stackName: string,
@@ -3417,10 +3418,18 @@ export class ComposeService {
       );
       return this.captureCompose(args, dir, 20_000);
     };
-    const model = JSON.parse(await read(['config', '--format', 'json', '--no-env-resolution'])) as {
-      services?: Record<string, { platform?: string } | null>;
-    };
-    const defaults = (await read(['config', '--environment'])).split(/\r?\n/)
+    let model: { services?: Record<string, { platform?: string } | null> };
+    let environment: string;
+    try {
+      model = JSON.parse(await read(['config', '--format', 'json', '--no-env-resolution']));
+      environment = await read(['config', '--environment']);
+    } catch (error) {
+      const missing = parseMissingRequiredVars(getErrorMessage(error, ''));
+      throw new Error(missing.length > 0
+        ? `these required variables have no value: ${missing.join(', ')}`
+        : 'Sencho could not render the Compose files');
+    }
+    const defaults = environment.split(/\r?\n/)
       .filter((line) => line.startsWith('DOCKER_DEFAULT_PLATFORM='))
       .map((line) => line.slice('DOCKER_DEFAULT_PLATFORM='.length).trim());
     // A value that spans lines can print a second one, and which is real is unknowable.
