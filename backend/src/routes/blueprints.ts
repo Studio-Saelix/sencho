@@ -42,6 +42,7 @@ import { rollbackCandidatesForApplication } from '../services/gitops/rolloutReco
 import { isValidStackName } from '../utils/validation';
 import { parseIntParam } from '../utils/parseIntParam';
 import { auditActorUsername } from '../helpers/auditActor';
+import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { GitOpsStore } from '../services/gitops/store';
 import { GitOpsTransitionError, GitOpsTransitions } from '../services/gitops/transitions';
 import { newGitOpsId } from '../services/gitops/directApplication';
@@ -652,19 +653,22 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
             return;
         }
         // The project-claim guard refused the apply, so the hub is told why, as
-        // the stack deploy route answers it. It changed nothing unless the
-        // automatic restore ran afterwards.
+        // the stack deploy route answers it. It changed nothing.
         if (error instanceof ComposeProjectClaimError) {
             res.status(409).json({
                 error: error.message,
                 code: error.code,
-                ...(error.restoreRan ? {} : { failureClass: 'pre_mutation' }),
+                failureClass: 'pre_mutation',
             });
             return;
         }
         if (error instanceof BlueprintOwnershipProbeError) {
             console.error('[Blueprints] apply-local ownership probe failed:', sanitizeForLog(error.message));
             res.status(500).json({ error: error.message });
+            return;
+        }
+        if (isDataRestoreFenceError(error)) {
+            res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE });
             return;
         }
         if (refuseGitManagedConflict(res, error)) return;
