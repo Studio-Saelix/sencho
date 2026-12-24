@@ -468,7 +468,7 @@ Sencho checks for this before it runs an action. When another stack claims the p
 | Scheduled **Stop Stack**, **Take Stack Down** and **Restart Stack** | The same checks as **Take down**, on the local node. Nobody is there to confirm containers, so one that needs confirming refuses the run. The run is recorded as failed, with the same message, in its run history. A task aimed at a remote node sends the request the matching button sends: **Take Stack Down** is checked on that node in the same way and confirms nothing, **Stop Stack** and **Restart Stack** are not. |
 | Scheduled **Start / Bring Up Stack** and auto-update | The same checks as **Deploy** and **Update**, on the node the task targets, local or remote. |
 
-A **Deploy**, an **Update** and a service's **Update** or **Rebuild** check twice: before they start, and again right before containers are replaced, once the images they need are pulled or built. A project that starts under the same name in between is left alone, and the action is refused. Nothing is pulled or built after the second check, unless Sencho could not read an image or the rendered configuration.
+A **Deploy**, an **Update** and a service's **Update** or **Rebuild** check twice: before they start, and again right before containers are replaced, once the images they need are pulled or built. A project that starts under the same name in between is left alone, and the action is refused. A **Deploy** pulls and builds nothing after its second check.
 
 When a service sets a fixed `container_name` and a container of another stack already has that name, the **Deploy** or **Update** leaves that container alone and fails with Compose's message that the name is in use. Remove or rename one of the two.
 
@@ -491,9 +491,9 @@ Through the API, the refused take down answers `409` with a `confirmContainers` 
 
 A stopped one-off container (`docker compose run`) that another stack left under this project name is cleared the same way: check that nobody needs it any more, take the stack down with volumes kept, confirm it in the list, then deploy or delete. Until then it refuses a deploy, a take down nobody confirms, and a delete.
 
-A stack whose `COMPOSE_FILE` selects a file in another stack's folder starts containers that name both folders, so Sencho asks about them every time: a deploy or update over them is refused, and a take down needs your confirmation. To avoid that, copy the shared file into the stack's own folder, or share it with `include:`.
+A stack whose `COMPOSE_FILE` lists its own file first and then a file in another stack's folder starts containers that name both folders, so Sencho asks about them every time: a deploy or update over them is refused, and a take down needs your confirmation. When the other stack's file is first, or is the only one, Compose records the other folder as the one that started the containers, and a take down is refused too. To avoid both, copy the shared file into the stack's own folder, or share it with `include:`.
 
-A volume does not record a folder. Once a project's containers are gone, its volumes carry only the project name, and the volume checks below are what protects them.
+A volume does not record a folder. Once a project's containers are gone, its volumes carry only the project name. The volume checks below protect them from a take down or delete. A prune does not run those checks: a **Sencho-managed** prune in [Resources](/features/resources) can list any unused volume that carries the project name of one of your stacks, so check its list before you confirm.
 
 ### Volumes that are kept
 
