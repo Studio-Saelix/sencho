@@ -23,12 +23,27 @@ export type OperatorPinStatus =
 
 export interface OperatorPinKeyView {
   kid: string;
+  activatedAt: number;
   retiredAt: number | null;
+}
+
+/**
+ * Whether the hub trusted a key at a moment.
+ *
+ * A node reports the keys it holds in its connect headers, and the hub sends
+ * its trusted keys on that same connect. The stored report therefore predates
+ * the delivery: a key trusted at report time may be on the node even though the
+ * report does not name it. A key made later, or retired earlier, was not sent.
+ */
+function trustedAt(key: OperatorPinKeyView, at: number): boolean {
+  return key.activatedAt <= at && (key.retiredAt === null || key.retiredAt > at);
 }
 
 export interface DeriveOperatorPinStateInput {
   /** The key ids the node reported on its last authenticated connect. */
   reportedKeyIds: readonly string[];
+  /** When the node reported them. Null when it never has. */
+  reportedAt: number | null;
   /** Every key this hub holds, including retired ones. */
   keys: readonly OperatorPinKeyView[];
   /** Whether this hub has bound the node's installation identity. */
@@ -41,6 +56,9 @@ export interface DeriveOperatorPinStateInput {
  * - No reported ids: unpinned.
  * - At least one reported id this hub still trusts (active or older trusted):
  *   pinned, unless the installation identity is not bound.
+ * - Only retired ids, but one of them was still trusted at that connect and a
+ *   key this hub still trusts was sent then: also pinned. The node verified the
+ *   delivery with the key it held, so the retired key is only its history.
  * - Only ids this hub has retired: retired, which reads as not pinned.
  * - No id this hub knows: foreign.
  */
@@ -51,8 +69,12 @@ export function deriveOperatorPinState(input: DeriveOperatorPinStateInput): Oper
   const keyById = new Map(input.keys.map((key) => [key.kid, key]));
   const known = reported.filter((kid) => keyById.has(kid));
   const trusted = known.filter((kid) => keyById.get(kid)!.retiredAt === null);
+  const { reportedAt } = input;
+  const receivedCurrentKey = reportedAt !== null
+    && known.some((kid) => trustedAt(keyById.get(kid)!, reportedAt))
+    && input.keys.some((key) => key.retiredAt === null && trustedAt(key, reportedAt));
 
-  if (trusted.length === 0) {
+  if (trusted.length === 0 && !receivedCurrentKey) {
     const unknown = reported.filter((kid) => !keyById.has(kid));
     if (unknown.length > 0) return 'foreign';
     return 'retired';
@@ -64,9 +86,9 @@ export function deriveOperatorPinState(input: DeriveOperatorPinStateInput): Oper
 /**
  * Whether one node still accepts a hub key the hub has retired.
  *
- * - `enforced`: the agent can enforce retirement and its reported trusted set
- *   no longer holds the key.
- * - `pending`: the agent can enforce retirement and still reports the key as
+ * - `enforced`: the node's reported trusted set does not hold the key, and the
+ *   hub did not send the key on the connect that carried the report.
+ * - `pending`: the agent can enforce retirement and still holds the key as
  *   trusted; it learns the retirement on its next authenticated connect.
  * - `cannot_enforce`: the node cannot enforce retirement and still holds the
  *   key, or may: a Pilot agent that predates retirement reports every pin as
@@ -93,6 +115,7 @@ export interface RetirementNodeView {
   operator_installation_id?: string | null;
   api_url?: string | null;
   operator_reported_key_ids?: string | null;
+  operator_reported_at?: number | null;
   operator_reported_retired_key_ids?: string | null;
 }
 
@@ -142,25 +165,33 @@ function deriveProxyRetirementState(
 
 /**
  * Derive one node's state for one retired key from what the node reported on
- * its last authenticated tunnel connect. Returns null for the local node: it
- * is the hub itself and takes no operator assertion from a hub key.
+ * its last authenticated tunnel connect and what the hub sent it then. Returns
+ * null for the local node: it is the hub itself and takes no operator assertion
+ * from a hub key.
  */
 export function deriveRetirementState(
   node: RetirementNodeView,
-  kid: string,
+  key: OperatorPinKeyView,
   delivery: RetirementDeliveryEvidence = NO_DELIVERY_EVIDENCE,
 ): RetirementState | null {
   if (node.type === 'local') return null;
   // A proxy node never connects a tunnel, so it reports no key set. What the
   // hub knows comes from its own delivery: the node's answer to a signed
   // notice, and whether the node advertises that route at all.
-  if (node.mode !== 'pilot_agent') return deriveProxyRetirementState(node, kid, delivery);
+  if (node.mode !== 'pilot_agent') return deriveProxyRetirementState(node, key.kid, delivery);
   const trusted = node.operator_reported_key_ids;
   if (trusted === null || trusted === undefined) return 'unknown';
-  const holdsKey = splitKeyIds(trusted).includes(kid);
   const retiredReport = node.operator_reported_retired_key_ids;
+  // Retirement is terminal on the node, so a key it says it retired stays that
+  // way whatever the hub sent.
+  if (retiredReport && splitKeyIds(retiredReport).includes(key.kid)) return 'enforced';
+  const reportedAt = node.operator_reported_at ?? null;
+  const holdsKey = splitKeyIds(trusted).includes(key.kid)
+    // A key retired in the same millisecond may have been sent just before, so
+    // it counts as held here. The pin state above keeps the strict reading.
+    || (reportedAt !== null && (trustedAt(key, reportedAt) || key.retiredAt === reportedAt));
   // The retired header exists only on agents that mark retirements. Without it
-  // the agent keeps every pin it ever installed, so a key it reports is held.
+  // the agent keeps every pin it ever installed, so a key it holds stays trusted.
   if (retiredReport === null || retiredReport === undefined) {
     return holdsKey ? 'cannot_enforce' : 'enforced';
   }
@@ -182,12 +213,12 @@ export interface NodeRetirementEntry {
 /** Every node's state for one key, in node order. The local node is not listed. */
 export function retirementStatesForKey(
   nodes: readonly RetirementNodeView[],
-  kid: string,
+  key: OperatorPinKeyView,
   delivery: RetirementDeliveryEvidence = NO_DELIVERY_EVIDENCE,
 ): NodeRetirementEntry[] {
   const entries: NodeRetirementEntry[] = [];
   for (const node of nodes) {
-    const state = deriveRetirementState(node, kid, delivery);
+    const state = deriveRetirementState(node, key, delivery);
     if (state !== null) entries.push({ nodeId: node.id, name: node.name, state });
   }
   return entries;

@@ -71,3 +71,22 @@ export function pilotNeedsAction(row: PilotAttentionRow): boolean {
 export function nodesNeedingPilotAction(rows: readonly PilotAttentionRow[]): PilotAttentionRow[] {
     return rows.filter(pilotNeedsAction);
 }
+
+/**
+ * Changes when a Pilot connects or drops, or when the operator asks for a new
+ * read. A node can only report a different pin on a new connect, so a trust
+ * state read before one is out of date after it.
+ */
+export function trustReadKey(node: { pilot_last_seen?: number | null }, requested: number): string {
+    return `${node.pilot_last_seen ?? ''}:${requested}`;
+}
+
+/** The same signal for a whole fleet. Empty until a Pilot has been listed. */
+export function pilotConnectKey(
+    nodes: ReadonlyArray<{ id: number; mode?: string; pilot_last_seen?: number | null }>,
+): string {
+    return nodes
+        .filter((node) => node.mode === 'pilot_agent')
+        .map((node) => `${node.id}:${node.pilot_last_seen ?? 'never'}`)
+        .join(',');
+}
