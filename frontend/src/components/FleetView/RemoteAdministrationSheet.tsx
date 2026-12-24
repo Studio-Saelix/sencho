@@ -16,7 +16,6 @@ import { StatusPath } from '@/components/ui/status-path';
 import { SheetSection, SystemSheet } from '@/components/ui/system-sheet';
 import { toast } from '@/components/ui/toast-store';
 import { useOperatorTrust } from '@/hooks/useOperatorTrust';
-import { useRetiredKeyStates } from '@/hooks/useRetiredKeyStates';
 import { apiFetch } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
 import {
@@ -510,55 +509,26 @@ function UpgradeResolution({ version, isPilot }: { version?: string | null; isPi
 
 function RetiredKeysSection({
     keys,
-    error,
-    loading,
-    onRetry,
     onUpdateNode,
     nodeMode,
 }: {
     nodeMode?: string | null;
-    keys: RetiredKeyOnNode[] | null;
-    error: string | null;
-    loading: boolean;
-    onRetry: () => void;
+    keys: RetiredKeyOnNode[];
     onUpdateNode?: () => void;
 }) {
-    if (keys === null && !error) {
-        return loading ? (
-            <SheetSection title="Retired hub keys">
-                <Skeleton className="h-10 w-full" />
-            </SheetSection>
-        ) : null;
-    }
-    if (keys !== null && keys.length === 0) return null;
-    const accepted = keys ? stillAcceptedCount(keys) : 0;
+    if (keys.length === 0) return null;
+    const accepted = stillAcceptedCount(keys);
     return (
         <SheetSection title="Retired hub keys">
             <div className="space-y-3" data-testid="retired-key-states">
-                {error && (
-                    <div className="space-y-2" data-testid="retired-key-error">
-                        <p className="text-xs leading-relaxed text-stat-subtitle">
-                            {error} This is not a pass: the hub cannot say whether this node still accepts a retired key.
-                        </p>
-                        <IconBusyButton
-                            size="sm"
-                            variant="outline"
-                            icon={RefreshCw}
-                            label="Retry"
-                            pending={loading}
-                            onClick={onRetry}
-                            className={PHONE_TARGET_CLASS}
-                        />
-                    </div>
-                )}
-                {keys && accepted > 0 && (
+                {accepted > 0 && (
                     <p className="text-xs leading-relaxed text-stat-value" data-testid="retired-key-summary">
                         {accepted === 1
                             ? 'This node may still accept 1 retired hub key.'
                             : `This node may still accept ${accepted} retired hub keys.`}
                     </p>
                 )}
-                {keys && keys.map((key) => (
+                {keys.map((key) => (
                     <div key={key.kid} className="space-y-1.5" data-testid="retired-key-row" data-state={key.state}>
                         <div className="flex flex-wrap items-center gap-2">
                             <span className={ID_CLASS}>{key.kid}</span>
@@ -569,7 +539,7 @@ function RetiredKeysSection({
                         <p className="text-xs leading-relaxed text-stat-subtitle">{retirementStateLine(key.state, nodeMode, key.kid)}</p>
                     </div>
                 ))}
-                {keys && onUpdateNode && updateClosesGap(keys) && (
+                {onUpdateNode && updateClosesGap(keys) && (
                     <Button
                         type="button"
                         size="sm"
@@ -654,7 +624,6 @@ export function RemoteAdministrationSheet({
         enabled: open && node !== null,
         readPinBlock: isPilot,
     });
-    const retired = useRetiredKeyStates(node?.id ?? null, open && node !== null);
     const [actionPending, setActionPending] = useState<'bind' | 'confirm' | null>(null);
     const [actionResult, setActionResult] = useState<IdentityResult | null>(null);
     const pinStepRef = useRef<HTMLDivElement | null>(null);
@@ -740,7 +709,6 @@ export function RemoteAdministrationSheet({
                 onClick: () => {
                     onRefreshCapabilities?.();
                     void trust.reload();
-                    void retired.reload();
                 },
                 pending: trust.refreshing,
                 disabled: !canManage,
@@ -816,12 +784,9 @@ export function RemoteAdministrationSheet({
                     </p>
                 </SheetSection>
 
-                {canManage && (
+                {trust.identity && canManage && (
                     <RetiredKeysSection
-                        keys={retired.keys}
-                        error={retired.error}
-                        loading={retired.loading}
-                        onRetry={() => { void retired.reload(); }}
+                        keys={trust.identity.retiredKeys}
                         onUpdateNode={onUpdateNode}
                         nodeMode={node.mode}
                     />

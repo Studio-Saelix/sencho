@@ -171,14 +171,15 @@ describe('derived pin state', () => {
 
 describe('deriveOperatorPinState', () => {
   const keys = [
-    { kid: 'hk_active', retiredAt: null },
-    { kid: 'hk_old', retiredAt: null },
-    { kid: 'hk_retired', retiredAt: 10 },
+    { kid: 'hk_active', activatedAt: 5, retiredAt: null },
+    { kid: 'hk_old', activatedAt: 1, retiredAt: null },
+    { kid: 'hk_retired', activatedAt: 1, retiredAt: 10 },
   ];
 
   it('prefers a trusted report over retired ids and foreign ids', () => {
     expect(deriveOperatorPinState({
       reportedKeyIds: ['hk_retired', 'hk_active', 'hk_unknown'],
+      reportedAt: 20,
       keys,
       identityBound: true,
     })).toBe('pinned');
@@ -187,6 +188,7 @@ describe('deriveOperatorPinState', () => {
   it('returns identity_unbound only for a trusted report without a binding', () => {
     expect(deriveOperatorPinState({
       reportedKeyIds: ['hk_old'],
+      reportedAt: 20,
       keys,
       identityBound: false,
     })).toBe('identity_unbound');
@@ -195,6 +197,7 @@ describe('deriveOperatorPinState', () => {
   it('returns foreign when no reported id is known', () => {
     expect(deriveOperatorPinState({
       reportedKeyIds: ['hk_unknown', 'hk_other'],
+      reportedAt: 20,
       keys,
       identityBound: true,
     })).toBe('foreign');
@@ -203,7 +206,45 @@ describe('deriveOperatorPinState', () => {
   it('returns retired when every reported id is retired', () => {
     expect(deriveOperatorPinState({
       reportedKeyIds: ['hk_retired'],
+      reportedAt: 20,
       keys,
+      identityBound: true,
+    })).toBe('retired');
+  });
+
+  // hk_retired was trusted until 10; the current key exists from 5.
+  it.each([
+    { reportedAt: 7, state: 'pinned', why: 'both keys were trusted at that connect' },
+    { reportedAt: 10, state: 'retired', why: 'the reported key was retired at that moment' },
+    { reportedAt: 4, state: 'retired', why: 'the current key did not exist yet' },
+    { reportedAt: null, state: 'retired', why: 'nothing says when the node reported' },
+  ])('reads a report of a now retired key at $reportedAt as $state: $why', ({ reportedAt, state }) => {
+    expect(deriveOperatorPinState({
+      reportedKeyIds: ['hk_retired'],
+      reportedAt,
+      keys: keys.filter((key) => key.kid !== 'hk_old'),
+      identityBound: true,
+    })).toBe(state);
+  });
+
+  it('returns identity_unbound for a now retired key and a current one from the same connect without a binding', () => {
+    expect(deriveOperatorPinState({
+      reportedKeyIds: ['hk_retired'],
+      reportedAt: 7,
+      keys,
+      identityBound: false,
+    })).toBe('identity_unbound');
+  });
+
+  it('returns retired once every key trusted at the last connect is retired, though the hub has a newer key', () => {
+    expect(deriveOperatorPinState({
+      reportedKeyIds: ['hk_retired'],
+      reportedAt: 7,
+      keys: [
+        { kid: 'hk_retired', activatedAt: 1, retiredAt: 10 },
+        { kid: 'hk_active', activatedAt: 5, retiredAt: 12 },
+        { kid: 'hk_newer', activatedAt: 11, retiredAt: null },
+      ],
       identityBound: true,
     })).toBe('retired');
   });
