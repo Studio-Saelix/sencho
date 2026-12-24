@@ -67,6 +67,10 @@ The control instance runs its retention schedule on its own recovery repository,
 
 A mute rule that names a remote node no longer mutes the control instance's own alerts while that node is the default. To keep muting them, create a rule that names the control instance's own node. See [Mute Rules](/features/alerts-notifications#mute-rules).
 
+### Scripts that change a node's address
+
+A script that changes a node's `api_url` through `PUT /api/nodes/{id}` must send `api_token` in the same request. Without it, or with an empty value, the request answers `400` with code `NODE_TOKEN_REQUIRED` and changes nothing, including the other fields it carries. The same address written differently (letter case in the scheme or host name, a written-out default port, or one trailing slash) needs no token. This route needs a signed-in user session: an API token is refused.
+
 ### Rolling back
 
 A release before 0.100.0 does not read the session records. After a rollback, sessions issued by 0.100.0 keep working, signing out clears only the browser's cookie again, and a session that was signed out on 0.100.0 is accepted again by anyone who still holds a copy of its cookie. If you signed a session out because you suspected it was stolen, end it after the rollback by changing that user's password, which ends every other session of the account. Upgrading again asks everyone to sign in once more.
@@ -101,7 +105,7 @@ The migration is forward-only, idempotent, and safe to interrupt. It does not re
 
 A database restored without the `encryption.key` that sealed it can no longer be read. Sencho stops at startup with an error that names `encryption.key` instead of starting with no usable signing secret. Restore the matching key and start again.
 
-If you roll back to a previous release after the migration has run, the older binary uses the encrypted value as the signing key. It does not accept any session or token signed with the real secret, so every user is signed out and node tokens and Pilot credentials fail verification, and it never reveals the plaintext. The older release reads the stored encrypted value as the license key, so the license still shows as paid and active until its next validation. That validation sends the encrypted string to the license service, where it is an invalid key and fails, and the response then marks the instance unlicensed. Nothing is exposed by the send, because the value is ciphertext. A fresh sign-in works on the older release, and an administrator could rotate the signing secret there, but restoring the data directory from a backup taken before the upgrade, together with its `encryption.key`, is the cleaner way back.
+If you roll back to a previous release after the migration has run, the older binary uses the encrypted value as the signing key. It does not accept any session or token signed with the real secret, so every user is signed out and node tokens and Pilot credentials fail verification, and it never reveals the plaintext. The older release reads the stored encrypted value as the license key, and the rollback itself does not change the stored license status. When that status is active, the older release sends the encrypted value to the license service shortly after startup and at each later validation, and validation of an encrypted license key may fail. Nothing is exposed by the send, because the value is ciphertext. A fresh sign-in works on the older release, and an administrator could rotate the signing secret there, but restoring the data directory from a backup taken before the upgrade, together with its `encryption.key`, is the cleaner way back.
 
 ---
 
