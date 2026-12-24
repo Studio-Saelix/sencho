@@ -44,6 +44,8 @@ vi.mock('../services/FileSystemService', () => ({
       getBaseDir: () => '/test/compose',
       backupStackFiles: vi.fn().mockResolvedValue(undefined),
       restoreStackFiles: vi.fn().mockResolvedValue(undefined),
+      // No stack here belongs to a Blueprint, so none has a marker.
+      readStackFile: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       refuseIfComposeFenced: (...args: unknown[]) => mockRefuseIfComposeFenced(...args),
       admitStackFileWork: (...args: unknown[]) => mockAdmitStackFileWork(...args),
     }),

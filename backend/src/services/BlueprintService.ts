@@ -259,23 +259,6 @@ function isSameVersion(onDisk: BlueprintMarker | null, applied: BlueprintMarker)
 }
 
 /**
- * The binding of a recovery point that holds the version the marker on disk
- * names. The control instance may still name the one before, when it never saw
- * the answer of the apply that brought this one.
- */
-function bindingOfVersionOnDisk(
-    onDisk: BlueprintMarker,
-    named: GitOpsRecoveryCapture | undefined,
-): GitOpsRecoveryCapture {
-    if (named && named.gitops_generation_id === onDisk.generationId) return named;
-    return {
-        gitops_generation_id: onDisk.generationId ?? null,
-        gitops_artifact_set_id: onDisk.artifactSetId ?? null,
-        gitops_source_acceptance_ref: null,
-    };
-}
-
-/**
  * BlueprintService is the orchestration layer between the reconciler and the
  * concrete deploy/withdraw primitives. It owns:
  *   - per-target marker-file management (writes, reads, validates ownership)
@@ -1729,13 +1712,10 @@ export class BlueprintService {
                 let upStarted = false;
                 let handOffRecovery: (() => void) | undefined;
                 if (options.captureRecovery === true && !createdStack) {
-                    const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+                    const { BLUEPRINT_ROLLOUT_CAPTURE, StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                     const recoverySvc = StackUpdateRecoveryService.getInstance();
                     const sameComposeFile = previousComposeContent === composeContent;
-                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, {
-                        gitopsGenerationId: options.recoveryBinding?.gitops_generation_id ?? null,
-                        sameComposeFile,
-                    });
+                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, { sameComposeFile });
                     if (unfinished) {
                         // An earlier apply of this rollout never finished and
                         // its point is the current one. This apply takes it up
@@ -1765,11 +1745,9 @@ export class BlueprintService {
                         const candidate = await recoverySvc.captureCandidate({
                             nodeId,
                             stackName,
-                            createdBy: 'blueprint-rollout',
+                            createdBy: BLUEPRINT_ROLLOUT_CAPTURE,
                             operationKind: 'deployment',
-                            gitopsBinding: reapplies && onDisk
-                                ? bindingOfVersionOnDisk(onDisk, options.recoveryBinding)
-                                : options.recoveryBinding,
+                            gitopsBinding: options.recoveryBinding,
                         });
                         if (!recoverySvc.markAcquired(candidate.id)) {
                             await recoverySvc.abandon(candidate.id);

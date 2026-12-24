@@ -11,6 +11,7 @@
  * - Services that were fully stopped at capture are kept at `scale: 0`.
  * - Authored replica counts are not used when they diverge from observed state.
  */
+import { createHash } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import {
@@ -64,6 +65,8 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
+import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker, type BlueprintMarker } from '../helpers/blueprintMarker';
+import { PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
 
 export type { StackRecoveryReplicaCapture, StackRecoveryServiceCapture } from './recoveryServicesJson';
 export { parseServicesJsonStrict } from './recoveryServicesJson';
@@ -240,6 +243,17 @@ async function applyRestoredGenerationGitSide(
   await restoreCapturedGitDatabaseState(stackName, restoredManifest);
 }
 
+/** `created_by` of the points Blueprint rollouts take. */
+export const BLUEPRINT_ROLLOUT_CAPTURE = 'blueprint-rollout';
+
+function bindingOf(row: StackUpdateRecoveryGenerationRow): GitOpsRecoveryCapture {
+  return {
+    gitops_generation_id: row.gitops_generation_id ?? null,
+    gitops_artifact_set_id: row.gitops_artifact_set_id ?? null,
+    gitops_source_acceptance_ref: row.gitops_source_acceptance_ref ?? null,
+  };
+}
+
 const SWEEP_INTERVAL_MS = 5 * 60_000;
 const INITIAL_SWEEP_DELAY_MS = 30_000;
 const MIN_RECOVERY_WINDOW_SECONDS = 90;
@@ -254,12 +268,12 @@ export interface CaptureStackUpdateInput {
   /** Capture trigger; defaults to 'update'. */
   operationKind?: RollbackOperationKind;
   /**
-   * GitOps binding to record on the recovery row, when the caller knows it.
+   * GitOps binding the hub names for the version the target runs before the
+   * deploy it is asking for. Only that hub reaches this field.
    *
    * A remote node has no GitOps application rows (they are hub-owned), so it
-   * cannot resolve this binding itself. The hub supplies the generation the
-   * target was running before the deploy it is asking for, and only that hub
-   * reaches this field.
+   * cannot resolve this binding itself. What the node knows about its own
+   * version comes first (`bindingOnNode`): the hub may have missed an answer.
    */
   gitopsBinding?: GitOpsRecoveryCapture;
 }
@@ -388,7 +402,7 @@ export class StackUpdateRecoveryService {
     if (!row) throw new Error('The recovery generation no longer exists');
     let replaced = true;
     try {
-      replaced = await this.capturedContainersReplaced(row, opts.afterFailure === true);
+      replaced = await this.capturedContainersReplaced(row, opts.afterFailure ? 'always' : 'never');
     } catch (error) {
       console.warn(
         '[StackUpdateRecovery] Could not check the containers of %s, so its new recovery point is kept: %s',
@@ -410,19 +424,37 @@ export class StackUpdateRecoveryService {
     return true;
   }
 
+  /**
+   * Whether a container the generation captured is gone. `countStopped` says
+   * when one captured as running that no longer runs counts too: with a
+   * successor, only if its service has a container the generation does not know,
+   * which is what an up leaves that was cut short between stopping the old
+   * container and removing it. A restart of the machine stops containers and
+   * makes no new one.
+   */
   private async capturedContainersReplaced(
     row: StackUpdateRecoveryGenerationRow,
-    countStopped: boolean,
+    countStopped: 'never' | 'with-successor' | 'always',
   ): Promise<boolean> {
     const captured = parseServicesJsonStrict(row.services_json);
     if (!captured.ok) return true;
     const listed = await DockerController.getInstance(row.node_id).getDocker().listContainers({ all: true });
     const stateById = new Map(listed.map((info) => [info.Id, info.State]));
-    return captured.services.flatMap((service) => service.replicas).some((replica) => {
-      if (!replica.containerId) return false;
-      const state = stateById.get(replica.containerId);
-      if (state === undefined) return true;
-      return countStopped && replica.state === 'running' && state !== 'running' && state !== 'restarting';
+    return captured.services.some((service) => {
+      const known = new Set(service.replicas.map((replica) => replica.containerId));
+      const hasSuccessor = () => listed.some((info) => (
+        !known.has(info.Id)
+        && info.Labels?.['com.docker.compose.project'] === row.stack_name
+        && info.Labels?.['com.docker.compose.service'] === service.serviceName
+        && !isComposeOneOff(info.Labels)
+      ));
+      return service.replicas.some((replica) => {
+        if (!replica.containerId) return false;
+        const state = stateById.get(replica.containerId);
+        if (state === undefined) return true;
+        if (replica.state !== 'running' || state === 'running' || state === 'restarting') return false;
+        return countStopped === 'always' || (countStopped === 'with-successor' && hasSuccessor());
+      });
     });
   }
 
@@ -432,9 +464,10 @@ export class StackUpdateRecoveryService {
    * point and a rollback offers them; the live files are neither read nor
    * written. It is dropped only when the stack has a newer point, which it must
    * not supersede. One whose operation replaced no file is kept only if a
-   * container it captured is gone. Returns whether it was dropped. A candidate
-   * whose stack is busy, or that could not be settled, is left for the next
-   * sweep.
+   * container it captured was replaced, and never over a point that was
+   * restored since: that restore replaced the containers. Returns whether it
+   * was dropped. A candidate whose stack is busy, or that could not be settled,
+   * is left for the next sweep.
    */
   private async settleLeftoverCandidate(
     row: StackUpdateRecoveryGenerationRow,
@@ -442,10 +475,8 @@ export class StackUpdateRecoveryService {
   ): Promise<boolean> {
     try {
       const contentPath = row.content_path;
-      const hasMark = async (mark: GenerationMark) => !!contentPath
-        && await RollbackGenerationStore.hasMark(row.node_id, row.stack_name, contentPath, mark);
-      const reapplied = await hasMark('reapplied');
-      if (!contentPath || (!reapplied && !await hasMark('files-replaced'))) {
+      const reapplied = await this.hasMark(row, 'reapplied');
+      if (!contentPath || (!reapplied && !await this.hasMark(row, 'files-replaced'))) {
         return opts.onlyMarked ? false : await this.abandon(row.id);
       }
       const { StackOpLockService } = await import('./StackOpLockService');
@@ -453,12 +484,14 @@ export class StackUpdateRecoveryService {
         row.node_id, row.stack_name, 'rollback', 'system',
         async () => {
           if (this.get(row.id)?.status !== 'candidate') return false;
-          if (this.hasNewerPoint(row)) {
+          const restoredSince = reapplied
+            && this.getCurrent(row.node_id, row.stack_name)?.status === 'restored_current';
+          if (restoredSince || this.hasNewerPoint(row)) {
             // An open restore still needs what this generation holds.
             if (await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, contentPath)) return false;
             return this.abandon(row.id);
           }
-          if (reapplied) return !await this.settleReapplied(row, await this.capturedContainersReplaced(row, false));
+          if (reapplied) return !await this.settleReapplied(row, await this.capturedContainersReplaced(row, 'with-successor'));
           if (!this.handoff(row.id, row.node_id, row.stack_name)) {
             throw new Error('The recovery generation could not be handed off');
           }
@@ -493,30 +526,25 @@ export class StackUpdateRecoveryService {
 
   /**
    * The current point, when the apply that took it never finished: it still
-   * describes what ran before that apply. An apply that takes the same step
-   * again keeps it, because a new capture would hold what the unfinished one
-   * left and would supersede it. That is so when the apply ended before Compose
-   * started and this one records the same application generation, or when it
-   * ended later and its compose file, still on disk, is the one this apply
-   * writes. Refuses while a restore of the stack is still open, as a capture
-   * does.
+   * describes what ran before that apply. The next apply keeps it where a new
+   * capture would hold what the unfinished one left and would supersede it.
+   * That is so when the unfinished apply ended before Compose started, because
+   * what the point holds is still what runs, or when it ended later and its
+   * compose file, still on disk, is the one this apply writes. Refuses while a
+   * restore of the stack is still open, as a capture does.
    */
   public async getUnfinishedCurrent(
     nodeId: number,
     stackName: string,
-    apply: { gitopsGenerationId: string | null; sameComposeFile: boolean },
+    apply: { sameComposeFile: boolean },
   ): Promise<StackUpdateRecoveryGenerationRow | null> {
     const current = this.getCurrent(nodeId, stackName);
-    if (!current?.content_path) return null;
-    const sameStep = current.phase === 'handoff_committed'
-      ? (current.gitops_generation_id ?? null) === apply.gitopsGenerationId
-      : current.phase === 'reconciling' && apply.sameComposeFile;
-    if (!sameStep) return null;
+    if (!current) return null;
+    const stillDescribesIt = current.phase === 'handoff_committed'
+      || (current.phase === 'reconciling' && apply.sameComposeFile);
+    if (!stillDescribesIt) return null;
     // Only an apply that marked its point is known to have stopped this way.
-    const hasMark = (mark: GenerationMark) => (
-      RollbackGenerationStore.hasMark(nodeId, stackName, current.content_path as string, mark)
-    );
-    if (!await hasMark('files-replaced') && !await hasMark('reapplied')) return null;
+    if (!await this.hasMark(current, 'files-replaced') && !await this.hasMark(current, 'reapplied')) return null;
     await this.assertNoBlockingRestoreIntent(nodeId, stackName);
     return current;
   }
@@ -778,6 +806,9 @@ export class StackUpdateRecoveryService {
 
       overridePath = await this.writeRecoveryOverride(nodeId, stackName, generationId, services);
 
+      const { binding, markerOutdated } = await this.bindingOnNode(stackName, nodeId, input.gitopsBinding);
+      if (markerOutdated) await RollbackGenerationStore.writeMark(nodeId, stackName, generationId, 'marker-outdated');
+
       const now = Date.now();
       const row: StackUpdateRecoveryGenerationRow = {
         id: generationId,
@@ -801,7 +832,7 @@ export class StackUpdateRecoveryService {
         artifacts_retired: 0,
         released_at: null,
         released_by: null,
-        ...(input.gitopsBinding ?? this.captureGitOpsBindingOrEmpty(stackName, nodeId)),
+        ...binding,
       };
       DatabaseService.getInstance().insertStackUpdateRecoveryGeneration(row);
       return row;
@@ -827,42 +858,134 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Read the GitOps binding for this recovery point, degrading to no binding
-   * if that lookup fails.
+   * The GitOps binding of the version this node has, for the point that is about
+   * to hold it, degrading to no binding if a lookup fails.
    *
    * These three columns are advisory: they let a later restore rebind the
-   * generation, artifact, and acceptance pointers instead of guessing. Rollback
-   * protection itself does not depend on them, so a failure here must not abort
-   * the capture and block the update it protects. The failure is logged rather
-   * than swallowed, and the degraded shape is the same one legacy rows carry.
+   * generation, artifact, and acceptance pointers instead of guessing, and let a
+   * rollback that names a version be refused when the point holds another one.
+   * Rollback protection itself does not depend on them, so a failure here must
+   * not abort the capture and block the update it protects. The failure is
+   * logged rather than swallowed, and the degraded shape is the same one legacy
+   * rows carry.
+   *
+   * On a Blueprint stack the marker names the version the last finished apply
+   * brought, whatever the control instance has seen of it. It is outdated while
+   * an apply is unfinished, and from a rollback until the next apply; the last
+   * recovery point tells which. A version nothing on the node proves is not
+   * named: a rollback to it is then refused rather than answered with another
+   * version.
    */
-  private captureGitOpsBindingOrEmpty(stackName: string, nodeId: number): GitOpsRecoveryCapture {
-    let resolved: GitOpsRecoveryCapture | null = null;
+  private async bindingOnNode(
+    stackName: string,
+    nodeId: number,
+    named: GitOpsRecoveryCapture | undefined,
+  ): Promise<{ binding: GitOpsRecoveryCapture; markerOutdated: boolean }> {
+    const known = named ?? this.bindingFromGitOpsRows(stackName, nodeId);
     try {
-      resolved = captureGitOpsRecoveryBinding(stackName, nodeId);
-    } catch (error) {
-      console.warn(
-        '[StackUpdateRecovery] Could not capture the GitOps binding for %s; recovery point stored without it: %s',
-        sanitizeForLog(stackName),
-        sanitizeForLog(getErrorMessage(error, 'unknown')),
-      );
-    }
-    if (resolved?.gitops_generation_id) return resolved;
-    // A node without the GitOps rows (a leaf keeping a Blueprint-managed
-    // stack) cannot resolve the owning application. The row being replaced
-    // still describes the generation this node is running, and a re-capture
-    // (backup, atomic deploy) does not change what is running, so the binding
-    // carries forward rather than dropping to null and stranding a later
-    // rollback.
-    const previous = this.getCurrent(nodeId, stackName);
-    if (previous?.gitops_generation_id) {
+      const last = this.lastPoint(nodeId, stackName);
+      const marker = await this.readBlueprintMarker(nodeId, stackName);
+      if (!marker || (!named && GitOpsStore.getInstance().getLiveDirectApplication(stackName))) {
+        // No apply of a Blueprint to go by. What the last point named is still
+        // what a stack without GitOps rows runs.
+        const binding = named || known.gitops_generation_id || !last ? known : bindingOf(last);
+        return { binding, markerOutdated: false };
+      }
+      const binding = await this.bindingBesideMarker(marker, known, last);
       return {
-        gitops_generation_id: previous.gitops_generation_id,
-        gitops_artifact_set_id: previous.gitops_artifact_set_id ?? null,
-        gitops_source_acceptance_ref: previous.gitops_source_acceptance_ref ?? null,
+        binding,
+        markerOutdated: binding.gitops_generation_id !== (marker.generationId ?? null),
       };
+    } catch (error) {
+      this.warnUnbound(stackName, error);
+      return { binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, markerOutdated: true };
     }
-    return resolved ?? { ...EMPTY_GITOPS_RECOVERY_CAPTURE };
+  }
+
+  private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
+    try {
+      return captureGitOpsRecoveryBinding(stackName, nodeId);
+    } catch (error) {
+      this.warnUnbound(stackName, error);
+      return { ...EMPTY_GITOPS_RECOVERY_CAPTURE };
+    }
+  }
+
+  private warnUnbound(stackName: string, error: unknown): void {
+    console.warn(
+      '[StackUpdateRecovery] Could not read which version of %s the recovery point holds: %s',
+      sanitizeForLog(stackName),
+      sanitizeForLog(getErrorMessage(error, 'unknown')),
+    );
+  }
+
+  private async bindingBesideMarker(
+    marker: BlueprintMarker,
+    known: GitOpsRecoveryCapture,
+    last: StackUpdateRecoveryGenerationRow | undefined,
+  ): Promise<GitOpsRecoveryCapture> {
+    const unproven = { ...EMPTY_GITOPS_RECOVERY_CAPTURE };
+    if (last && (last.phase !== 'immediate_verified' || last.status === 'recovery_required')) return unproven;
+    if (!marker.generationId) return known;
+    const fromMarker = known.gitops_generation_id === marker.generationId ? known : {
+      gitops_generation_id: marker.generationId,
+      gitops_artifact_set_id: marker.artifactSetId ?? null,
+      gitops_source_acceptance_ref: null,
+    };
+    if (!last || last.gitops_generation_id === marker.generationId) return fromMarker;
+
+    const restored = last.status === 'restored_current';
+    // The rollout that took this point finished, and wrote the marker.
+    if (!restored && last.created_by === BLUEPRINT_ROLLOUT_CAPTURE) return fromMarker;
+    if (!restored && !await this.hasMark(last, 'marker-outdated')) {
+      // A backup or an update brings no version, so it cannot disagree with a
+      // marker that was right. Earlier releases named such a point after the
+      // one before it.
+      return !last.gitops_generation_id || known === fromMarker ? fromMarker : unproven;
+    }
+    // The point names what was restored. It still stands if the control
+    // instance says so too, or while its compose file is the one on disk: an
+    // apply that takes no point may have replaced it since.
+    if (!last.gitops_generation_id) return unproven;
+    const stands = known.gitops_generation_id === last.gitops_generation_id
+      || await this.hasCapturedComposeFile(last);
+    return stands ? bindingOf(last) : unproven;
+  }
+
+  /** The point the stack took last, also when its protection was released since. */
+  private lastPoint(nodeId: number, stackName: string): StackUpdateRecoveryGenerationRow | undefined {
+    return this.getCurrent(nodeId, stackName) ?? DatabaseService.getInstance()
+      .listStackUpdateRecoveryForStack(nodeId, stackName)
+      .find((row) => row.status !== 'candidate' && row.status !== 'abandoned');
+  }
+
+  private async hasMark(row: StackUpdateRecoveryGenerationRow, mark: GenerationMark): Promise<boolean> {
+    return !!row.content_path
+      && await RollbackGenerationStore.hasMark(row.node_id, row.stack_name, row.content_path, mark);
+  }
+
+  /** The Blueprint marker of the stack, or null when it has none. Throws when it cannot be read. */
+  private async readBlueprintMarker(nodeId: number, stackName: string): Promise<BlueprintMarker | null> {
+    try {
+      const file = await FileSystemService.getInstance(nodeId).readStackFile(stackName, BLUEPRINT_MARKER_FILENAME);
+      const marker = parseBlueprintMarker(file.content ?? '');
+      if (!marker) throw new Error('The Blueprint marker is not readable');
+      return marker;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  /** Whether the stack's compose file is still the one this point captured. */
+  private async hasCapturedComposeFile(row: StackUpdateRecoveryGenerationRow): Promise<boolean> {
+    if (!row.content_path) return false;
+    const captured = await RollbackGenerationStore.readVerifiedGeneration(row.node_id, row.stack_name, row.content_path);
+    const entry = captured.entries.find((e) => e.relativePath === PRIMARY_COMPOSE_FILENAME && e.state === 'present');
+    if (!entry) return false;
+    const { content } = await FileSystemService.getInstance(row.node_id)
+      .readStackFile(row.stack_name, PRIMARY_COMPOSE_FILENAME);
+    return content !== undefined && createHash('sha256').update(content).digest('hex') === entry.contentSha256;
   }
 
   /**

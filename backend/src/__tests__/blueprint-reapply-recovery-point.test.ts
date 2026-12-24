@@ -1,7 +1,8 @@
 /**
- * What a Git-managed rollout leaves to roll back to when the version it
- * applies is the one the node already has: a rollout the control instance sends
- * again after it restarted, or a new authorization of the running version.
+ * What a Git-managed rollout leaves to roll back to, and which version that is.
+ * Mostly for an apply of the version the node already has: a rollout the
+ * control instance sends again after it restarted, or a new authorization of
+ * the running version.
  *
  * Driven through the entry points a rollout uses: the control instance's own
  * deploy for its local node, and `POST /api/blueprints/apply-local` with the
@@ -20,7 +21,9 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 
-interface FakeContainer { id: string; image: string; config: string; state: 'running' | 'exited' }
+interface FakeContainer {
+  id: string; image: string; config: string; state: 'running' | 'exited'; service?: string; oneOff?: boolean;
+}
 
 const STACK = 'app';
 const world = {
@@ -38,6 +41,7 @@ const fileText = (name: string) => {
   const file = path.join(world.stackDir, name);
   return existsSync(file) ? readFileSync(file, 'utf8') : '';
 };
+const editFile = (name: string, content: string) => fsPromises.writeFile(path.join(world.stackDir, name), content);
 /** The image a compose file names; a recovery up is given its tag by the override. */
 const imageOf = (args: readonly string[]) => {
   const override = args.find((arg) => /\.sencho-recovery-[^/]+\.yml$/.test(arg));
@@ -95,7 +99,11 @@ const docker = {
     if (world.listFails) throw new Error('daemon unreachable');
     return world.containers.map((c) => ({
       Id: c.id, State: c.state, Names: [`/${c.id}`], Mounts: [],
-      Labels: { 'com.docker.compose.project': STACK, 'com.docker.compose.service': 'web' },
+      Labels: {
+        'com.docker.compose.project': STACK,
+        'com.docker.compose.service': c.service ?? 'web',
+        ...(c.oneOff ? { 'com.docker.compose.oneoff': 'True' } : {}),
+      },
     }));
   },
   getContainer: (id: string) => ({
@@ -194,6 +202,14 @@ const onRemoteNode: Apply = async (version, running, content = compose(version))
     });
   return { ok: res.status === 200, error: res.body.error };
 };
+
+/** An apply of the version the node acknowledged that takes no point, as Enforce sends it. */
+const enforce = async (version: string) => (await request(app)
+  .post('/api/blueprints/apply-local')
+  .set('Authorization', machineCredential())
+  .send({
+    stackName: STACK, composeContent: compose(version), markerContent: markerFor(version, applied += 1), allowGitManagedContent: true,
+  })).status;
 
 const onControlInstance: Apply = async (version, running, content = compose(version)) => {
   const { BlueprintService } = await import('../services/BlueprintService');
@@ -311,7 +327,7 @@ describe('a repeat apply that changes something', () => {
   it('takes a point when a changed env file makes Compose replace the container', async () => {
     await applies(apply, 'B', 'A');
     const point = current()!.id;
-    await fsPromises.writeFile(path.join(world.stackDir, '.env'), 'MODE=two\n');
+    await editFile('.env', 'MODE=two\n');
     await applies(apply, 'B', 'B');
     await newPoint(point);
   });
@@ -328,7 +344,7 @@ describe('a repeat apply that changes something', () => {
   it('labels the point with the version the node has when the control instance still names the one before', async () => {
     await applies(apply, 'B', 'A');
     const point = current()!.id;
-    await fsPromises.writeFile(path.join(world.stackDir, '.env'), 'MODE=two\n');
+    await editFile('.env', 'MODE=two\n');
     await applies(apply, 'B', 'A');
     await newPoint(point);
     expect((await rollBack('A')).body.code).toBe('RECOVERY_POINT_MISMATCH');
@@ -377,7 +393,7 @@ describe('applying the newer version again after a rollback', () => {
   ])('takes a point of the version that was restored%s', async (_case, content) => {
     await applies(onRemoteNode, 'B', 'A', content);
     const point = current()!.id;
-    await fsPromises.writeFile(path.join(world.stackDir, '.env'), 'MODE=two\n');
+    await editFile('.env', 'MODE=two\n');
     expect((await rollBack('A')).status).toBe(200);
     await applies(onRemoteNode, 'B', 'A', content);
     expect(current()?.id).not.toBe(point);
@@ -481,10 +497,177 @@ describe('a repeat apply that fails or is cut short', () => {
     await expectRollbackReturnsA();
   });
 
-  it('takes a point for a different version after Sencho stopped during an up', async () => {
-    await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
+  it('keeps its own point when Sencho stops after the old container was stopped and before it was removed', async () => {
+    await applies(apply, 'B', 'A');
+    const [container] = world.containers;
+    await editFile('.env', 'MODE=two\n');
+    await stopDuringUp(apply, 'B', 'B', () => {
+      container.state = 'exited';
+      world.containers.push({ ...container, id: 'half-made', config: 'half-made' });
+    });
+    const point = current()!;
+    expect(point).toMatchObject({ gitops_generation_id: 'B', status: 'active' });
+    expect(candidates()).toEqual([]);
+    await applies(apply, 'B', 'B');
+    expect(current()?.id).toBe(point.id);
+    expect((await rollBack('B')).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('B'));
+    expect(world.containers).toMatchObject([{ image: container.image, state: 'running' }]);
+  });
+
+  it('keeps the earlier point when the machine restarts during the up and every container is only stopped', async () => {
+    await applies(apply, 'B', 'A');
     const point = current()!.id;
-    await applies(apply, 'C', 'A');
+    await stopDuringUp(apply, 'B', 'B', () => {
+      world.containers[0].state = 'exited';
+      // Neither another service nor a one-off run replaces it.
+      world.containers.push(
+        { ...world.containers[0], id: 'other-service', service: 'worker' },
+        { ...world.containers[0], id: 'one-off', oneOff: true },
+      );
+    });
+    expect(current()?.id).toBe(point);
+    expect(candidates()).toEqual([]);
+  });
+
+  it('does not let a point it left replace one that was restored since', async () => {
+    await applies(apply, 'B', 'A');
+    const point = current()!.id;
+    await stopDuringUp(apply, 'B', 'B', () => { world.listFails = true; });
+    expect(candidates()).toHaveLength(1);
+    world.listFails = false;
+    expect((await rollBack('A')).status).toBe(200);
+    await recovery.reconcileInterruptedRestoresAtStartup();
+    expect(current()).toMatchObject({ id: point, status: 'restored_current' });
+    expect(candidates()).toEqual([]);
+    await expectRollbackReturnsA();
+  });
+});
+
+/** What the operator is answered when they name a version, and what the node then has. */
+async function rollBackTo(version: string) {
+  const res = await rollBack(version);
+  return { status: res.status, code: res.body.code, compose: fileText('compose.yaml') };
+}
+const backup = () => recovery.captureCurrentBackup({ nodeId, stackName: STACK, createdBy: 'operator' });
+
+describe.each<[string, Apply]>([
+  ['the control instance itself', onControlInstance],
+  ['a remote node', onRemoteNode],
+])('naming the version a rollback of %s restores', (_where, apply) => {
+  it('names none when Sencho stopped after the up of the version before', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'C', 'B', () => composeUp([]));
+    await applies(apply, 'D', 'B');
+    for (const version of ['B', 'C']) {
+      expect(await rollBackTo(version)).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('D') });
+    }
+    // The point is still there for a rollback that names no version.
+    const res = await rollBack();
+    expect(res.body).toMatchObject({ gitopsGenerationId: null });
+    expect(fileText('compose.yaml')).toBe(compose('C'));
+  });
+
+  it('names the version the node finished when the control instance never saw the answer', async () => {
+    await applies(apply, 'B', 'A');
+    await applies(apply, 'C', 'B');
+    await applies(apply, 'D', 'B');
+    expect(await rollBackTo('B')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('D') });
+    expect(await rollBackTo('C')).toEqual({ status: 200, code: undefined, compose: compose('C') });
+  });
+
+  it('names the version again on the rollout after one that could not', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'C', 'B', () => composeUp([]));
+    await applies(apply, 'D', 'B');
+    await applies(apply, 'E', 'D');
+    expect(await rollBackTo('D')).toEqual({ status: 200, code: undefined, compose: compose('D') });
+  });
+
+  it('takes a new version for one even when its compose file is the same', async () => {
+    await applies(apply, 'B', 'A');
+    const point = current()!.id;
+    await applies(apply, 'C', 'B', compose('B'));
     expect(current()?.id).not.toBe(point);
+    expect(await rollBackTo('A')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('B') });
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+  });
+
+  it('takes up a point left before the up although the control instance names an older version', async () => {
+    await applies(apply, 'B', 'A');
+    await applies(apply, 'C', 'B');
+    const { BlueprintService } = await import('../services/BlueprintService');
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementationOnce(() => new Promise(() => undefined));
+    void apply('D', 'B');
+    await vi.waitFor(() => expect(fileText('compose.yaml')).toBe(compose('D')));
+    (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
+    BlueprintService.getInstance().releaseAuthorizedDeployLock(blueprintId, nodeId);
+    await recovery.reconcileInterruptedRestoresAtStartup();
+    await applies(apply, 'D', 'B');
+    expect(await rollBackTo('C')).toEqual({ status: 200, code: undefined, compose: compose('C') });
+  });
+});
+
+describe('naming the version a stack backup holds', () => {
+  const apply = onRemoteNode;
+
+  it('names the version the last rollout brought', async () => {
+    await applies(apply, 'B', 'A');
+    await applies(apply, 'C', 'B');
+    await backup();
+    expect(await rollBackTo('B')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('C') });
+    expect(await rollBackTo('C')).toEqual({ status: 200, code: undefined, compose: compose('C') });
+  });
+
+  it('names none after a stop during a rollout', async () => {
+    await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
+    await backup();
+    await backup();
+    for (const version of ['A', 'B']) expect((await rollBackTo(version)).status).toBe(409);
+    await applies(apply, 'C', 'A');
+    for (const version of ['A', 'B']) expect((await rollBackTo(version)).status).toBe(409);
+  });
+
+  it('names the restored version after a rollback, and so does the rollout that follows', async () => {
+    await applies(apply, 'B', 'A');
+    expect((await rollBack('A')).status).toBe(200);
+    await backup();
+    await backup();
+    await expectRollbackReturnsA();
+    await backup();
+    await applies(apply, 'C', 'B');
+    await expectRollbackReturnsA();
+  });
+
+  it('names the restored version when its protection was released before the next rollout', async () => {
+    await applies(apply, 'B', 'A');
+    expect((await rollBack('A')).status).toBe(200);
+    expect(await recovery.releaseGeneration(current()!.id, 'operator')).toMatchObject({ ok: true });
+    await applies(apply, 'C', 'A');
+    await expectRollbackReturnsA();
+  });
+
+  it('names none when the marker on the node cannot be read', async () => {
+    await applies(apply, 'B', 'A');
+    await editFile('.blueprint.json', 'not a marker');
+    await backup();
+    expect(await rollBackTo('A')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('B') });
+  });
+
+  it('names no version once an apply that takes no point replaced a restored one', async () => {
+    await applies(apply, 'B', 'A');
+    expect((await rollBack()).status).toBe(200);
+    expect(await enforce('B')).toBe(200);
+    await applies(apply, 'C', 'B');
+    expect(await rollBackTo('A')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('C') });
+  });
+
+  it('goes by the node when an earlier release named a backup after the wrong version', async () => {
+    await applies(apply, 'B', 'A');
+    const { id } = await backup();
+    db.getDb().prepare('UPDATE stack_update_recovery_generations SET gitops_generation_id = ? WHERE id = ?').run('A', id);
+    await applies(apply, 'C', 'B');
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
   });
 });

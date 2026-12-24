@@ -38,9 +38,10 @@ const RESTORE_INTENT_FILE = 'restore-intent.json';
  * that a later start can settle it when the process stops in between:
  * `files-replaced` says the operation replaces the captured files, so the
  * generation may hold the only copy of them; `reapplied` says it applies the
- * version the stack already has and replaces none.
+ * version the stack already has and replaces none. `marker-outdated` says the
+ * Blueprint marker on the node did not name the version that was captured.
  */
-export type GenerationMark = 'files-replaced' | 'reapplied';
+export type GenerationMark = 'files-replaced' | 'reapplied' | 'marker-outdated';
 
 /**
  * Declaration-set brackets of restore transactions that have rewritten the

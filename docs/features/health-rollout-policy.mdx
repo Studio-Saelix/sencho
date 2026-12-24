@@ -42,7 +42,7 @@ When the policy needs something Sencho cannot do, it says so rather than reporti
 
 A roll back restores only the generation that target was running immediately before this rollout began. It never substitutes a different "last known good" version, because that is a different question from what the node was actually running.
 
-When you authorize the version a target already runs, that same version is what it was running before, so there is nothing to put back. The target is reported as failed and unchanged, and the rollout is held. The version before it stays available from [Roll back rollout](/features/git-managed-blueprints#roll-back-a-rollout).
+When you authorize the version a target already runs and the rollout replaces nothing on it, a failed health check leaves nothing to put back. The target stays as it is and reads **recovery failed** and **roll back pending**. The rollout is held, and **Resume rollout** does not move past that target. If the node holds a recovery generation of an earlier version, restore it with [Roll back rollout](/features/git-managed-blueprints#roll-back-a-rollout). If the rollout did replace something on the target, or the node held no recovery generation, Sencho restores the project as it was just before the rollout, which is the same version.
 
 ## When a policy holds the rollout
 
