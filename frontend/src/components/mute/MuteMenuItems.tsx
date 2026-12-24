@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import type { useStackMuteActions, useLabelMuteActions, useNodeMuteActions } from '@/hooks/useMuteRuleActions';
 import { cardActionLabel } from '@/lib/a11yLabels';
+import { hitTarget } from '@/lib/hit-target';
 
 type StackMuteActions = ReturnType<typeof useStackMuteActions>;
 type LabelMuteActions = ReturnType<typeof useLabelMuteActions>;
@@ -88,7 +89,7 @@ export function LabelGroupMuteKebab({
                 <button
                     type="button"
                     aria-label={cardActionLabel('Label mute actions', labelName)}
-                    className="inline-flex items-center justify-center w-5 h-5 rounded text-stat-icon hover:text-foreground hover:bg-glass-highlight/40 transition-colors"
+                    className={hitTarget('grow', 'inline-flex items-center justify-center w-5 h-5 rounded text-stat-icon hover:text-foreground hover:bg-glass-highlight/40 transition-colors')}
                     onClick={(e) => e.stopPropagation()}
                 >
                     <MoreVertical className="w-3 h-3" strokeWidth={1.5} />

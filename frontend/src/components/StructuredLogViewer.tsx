@@ -368,7 +368,7 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, showServ
             <button
               type="button"
               onClick={resumeFollow}
-              className="text-[10px] font-mono text-stat-subtitle hover:text-foreground transition-colors underline-offset-2 hover:underline"
+              className={hitTarget('grow', 'text-[10px] font-mono text-stat-subtitle hover:text-foreground transition-colors underline-offset-2 hover:underline')}
             >
               resume follow
             </button>

@@ -37,6 +37,7 @@ import type {
   ScanCompareVulnerability,
   VulnSeverity,
 } from '@/types/security';
+import { hitTarget } from '@/lib/hit-target';
 
 interface ScanComparisonSheetProps {
   baselineScanId: number | null;
@@ -414,7 +415,7 @@ export function ScanComparisonSheet({
                                   href={href}
                                   target="_blank"
                                   rel="noreferrer noopener"
-                                  className="hover:underline"
+                                  className={hitTarget('grow', 'hover:underline max-md:inline-flex max-md:items-center')}
                                 >
                                   {v.vulnerability_id}
                                 </a>

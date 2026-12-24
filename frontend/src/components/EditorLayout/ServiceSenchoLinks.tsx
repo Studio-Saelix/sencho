@@ -10,6 +10,7 @@ import { PROXY_PROVIDER_LABEL, proxyLinksOf, type ProxyRoute } from '@/lib/proxy
 import { RETIRED_URL_LABEL } from '@/lib/serviceUrlLabel';
 import { detectionChips, updatePolicyChip } from './serviceUpdatePolicy';
 import type { StackServiceUpdateStatus } from '@/types/imageUpdates';
+import { hitTarget } from '@/lib/hit-target';
 
 const LINK_CLASS = 'inline-flex min-w-0 max-w-full items-center gap-1 text-brand hover:underline max-md:min-h-11';
 const POLICY_CHIP_CLASS =
@@ -142,7 +143,7 @@ export function ServiceSenchoLinks({
         <button
           type="button"
           onClick={onRenameRetiredUrl}
-          className="font-mono text-[10px] uppercase text-brand hover:underline"
+          className={hitTarget('grow', 'font-mono text-[10px] uppercase text-brand hover:underline')}
           data-testid="service-sencho-rename-retired"
         >
           Rename to io.sencho.url

@@ -4,6 +4,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { SEVERITY_BADGE_CLASSES, SEVERITY_DOT_CLASSES, getSeverityKey } from '@/lib/severityStyles';
 import { SCAN_BLIND_SPOTS, SCAN_COVERAGE_NOTE } from '@/lib/scanCoverage';
 import type { ScanSummary } from '@/types/security';
+import { hitTarget } from '@/lib/hit-target';
 
 /**
  * Severity pill for a scanned image's latest summary. Shows the highest
@@ -44,10 +45,10 @@ export function SeverityBadge({ summary, onClick, tooltip = true }: { summary: S
         <button
             type="button"
             onClick={onClick}
-            className={cn(
+            className={hitTarget('extend', cn(
                 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium cursor-pointer hover:brightness-110 transition',
                 SEVERITY_BADGE_CLASSES[key],
-            )}
+            ))}
         >
             <span className={cn('w-1.5 h-1.5 rounded-full shrink-0', SEVERITY_DOT_CLASSES[key])} />
             {label}

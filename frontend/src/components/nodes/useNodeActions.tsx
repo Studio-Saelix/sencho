@@ -14,6 +14,7 @@ import { Combobox } from '@/components/ui/combobox';
 import { SettingsPrimaryButton } from '@/components/settings/SettingsActions';
 import { formatTimeUntil } from '@/lib/relativeTime';
 import { isSameNodeAddress } from '@/lib/nodeAddress';
+import { hitTarget } from '@/lib/hit-target';
 
 export interface NodeTestInfo {
   serverVersion?: string;
@@ -633,7 +634,7 @@ export function useNodeActions(opts: UseNodeActionsOptions = {}): UseNodeActions
                 <div className="rounded-md border border-card-border bg-muted/50 p-3 flex items-center justify-between gap-2">
                   <code className="text-xs font-mono text-foreground/90">{PILOT_AGENT_START_COMMAND}</code>
                   <button
-                    className="text-muted-foreground hover:text-foreground transition-colors shrink-0"
+                    className={hitTarget('extend', 'text-muted-foreground hover:text-foreground transition-colors shrink-0')}
                     onClick={async () => {
                       try {
                         await copyToClipboard(PILOT_AGENT_START_COMMAND);

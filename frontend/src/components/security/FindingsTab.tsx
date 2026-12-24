@@ -111,7 +111,7 @@ export function FindingsTab({ kind, summaries, loading, error, errorReason, onRe
                 return (
                   <tr key={s.image_ref} className="border-b border-card-border/40 last:border-0 hover:bg-glass-highlight">
                     <td className="px-4 py-2.5 font-mono text-xs truncate max-w-0 w-full">
-                      <button type="button" className="hover:text-brand truncate block w-full text-left" onClick={() => onInspect(s.scan_id, copy.detailTab)}>
+                      <button type="button" className="hover:text-brand truncate block w-full text-left max-md:min-h-11" onClick={() => onInspect(s.scan_id, copy.detailTab)}>
                         {label}
                       </button>
                     </td>

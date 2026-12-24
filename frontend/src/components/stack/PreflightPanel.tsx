@@ -225,7 +225,7 @@ function FindingRow({
             type="button"
             data-testid={`preflight-ack-btn-${finding.ruleId}-${finding.service ?? 'stack'}`}
             onClick={() => onAcknowledge(finding)}
-            className="shrink-0 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand"
+            className={hitTarget('grow', 'shrink-0 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand')}
           >
             acknowledge
           </button>
@@ -281,7 +281,7 @@ function AcknowledgedRow({
             type="button"
             data-testid={`preflight-clear-ack-${finding.acknowledgementId}`}
             onClick={() => onClear(finding)}
-            className="shrink-0 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand"
+            className={hitTarget('grow', 'shrink-0 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand')}
           >
             clear
           </button>
@@ -680,7 +680,7 @@ export default function PreflightPanel({
               <button
                 type="button"
                 onClick={() => setAckSectionOpen(v => !v)}
-                className={cn(LABEL_CLASS, 'mb-1.5 inline-flex items-center gap-1 hover:text-brand')}
+                className={hitTarget('grow', cn(LABEL_CLASS, 'mb-1.5 inline-flex items-center gap-1 hover:text-brand'))}
               >
                 {ackSectionOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                 acknowledged · {acknowledgedFindings.length}

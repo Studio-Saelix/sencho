@@ -13,6 +13,7 @@ import { StatusPath } from '@/components/ui/status-path';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useVisualBusy } from '@/hooks/useVisualBusy';
 import type { StatusTone } from '@/lib/statusTone';
+import { hitTarget } from '@/lib/hit-target';
 
 // Mirrors the backend /storage payload (the frontend never imports backend).
 type PortabilityStatus = 'portable' | 'partially-portable' | 'node-bound' | 'unknown';
@@ -179,7 +180,7 @@ export default function StoragePanel({ stackName }: { stackName: string }) {
             type="button"
             data-testid="storage-retry-btn"
             onClick={() => setReloadKey(k => k + 1)}
-            className="font-mono text-[10px] uppercase tracking-wide text-destructive hover:underline"
+            className={hitTarget('grow', 'font-mono text-[10px] uppercase tracking-wide text-destructive hover:underline')}
           >
             retry
           </button>

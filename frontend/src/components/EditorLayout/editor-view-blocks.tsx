@@ -59,6 +59,8 @@ import { isServiceStoppable, type StackRuntimeMode } from './stackRuntimeMode';
 import { hitTarget } from '@/lib/hit-target';
 import { cardActionLabel } from '@/lib/a11yLabels';
 
+const VIEW_TOGGLE = hitTarget('grow', 'max-md:grid max-md:place-items-center rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors');
+
 const extractUptime = (status: string | undefined): string | null => {
     if (!status) return null;
     const match = status.match(/^\s*Up\s+(.+?)(?:\s*\(.*\))?\s*$/i);
@@ -579,7 +581,7 @@ export function ContainersHealth({
                           <button
                             type="button"
                             onClick={() => setDensity('compact')}
-                            className={`rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors ${density === 'compact' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground'}`}
+                            className={`${VIEW_TOGGLE} ${density === 'compact' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground'}`}
                             aria-pressed={density === 'compact'}
                             aria-label="Compact view"
                           >
@@ -595,7 +597,7 @@ export function ContainersHealth({
                           <button
                             type="button"
                             onClick={() => setDensity('detailed')}
-                            className={`rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors ${density === 'detailed' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground'}`}
+                            className={`${VIEW_TOGGLE} ${density === 'detailed' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground'}`}
                             aria-pressed={density === 'detailed'}
                             aria-label="Detailed view"
                           >
@@ -612,7 +614,7 @@ export function ContainersHealth({
                               <button
                                 type="button"
                                 onClick={onToggleContainersExpand}
-                                className={`rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors ${containersExpanded ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground'}`}
+                                className={`${VIEW_TOGGLE} ${containersExpanded ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground'}`}
                                 aria-pressed={containersExpanded}
                                 aria-label={containersExpanded ? 'Collapse containers' : 'Expand containers'}
                               >
