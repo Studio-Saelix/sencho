@@ -16,6 +16,7 @@ import { asIntents, saveExposureIntent, type IntentEntry } from '@/hooks/useExpo
 import { conflictChip, exposureAnswer, proofLine, runtimeUnchecked, runtimeUncheckedMixed, type ExposureAnswer } from '@/lib/detectedExposure';
 import { isRoutingUnverified, tunnelProviderLabel, tunnelScopeLabel } from '@/lib/tunnelExposure';
 import { isProvider, PROXY_PROVIDER_LABEL } from '@/lib/proxyRoutes';
+import { outsideLabelFilesCopy } from '@/lib/labelInventory';
 import { hitTarget } from '@/lib/hit-target';
 import type {
   DetectedPath, DetectedServiceExposure, ExposureIntent, ServiceTunnelExposure, TunnelConnector,
@@ -32,6 +33,8 @@ interface NetworkFactService {
   publishedPorts: NetworkFactPort[];
   networkMode?: string;
   extraHosts: string[];
+  /** The label files outside the repository that the service names. Absent on older nodes. */
+  outsideLabelFiles?: string[];
   tunnel?: ServiceTunnelExposure;
   /** Absent from nodes that predate detected exposure. */
   detected?: DetectedServiceExposure;
@@ -543,6 +546,9 @@ export default function StackNetworkingPanel({ stackName, canEdit, doctorEnabled
               )}
               <TunnelBadges connector={facts.tunnels?.find(c => c.service === svc.name)} tunnels={tunnelPathsOf(svc)} />
               <ProxyRouteBadges routes={proxyPathsOf(svc)} />
+              {svc.outsideLabelFiles && svc.outsideLabelFiles.length > 0 && (
+                <div className="text-xs text-stat-subtitle break-words">{outsideLabelFilesCopy(svc.outsideLabelFiles)}</div>
+              )}
               <UnknownPathBadges kinds={unknownPathKindsOf(svc)} />
               {svc.networkMode === 'host' && (
                 // Host networking publishes every container port on the host, so

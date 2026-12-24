@@ -173,6 +173,11 @@ describe('stageProviderReplacement', () => {
     expect(f.files.has(snapshotPath)).toBe(false);
   });
 
+  it('leaves the image out of a failed pull when the plan says what to say instead', async () => {
+    const f = fake({ compose: { pull: { ok: false, output: 'manifest unknown' } } });
+    expect(await stageProviderReplacement(plan({ pullFailureText: 'The pull failed.' }), f.deps)).toEqual({ ok: false, message: 'The pull failed.' });
+  });
+
   it('pulls only a missing image on Reapply and always on Update', async () => {
     const reapply = fake();
     await stageProviderReplacement(plan({ mode: 'reapply' }), reapply.deps);

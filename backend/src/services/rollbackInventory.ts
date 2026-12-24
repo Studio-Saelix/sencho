@@ -222,7 +222,7 @@ function defaultProjectEnvSuppressed(args: readonly string[]): boolean {
  * file supplies cannot decide a run that starts somewhere else, because Compose
  * never opens it.
  */
-function initialProjectDirectory(args: readonly string[], stackRoot: string): string {
+export function initialProjectDirectory(args: readonly string[], stackRoot: string): string {
   const explicit = flagValue(args, '--project-directory');
   if (explicit !== undefined && explicit.length > 0) {
     return path.resolve(stackRoot, explicit.replace(/\\/g, '/'));

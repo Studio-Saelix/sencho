@@ -89,6 +89,10 @@ export interface ProviderReplacePlan {
   pruneOnUpdate: boolean;
   providerReadySeconds: number;
   ackSeconds: number;
+  /** Said in place of what Compose writes when a command fails, for a project from Git. */
+  composeFailureText?: string;
+  /** Said when the pull fails for a project that Sencho cannot read, in place of a message that names the image. */
+  pullFailureText?: string;
 }
 
 export type StageResult =
@@ -236,7 +240,7 @@ export async function stageProviderReplacement(plan: ProviderReplacePlan, deps: 
 
   const pulled = await deps.compose(['pull', '--quiet', '--policy', plan.mode === 'update' ? 'always' : 'missing', plan.providerService]);
   if (!pulled.ok) {
-    return { ok: false, message: `Could not pull ${providerImage} for "${plan.providerService}": ${trimOutput(pulled.output)}` };
+    return { ok: false, message: plan.pullFailureText ?? `Could not pull ${providerImage} for "${plan.providerService}": ${trimOutput(pulled.output)}` };
   }
 
   await deps.writeJson(helperFiles.snapshot(handoffBase(deps), plan.operationId), current);

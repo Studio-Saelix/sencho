@@ -61,6 +61,8 @@ Authorization needs resolved executable artifact evidence for the accepted gener
 
 A generation whose compose the artifact resolver cannot model is refused rather than resolved from a guess. That covers an interpolated image reference, `profiles`, `extends`, `include`, and YAML merge keys. The reason is recorded on the Blueprint with its evidence, and the generation waits for a later commit the resolver can read.
 
+A service's `env_file` or `label_file` can be an absolute path on the host. The file must then exist at that path on each target node, and also where the Sencho that pulls the source can read it, because the pull checks it too. The node checks these files again when it deploys. What it shows follows the rules in [What a pull materializes](/features/git-sources#what-a-pull-materializes): it leaves out the text from Docker Compose that can quote one of these files, and the output of builds and container starts when the stack can build from files outside its stack folder. The same goes for a rollback, and for later actions on the stack that the rollout deployed.
+
 A disabled Blueprint withholds placement approval and rollout authorization until you enable it. Accepting source stays available, because reviewing content changes nothing on the fleet. **Apply now** is Inline-only; for a Git-managed Blueprint the rollout preview is a placement review, and its confirm writes the placement approval.
 
 ### The confirmation travels with the request

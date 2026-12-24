@@ -438,11 +438,11 @@ async function resolveServices(
 
   const context = await loadArtifactContextForNode(nodeId, stackName);
   if (context && !context.renderable) {
+    // The reason can name a variable of an env file, so it is not logged.
     console.warn(
-      '[GitOpsArtifactResolve] Composed model not renderable for %s on node %s: %s',
+      '[GitOpsArtifactResolve] Composed model not renderable for %s on node %s',
       sanitizeForLog(stackName),
       nodeId,
-      sanitizeForLog(context.error),
     );
   }
   if (!context || !context.renderable) {

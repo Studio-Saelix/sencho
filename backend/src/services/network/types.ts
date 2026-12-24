@@ -58,6 +58,8 @@ export interface NetworkFactService {
   /** How this service appears reachable: every evidence path, the intent
    *  conflicts, and the one unambiguous adoption. Absent from older nodes. */
   detected?: import('./exposureClassification').DetectedServiceExposure;
+  /** The label files outside the repository that the service names. No fact here repeats a value from them. */
+  outsideLabelFiles?: string[];
 }
 
 /** Runtime-vs-Compose disagreements, computed only when the runtime is available. */

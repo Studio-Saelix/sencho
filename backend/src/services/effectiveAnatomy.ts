@@ -25,6 +25,7 @@
  * exposure.
  */
 import { ComposeService } from './ComposeService';
+import { shownModel } from './shownModel';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
 import { normalizePortProtocol } from '../helpers/composePortSpec';
@@ -33,7 +34,8 @@ import { composeFileEnvVarSelectsLayers } from '../utils/authoredComposeArgs';
 import { getErrorMessage } from '../utils/errors';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { resolveSenchoLabels, unrenderableSenchoLabels, type SenchoLabelResolution } from '../helpers/senchoLabels';
-import { proxyRoutesFromLabels, type ProxyRoute } from './network/proxyRoutes';
+import { outsideLabelFiles, shownProxyRoutes, type ShownModel } from '../helpers/outsideServiceFiles';
+import type { ProxyRoute } from './network/proxyRoutes';
 import { resolveServiceUrlEditState, resolveServiceUrlClearState, chainFilesAroundRoot, type ServiceUrlEditState } from './serviceUrlSource';
 
 const MAX_RENDER_ERROR = 600;
@@ -69,6 +71,8 @@ export interface EffectiveAnatomy {
   proxyRoutes: Record<string, ProxyRoute[]>;
   /** Resolved `io.sencho.*` metadata: links, order, hidden, and per-label diagnostics. */
   senchoLabels: SenchoLabelResolution;
+  /** The label files outside the repository that a service names, keyed by service. Nothing above comes from them. */
+  outsideLabelFiles?: Record<string, string[]>;
 }
 
 export interface EffectiveAnatomyResult extends EffectiveAnatomy {
@@ -152,7 +156,7 @@ function networkKeys(value: unknown): string[] {
  * rather than throwing. Mirrors the frontend `parseAnatomy` field handling so the
  * dossier reads the same facts whether they came from a single file or the merge.
  */
-export function parseEffectiveAnatomy(parsed: unknown): EffectiveAnatomy {
+export function parseEffectiveAnatomy(parsed: unknown, shown: ShownModel = { parsed, full: parsed, outsideFiles: [] }): EffectiveAnatomy {
   if (!parsed || typeof parsed !== 'object') return emptyAnatomy();
   const root = parsed as Record<string, unknown>;
   const servicesObj = (root.services && typeof root.services === 'object' && !Array.isArray(root.services))
@@ -166,6 +170,8 @@ export function parseEffectiveAnatomy(parsed: unknown): EffectiveAnatomy {
   const networks = new Set<string>();
   const serviceUrls: Record<string, string> = serviceMap();
   const proxyRoutes: Record<string, ProxyRoute[]> = serviceMap();
+  const routesByService = shownProxyRoutes(shown);
+  const labelFiles: Record<string, string[]> = serviceMap();
 
   for (const name of serviceNames) {
     const svc = servicesObj[name];
@@ -180,7 +186,9 @@ export function parseEffectiveAnatomy(parsed: unknown): EffectiveAnatomy {
       : [];
     if (p.length) ports[name] = p;
     if (v.length) volumes[name] = v;
-    const routes = proxyRoutesFromLabels(o.labels);
+    const routes = routesByService.get(name) ?? [];
+    const files = outsideLabelFiles(shown, name);
+    if (files.length) labelFiles[name] = files;
     if (routes.length) proxyRoutes[name] = routes;
     if (restart === null && typeof o.restart === 'string') restart = o.restart;
     for (const n of networkKeys(o.networks)) networks.add(n);
@@ -198,7 +206,7 @@ export function parseEffectiveAnatomy(parsed: unknown): EffectiveAnatomy {
     for (const n of Object.keys(root.networks as Record<string, unknown>)) networks.add(n);
   }
 
-  return { services: serviceNames, ports, volumes, restart, networks: Array.from(networks), serviceUrls, proxyRoutes, senchoLabels };
+  return { services: serviceNames, ports, volumes, restart, networks: Array.from(networks), serviceUrls, proxyRoutes, senchoLabels, ...(Object.keys(labelFiles).length > 0 ? { outsideLabelFiles: labelFiles } : {}) };
 }
 
 /** One other chain file's label contribution; null content means it could not be read. */
@@ -314,7 +322,8 @@ export async function buildEffectiveAnatomy(nodeId: number, stackName: string): 
     const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
     if (result.rendered !== null) {
       try {
-        const anatomy = parseEffectiveAnatomy(JSON.parse(result.rendered));
+        const shown = await shownModel(nodeId, stackName, result.rendered);
+        const anatomy = parseEffectiveAnatomy(shown.parsed, shown);
         return {
           renderable: true,
           renderError: null,

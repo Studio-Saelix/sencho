@@ -466,6 +466,9 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
                       {f.declaringServices.length > 0 && (
                         <span className="font-mono text-[10px] text-stat-subtitle">{f.declaringServices.join(', ')}</span>
                       )}
+                      {f.outsideRepository && (
+                        <span className="text-xs text-stat-subtitle">Its variables are not listed, because the file is outside the repository.</span>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -476,7 +479,9 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
           {inventory.items.length === 0 ? (
             <div className={cn(CARD_CLASS, 'border-muted bg-card/40 flex items-center gap-2 text-stat-subtitle')}>
               <Info className="h-4 w-4" strokeWidth={1.5} />
-              <span className="text-[12px]">No environment variables are referenced or defined for this stack.</span>
+              <span className="text-[12px]">{inventory.envFiles.some(f => f.outsideRepository)
+                ? 'The repository references or defines no environment variables for this stack.'
+                : 'No environment variables are referenced or defined for this stack.'}</span>
             </div>
           ) : (
             STATUS_GROUPS.map(({ status, label }) => {

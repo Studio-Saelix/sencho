@@ -355,4 +355,13 @@ describe('ContainerLabelsTab io.sencho.* status', () => {
     expect(badges).toHaveLength(1);
     expect(badges[0].textContent).toBe('Inert');
   });
+
+  it('says that labels of a container are left out', async () => {
+    const [node] = mockFleet.nodes;
+    const containers = [{ ...node.inventory.containers[0], labelsLeftOut: true }];
+    answerWith({ 1: { ...mockFleet, nodes: [{ ...node, inventory: { ...node.inventory, containers } }] } });
+    render(<ContainerLabelsTab onNavigateToNode={vi.fn()} nodes={NODE_LOCAL} />);
+    await userEvent.click(await screen.findByRole('button', { name: /web-1/ }));
+    expect(await screen.findByText('Some labels of this container are not shown, because they can come from a file outside the repository.')).toBeInTheDocument();
+  });
 });
