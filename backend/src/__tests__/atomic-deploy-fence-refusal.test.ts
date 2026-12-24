@@ -17,7 +17,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import path from 'path';
-import { promises as fsPromises } from 'fs';
+import { promises as fsPromises, readFileSync } from 'fs';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import * as composeArgvFence from '../helpers/composeArgvFence';
 
@@ -29,6 +29,8 @@ interface FakeChild extends EventEmitter {
 }
 
 const spawned: FakeChild[] = [];
+/** What every spawned command prints: the model, for a `config`. */
+const rendered = { model: '{"services":{}}' };
 
 vi.mock('child_process', async () => {
   const actual = await vi.importActual<typeof import('child_process')>('child_process');
@@ -42,7 +44,7 @@ vi.mock('child_process', async () => {
       child.args = args;
       spawned.push(child);
       setImmediate(() => {
-        child.stdout.emit('data', Buffer.from('{"services":{}}'));
+        child.stdout.emit('data', Buffer.from(rendered.model));
         child.emit('close', 0);
       });
       return child;
@@ -152,7 +154,9 @@ function expectPreviousPointUntouched() {
 }
 
 beforeEach(async () => {
+  (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
   spawned.length = 0;
+  rendered.model = '{"services":{}}';
   fenced = path.join(composeDir, STACK, 'data');
   stackDir = path.join(composeDir, STACK);
   await fsPromises.rm(stackDir, { recursive: true, force: true });
@@ -250,6 +254,24 @@ describe('an atomic deploy refused before Compose is handed its up leaves the pr
     expectPreviousPointUntouched();
     expect(compensate).not.toHaveBeenCalled();
     expect(begin).not.toHaveBeenCalled();
+  });
+
+  it('refuses an up whose model mounts a directory a restore holds, whichever stack the restore recorded', async () => {
+    const { svc, compensate, begin } = harness();
+    const library = path.join(tmpDir, 'library');
+    await fsPromises.mkdir(library, { recursive: true });
+    holdFence(library);
+    rendered.model = JSON.stringify({
+      name: STACK,
+      services: { web: { image: 'nginx', volumes: [{ type: 'bind', source: library, target: '/data' }] } },
+    });
+    const error = await refusal(svc.deployStack(STACK, undefined, true));
+    expect(m.isDataRestoreFenceError(error), String(error)).toBe(true);
+    expect(composeMutations()).toEqual([]);
+    expectPreviousPointUntouched();
+    expect(compensate).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
   });
 
   it('refuses a deploy a policy block stopped at the verification step, the same way', async () => {
@@ -375,5 +397,323 @@ describe('a deploy whose handoff cannot complete after its up was admitted', () 
     expect(error).toMatchObject({ rollbackAttempted: true, rolledBack: false });
     expect(String((error as { originalError?: unknown }).originalError)).toContain('Failed to mark recovery generation as reconciling');
     expect(String((error as Error).message)).toContain('running from another folder');
+  });
+});
+
+describe('a recovery up refused by what it mounts', () => {
+  it('does not run the step of a restore that is going ahead', async () => {
+    const { svc } = harness();
+    const library = path.join(tmpDir, 'recovery-library');
+    await fsPromises.mkdir(library, { recursive: true });
+    holdFence(library);
+    const override = path.join(tmpDir, 'recovery-override.yml');
+    await fsPromises.writeFile(override, 'services: {}\n');
+    const modelOn = (source: string) => JSON.stringify({
+      name: STACK,
+      services: { web: { image: 'nginx', volumes: [{ type: 'bind', source, target: '/data' }] } },
+    });
+    const beforeUp = vi.fn();
+    const recover = () => svc.composeUpWithRecoveryOverride(STACK, override, undefined, undefined, undefined, beforeUp);
+
+    rendered.model = modelOn(library);
+    const error = await refusal(recover());
+    expect(m.isDataRestoreFenceError(error), String(error)).toBe(true);
+    expect(composeMutations()).toEqual([]);
+    expect(beforeUp).not.toHaveBeenCalled();
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
+
+    rendered.model = modelOn(path.join(tmpDir, 'elsewhere'));
+    await recover();
+    expect(beforeUp).toHaveBeenCalledTimes(1);
+    expect(composeMutations()).toHaveLength(1);
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
+  });
+});
+
+describe('a Blueprint apply that took a recovery point and stops before Compose is handed the up', () => {
+  const LIVE = 'services:\n  web:\n    image: nginx:previous\n';
+  const LEFTOVER = 'services:\n  web:\n    image: nginx:leftover\n';
+  const NEXT = 'services:\n  web:\n    image: nginx:next\n';
+  const marker = JSON.stringify({ blueprintId: 7, revision: 2, lastApplied: 1 });
+  const read = (name: string) => fsPromises.readFile(path.join(stackDir, name), 'utf8');
+
+  /** The stack as an earlier apply left it, with its real recovery capture. Only the applied version mounts `nextMount`. */
+  async function blueprintApply(nextMount = path.join(tmpDir, 'elsewhere')) {
+    const deploy = harness();
+    vi.mocked(m.StackUpdateRecoveryService.getInstance().captureCandidate).mockRestore();
+    await fsPromises.unlink(path.join(stackDir, 'compose.override.yml'));
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), LIVE);
+    await fsPromises.writeFile(path.join(stackDir, 'docker-compose.yml'), LEFTOVER);
+    await fsPromises.writeFile(path.join(stackDir, '.blueprint.json'), JSON.stringify({ blueprintId: 7, revision: 1, lastApplied: 1 }));
+    vi.spyOn(rendered, 'model', 'get').mockImplementation(() => modelOn(
+      readFileSync(path.join(stackDir, 'compose.yaml'), 'utf8') === NEXT ? nextMount : path.join(tmpDir, 'elsewhere'),
+    ));
+    // Each call builds a service, so the apply is given the one the stand-ins sit on.
+    vi.spyOn(m.ComposeService, 'getInstance').mockReturnValue(deploy.svc);
+    const { BlueprintService } = await import('../services/BlueprintService');
+    const apply = () => BlueprintService.getInstance().applyLocalUnderLock(
+      nodeId, STACK, NEXT, marker, '/api/blueprints/apply-local', { captureRecovery: true },
+    );
+    return { ...deploy, apply };
+  }
+
+  function modelOn(source: string): string {
+    return JSON.stringify({
+      name: STACK,
+      services: { web: { image: 'nginx', volumes: [{ type: 'bind', source, target: '/data' }] } },
+    });
+  }
+
+  /** The points this apply took, the earlier one left out. */
+  function takenPoints() {
+    return db().getDb().prepare(
+      'SELECT status, is_current FROM stack_update_recovery_generations WHERE stack_name = ? AND id != ?',
+    ).all(STACK, PREVIOUS);
+  }
+
+  async function expectNothingChanged({ removed }: Awaited<ReturnType<typeof blueprintApply>>) {
+    expect(composeMutations()).toEqual([]);
+    expect(removed).not.toHaveBeenCalled();
+    expect(await read('compose.yaml')).toBe(LIVE);
+    expect(await read('docker-compose.yml')).toBe(LEFTOVER);
+    expect(await read('.blueprint.json')).toContain('"revision":1');
+    expect(rowOf(PREVIOUS)).toMatchObject({ status: 'active', is_current: 1 });
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)?.id).toBe(PREVIOUS);
+    expect(takenPoints()).toEqual([{ status: 'abandoned', is_current: 0 }]);
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
+  }
+
+  it('starts nothing, puts the files back and keeps the earlier rollback point when a data restore refuses it', async () => {
+    const library = path.join(tmpDir, 'blueprint-library');
+    await fsPromises.mkdir(library, { recursive: true });
+    const run = await blueprintApply(library);
+    run.compensate.mockRestore();
+    holdFence(library);
+    const error = await refusal(run.apply());
+    expect(m.isDataRestoreFenceError(error), String(error)).toBe(true);
+    await expectNothingChanged(run);
+  });
+
+  it('does the same when the project claim guard refuses it', async () => {
+    const run = await blueprintApply();
+    run.compensate.mockRestore();
+    const { ComposeProjectClaimError } = await import('../services/ComposeService');
+    const claimed = new ComposeProjectClaimError('Refused. Nothing was started or replaced; fix that, then try again.');
+    vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockRejectedValue(claimed);
+    expect(await refusal(run.apply())).toBe(claimed);
+    await expectNothingChanged(run);
+  });
+
+  /** The process stops while the apply waits before its up; only what is on disk and in the database is left. */
+  async function crashBeforeUp() {
+    const run = await blueprintApply();
+    await new Promise<void>((reached) => {
+      vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockImplementation(() => { reached(); return new Promise(() => undefined); });
+      void run.apply();
+    });
+    expect(await read('compose.yaml')).toBe(NEXT);
+    return run;
+  }
+
+  async function restart() {
+    const { StackOpLockService } = await import('../services/StackOpLockService');
+    StackOpLockService.resetForTests();
+    await m.StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup();
+  }
+
+  /** The periodic clean-up, once the lease of the point has lapsed. */
+  async function sweepAfterLease() {
+    db().getDb().prepare('UPDATE stack_update_recovery_generations SET operation_lease_expires_at = 1 WHERE id != ?').run(PREVIOUS);
+    const recovery = m.StackUpdateRecoveryService.getInstance();
+    const live = recovery as unknown as { started: boolean };
+    live.started = true;
+    try { await recovery.reconcileIncomplete(); } finally { live.started = false; }
+  }
+
+  /** The id of the point the first apply took. */
+  function takenId(): string {
+    return (db().getDb().prepare(
+      'SELECT id FROM stack_update_recovery_generations WHERE id != ? ORDER BY created_at LIMIT 1',
+    ).get(PREVIOUS) as { id: string }).id;
+  }
+
+  const livePath = () => path.join(stackDir, 'compose.yaml');
+
+  /** The point is the one a rollback uses, and it still offers the files the stack had before the apply. */
+  async function expectPreviousFilesOffered(point: string) {
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)).toMatchObject({ id: point, is_current: 1, artifacts_retired: 0 });
+    expect(await RollbackGenerationStore.verifyGenerationContent(nodeId, STACK, rowOf(point)?.content_path ?? '')).toBe(true);
+    await fsPromises.mkdir(stackDir, { recursive: true });
+    expect(await m.StackUpdateRecoveryService.getInstance().revertToGenerationContent(point)).toBe(true);
+    expect(await read('compose.yaml')).toBe(LIVE);
+    expect(await read('docker-compose.yml')).toBe(LEFTOVER);
+  }
+
+  it('makes the point the current one after a crash before the up, and writes no file at the start', async () => {
+    await crashBeforeUp();
+    const point = takenId();
+    const before = await fsPromises.stat(livePath());
+    await restart();
+    await sweepAfterLease();
+    expect(await read('compose.yaml')).toBe(NEXT);
+    expect((await fsPromises.stat(livePath())).mtimeMs).toBe(before.mtimeMs);
+    expect(rowOf(PREVIOUS)).toMatchObject({ status: 'superseded', is_current: 0 });
+    await expectPreviousFilesOffered(point);
+  });
+
+  it.each([
+    ['the stack folder is missing', () => fsPromises.rm(stackDir, { recursive: true, force: true })],
+    ['the compose file reads as binary', () => fsPromises.writeFile(livePath(), Buffer.alloc(4096, 0xff))],
+    ['the compose file is over the size that is read', () => fsPromises.writeFile(livePath(), `${NEXT}#${'x'.repeat(3 * 1024 * 1024)}`)],
+    ['the compose file was edited', () => fsPromises.writeFile(livePath(), `${NEXT}# edited\n`)],
+  ])('keeps the point as the current one when %s at the start after a crash', async (_what, damage) => {
+    await crashBeforeUp();
+    const point = takenId();
+    await damage();
+    await restart();
+    await sweepAfterLease();
+    await expectPreviousFilesOffered(point);
+  });
+
+  it('drops the point when the stack has a newer one, which stays current', async () => {
+    await crashBeforeUp();
+    const point = takenId();
+    db().getDb().prepare("UPDATE stack_update_recovery_generations SET status = 'superseded', is_current = 0 WHERE id = ?").run(PREVIOUS);
+    db().insertStackUpdateRecoveryGeneration(generationRow('newer-point', {
+      status: 'active', phase: 'immediate_verified', is_current: 1, created_at: Date.now() + 1000,
+    }) as never);
+    await restart();
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)?.id).toBe('newer-point');
+    expect(rowOf(point)).toMatchObject({ status: 'abandoned', is_current: 0 });
+    expect(await read('compose.yaml')).toBe(NEXT);
+  });
+
+  /** The process stops while a refused apply is putting the files back: they are back, but the restore was never closed. */
+  async function crashDuringPutBack(point: string) {
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    const commit = vi.spyOn(RollbackGenerationStore, 'commitRestoreTransaction').mockResolvedValue(undefined);
+    await m.StackUpdateRecoveryService.getInstance().revertToGenerationContent(point);
+    commit.mockRestore();
+    expect(await RollbackGenerationStore.hasPendingRestoreIntent(nodeId, STACK, point)).toBe(true);
+    vi.spyOn(RollbackGenerationStore, 'isRestoreInFlight').mockReturnValue(false);
+    return RollbackGenerationStore;
+  }
+
+  it('keeps the point as the current one when a start fails after a crash during the put-back', async () => {
+    await crashBeforeUp();
+    const point = takenId();
+    const store = await crashDuringPutBack(point);
+    const unreadable = vi.spyOn(store, 'reconcileInterruptedRestore').mockRejectedValue(new Error('EIO'));
+    await expect(restart()).rejects.toThrow('Unresolved interrupted restore');
+    await sweepAfterLease();
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)?.id).toBe(point);
+    unreadable.mockRestore();
+    await restart();
+    expect(await store.hasPendingRestoreIntent(nodeId, STACK, point)).toBe(false);
+    await expectPreviousFilesOffered(point);
+  });
+
+  it('neither strands nor drops the point when it could not be settled while its put-back is open', async () => {
+    await crashBeforeUp();
+    const point = takenId();
+    const store = await crashDuringPutBack(point);
+    const unreadable = vi.spyOn(store, 'reconcileInterruptedRestore').mockRejectedValue(new Error('EIO'));
+    const handoff = vi.spyOn(m.StackUpdateRecoveryService.getInstance(), 'handoff').mockImplementation(() => { throw new Error('database is locked'); });
+    await expect(restart()).rejects.toThrow('Unresolved interrupted restore');
+    expect(rowOf(point)).toMatchObject({ status: 'candidate', artifacts_retired: 0 });
+    unreadable.mockRestore();
+    handoff.mockRestore();
+    await restart();
+    await expectPreviousFilesOffered(point);
+  });
+
+  it('does not drop the point for a newer one while its put-back is still open', async () => {
+    await crashBeforeUp();
+    const point = takenId();
+    const store = await crashDuringPutBack(point);
+    const unreadable = vi.spyOn(store, 'reconcileInterruptedRestore').mockRejectedValue(new Error('EIO'));
+    db().insertStackUpdateRecoveryGeneration(generationRow('newer-point', {
+      status: 'superseded', phase: 'immediate_verified', created_at: Date.now() + 1000,
+    }) as never);
+    await expect(restart()).rejects.toThrow('Unresolved interrupted restore');
+    expect(rowOf(point)).toMatchObject({ status: 'candidate', artifacts_retired: 0 });
+    unreadable.mockRestore();
+    await restart();
+    expect(await store.hasPendingRestoreIntent(nodeId, STACK, point)).toBe(false);
+    expect(await read('compose.yaml')).toBe(NEXT);
+  });
+
+  it('keeps the point through the next apply of the same rollout, which goes back to it when the up fails', async () => {
+    const run = await crashBeforeUp();
+    const point = takenId();
+    await restart();
+    // The restore puts the real files back; only its containers are left out.
+    run.compensate.mockImplementation((id) => m.StackUpdateRecoveryService.getInstance().revertToGenerationContent(id));
+    vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockResolvedValue(undefined);
+    vi.spyOn(run.svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
+      .mockImplementation(async (_c, args) => { if (args.includes('up')) throw new Error('up failed'); });
+    expect(String(await refusal(run.apply()))).toContain('up failed');
+    expect(run.compensate).toHaveBeenCalledWith(point, expect.any(Function));
+    expect(takenPoints()).toHaveLength(1);
+    expect(rowOf(point)).toMatchObject({ status: 'active', phase: 'reconciling' });
+    expect(await read('compose.yaml')).toBe(LIVE);
+    await expectPreviousFilesOffered(point);
+  });
+
+  it('refuses the next apply before it writes a file while a restore of the kept point is still open', async () => {
+    const run = await crashBeforeUp();
+    const point = takenId();
+    await restart();
+    await crashDuringPutBack(point);
+    await fsPromises.writeFile(livePath(), 'services: {}\n');
+    vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockResolvedValue(undefined);
+    expect(await refusal(run.apply())).toMatchObject({ code: 'RESTORE_INTENT_BLOCKING' });
+    expect(composeMutations()).toEqual([]);
+    expect(await read('compose.yaml')).toBe('services: {}\n');
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)?.id).toBe(point);
+  });
+
+  it('keeps the point through a next apply that is refused, and leaves the files that apply found', async () => {
+    const run = await crashBeforeUp();
+    const point = takenId();
+    await restart();
+    vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockRejectedValue(new Error('refused'));
+    expect(String(await refusal(run.apply()))).toContain('refused');
+    expect(composeMutations()).toEqual([]);
+    expect(await read('compose.yaml')).toBe(NEXT);
+    expect(takenPoints()).toHaveLength(1);
+    await expectPreviousFilesOffered(point);
+  });
+
+  it('takes a new point once an apply started Compose from the kept one', async () => {
+    const run = await crashBeforeUp();
+    const point = takenId();
+    await restart();
+    vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockResolvedValue(undefined);
+    vi.spyOn(run.svc as unknown as { execute: () => Promise<void> }, 'execute').mockResolvedValue(undefined);
+    await run.apply();
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)).toMatchObject({ id: point, status: 'active', phase: 'immediate_verified' });
+    await run.apply();
+    expect(rowOf(point)?.status).toBe('superseded');
+    expect(takenPoints()).toHaveLength(2);
+  });
+
+  it('leaves the point of an apply that is still running alone when its lease lapses', async () => {
+    await crashBeforeUp();
+    await sweepAfterLease();
+    expect(await read('compose.yaml')).toBe(NEXT);
+    expect(takenPoints()).toEqual([{ status: 'candidate', is_current: 0 }]);
+  });
+
+  it('hands its point off once nothing can refuse the up, and restores from it when the up fails', async () => {
+    const run = await blueprintApply();
+    vi.spyOn(run.svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
+      .mockImplementation(async (_c, args) => { if (args.includes('up')) throw new Error('up failed'); });
+    expect(String(await refusal(run.apply()))).toContain('up failed');
+    expect(run.compensate).toHaveBeenCalledTimes(1);
+    expect(rowOf(PREVIOUS)?.status).toBe('superseded');
+    expect(takenPoints()).toEqual([{ status: 'active', is_current: 1 }]);
+    expect(await read('compose.yaml')).toBe(LIVE);
   });
 });

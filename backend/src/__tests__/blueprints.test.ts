@@ -12,7 +12,7 @@
  * exercised here; they're integration concerns covered by the manual
  * lifecycle in the plan.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi, type MockInstance } from 'vitest';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { Blueprint, Node } from '../services/DatabaseService';
@@ -448,6 +448,7 @@ describe('BlueprintService per-stack lock', () => {
 
         const recovery = StackUpdateRecoveryService.getInstance();
         const captureSpy = vi.spyOn(recovery, 'captureCandidate').mockResolvedValue({ id: 'rec-1' } as never);
+        vi.spyOn(recovery, 'markFilesReplaced').mockResolvedValue(undefined);
         vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
         vi.spyOn(recovery, 'handoff').mockReturnValue(true);
         vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
@@ -490,8 +491,10 @@ describe('BlueprintService per-stack lock', () => {
         apply: () => Promise<unknown>;
         captureSpy: ReturnType<typeof vi.spyOn>;
         abandonSpy: ReturnType<typeof vi.spyOn>;
-        deploySpy: ReturnType<typeof vi.spyOn>;
+        deploySpy: MockInstance<import('../services/ComposeService').ComposeService['deployStack']>;
         compensateSpy: ReturnType<typeof vi.spyOn>;
+        handoffSpy: ReturnType<typeof vi.spyOn>;
+        revertSpy: ReturnType<typeof vi.spyOn>;
     };
 
     /** A Blueprint apply with capture requested and every primitive mocked. */
@@ -519,16 +522,17 @@ describe('BlueprintService per-stack lock', () => {
         } as never);
         vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockResolvedValue(undefined);
         vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockResolvedValue(undefined);
-        const deploySpy = vi.spyOn(ComposeService.prototype, 'deployStack').mockResolvedValue({
-            recoveryId: null,
-            deployedGenerationId: null,
-            gitopsOperationId: null,
+        const deploySpy = vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, ctx) => {
+            ctx?.beforeUp?.();
+            return { recoveryId: null, deployedGenerationId: null, gitopsOperationId: null };
         });
         const recovery = StackUpdateRecoveryService.getInstance();
         const captureSpy = vi.spyOn(recovery, 'captureCandidate').mockResolvedValue({ id: 'rec-1' } as never);
         const abandonSpy = vi.spyOn(recovery, 'abandon').mockResolvedValue(true);
         vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
-        vi.spyOn(recovery, 'handoff').mockReturnValue(true);
+        const handoffSpy = vi.spyOn(recovery, 'handoff').mockReturnValue(true);
+        vi.spyOn(recovery, 'markFilesReplaced').mockResolvedValue(undefined);
+        const revertSpy = vi.spyOn(recovery, 'revertToGenerationContent').mockResolvedValue(true);
         vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
         vi.spyOn(recovery, 'markImmediateVerified').mockReturnValue(true);
         const compensateSpy = vi.spyOn(recovery, 'compensateWithCandidate').mockResolvedValue(true);
@@ -547,7 +551,15 @@ describe('BlueprintService per-stack lock', () => {
                 },
             },
         );
-        return { apply, captureSpy, abandonSpy, deploySpy, compensateSpy };
+        return { apply, captureSpy, abandonSpy, deploySpy, compensateSpy, handoffSpy, revertSpy };
+    }
+
+    /** A deploy nothing refused, which then fails with Compose running. */
+    function failUp(deploySpy: CaptureApply['deploySpy'], error: Error): void {
+        deploySpy.mockImplementation(async (_stack, _ws, _atomic, ctx) => {
+            ctx?.beforeUp?.();
+            throw error;
+        });
     }
 
     it('fails the apply before any mutation when the capture rejects', async () => {
@@ -576,7 +588,7 @@ describe('BlueprintService per-stack lock', () => {
     it('reports a compensation a data restore fence refuses as a refusal, not a failed compensation', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
         const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
-        deploySpy.mockRejectedValue(new Error('compose up failed'));
+        failUp(deploySpy, new Error('compose up failed'));
         compensateSpy.mockRejectedValue(new DataRestoreFenceError('/srv/data', 'browse', 'directory'));
         const errors = vi.spyOn(console, 'error');
         const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -592,48 +604,16 @@ describe('BlueprintService per-stack lock', () => {
         }
     });
 
-    // The apply route claims "nothing changed" for a claim refusal, so the
-    // refusal has to say when the restore that followed did run.
-    it.each([
-        ['recreated containers', undefined, true],
-        ['failed part way', new Error('up failed'), true],
-        ['was itself refused', 'claim', false],
-    ])('marks a claim refusal when the restore %s', async (_label, restoreError, ran) => {
-        const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
-        const { ComposeService, ComposeProjectClaimError } = await import('../services/ComposeService');
-        const reason = 'Refused. Nothing was started or replaced; fix that, then try again.';
-        const refusal = new ComposeProjectClaimError(reason);
-        deploySpy.mockRejectedValue(refusal);
-        const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride');
-        if (restoreError === undefined) up.mockResolvedValue({ mutatedByCompose: true });
-        else up.mockRejectedValue(restoreError === 'claim' ? new ComposeProjectClaimError(reason) : restoreError);
-        compensateSpy.mockImplementation(async (_id: unknown, composeUp: unknown) => {
-            await (composeUp as (file: string) => Promise<void>)('/tmp/override.yml').catch(() => undefined);
-            return true;
-        });
-        const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-        try {
-            await expect(apply()).rejects.toBe(refusal);
-            expect(refusal.restoreRan).toBe(ran);
-            expect(refusal.message).toBe(ran
-                ? 'Refused. To continue, fix that, then try again. The refused step started nothing, but Sencho then restored the previous version, which may have recreated containers.'
-                : reason);
-        } finally {
-            warns.mockRestore();
-            up.mockRestore();
-        }
-    });
-
-    it('reports a compensation the project claim guard refuses as a refusal, keeping the claim refusal as the failure', async () => {
+    it('reports a compensation the project claim guard refuses as a refusal, keeping the failed deploy as the failure', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
         const { ComposeProjectClaimError } = await import('../services/ComposeService');
         const reason = 'Sencho cannot run this operation on "x" because the Compose project has a container running from another folder (/srv/other).';
-        deploySpy.mockRejectedValue(new ComposeProjectClaimError(reason));
+        failUp(deploySpy, new Error('compose up failed'));
         compensateSpy.mockRejectedValue(new ComposeProjectClaimError(reason));
         const errors = vi.spyOn(console, 'error');
         const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
         try {
-            await expect(apply()).rejects.toMatchObject({ code: 'project_claim_conflict' });
+            await expect(apply()).rejects.toThrow(/compose up failed/);
             const said = (spy: typeof errors) => spy.mock.calls.map(([first]) => String(first));
             expect(said(errors).filter((line) => line.includes('Recovery compensation failed'))).toEqual([]);
             expect(said(warns).some((line) => line.includes('was refused by the project claim guard'))).toBe(true);
@@ -645,7 +625,7 @@ describe('BlueprintService per-stack lock', () => {
 
     it('still logs a compensation that fails for another reason as failed', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
-        deploySpy.mockRejectedValue(new Error('compose up failed'));
+        failUp(deploySpy, new Error('compose up failed'));
         compensateSpy.mockRejectedValue(new Error('restore exploded'));
         const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         try {
@@ -656,9 +636,25 @@ describe('BlueprintService per-stack lock', () => {
         }
     });
 
+    it('keeps the point it took as the current one when not every captured file can be put back', async () => {
+        const { apply, deploySpy, compensateSpy, abandonSpy, handoffSpy, revertSpy } = await setupCaptureApply();
+        deploySpy.mockRejectedValue(new Error('refused before Compose started'));
+        revertSpy.mockResolvedValue(false);
+        // The compose file alone is still written back; a sibling the apply removed is not.
+        const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+            await expect(apply()).rejects.toThrow(/refused before Compose started/);
+            expect(compensateSpy).not.toHaveBeenCalled();
+            expect(abandonSpy).not.toHaveBeenCalled();
+            expect(handoffSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            warns.mockRestore();
+        }
+    });
+
     it('compensates a handed-off recovery row when the deploy fails', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
-        deploySpy.mockRejectedValue(new Error('compose up failed'));
+        failUp(deploySpy, new Error('compose up failed'));
         await expect(apply()).rejects.toThrow(/compose up failed/);
         expect(compensateSpy).toHaveBeenCalledWith('rec-1', expect.any(Function));
     });
@@ -673,7 +669,7 @@ describe('BlueprintService per-stack lock', () => {
 
     it('still surfaces the original failure when compensation cannot complete', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
-        deploySpy.mockRejectedValue(new Error('compose up failed'));
+        failUp(deploySpy, new Error('compose up failed'));
         compensateSpy.mockResolvedValue(false);
         await expect(apply()).rejects.toThrow(/compose up failed/);
     });

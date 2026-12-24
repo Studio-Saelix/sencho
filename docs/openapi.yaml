@@ -9119,8 +9119,8 @@ paths:
         data is committed but the originals could not be removed, or the fence could not be
         released) or `completion_unknown`, with the class in `errorClass`: `pre_restore_failed`
         (the point was not proven complete, stopped and unchanged while it was read),
-        `fence_unavailable` (a container
-        start was still unanswered, with nothing stopped, or a container could not be fenced and
+        `fence_unavailable` (a container start, a file operation on the directory, or a deploy
+        that can reach the data had not finished, with nothing stopped, or a container could not be fenced and
         the rollback restarted what had stopped), `dependents_changed` (a container set that
         changed after admission, including a container that appeared, was removed, or was running
         again, a stack that started declaring the volume or, when a directory is restored, a named

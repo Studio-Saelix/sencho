@@ -150,14 +150,15 @@ export interface ComposeProcessInput {
  * until the child has exited, so a restore that fences one of those files
  * either refuses the process before it starts or waits for it to finish
  * (`waitForFsWorkOn`): a render, a pull, an `up` started after its own
- * earlier checks, all the same. `compose version` opens no project and is not
- * matched. Anything else that is not a Compose argv gets a lease that holds
- * nothing.
+ * earlier checks, all the same. A command that starts containers is also matched
+ * by what they would mount (`prepareComposeStart`), and the lease covers both.
+ * `compose version` opens no project and is not matched. Anything else that is
+ * not a Compose argv gets a lease that holds nothing.
  */
 export async function prepareComposeAdmission(input: ComposeProcessInput): Promise<FileWorkAdmission> {
   if (input.args[0] !== 'compose' || input.args[1] === 'version') return { admit: () => NO_FILE_WORK };
   const env = input.env;
-  let paths: string[] = [];
+  let paths: string[] | null = null;
   try {
     const { composeSelectedInputPaths } = await import('./composeExpansionGuard');
     paths = await composeSelectedInputPaths({
@@ -179,7 +180,22 @@ export async function prepareComposeAdmission(input: ComposeProcessInput): Promi
       throw new DataRestoreFenceError(fenced[0].hostPath, 'unproven', 'directory');
     }
   }
-  return prepareFileWorkAdmission(paths, input.cwd);
+  const files = await prepareFileWorkAdmission(paths ?? [], input.cwd);
+  const { prepareComposeStart, startsContainers } = await import('../services/recovery/composeStartFence');
+  if (!startsContainers(input.args)) return files;
+  const start = await prepareComposeStart(input, paths);
+  return {
+    admit: () => {
+      const lease = files.admit();
+      try {
+        const ended = start.admit();
+        return { recheck: () => lease.recheck(), release: () => { lease.release(); ended(); } };
+      } catch (err) {
+        lease.release();
+        throw err;
+      }
+    },
+  };
 }
 
 /** `prepareComposeAdmission` and its admission in one step, for a caller that holds the lease across several. */

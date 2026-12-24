@@ -75,4 +75,11 @@ export interface DeployInvocationContext {
    * temp overlay and uses `--pull never`.
    */
   digestPins?: DigestPinsMap;
+  /**
+   * Runs once, when nothing can refuse the deploy any more and nothing has
+   * been started, stopped or removed yet. A throw stops the deploy there. A
+   * caller that keeps its own rollback point supersedes the previous one here,
+   * so a refused deploy leaves that one current.
+   */
+  beforeUp?: () => void;
 }
