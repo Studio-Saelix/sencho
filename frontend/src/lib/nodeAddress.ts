@@ -1,8 +1,9 @@
 /**
  * The plain form of a node address, for telling a new address from the same one
  * written differently: letter case, a written-out default port, surrounding
- * spaces and one trailing slash. Anything else is a different address. Null when
- * the value is not a URL. Keep in step with `backend/src/helpers/nodeAddress.ts`.
+ * spaces and a single trailing slash. Anything else is a different address, and a
+ * plain form stays as it is when it goes through here again. Null when the value
+ * is not a URL. Keep in step with `backend/src/helpers/nodeAddress.ts`.
  */
 function normalizeNodeAddress(raw: string): string | null {
   let url: URL;
@@ -11,7 +12,7 @@ function normalizeNodeAddress(raw: string): string | null {
   } catch {
     return null;
   }
-  return url.search || url.hash ? url.href : url.href.replace(/\/$/, '');
+  return url.search || url.hash ? url.href : url.href.replace(/([^/])\/$/, '$1');
 }
 
 /** Whether two spellings name the same node address. */

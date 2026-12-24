@@ -96,6 +96,14 @@ describe('editing a node address', () => {
     },
   );
 
+  it('asks when one of several trailing slashes is removed', () => {
+    openDialog(node({ api_url: `${CURRENT}/base//` }));
+    type(url(), `${CURRENT}/base//  `);
+    expect(token()).not.toBeRequired();
+    type(url(), `${CURRENT}/base/`);
+    expect(token()).toBeRequired();
+  });
+
   it('asks when a Pilot node is switched to an address', () => {
     openDialog(node({ mode: 'pilot_agent', api_url: '' }));
     expect(saveButton()).toBeEnabled();

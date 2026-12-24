@@ -242,7 +242,8 @@ describe('remote node enrollment', () => {
   /**
    * The hub's side of enrollment: registration reads the identity from the
    * node's /api/meta and refuses one another node already holds.
-   * `binds: false` stands for a hub that no longer takes it from there.
+   * `binds: false` stands for a hub that no longer takes it from there. A new
+   * address is saved only together with an API token.
    */
   function fakeHub({ binds = true, instance = target } = {}) {
     const nodes = []
@@ -260,7 +261,10 @@ describe('remote node enrollment', () => {
       }
       const suffix = method === 'PUT' ? '' : '/operator-identity'
       const node = nodes.find((n) => path === `/api/nodes/${n.id}${suffix}`)
-      if (method === 'PUT') return Object.assign(node, body)
+      if (method === 'PUT') {
+        if (body.api_url !== node.api_url && !body.api_token) throw new Error('400 NODE_TOKEN_REQUIRED')
+        return Object.assign(node, body)
+      }
       return { bound: binds ? node.identity : null }
     }
     return { nodes, call }

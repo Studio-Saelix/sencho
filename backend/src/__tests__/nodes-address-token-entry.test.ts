@@ -8,6 +8,7 @@ import jwt from 'jsonwebtoken';
 import axios from 'axios';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { DatabaseService, type Node } from '../services/DatabaseService';
+import { MeshProxyTunnelDialer } from '../services/MeshProxyTunnelDialer';
 import { signTestSession } from './helpers/sessionToken';
 
 /** Runs while an edit is waiting for the address lookup, then clears itself. */
@@ -128,9 +129,21 @@ describe('PUT /api/nodes/:id with a new address', () => {
   });
 
   it('refuses an address that is not text', async () => {
-    const res = await save({ api_url: [NEXT] });
+    const res = await save({ api_url: [NEXT], api_token: ENTERED_TOKEN });
     expect(res.status).toBe(400);
-    expect(stored().api_url).toBe(CURRENT);
+    expect(res.body.error).toBe('API URL must be text');
+    expect(stored()).toMatchObject({ api_url: CURRENT, api_token: SAVED_TOKEN });
+  });
+
+  it.each([
+    ['spaces around it', `  ${NEXT}  `, NEXT],
+    ['a trailing slash', `${NEXT}/`, NEXT],
+    ['two trailing slashes', `${NEXT}/base//`, `${NEXT}/base//`],
+  ])('saves a new address with %s in its plain form', async (_label, api_url, plain) => {
+    expect((await save({ api_url, api_token: ENTERED_TOKEN })).status).toBe(200);
+    expect(stored().api_url).toBe(plain);
+    const calls = await connectionTestCalls();
+    expect(new Set(calls.map((call) => call.origin))).toEqual(new Set([NEXT]));
   });
 
   it('decides on the node as it is when the edit is saved', async () => {
@@ -144,6 +157,25 @@ describe('PUT /api/nodes/:id with a new address', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('NODE_TOKEN_REQUIRED');
+    expect(stored()).toMatchObject({ api_url: CURRENT, api_token: SAVED_TOKEN });
+  });
+
+  it('checks and saves in one step', async () => {
+    const db = DatabaseService.getInstance();
+    db.updateNode(nodeId, { api_url: NEXT, api_token: ENTERED_TOKEN });
+    // From the lookup on, the node returns to its first address as soon as the
+    // edit gives way after reading it.
+    duringLookup.run = () => {
+      const getNode = db.getNode.bind(db);
+      const spy = vi.spyOn(db, 'getNode').mockImplementation((id) => {
+        spy.mockRestore();
+        queueMicrotask(() => db.updateNode(nodeId, { api_url: CURRENT, api_token: SAVED_TOKEN }));
+        return getNode(id);
+      });
+    };
+
+    expect((await save({ api_url: NEXT })).status).toBe(200);
+
     expect(stored()).toMatchObject({ api_url: CURRENT, api_token: SAVED_TOKEN });
   });
 });
@@ -169,11 +201,92 @@ describe('PUT /api/nodes/:id with the same address', () => {
     expect(stored().api_url).toBe('https://node-a.example.invalid');
   });
 
+  it('keeps the path when an address ending in several slashes is saved again', async () => {
+    const address = `${CURRENT}/base//`;
+    DatabaseService.getInstance().updateNode(nodeId, { api_url: address });
+    for (const api_url of [` ${address}`, `${address} `]) {
+      expect((await save({ api_url })).status).toBe(200);
+      expect(stored().api_url).toBe(address);
+    }
+    expect((await save({ api_url: `${CURRENT}/base/` })).body.code).toBe('NODE_TOKEN_REQUIRED');
+  });
+
   it('keeps an untouched address exactly as it was saved', async () => {
     const legacy = 'http://Node-A.example.invalid:1852/';
     DatabaseService.getInstance().updateNode(nodeId, { api_url: legacy });
     expect((await save({ name: `${stored().name}-renamed`, api_url: legacy })).status).toBe(200);
     expect(stored().api_url).toBe(legacy);
+  });
+});
+
+describe('POST /api/nodes', () => {
+  it('saves the address in its plain form', async () => {
+    vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: {} });
+    const res = await request(app).post('/api/nodes').set('Authorization', admin).send({
+      name: 'address-created', type: 'remote', mode: 'proxy', api_url: `  ${NEXT}/ `, api_token: ENTERED_TOKEN,
+    });
+    expect(res.status).toBe(200);
+    expect(stored(res.body.id).api_url).toBe(NEXT);
+    DatabaseService.getInstance().deleteNode(res.body.id);
+  });
+});
+
+describe('PUT /api/nodes/:id with an empty address', () => {
+  it.each([
+    ['without a token', { api_url: '' }],
+    ['with a token', { api_url: '', api_token: ENTERED_TOKEN }],
+    ['with the mode written out', { api_url: '', mode: 'proxy' }],
+  ])('is refused for a node in proxy mode, %s', async (_label, body) => {
+    const before = stored();
+    const res = await save({ name: 'emptied', ...body });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/API URL is required/);
+    expect(stored()).toEqual(before);
+  });
+
+  it('is refused when a Pilot Agent node switches to proxy mode', async () => {
+    DatabaseService.getInstance().updateNode(nodeId, { mode: 'pilot_agent', api_url: '' });
+    const res = await save({ mode: 'proxy', api_url: '', api_token: ENTERED_TOKEN });
+    expect(res.status).toBe(400);
+    expect(stored()).toMatchObject({ mode: 'pilot_agent', api_token: SAVED_TOKEN });
+  });
+});
+
+describe('PUT /api/nodes/:id and the mesh connection', () => {
+  let redial: ReturnType<typeof vi.spyOn>;
+  let close: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    const dialer = MeshProxyTunnelDialer.getInstance();
+    redial = vi.spyOn(dialer, 'redialBridge').mockResolvedValue(null);
+    close = vi.spyOn(dialer, 'closeBridge').mockReturnValue(undefined);
+    DatabaseService.getInstance().setNodeMeshEnabled(nodeId, true);
+  });
+
+  it.each([
+    ['a new address with the same token', { api_url: NEXT, api_token: SAVED_TOKEN }],
+    ['a new address with a new token', { api_url: NEXT, api_token: ENTERED_TOKEN }],
+    ['a new token', { api_url: CURRENT, api_token: ENTERED_TOKEN }],
+  ])('is opened again after %s', async (_label, body) => {
+    expect((await save(body)).status).toBe(200);
+    expect(redial).toHaveBeenCalledTimes(1);
+    expect(redial).toHaveBeenCalledWith(nodeId, expect.any(String));
+  });
+
+  it.each([
+    ['another field', { compose_dir: '/srv/stacks', api_url: CURRENT }],
+    ['the same address written differently', { api_url: `${CURRENT}/` }],
+    ['the same address and token', { api_url: CURRENT, api_token: SAVED_TOKEN }],
+  ])('stays open after an edit of %s', async (_label, body) => {
+    expect((await save(body)).status).toBe(200);
+    expect(redial).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('is closed and not opened again when the node switches to Pilot Agent mode', async () => {
+    expect((await save({ mode: 'pilot_agent', api_url: '', compose_dir: '/opt/docker/sencho' })).status).toBe(200);
+    expect(close).toHaveBeenCalledWith(nodeId, expect.any(String));
+    expect(redial).not.toHaveBeenCalled();
   });
 });
 
