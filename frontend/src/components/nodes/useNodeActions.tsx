@@ -13,6 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Combobox } from '@/components/ui/combobox';
 import { SettingsPrimaryButton } from '@/components/settings/SettingsActions';
 import { formatTimeUntil } from '@/lib/relativeTime';
+import { isSameNodeAddress } from '@/lib/nodeAddress';
 
 export interface NodeTestInfo {
   serverVersion?: string;
@@ -296,6 +297,13 @@ export function useNodeActions(opts: UseNodeActionsOptions = {}): UseNodeActions
   // the field is locked and the change is a separate relocation operation.
   const composeDirLocked = (isEdit: boolean) => isEdit && isPilotForm && editingNode?.pilot_last_seen != null;
   const pilotNeverConnected = (isEdit: boolean) => isEdit && isPilotForm && editingNode !== null && editingNode.pilot_last_seen == null;
+  // The saved token is kept for the address it was entered for, so a new address
+  // is saved only together with its token.
+  const addressChanged = originalEditValues !== null
+    && formData.type === 'remote'
+    && formData.mode === 'proxy'
+    && formData.api_url !== ''
+    && !isSameNodeAddress(formData.api_url, originalEditValues.api_url);
 
   const renderFormFields = (isEdit: boolean) => (
     <div className="space-y-4 py-4">
@@ -423,15 +431,22 @@ export function useNodeActions(opts: UseNodeActionsOptions = {}): UseNodeActions
             <Input
               id="node-api-token"
               type="password"
+              required={isEdit && addressChanged}
+              aria-describedby="node-api-token-help"
               placeholder={isEdit
-                ? 'Leave blank to keep the current token'
+                ? addressChanged ? 'Paste the token for the new address' : 'Leave blank to keep the current token'
                 : 'Paste token from remote Sencho → Settings → Nodes → Generate Token'}
               value={formData.api_token}
               onChange={(e) => setFormData({ ...formData, api_token: e.target.value })}
             />
-            <p className="text-xs text-muted-foreground">
+            <p
+              id="node-api-token-help"
+              className={`text-xs ${isEdit && addressChanged ? 'text-warning' : 'text-muted-foreground'}`}
+            >
               {isEdit ? (
-                'Leave blank to keep the existing token. Paste a new one only to rotate it.'
+                addressChanged
+                  ? 'The API URL changed, so enter the API token again. The saved token is only used with the address it was entered for.'
+                  : 'Leave blank to keep the existing token. Paste a new one only to rotate it.'
               ) : (
                 <>Generate this token on the <strong>remote</strong> Sencho instance using the "Generate Node Token" button in its Settings → Nodes panel.</>
               )}
@@ -554,7 +569,8 @@ export function useNodeActions(opts: UseNodeActionsOptions = {}): UseNodeActions
               onClick={handleEdit}
               disabled={
                 !formData.name ||
-                (formData.type === 'remote' && formData.mode === 'proxy' && !formData.api_url)
+                (formData.type === 'remote' && formData.mode === 'proxy' && !formData.api_url) ||
+                (addressChanged && !formData.api_token.trim())
               }
             >
               Save changes

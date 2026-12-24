@@ -4,7 +4,8 @@ import WebSocket from 'ws';
 import { MAX_FRAME_SIZE_BYTES } from '../pilot/protocol';
 import { PilotTunnelBridge, type MeshTunnelHandle } from './PilotTunnelBridge';
 import { PilotTunnelManager } from './PilotTunnelManager';
-import { NodeRegistry } from './NodeRegistry';
+import { NodeRegistry, type ProxyTarget } from './NodeRegistry';
+import { normalizeNodeAddress } from '../helpers/nodeAddress';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { httpUrlToWs } from '../utils/wsUrl';
 import { isDebugEnabled } from '../utils/debug';
@@ -237,6 +238,19 @@ export class MeshProxyTunnelDialer extends EventEmitter {
         try { bridge.close(1000, reason); } catch { /* ignore */ }
     }
 
+    /**
+     * Replace the bridge after the node's address or token changed: close the
+     * open one, wait for a dial already under way (it drops its connection when
+     * it finds the node changed), and dial the saved target. A failure cached
+     * for the old target does not hold the new one back.
+     */
+    public async redialBridge(nodeId: number, reason: string): Promise<MeshTunnelHandle | null> {
+        this.closeBridge(nodeId, reason);
+        await this.inflight.get(nodeId);
+        this.recentFailures.delete(nodeId);
+        return this.ensureBridge(nodeId);
+    }
+
     /** Stop the idle-check timer and tear down every open bridge. */
     public stop(): void {
         this.stopped = true;
@@ -359,6 +373,13 @@ export class MeshProxyTunnelDialer extends EventEmitter {
             return null;
         }
 
+        // The node can move, get another token or be removed while its dial is
+        // opening. This connection then belongs to the old target.
+        if (!this.isCurrentTarget(nodeId, target)) {
+            try { bridge.close(1000, 'node changed'); } catch { /* ignore */ }
+            return null;
+        }
+
         try {
             PilotTunnelManager.getInstance().registerProxyBridge(nodeId, bridge);
         } catch (err) {
@@ -384,6 +405,13 @@ export class MeshProxyTunnelDialer extends EventEmitter {
             console.log(`[MeshProxyDialer:diag] dial ok node=${nodeId} elapsedMs=${Date.now() - dialStartedAt}`.replace(/[\n\r]/g, ''));
         }
         return bridge;
+    }
+
+    private isCurrentTarget(nodeId: number, target: ProxyTarget): boolean {
+        const current = NodeRegistry.getInstance().getProxyTarget(nodeId);
+        return current !== null
+            && current.apiToken === target.apiToken
+            && normalizeNodeAddress(current.apiUrl) === normalizeNodeAddress(target.apiUrl);
     }
 
     /** Loaded lazily on the first dial and cached once it parses; a failed parse is retried on the next dial, and changing a loaded configuration needs a restart. */
