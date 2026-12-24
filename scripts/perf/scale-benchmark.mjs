@@ -432,7 +432,7 @@ export async function enrollRemoteNodes({ call, count, host, targetUrl, token })
       const { id } = await call('POST', '/api/nodes', {
         name, type: 'remote', mode: 'proxy', api_url: `http://${host}:${server.address().port}/${name}`, api_token: token,
       })
-      await call('PUT', `/api/nodes/${id}`, { api_url: targetUrl })
+      await call('PUT', `/api/nodes/${id}`, { api_url: targetUrl, api_token: token })
       const { bound } = await call('GET', `/api/nodes/${id}/operator-identity`)
       if (bound !== identity) throw new Error(`${name} was not enrolled with its own installation identity (bound: ${bound})`)
     }

@@ -8,6 +8,7 @@ const SIDEBAR_RESIZE_CONFIG: ResizablePaneConfig = {
   minComplementWidth: 560,
   separatorSize: 1,
   boundsFootprint: 12,
+  grabAreaStartsAtSeparator: true,
   keyboardStep: 8,
   label: 'Resize stacks sidebar',
   testId: 'sidebar-resize',

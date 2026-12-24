@@ -17,10 +17,17 @@ describe('useAnatomyLayout', () => {
   beforeEach(() => localStorage.clear());
   afterEach(() => localStorage.clear());
 
-  it('uses the fixed mode and canonical width by default', () => {
-    expect(currentAnatomyMode()).toBe('fixed');
+  it('uses the resizable mode and canonical width by default', () => {
+    expect(currentAnatomyMode()).toBe('resizable');
     expect(currentAnatomyWidth()).toBe(ANATOMY_WIDTH.default);
     expect([...ANATOMY_MODES]).toEqual(['fixed', 'resizable']);
+  });
+
+  it('keeps a saved Fixed choice through the hook mounting', () => {
+    localStorage.setItem(ANATOMY_MODE_KEY, 'fixed');
+    const { result } = renderHook(() => useAnatomyLayout());
+    expect(result.current.anatomyMode).toBe('fixed');
+    expect(localStorage.getItem(ANATOMY_MODE_KEY)).toBe('fixed');
   });
 
   it('sanitizes preferred widths at the Anatomy bounds', () => {
