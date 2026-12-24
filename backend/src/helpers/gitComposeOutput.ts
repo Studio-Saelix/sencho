@@ -193,12 +193,10 @@ export async function gitProjectReads(stackName: string, nodeId: number): Promis
   };
 }
 
-/** Whether the project of `stackName` is from Git and Sencho cannot read it the way Compose does. */
-export async function isUnreadGitProject(stackName: string, nodeId: number): Promise<boolean> {
-  return (await gitProjectReads(stackName, nodeId)).unread === true;
-}
-
-/** Whether nothing that Docker writes about the images of `stackName` is shown. */
+/**
+ * Whether nothing that Docker writes about the images of `stackName` is shown:
+ * the project cannot be read, or could not when its containers were made.
+ */
 export async function hidesPulls(stackName: string, nodeId: number): Promise<boolean> {
   const { unread, wasUnread } = await gitProjectReads(stackName, nodeId);
   return unread === true || wasUnread === true;

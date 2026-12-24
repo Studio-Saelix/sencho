@@ -10,12 +10,12 @@ import path from 'path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DockerEndpointProvider } from '../services/DockerEndpointProvider';
 
-const { mockExecFile, mockExecFileAsync, mockFromGit, mockQuotable, mockUnread, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
+const { mockExecFile, mockExecFileAsync, mockFromGit, mockQuotable, mockHidesPulls, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
   mockExecFile: vi.fn(),
   mockExecFileAsync: vi.fn(),
   mockFromGit: vi.fn(),
   mockQuotable: vi.fn(),
-  mockUnread: vi.fn(),
+  mockHidesPulls: vi.fn(),
   mockLocalNodeId: vi.fn(),
   mockResolveProvider: vi.fn(),
 }));
@@ -31,7 +31,7 @@ vi.mock('../helpers/gitComposeOutput', async (original) => ({
   ...(await original<typeof import('../helpers/gitComposeOutput')>()),
   isGitProject: mockFromGit,
   namesQuotableFile: mockQuotable,
-  isUnreadGitProject: mockUnread,
+  hidesPulls: mockHidesPulls,
 }));
 vi.mock('../services/DockerEndpointProvider', () => ({ resolveDockerEndpointProvider: mockResolveProvider }));
 
@@ -88,7 +88,7 @@ beforeEach(() => {
   mockResolveProvider.mockResolvedValue(resolved());
   mockFromGit.mockResolvedValue(false);
   mockQuotable.mockResolvedValue(false);
-  mockUnread.mockResolvedValue(false);
+  mockHidesPulls.mockResolvedValue(false);
   mockLocalNodeId.mockReturnValue(1);
 });
 
@@ -718,7 +718,7 @@ describe('triggerUpdate with the Docker endpoint', () => {
     expect(instance.getLastError()).toBe(said);
 
     logged.mockClear();
-    mockUnread.mockImplementation(async (stackName: string, nodeId: number) => stackName === 'stack' && nodeId === 1);
+    mockHidesPulls.mockImplementation(async (stackName: string, nodeId: number) => stackName === 'stack' && nodeId === 1);
     await instance.triggerUpdate();
     expect(instance.getLastError()).toBe(OWN_PROJECT_FAILURE);
     expect(JSON.stringify(logged.mock.calls)).not.toContain('tag_of_the_file');
@@ -730,7 +730,7 @@ describe('triggerUpdate with the Docker endpoint', () => {
     const endpointProvider = { operationId: OP, service: 'socket-proxy', scope: 'stack' as const, handoffDir, planFile };
     await service().triggerComposeReapply({ endpointProvider });
     expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).pullFailureText).toBeUndefined();
-    mockUnread.mockResolvedValue(true);
+    mockHidesPulls.mockResolvedValue(true);
     await service().triggerComposeReapply({ endpointProvider });
     expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).pullFailureText).toBe(OWN_PROJECT_FAILURE);
   });

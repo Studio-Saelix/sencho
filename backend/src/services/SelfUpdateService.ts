@@ -15,7 +15,7 @@ import {
 } from '../helpers/selfUpdateEligibility';
 import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './DockerEndpointProvider';
 import { isDebugEnabled } from '../utils/debug';
-import { isGitProject, isUnreadGitProject, modelHasProvider, namesQuotableFile, OWN_PROJECT_FAILURE, OWN_PROJECT_UNREAD_REFUSAL, PROVIDER_REFUSAL } from '../helpers/gitComposeOutput';
+import { hidesPulls, isGitProject, modelHasProvider, namesQuotableFile, OWN_PROJECT_FAILURE, OWN_PROJECT_UNREAD_REFUSAL, PROVIDER_REFUSAL } from '../helpers/gitComposeOutput';
 import { NodeRegistry } from './NodeRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -1693,9 +1693,10 @@ class SelfUpdateService {
   /**
    * The same for a failed image pull. Its message names only the image, which
    * can come from outside the repository when Sencho cannot read the project.
+   * After a correction it can still be the image that Sencho runs from.
    */
   private pullFailureText(): Promise<string | undefined> {
-    return this.ownProjectFailureText(isUnreadGitProject);
+    return this.ownProjectFailureText(hidesPulls);
   }
 
   /** The general message when `leavesOut` says so of Sencho's own project, or when that cannot be told. */

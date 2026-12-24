@@ -915,8 +915,9 @@ describe('the output of Docker Compose for a Git project', () => {
             shown.push((await saysContainer(() => call('post', stackName, 'deploy'))).text);
         }
         expect(shown[0]).toContain(messages.WAS_UNREAD_FAILURE);
-        expect(await messages.isUnreadGitProject(stackName, nodeId)).toBe(false);
-        // A command outside Sencho can write the names too.
+        expect((await messages.gitProjectReads(stackName, nodeId)).unread).toBeUndefined();
+        // An update of Sencho itself can write the names too, and pulls the image that it runs from.
+        expect(await messages.hidesPulls(stackName, nodeId)).toBe(true);
         expect(await messages.namesQuotableFile(stackName, nodeId)).toBe(true);
 
         await saysContainer(async () => {
