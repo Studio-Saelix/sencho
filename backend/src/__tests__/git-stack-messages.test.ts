@@ -172,11 +172,16 @@ describe('stack actions', () => {
       fs.mkdirSync(path.join(dataDir, 'compose', name));
       fs.writeFileSync(path.join(dataDir, 'compose', name, '.blueprint.json'), JSON.stringify(marker));
     }
+    // A marker that is a link does not count as one.
+    fs.mkdirSync(path.join(dataDir, 'compose', 'linked'));
+    fs.symlinkSync('../placed/.blueprint.json', path.join(dataDir, 'compose', 'linked', '.blueprint.json'));
+    const linked = notify('deploy_failure', OUTPUT, 'linked');
     const placed = notify('deploy_failure', OUTPUT, 'placed');
     const inline = notify('deploy_failure', OUTPUT, 'inline');
     await restartForTheFirstTime();
     expect(alertText(placed)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
     expect(alertText(inline)).toBe(OUTPUT);
+    expect(alertText(linked)).toBe(OUTPUT);
   });
 
   it('replaces webhook failures by the node and stack they ran on', async () => {

@@ -197,7 +197,7 @@ class GitStackScope {
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const content = readSmallFile(path.join(composeDir, entry.name, BLUEPRINT_MARKER_FILENAME));
+      const content = readMarker(path.join(composeDir, entry.name, BLUEPRINT_MARKER_FILENAME));
       if (content !== null && parseBlueprintMarker(content)?.applicationId) this.local.add(entry.name);
     }
   }
@@ -205,13 +205,33 @@ class GitStackScope {
 
 const MAX_MARKER_BYTES = 64 * 1024;
 
-function readSmallFile(file: string): string | null {
+/**
+ * Read a regular file that passes `accept`, or `null`. The check and the read
+ * use one open handle, so both see the same file. A link is not followed, and
+ * opening a pipe does not wait for a writer.
+ */
+function readRegularFile(file: string, accept: (stat: fs.Stats) => boolean): string | null {
+  let handle: number;
   try {
-    const stat = fs.lstatSync(file);
-    return stat.isFile() && stat.size <= MAX_MARKER_BYTES ? fs.readFileSync(file, 'utf8') : null;
+    handle = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT') console.warn('[GitStackMessages] Could not read a Blueprint marker:', code);
+    if (code === 'ENOENT' || code === 'ELOOP') return null;
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(handle);
+    return stat.isFile() && accept(stat) ? fs.readFileSync(handle, 'utf8') : null;
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+function readMarker(file: string): string | null {
+  try {
+    return readRegularFile(file, stat => stat.size <= MAX_MARKER_BYTES);
+  } catch (error) {
+    console.warn('[GitStackMessages] Could not read a Blueprint marker:', (error as NodeJS.ErrnoException).code);
     return null;
   }
 }
@@ -488,15 +508,9 @@ function listDirectory(directory: string): string[] {
   }
 }
 
-/** A file this step may rewrite: a regular one, last written before the entries were. */
+/** A file this step may rewrite: one last written before the entries were. */
 function readIfOlder(file: string, before: number): string | null {
-  try {
-    const stat = fs.lstatSync(file);
-    return stat.isFile() && stat.mtimeMs <= before ? fs.readFileSync(file, 'utf8') : null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
+  return readRegularFile(file, stat => stat.mtimeMs <= before);
 }
 
 function readRecord(file: string, before: number): Record<string, unknown> | null {
