@@ -23,7 +23,8 @@ import type { ContainerMount, OwnMounts } from './fsRoots';
  *     back on data that is mid-swap.
  *
  * Every Sencho path that can start a workload consults this module: a Compose
- * lifecycle through `StackOpLockService`, a single container start or restart
+ * lifecycle through `StackOpLockService`, by the stacks a restore recorded, and
+ * through `composeStartFence`, by what it mounts; a single container start or restart
  * through `DockerController`, and the Files & Volumes browser. The stack file
  * routes register each operation on a host directory here as well, so a fence
  * on a directory waits for (or cuts off) the file work already running on it.
@@ -769,7 +770,7 @@ export function setStartDrainTimeoutForTests(ms: number, hungAfterMs = 10 * 60_0
  * fence's own release, which names no volume because its own fence is still up and
  * checks the other restores itself (`releaseMember`). The recovery helper's
  * containers start without it on purpose, and a Compose lifecycle is held by the
- * stack lock instead.
+ * stack lock and by what it mounts instead (`composeStartFence`).
  *
  * `subject` words the refusal for whichever asked.
  */
@@ -837,14 +838,46 @@ export async function waitForStartsInFlight(timeoutMs = startDrainTimeoutMs): Pr
 
 /**
  * Wait for the work a fence just recorded must not run under: every container
- * start in flight, and, for a host directory, every stack file operation on it
- * (see `waitForFsWorkOn`). Null when all of it has finished; otherwise which kind
- * did not, and the fence is refused.
+ * start in flight, for a host directory every stack file operation on it (see
+ * `waitForFsWorkOn`), and every Compose command that may start a container on the
+ * target (see `waitForComposeStartsOn`). Null when all of it has finished;
+ * otherwise which kind did not, and the fence is refused.
  */
-export async function waitForWorkBeforeFence(fsTarget: FsTargetPaths | null): Promise<'start' | 'file_operation' | null> {
+export async function waitForWorkBeforeFence(
+  target: { targetVolume: string | null; targetPaths: FsTargetPaths | null },
+): Promise<'start' | 'file_operation' | 'deploy' | null> {
   if (!await waitForStartsInFlight()) return 'start';
-  if (fsTarget && !await waitForFsWorkOn(fsTarget)) return 'file_operation';
+  const isDirectory = target.targetVolume !== null && isFsTargetKey(target.targetVolume);
+  if (isDirectory && target.targetPaths && !await waitForFsWorkOn(target.targetPaths)) return 'file_operation';
+  const { waitForComposeStartsOn } = await import('./composeStartFence');
+  if (!await waitForComposeStartsOn(target)) return 'deploy';
   return null;
+}
+
+/**
+ * Wait until all of `live` has finished. False when the cap ran out first, or at
+ * once when one has been running long enough to count as hung.
+ */
+export async function settledInTime(
+  live: ReadonlyArray<{ startedAt: number; done: Promise<void> }>,
+  what: string,
+  timeoutMs = startDrainTimeoutMs,
+): Promise<boolean> {
+  if (live.length === 0) return true;
+  const now = performance.now();
+  if (live.some((entry) => now - entry.startedAt >= hungStartAfterMs)) {
+    console.warn('[Recovery] %s has been running for over %d seconds; refusing the fence.', what, Math.round(hungStartAfterMs / 1000));
+    return false;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const capped = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  try {
+    return await Promise.race([Promise.all(live.map((entry) => entry.done)).then(() => true), capped]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** A container's mounts compared with the fenced directories. */
@@ -938,7 +971,7 @@ export async function startContainerUnderFence<T>(
 // --- Stack file work under a directory fence --------------------------------
 
 /** How a fenced directory is told apart from another in a `checked` set. */
-function fsTargetMatchKey(target: FsTargetPaths): string {
+export function fsTargetMatchKey(target: FsTargetPaths): string {
   return `${target.senchoPath}\0${target.hostPath}`;
 }
 
@@ -1115,21 +1148,7 @@ export async function waitForFsWorkOn(target: FsTargetPaths, timeoutMs = startDr
     }
   }
   const live = pending.filter((entry) => fsWorkInFlight.has(entry) && !cutOff.has(entry));
-  if (live.length === 0) return true;
-  const now = performance.now();
-  if (live.some((entry) => now - entry.startedAt >= hungStartAfterMs)) {
-    console.warn('[Recovery] A file operation on the directory has been running for over %d seconds; refusing the fence.', Math.round(hungStartAfterMs / 1000));
-    return false;
-  }
-  let timer: NodeJS.Timeout | undefined;
-  const capped = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), timeoutMs);
-  });
-  try {
-    return await Promise.race([Promise.all(live.map((entry) => entry.done)).then(() => true), capped]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  return settledInTime(live, 'A file operation on the directory', timeoutMs);
 }
 
 /**

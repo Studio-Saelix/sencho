@@ -2143,6 +2143,28 @@ describe('the fence window between the first recheck and the stop', () => {
   });
 });
 
+describe('a deploy running while a restore takes its target', () => {
+  it('refuses the fence, before stopping anything, while one that can reach the target does not finish', async () => {
+    const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [member] });
+    const { prepareComposeStart } = await import('../services/recovery/composeStartFence');
+    // Its files could not be told when it started, so it is not proven clear of the target.
+    const ended = (await prepareComposeStart({ cwd: tmpDir, args: ['compose', 'up', '-d'] }, null)).admit();
+    fence.setStartDrainTimeoutForTests(30);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { outcomes } = await run({ fake, helper: successHelper(), engine: scriptedEngine(), seeded });
+      expect(outcomes).toEqual([{ state: 'failed', errorClass: 'fence_unavailable' }]);
+    } finally {
+      fence.setStartDrainTimeoutForTests(120_000);
+      ended();
+    }
+    expect(fake.calls.filter((call) => call.endsWith(':c1'))).toEqual([]);
+    expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)).toMatchObject({ phase: 'rolled_back', fenceState: 'none' });
+  });
+});
+
 describe('file work on a fenced directory', () => {
   it('refuses the fence, before stopping anything, while a file operation on the directory does not finish', async () => {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(tmpDir, 'fenced-dir-')));

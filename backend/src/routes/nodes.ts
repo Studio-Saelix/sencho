@@ -1147,7 +1147,7 @@ nodesRouter.post('/:id/cordon', (req: Request, res: Response) => {
       return { node, moved };
     })();
     if (isDebugEnabled()) console.log('[Federation:diag] cordoned node=%s reasonLen=%s', sanitizeForLog(id), sanitizeForLog(reason?.length ?? 0));
-    res.set('cache-control', 'no-store').json({ ...updated, gitopsRevisions: projectCommittedRevisions(moved, 'node cordon') });
+    res.set('cache-control', 'no-store').json({ ...toPublicNode(updated!), gitopsRevisions: projectCommittedRevisions(moved, 'node cordon') });
   } catch (error: unknown) {
     console.error('Failed to cordon node:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to cordon node' });
@@ -1178,7 +1178,7 @@ nodesRouter.post('/:id/uncordon', (req: Request, res: Response) => {
         : [];
       return { node, moved };
     })();
-    res.set('cache-control', 'no-store').json({ ...updated, gitopsRevisions: projectCommittedRevisions(moved, 'node uncordon') });
+    res.set('cache-control', 'no-store').json({ ...toPublicNode(updated!), gitopsRevisions: projectCommittedRevisions(moved, 'node uncordon') });
   } catch (error: unknown) {
     console.error('Failed to uncordon node:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to uncordon node' });

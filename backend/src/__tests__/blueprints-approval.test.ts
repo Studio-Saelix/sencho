@@ -11,6 +11,7 @@ import {
     confirmableActionsEqual,
     parseConfirmableActionsBody,
     type PreviewAction,
+    unattendedActions,
 } from '../services/blueprintApproval';
 import type { Blueprint } from '../services/DatabaseService';
 
@@ -51,6 +52,8 @@ describe('blueprintApproval matrix', () => {
         expect(isActionAuthorized('place', 'create')).toBe(true);
         expect(isActionAuthorized('place', 'update')).toBe(true);
         expect(isActionAuthorized('place', 'check_enforce')).toBe(true);
+        expect(isActionAuthorized('place', 'redeploy_unconfirmed')).toBe(true);
+        expect(isActionAuthorized('remove', 'redeploy_unconfirmed')).toBe(false);
         expect(isActionAuthorized('place', 'remove')).toBe(false);
         expect(isActionAuthorized('place', 'clear_stale_guard')).toBe(false);
         expect(isActionAuthorized('place', 'in_flight_deploy')).toBe(false);
@@ -163,5 +166,13 @@ describe('confirm body parse', () => {
         expect(parseConfirmableActionsBody(null).ok).toBe(false);
         expect(parseConfirmableActionsBody([{ nodeId: 1, action: 'nope' }]).ok).toBe(false);
         expect(parseConfirmableActionsBody([{ nodeId: 1, action: 'create', extra: 1 }]).ok).toBe(false);
+    });
+});
+
+describe('unattended plan', () => {
+    it('only checks a deployment nothing has confirmed, in the Blueprint\'s own mode', () => {
+        const plan = [{ nodeId: 1, action: 'redeploy_unconfirmed' as const }, { nodeId: 2, action: 'update' as const }];
+        expect(unattendedActions('enforce', plan)).toEqual([{ nodeId: 1, action: 'check_enforce' }, plan[1]]);
+        expect(unattendedActions('suggest', plan)).toEqual([{ nodeId: 1, action: 'check_observe' }, plan[1]]);
     });
 });

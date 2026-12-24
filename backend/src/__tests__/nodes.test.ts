@@ -213,6 +213,37 @@ describe('Node read endpoints never leak the api_token (C-1)', () => {
   });
 });
 
+describe('cordon and uncordon answer with the node list shape', () => {
+  async function listedNode(id: number): Promise<Record<string, unknown>> {
+    const res = await request(app).get('/api/nodes').set('Authorization', authHeader);
+    expect(res.status).toBe(200);
+    return (res.body as Array<Record<string, unknown>>).find((n) => n.id === id)!;
+  }
+
+  it('POST /api/nodes/:id/cordon returns the list entry plus gitopsRevisions', async () => {
+    const id = await createRemoteNode(authHeader);
+    const res = await request(app)
+      .post(`/api/nodes/${id}/cordon`)
+      .set('Authorization', authHeader)
+      .send({ reason: 'maintenance' });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id, cordoned: true, cordoned_reason: 'maintenance' });
+    expect(res.body).toEqual({ ...(await listedNode(id)), gitopsRevisions: [] });
+  });
+
+  it('POST /api/nodes/:id/uncordon returns the list entry plus gitopsRevisions', async () => {
+    const id = await createRemoteNode(authHeader);
+    DatabaseService.getInstance().setNodeCordoned(id, true, 'maintenance');
+    const res = await request(app)
+      .post(`/api/nodes/${id}/uncordon`)
+      .set('Authorization', authHeader)
+      .send({});
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id, cordoned: false, cordoned_reason: null });
+    expect(res.body).toEqual({ ...(await listedNode(id)), gitopsRevisions: [] });
+  });
+});
+
 describe('PUT /api/nodes/:id preserves the token unless a new one is supplied (H-1)', () => {
   it('keeps the stored token when api_token is omitted', async () => {
     const id = await createRemoteNode(authHeader);

@@ -157,10 +157,13 @@ describe('StructuredLogViewer', () => {
 
     Object.defineProperty(scrollContainer, 'scrollHeight', { configurable: true, value: 500 });
     Object.defineProperty(scrollContainer, 'clientHeight', { configurable: true, value: 200 });
-    scrollContainer.scrollTop = 100;
-    await act(async () => {
-      fireEvent.scroll(scrollContainer);
-    });
+    // At the end first, then up: only moving up pauses following.
+    for (const top of [300, 100]) {
+      scrollContainer.scrollTop = top;
+      await act(async () => {
+        fireEvent.scroll(scrollContainer);
+      });
+    }
 
     expect(container.textContent).toContain('resume follow');
 

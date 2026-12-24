@@ -1427,6 +1427,12 @@ function keepForCleanup(deps: OverwriteDeps, intentId: string, now = Date.now())
   deps.intents.update(intentId, { outcomeClass: 'cleanup_failed' }, now);
 }
 
+const UNFINISHED_WORK = {
+  start: 'container start',
+  file_operation: 'file operation on the directory',
+  deploy: 'deploy that can reach the target',
+} as const;
+
 /**
  * Record the fence (already recorded at admission, refreshed here) and apply it.
  * A container set that changed since admission aborts before any policy change.
@@ -1442,12 +1448,11 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
   // Sencho path that could start or browse one is refused from this record.
   deps.fence.setFenceState(state.intent.id, 'held');
   // A start that passed its check before the fence was recorded is still on its
-  // way, and so may be a stack file operation on the directory: the observation
-  // below has to see the start's result, and the pre-restore point and the swap
-  // must not run under the file work, so both are waited for first.
-  const unfinished = await waitForWorkBeforeFence(
-    isFsTargetKey(state.intent.targetVolume) ? state.intent.targetPaths : null,
-  );
+  // way, and so may be a stack file operation on the directory or a deploy that
+  // reaches the target: the observation below has to see what a start or a deploy
+  // brought up, and the pre-restore point and the swap must not run under the file
+  // work, so all of it is waited for first.
+  const unfinished = await waitForWorkBeforeFence(state.intent);
   // This restore has stopped and re-pinned nothing yet, so an abort from here
   // gives the fence up instead of releasing it: a release would restore the
   // admission-time policies and start members an operator stopped since. The fence
@@ -1456,7 +1461,7 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
   if (unfinished !== null) {
     console.warn(
       '[Recovery] A %s is still unanswered; refusing the fence on %s.',
-      unfinished === 'start' ? 'container start' : 'file operation on the directory',
+      UNFINISHED_WORK[unfinished],
       sanitizeForLog(state.intent.id),
     );
     abandonRestoreFence(state.intent.id);
