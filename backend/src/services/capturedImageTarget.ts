@@ -23,6 +23,8 @@ import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
 import type { StackRecoveryServiceCapture } from './recoveryServicesJson';
 import { parseImageRef } from './registry-api';
 import { RollbackGenerationStore } from './RollbackGenerationStore';
+import { resolveRollbackInventory } from './rollbackInventory';
+import type { RollbackGenerationManifest } from '../types/rollbackGeneration';
 import { getErrorMessage } from '../utils/errors';
 import { validateImageRef } from '../utils/image-ref';
 import { isSenchoRollbackHoldRef } from '../utils/senchoRollbackHold';
@@ -288,6 +290,27 @@ export async function checkHeldImages(
   return { ok: true, state };
 }
 
+/**
+ * The stack files a rollback to this point may replace or remove: those it
+ * holds or manages, and, when it recorded no input it could not hold, those the
+ * live project declares (`RollbackGenerationStore.restoreGeneration`). The
+ * restore spares some of these; it changes no others.
+ */
+async function pathsRollbackMayChange(
+  nodeId: number,
+  stackName: string,
+  manifest: RollbackGenerationManifest,
+): Promise<string[]> {
+  const held = manifest.entries.filter((entry) => entry.state === 'present').map((entry) => entry.relativePath);
+  const removable = [...manifest.managedRelativePaths, ...manifest.entries.map((entry) => entry.relativePath)];
+  if ((manifest.uncapturedInputs ?? []).length === 0) {
+    const live = await resolveRollbackInventory(nodeId, stackName);
+    removable.push(...live.entries.map((entry) => entry.relativePath), ...live.ownedUncapturedRelativePaths);
+  }
+  const leftAlone = new Set(manifest.uncapturedRelativePaths ?? []);
+  return [...held, ...removable.filter((rel) => !leftAlone.has(rel))];
+}
+
 /** The platforms the captured project gives its services, read from a private copy of its files. */
 async function capturedServicePlatforms(row: StackUpdateRecoveryGenerationRow): Promise<ServicePlatforms> {
   const { node_id: nodeId, stack_name: stackName, content_path: contentPath } = row;
@@ -295,13 +318,14 @@ async function capturedServicePlatforms(row: StackUpdateRecoveryGenerationRow): 
   const baseDir = path.resolve(FileSystemService.getInstance(nodeId).getBaseDir());
   const liveStackDir = path.resolve(baseDir, stackName);
   if (!liveStackDir.startsWith(baseDir + path.sep)) throw new Error('the stack folder is not valid');
-  const { invocation, uncapturedRelativePaths } = await RollbackGenerationStore
-    .readVerifiedGeneration(nodeId, stackName, contentPath);
+  const manifest = await RollbackGenerationStore.readVerifiedGeneration(nodeId, stackName, contentPath);
+  const { invocation, uncapturedRelativePaths } = manifest;
   const { ComposeService } = await import('./ComposeService');
   return withCapturedProject(
     liveStackDir,
     (dir) => RollbackGenerationStore.copyPresentFilesToDir(nodeId, stackName, contentPath, dir),
     uncapturedRelativePaths ?? [],
+    () => pathsRollbackMayChange(nodeId, stackName, manifest),
     async (project) => {
       const read = () => ComposeService.getInstance(nodeId)
         .servicePlatforms(stackName, { project, invocation: invocation ?? null });

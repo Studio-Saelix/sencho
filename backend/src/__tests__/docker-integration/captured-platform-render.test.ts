@@ -222,11 +222,67 @@ describe.skipIf(!composeAvailable())('the platform a captured project runs on', 
       expect(fs.existsSync(path.join(base, stack, 'sub', '.env'))).toBe(true);
     });
 
-    it('are never read from the live folder, so a path that insists on it proves nothing', async () => {
+    /** Roll the files back for real, and tell what the stack folder then has at `rel`. */
+    async function afterRollback(generation: string, rel: string): Promise<string | null> {
+      const { resolveComposeProjectContextForGeneration } = await import('../../services/composeProjectContext');
+      await (await resolveComposeProjectContextForGeneration(nodeId, stack, generation)).restoreFromContext();
+      const file = path.join(base, stack, rel);
+      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    }
+    const absolute = (rel: string) => path.join(base, stack, rel);
+
+    it.each([
+      ['extends', () => `services:\n  web:\n    extends: { file: ${absolute('sub.yml')}, service: web }\n`],
+      ['include', () => `include: [${absolute('sub.yml')}]\nservices:\n  api:\n    image: api:1\n`],
+    ])('are read live by absolute path when the rollback leaves them alone, through %s', async (_name, compose) => {
+      write('sub.yml', web());
+      write('compose.yaml', compose());
+      const generation = await capture(() => write('sub.yml', OTHER_PLATFORM));
+      expect(await judged(generation)).toEqual(PROVEN_386);
+      expect(await afterRollback(generation, 'sub.yml')).toBe(OTHER_PLATFORM);
+    });
+
+    it('prove nothing by absolute path when the rollback would remove them', async () => {
+      const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
+      write('sub.yml', OTHER_PLATFORM);
+      write('compose.yaml', `services:\n  web:\n    extends: { file: ${absolute('sub.yml')}, service: web }\n`);
+      const generation = await capture();
+      // Points from before uncaptured inputs were recorded remove what the live project declares.
+      const file = path.join(RollbackGenerationStore.getGenerationDir(nodeId, stack, generation), 'generation.json');
+      const { uncapturedInputs: _inputs, uncapturedRelativePaths: _paths, ...older } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify(older));
+      expect(await judged(generation)).toEqual(PROVEN_386);
+      write('compose.yaml', 'services:\n  web:\n    extends: { file: ./sub.yml, service: web }\n');
+      expect(await judged(generation)).toMatchObject({ unproven: expect.stringContaining('still holds the current version') });
+      expect(await afterRollback(generation, 'sub.yml')).toBeNull();
+    });
+
+    it('prove nothing by absolute path when the point manages them, whatever name leads there', async () => {
+      const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
+      write('sub.yml', OTHER_PLATFORM);
+      fs.symlinkSync('sub.yml', absolute('alias.yml'));
+      write('compose.yaml', `services:\n  web:\n    extends: { file: ${absolute('alias.yml')}, service: web }\n`);
+      const generation = await capture(() => write('compose.yaml', web()));
+      expect(await judged(generation)).toEqual(PROVEN_386);
+      // A Git-managed file the stack did not have at capture: the rollback removes it.
+      const file = path.join(RollbackGenerationStore.getGenerationDir(nodeId, stack, generation), 'generation.json');
+      const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+      manifest.managedRelativePaths.push('sub.yml');
+      manifest.entries.push({ ...manifest.entries[0], relativePath: 'sub.yml', state: 'tombstoned', contentSha256: null, sizeBytes: null });
+      fs.writeFileSync(file, JSON.stringify(manifest));
+      expect(await judged(generation)).toMatchObject({ unproven: expect.stringContaining('still holds the current version') });
+      expect(await afterRollback(generation, 'sub.yml')).toBeNull();
+    });
+
+    it('prove nothing by absolute path when the rollback would replace them', async () => {
       write('base.yml', OTHER_PLATFORM);
-      write('compose.yaml', `services:\n  web:\n    extends: { file: ${path.join(base, stack, 'base.yml')}, service: web }\n`);
+      write('compose.yaml', [
+        'services:', `  web:\n    extends: { file: ${absolute('base.yml')}, service: web }`,
+        '  api:\n    extends: { file: ./base.yml, service: web }', '',
+      ].join('\n'));
       const generation = await capture(() => write('base.yml', web()));
       expect(await judged(generation)).toMatchObject({ unproven: expect.stringContaining('still holds the current version') });
+      expect(await afterRollback(generation, 'base.yml')).toBe(OTHER_PLATFORM);
     });
   });
 });

@@ -10,7 +10,7 @@ export const CAPTURED_PROJECT_TEMP_PREFIX = 'sencho-captured-project-';
 export interface CapturedProject {
   /** The private folder that stands in for the stack folder. */
   dir: string;
-  /** Refuse when a file Compose reads is the live copy of one the rollback replaces. */
+  /** Refuse when a file Compose reads is the live copy of one the rollback replaces or removes. */
   assertInputs(paths: readonly string[]): Promise<void>;
   /**
    * Link the inputs Compose looked for that the point does not hold and the
@@ -27,6 +27,18 @@ async function realPathOr(target: string, fallback: string): Promise<string> {
   } catch {
     return fallback;
   }
+}
+
+/** The physical path of a target that may be missing, in part or whole. */
+async function physicalPath(target: string): Promise<string> {
+  const parent = path.dirname(target);
+  if (parent === target) return target;
+  return realPathOr(target, path.join(await physicalPath(parent), path.basename(target)));
+}
+
+/** The places a path stands for: its own, and where it leads when it is a link. */
+async function placesOf(target: string): Promise<string[]> {
+  return [path.join(await physicalPath(path.dirname(target)), path.basename(target)), await physicalPath(target)];
 }
 
 async function isPresent(target: string): Promise<boolean> {
@@ -52,11 +64,14 @@ async function isPresent(target: string): Promise<boolean> {
  *
  * `liveInputs` are the stack-relative files the point could not hold. The
  * rollback leaves those in place and reads them, so they are linked too.
+ * `changedPaths` names the stack-relative files the rollback may replace or
+ * remove; it is asked only when Compose reaches into the live stack folder.
  */
 export async function withCapturedProject<T>(
   liveStackDir: string,
   copyFiles: (dir: string) => Promise<void>,
   liveInputs: readonly string[],
+  changedPaths: () => Promise<readonly string[]>,
   use: (project: CapturedProject) => Promise<T>,
 ): Promise<T> {
   // Compose resolves relative paths from the physical folder.
@@ -80,7 +95,6 @@ export async function withCapturedProject<T>(
         if (name !== own) await fs.symlink(path.join(live, name), path.join(mirror, ...above, name));
       }
     }
-    const kept = new Set<string>();
     const links = liveInputs
       .map((rel) => ({ live: path.resolve(stackDir, rel), copy: path.resolve(dir, rel) }))
       .filter(({ live, copy }) => live.startsWith(stackDir + path.sep) && copy.startsWith(dir + path.sep));
@@ -92,12 +106,20 @@ export async function withCapturedProject<T>(
       try {
         await fs.symlink(live, copy);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
-        throw error;
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       }
-      kept.add(await realPathOr(live, live));
     }
     const inputs = new Set<string>();
+    // Files added since are judged by the comparison `linkAddedInputs` allows.
+    const compared = new Set<string>();
+    let changed: Set<string> | undefined;
+    const isChanged = async (place: string): Promise<boolean> => {
+      if (!isPathWithinBase(place, stackDir) || compared.has(place)) return false;
+      changed ??= new Set((await Promise.all(
+        (await changedPaths()).map((rel) => placesOf(path.join(stackDir, rel))),
+      )).flat());
+      return changed.has(place);
+    };
     return await use({
       dir,
       linkAddedInputs: async () => {
@@ -109,19 +131,21 @@ export async function withCapturedProject<T>(
           if (!await isPresent(live)) continue;
           await fs.mkdir(path.dirname(copy), { recursive: true, mode: 0o700 });
           await fs.symlink(live, copy);
-          kept.add(await realPathOr(live, live));
+          compared.add((await placesOf(live))[0]);
           added = true;
         }
         return added;
       },
       // An absolute path, or a link outside the stack that points back into it,
-      // reaches the live folder, which still holds the version being replaced.
+      // reaches the live folder. A file the rollback leaves alone is the one it
+      // will read; any other there is still the version being replaced.
       assertInputs: async (paths) => {
         for (const input of paths) {
           inputs.add(input);
-          const real = await realPathOr(input, input);
-          if (isPathWithinBase(real, stackDir) && !kept.has(real)) {
-            throw new Error('a captured file reads the stack folder by a path that still holds the current version');
+          for (const place of await placesOf(input)) {
+            if (await isChanged(place)) {
+              throw new Error('a captured file reads the stack folder by a path that still holds the current version');
+            }
           }
         }
       },

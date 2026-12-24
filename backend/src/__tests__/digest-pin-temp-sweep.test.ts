@@ -83,7 +83,7 @@ describe('sweepOrphanedCapturedProjects', () => {
     let left = '';
     await withCapturedProject(path.join(outside, 'app'), async (dir) => {
       fs.writeFileSync(path.join(dir, '.env'), 'SECRET=1\n');
-    }, [], async ({ dir }) => {
+    }, [], async () => [], async ({ dir }) => {
       expect(fs.readFileSync(path.join(dir, '..', 'shared.env'), 'utf8')).toBe('KEPT=1\n');
       const mirror = path.join(fs.realpathSync(os.tmpdir()), path.relative(fs.realpathSync(os.tmpdir()), dir).split(path.sep)[0]);
       left = `${mirror}-crashed`;
@@ -106,7 +106,7 @@ describe('sweepOrphanedCapturedProjects', () => {
   });
 
   it('leaves a copy this process is using', async () => {
-    await withCapturedProject(path.join(outside, 'app'), async () => undefined, [], async ({ dir }) => {
+    await withCapturedProject(path.join(outside, 'app'), async () => undefined, [], async () => [], async ({ dir }) => {
       await sweepOrphanedCapturedProjects();
       expect(fs.existsSync(dir)).toBe(true);
     });
