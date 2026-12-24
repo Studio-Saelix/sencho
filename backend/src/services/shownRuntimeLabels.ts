@@ -29,6 +29,8 @@ const COMPOSE_LABEL_PREFIX = 'com.docker.compose.';
 export const OUTSIDE_IMAGE_TEXT = 'Left out: this image can be built from a file outside the repository';
 
 export interface LabelledContainer {
+  /** With or without the slash that Docker writes before it. */
+  name: string | undefined;
   labels: Record<string, string>;
   /** The labels of its image, or null when they are not known. */
   imageLabels: Record<string, string> | null;
@@ -55,6 +57,14 @@ function stackOf(labels: Record<string, string>, nodeId: number, composeRoots: r
   if (area >= 0 && parts[area + 1] === String(nodeId) && parts[area + 2]) return parts[area + 2];
   return labels[`${COMPOSE_LABEL_PREFIX}project`] ?? null;
 }
+
+/**
+ * The name that Docker gives a container that is started without one. When
+ * Docker has no buildx plugin, each step of a build runs in such a container,
+ * and the one of a step that fails stays on the node: its command and labels
+ * are the text of the Dockerfile, and nothing in it says which project it is of.
+ */
+const GENERATED_NAME = /^\/?(?:[a-z]+_[a-z]+\d*|[0-9a-f]{12})$/;
 
 /** The compose folder of the node, as configured and with its links resolved. */
 function composeRootsOf(nodeId: number): string[] {
@@ -94,9 +104,14 @@ export function runtimeLabelReader(nodeId: number): (container: LabelledContaine
     return known;
   };
 
-  return async ({ labels, imageLabels }) => {
+  let anyBuild: Promise<boolean> | undefined;
+
+  return async ({ name, labels, imageLabels }) => {
     const stackName = stackOf(labels, nodeId, composeRoots);
-    if (stackName === null) return { labels };
+    if (stackName === null) {
+      const isOutsideStep = GENERATED_NAME.test(name ?? '') && await (anyBuild ??= anyOutsideBuild(nodeId));
+      return isOutsideStep ? { labels: {}, leftOut: true, outsideBuild: true } : { labels };
+    }
     const outside = await once(inputs, stackName, () => deployedOutsideInputs(stackName, nodeId));
     if (!outside.has('label_file') && !outside.has('build')) return { labels };
 
@@ -126,21 +141,23 @@ export function runtimeLabelReader(nodeId: number): (container: LabelledContaine
 /**
  * The error to pass on when Docker answers that it could not start a container.
  * It can quote the seccomp profile, and the user and the command that the image
- * sets. `readLabels` reads the labels of the container.
+ * sets. `inspect` reads the container.
  */
 export async function shownStartError(
   nodeId: number,
   error: unknown,
-  readLabels: () => Promise<Record<string, string> | null | undefined>,
+  inspect: () => Promise<{ Name?: string; Config?: { Labels?: Record<string, string> | null } }>,
 ): Promise<unknown> {
   const statusCode = (error as { statusCode?: number } | null)?.statusCode;
   // Without a status Docker was not reached; with these the container runs already or is gone.
   if (statusCode === undefined || statusCode === 304 || statusCode === 404) return error;
   let quotable: boolean;
   try {
-    const stackName = stackOf(await readLabels() ?? {}, nodeId, composeRootsOf(nodeId));
+    const { Name, Config } = await inspect();
+    const stackName = stackOf(Config?.Labels ?? {}, nodeId, composeRootsOf(nodeId));
     const outside = stackName === null ? new Set<OutsideInput>() : await deployedOutsideInputs(stackName, nodeId);
-    quotable = outside.has('build') || outside.has('seccomp');
+    quotable = outside.has('build') || outside.has('seccomp')
+      || (stackName === null && GENERATED_NAME.test(Name ?? '') && await anyOutsideBuild(nodeId));
   } catch {
     // Nothing says which stack this is, so any on the node can be the one.
     quotable = anyRunInput(nodeId, 'build') || anyRunInput(nodeId, 'seccomp');
@@ -163,8 +180,13 @@ interface ImageLayer {
 }
 
 /** Whether any stack from Git on the node, a deleted one too, can have built an image from outside its folder. */
-function anyOutsideBuild(nodeId: number): boolean {
-  return anyRunInput(nodeId, 'build') || deletedStackBuiltFromOutside(nodeId);
+async function anyOutsideBuild(nodeId: number): Promise<boolean> {
+  if (anyRunInput(nodeId, 'build') || deletedStackBuiltFromOutside(nodeId)) return true;
+  // A stack that nothing has read yet has no record.
+  for (const stackName of await FileSystemService.getInstance(nodeId).getStacks()) {
+    if ((await deployedOutsideInputs(stackName, nodeId)).has('build')) return true;
+  }
+  return false;
 }
 
 /**
@@ -181,9 +203,18 @@ async function builtFromOutside(project: string, nodeId: number): Promise<boolea
     || (await deployedOutsideInputs(stackName, nodeId)).has('build');
 }
 
-/** Whether an image with these labels can have been built from outside the repository. Compose labels each image it builds with its project. */
-async function isOutsideImage(nodeId: number, labels: Record<string, string> | null | undefined): Promise<boolean> {
-  const project = labels?.[`${COMPOSE_LABEL_PREFIX}project`];
+/**
+ * Whether an image can have been built from outside the repository. Compose
+ * labels each image it builds with its project, except when Docker has no
+ * buildx plugin: it then names only the builder, and a project can only come
+ * from the repository. The images of the steps before the last one have neither
+ * label, and no tag.
+ */
+async function isOutsideImage(nodeId: number, { Config, RepoTags, RepoDigests }: Partial<ImageInspectInfo>): Promise<boolean> {
+  const labels = Config?.Labels ?? {};
+  const project = labels[`${COMPOSE_LABEL_PREFIX}project`];
+  const isStep = project === undefined && !RepoTags?.length && !RepoDigests?.length;
+  if (isStep || labels[`${COMPOSE_LABEL_PREFIX}image.builder`] !== undefined) return anyOutsideBuild(nodeId);
   return project !== undefined && builtFromOutside(project, nodeId);
 }
 
@@ -195,7 +226,7 @@ async function isOutsideImage(nodeId: number, labels: Record<string, string> | n
 export async function shownImage(nodeId: number, image: InspectedImage): Promise<{ inspect: Partial<ImageInspectInfo>; history: ImageLayer[] }> {
   const { inspect, history } = image;
   const labels = inspect.Config?.Labels ?? {};
-  if (!await isOutsideImage(nodeId, labels)) return image;
+  if (!await isOutsideImage(nodeId, inspect)) return image;
   const composeLabels = Object.fromEntries(Object.entries(labels).filter(([key]) => key.startsWith(COMPOSE_LABEL_PREFIX)));
   const { Id, RepoTags, RepoDigests, Created, Size, Architecture, Os, RootFS } = inspect;
   return {
@@ -241,11 +272,10 @@ const isImageFact = (text: unknown): boolean => typeof text === 'string' && SBOM
 export async function shownSbom(nodeId: number, imageRef: string, sbom: string): Promise<string> {
   let outside: boolean;
   try {
-    const { Config } = await DockerController.getInstance(nodeId).getDocker().getImage(imageRef).inspect();
-    outside = await isOutsideImage(nodeId, Config?.Labels);
+    outside = await isOutsideImage(nodeId, await DockerController.getInstance(nodeId).getDocker().getImage(imageRef).inspect());
   } catch (error) {
     // Compose did not build an image that is not on the node. Otherwise nothing says which project did.
-    outside = (error as { statusCode?: number } | null)?.statusCode !== 404 && anyOutsideBuild(nodeId);
+    outside = (error as { statusCode?: number } | null)?.statusCode !== 404 && await anyOutsideBuild(nodeId);
   }
   if (!outside) return sbom;
   const document = JSON.parse(sbom) as { metadata?: { component?: SbomRecord }; packages?: unknown };

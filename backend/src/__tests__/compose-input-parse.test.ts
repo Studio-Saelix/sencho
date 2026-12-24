@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { isDynamicPath, listComposeServiceNames, parseComposeYaml, parseDeclaredInputs } from '../helpers/composeInputParse';
+import { isDynamicPath, listComposeServiceNames, parseComposeYaml, parseDeclaredInputs, placeInStack } from '../helpers/composeInputParse';
 import type { DeclaredInput, DynamicInput } from '../types/gitProjectManifest';
 
 /** In-memory repo fixture: maps repo paths to contents. */
@@ -1570,6 +1570,46 @@ describe('parseDeclaredInputs value shapes', () => {
     });
 });
 
+describe('placeInStack', () => {
+    const NAMES = ['http://x/', 'https://x/', 'git://x/', 'ssh://x/', 'docker-image://x/', 'oci-layout://x/', 'file://x/', 'git@x:y/', 'github.com/', 'service:x/', 'target:x/', 'HTTPS://x/', 'https:/x/', 'x/y://z/'];
+    const ROOTS = ['/compose/app'];
+
+    it.each(NAMES)('places nothing that can climb after "%s"', (name) => {
+        for (const rest of ['..', '../../..', 'a/../../..', 'a/..']) {
+            expect(placeInStack(name + rest), name + rest).toBeNull();
+            expect(placeInStack(name + rest, 'a/b/c', ROOTS), name + rest).toBeNull();
+        }
+    });
+
+    it.each(['', './', 'a/', ...NAMES])('places nothing with a variable or a backslash after "%s"', (prefix) => {
+        for (const rest of ['${UP}', '$UP', 'a$$b', 'a\\b']) expect(placeInStack(prefix + rest, null, ROOTS), prefix + rest).toBeNull();
+    });
+
+    it.each(['/srv/app', '/', '~', '~/app', '~app', 'C:/app', '\\\\host\\app', 'oci-layout:///srv/app', 'file:///srv/app', 'HTTPS://example.com/app.git', 'other://x'])('does not place %s', (text) => {
+        expect(placeInStack(text)).toBeNull();
+        expect(placeInStack(text, 'a', ROOTS)).toBeNull();
+    });
+
+    it.each(['https://example.com/app.git#main:web', 'http://example.com/app.tar', 'git://example.com/app.git', 'ssh://git@example.com/app.git', 'git@example.com:team/app.git', 'github.com/team/app', 'docker-image://nginx:1', 'service:api', 'target:base'])('takes %s as none of the host', (text) => {
+        expect(placeInStack(text, 'a/b')).toBe('');
+    });
+
+    it.each<[string, string | null, string | null]>([
+        ['', null, ''], ['.', null, ''], ['./app/', null, 'app'], ['app/..', null, ''], ['..', null, null], ['app/../..', null, null],
+        ['.', 'deploy', 'deploy'], ['..', 'deploy', ''], ['../app', 'deploy', 'app'], ['../..', 'deploy', null], ['../../app', 'deploy', null],
+    ])('places the path "%s" from the folder %s', (text, base, place) => {
+        expect(placeInStack(text, base)).toBe(place);
+    });
+
+    it('places an absolute path by the forms of the stack folder', () => {
+        const roots = ['/compose/a..$b', '/mnt/app'];
+        expect(placeInStack('/compose/a..$b', 'x', roots)).toBe('');
+        expect(placeInStack('/compose/a..$b/web', 'x', roots)).toBe('web');
+        expect(placeInStack('/mnt/app/web/../api', null, roots)).toBe('api');
+        for (const text of ['/mnt/apps', '/mnt/app/../other', '/mnt', '/mnt/app/$X']) expect(placeInStack(text, null, roots), text).toBeNull();
+    });
+});
+
 describe('parseDeclaredInputs run inputs', () => {
     const service = (definition: object) => JSON.stringify({ services: { web: definition } });
     const runInputs = (files: Record<string, string>, projectRoot: string | null = null) => parse(files, projectRoot).result.runInputs;
@@ -1584,9 +1624,20 @@ describe('parseDeclaredInputs run inputs', () => {
         ['a context with a variable without braces', { context: '$SRC' }],
         ['a context with a backslash', { context: 'a\\b/../../app' }],
         ['a context with an unknown scheme', { context: 'oci-layout:///srv/app' }],
-        ...['target:x', 'service:x', 'git@x', 'github.com', 'docker-image://x'].map((name): [string, unknown] =>
-            [`a context that starts like a supplied one, ${name}`, { context: `${name}/../../../srv/app` }]),
+        ...['target:x', 'service:x', 'git@x', 'github.com', 'docker-image://x', 'http://x', 'https://x', 'git://x', 'ssh://x'].flatMap((name): Array<[string, unknown]> => [
+            [`a context that starts like a supplied one, ${name}`, { context: `${name}/../../../srv/app` }],
+            [`a context in short form that starts like a supplied one, ${name}`, `${name}/../../../srv/app`],
+            [`an additional context that starts like a supplied one, ${name}`, { context: '.', additional_contexts: { conf: `${name}/../..` } }],
+        ]),
+        ['an additional context that is only a variable', { context: '.', additional_contexts: ['${CONF}'] }],
         ['a supplied context with a variable', { context: '.', additional_contexts: ['conf=target:${CONF}'] }],
+        ['an additional context in the project', { context: '.', additional_contexts: { conf: './conf' } }],
+        ['an SSH agent', { context: '.', ssh: ['default'] }],
+        ['a cache in a folder', { context: '.', cache_from: ['type=local,src=/srv/cache'] }],
+        ['a place to write a cache', { context: '.', cache_to: ['type=local,dest=cache'] }],
+        ['a key that Sencho does not know', { context: '.', later: true }],
+        ['a key behind a merge key', { context: '.', '<<': { ssh: ['default'] } }],
+        ['a Dockerfile above the project that starts in a folder written with a slash', { context: 'app/', dockerfile: '../../Dockerfile' }],
         ['a host Dockerfile', { context: '.', dockerfile: '/srv/app/Dockerfile' }],
         ['a Dockerfile above the project', { context: '.', dockerfile: '../Dockerfile' }],
         ['a Dockerfile above a folder of the project', { context: './app', dockerfile: '../../Dockerfile' }],
@@ -1605,17 +1656,22 @@ describe('parseDeclaredInputs run inputs', () => {
     it.each<[string, unknown]>([
         ['the project folder', '.'],
         ['a folder of the project', { context: './app', dockerfile: 'docker/Dockerfile' }],
-        ['a Dockerfile that stays in the project', { context: './app', dockerfile: '../Dockerfile' }],
+        ['a Dockerfile that stays in the project', { context: './api', dockerfile: '../docker/api.Dockerfile' }],
+        ['a context that climbs in the project', { context: './app/../web' }],
+        ['keys that name no file', {
+            context: '.', args: { A: '${B}' }, labels: ['a=b'], target: 'app', tags: ['app:1'], platforms: ['linux/amd64'], pull: true, no_cache: true,
+            network: 'host', shm_size: '1m', ulimits: { nofile: 5 }, extra_hosts: ['a:1.2.3.4'], isolation: 'default', cache_from: ['registry.example.com:5000/team/app:1'], 'x-note': 'a',
+        }],
         ['an inline Dockerfile', { dockerfile_inline: 'FROM nginx' }],
         ['a remote context', { context: 'https://example.com/app.git#main:web' }],
         ['a remote context over SSH', { context: 'git@example.com:team/app.git' }],
-        ['supplied additional contexts', { context: '.', additional_contexts: ['base=docker-image://nginx', 'api=service:api', 'conf=./conf'] }],
     ])('does not count %s', (_name, value) => {
         expect(build(value)).toEqual([]);
     });
 
     it('takes a context from the folder of the project', () => {
         const files = (context: string) => ({ 'deploy/compose.yaml': service({ build: { context } }) });
+        expect(runInputs(files('..'), 'deploy')).toEqual([]);
         expect(runInputs(files('../app'), 'deploy')).toEqual([]);
         expect(runInputs(files('../../app'), 'deploy')).toEqual(['build']);
     });
@@ -1635,7 +1691,7 @@ describe('parseDeclaredInputs run inputs', () => {
         }],
         ['a job', { 'compose.yaml': JSON.stringify({ jobs: { web: { triggers: [], build: { context: '/srv/app' } } } }) }],
         // Compose starts these from the main project folder, whichever file they are in.
-        ...['github.com', 'git@x', 'service:x', 'target:x', 'docker-image://x'].map((name): [string, Record<string, string>] => [`an included file, in a folder that starts with ${name}`, {
+        ...['github.com', 'git@x', 'service:x', 'target:x', 'docker-image://x', 'http://x', 'https://x', 'git://x', 'ssh://x'].map((name): [string, Record<string, string>] => [`an included file, in a folder that starts with ${name}`, {
             'compose.yaml': JSON.stringify({ include: ['a/b/c/inc.yaml'] }),
             'a/b/c/inc.yaml': service({ build: { context: `${name}/../../..` } }),
         }]),
@@ -1662,8 +1718,14 @@ describe('parseDeclaredInputs run inputs', () => {
         ['seccomp:${PROFILE}', ['seccomp']],
         ['${SECURITY}', ['seccomp']],
         ['seccomp:./profile.json', []],
+        ['seccomp:~/profile.json', ['seccomp']],
+        ['credentialspec:file://spec.json', ['seccomp']],
+        ['seccomp', ['seccomp']],
         ['seccomp:unconfined', []],
+        ['no-new-privileges', []],
         ['no-new-privileges:true', []],
+        ['label:${LABEL}', []],
+        ['systempaths=unconfined', []],
         ['apparmor:docker-default', []],
     ])('reads the security option %s', (option, expected) => {
         expect(runInputs({ 'compose.yaml': service({ image: 'nginx', security_opt: [option] }) })).toEqual(expected);
@@ -1680,5 +1742,34 @@ describe('parseDeclaredInputs run inputs', () => {
         });
         expect(runInputs(files('seccomp:../profile.json'))).toEqual(['seccomp']);
         expect(runInputs(files('seccomp:sub/profile.json'))).toEqual([]);
+    });
+    it('reads a security option behind merge keys', () => {
+        const files = (option: string) => ({ 'compose.yaml': JSON.stringify({ 'x-a': { security_opt: [option] }, services: { web: { image: 'nginx', '<<': [{ '<<': { security_opt: [option] } }] } } }) });
+        expect(runInputs(files('seccomp:~/profile.json'))).toEqual(['seccomp']);
+        expect(runInputs(files('seccomp:profile.json'))).toEqual([]);
+    });
+});
+
+describe('parseDeclaredInputs provider', () => {
+    const provider = { type: 'sh' };
+    const PROJECTS: Array<[string, Record<string, unknown>]> = [
+        ['a service', { 'compose.yaml': { services: { web: { provider } } } }],
+        ['a job', { 'compose.yaml': { jobs: { web: { image: 'nginx', triggers: [], provider } } } }],
+        ['a merge key', { 'compose.yaml': { services: { web: { '<<': { provider } } } } }],
+        ['an included file', { 'compose.yaml': { include: ['inc.yaml'] }, 'inc.yaml': { services: { web: { provider } } } }],
+        ['an extended file', { 'compose.yaml': { services: { web: { extends: { file: 'base.yaml', service: 'web' } } } }, 'base.yaml': { services: { web: { provider } } } }],
+    ];
+    const parsed = (files: Record<string, unknown>, reportUnenumerable: boolean) => {
+        const texts = Object.fromEntries(Object.entries(files).map(([file, content]) => [file, JSON.stringify(content)]));
+        return parseDeclaredInputs([{ path: 'compose.yaml', content: texts['compose.yaml'] }], { projectRoot: null, read: (file) => texts[file] ?? null, ...(reportUnenumerable ? { reportUnenumerable } : {}) });
+    };
+
+    it.each(PROJECTS)('refuses a program in %s of a Git source, and not in a rollback capture', (_name, files) => {
+        expect(parsed(files, false).parseErrors).toEqual([expect.stringContaining('"provider"')]);
+        expect(parsed(files, true).parseErrors).toEqual([]);
+    });
+
+    it('accepts a service without one', () => {
+        expect(parsed({ 'compose.yaml': { services: { web: { image: 'nginx', provider: null } } } }, false).parseErrors).toEqual([]);
     });
 });

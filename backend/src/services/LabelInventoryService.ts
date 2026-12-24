@@ -311,7 +311,7 @@ export async function buildNodeLabelInventory(
   const containers: ContainerLabelRow[] = await Promise.all(rows.map(async (row) => {
     const imageLabels = row.imageId ? (imageLabelMap.get(row.imageId) ?? null) : null;
     if (!row.imageId) missingImage = true;
-    const shown = await readShownLabels({ labels: row.labels, imageLabels });
+    const shown = await readShownLabels({ name: row.name, labels: row.labels, imageLabels });
     return {
       id: row.id,
       name: row.name,
@@ -500,7 +500,7 @@ export async function buildStackLabelInventory(
   const readShownLabels = runtimeLabelReader(nodeId);
   const shownById = new Map<string, ShownLabels>(await Promise.all(inspected.map(async (replica) => [
     replica.id,
-    await readShownLabels({ labels: replica.labels, imageLabels: imageLabelMap.get(replica.imageId) ?? null }),
+    await readShownLabels({ name: replica.name, labels: replica.labels, imageLabels: imageLabelMap.get(replica.imageId) ?? null }),
   ] as const)));
 
   const serviceNames = new Set<string>([

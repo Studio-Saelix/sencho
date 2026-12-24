@@ -16,7 +16,8 @@ import type { FailureClassification } from '../services/updateGuard/types';
 import { prepareComposeAdmission, spawnUnderLease } from './composeArgvFence';
 import { actionServices, composeActionIndex } from './composeInvocation';
 import { decryptedComposeOperation } from './decryptedComposeOutput';
-import { renderedRunInputs } from './renderedRunInputs';
+import { ComposeExpansionRefusal } from './composeExpansionGuard';
+import { readRenderedModel, type RenderedReads } from './renderedRunInputs';
 
 /**
  * What Sencho keeps of the output of Docker Compose for a project from Git.
@@ -238,8 +239,6 @@ export interface GitComposeCommand {
   fileKeys: readonly ServiceFileKey[];
   /** What this command can quote from outside the stack folder. */
   runInputs: readonly RunInput[];
-  /** The stack whose project Sencho could not read, when this command can build an image or create a container for it. */
-  unreadStack?: string;
 }
 
 /** The actions that can write text of each input. An image and a container keep it, so a start without a build can too. */
@@ -251,12 +250,19 @@ const QUOTED_BY: Readonly<Record<RunInput, ReadonlySet<string>>> = {
 /** The actions that put text of an input in an image or a container. */
 const KEPT_BY: ReadonlySet<string> = new Set(['build', 'create', 'run', 'up']);
 
+/** The actions that only read, so Compose neither opens such an input nor runs a program for them. */
+const READ_ONLY: ReadonlySet<string> = new Set(['config', 'images', 'logs', 'ps', 'top', 'version']);
+
 function quotedRunInputs(args: readonly string[], runInputs: readonly RunInput[]): RunInput[] {
   const action = args[composeActionIndex(args)];
   return runInputs.filter((input) => QUOTED_BY[input].has(action));
 }
 
-/** The rule for `args`, a `docker` command that runs in `cwd` with `env`, or with the environment of this process. */
+/**
+ * The rule for `args`, a `docker` command that runs in `cwd` with `env`, or with
+ * the environment of this process. Throws `ComposeExpansionRefusal` for a
+ * command that can make Compose run a program that a project from Git names.
+ */
 export async function gitComposeCommand(
   args: string[],
   cwd: string,
@@ -264,21 +270,20 @@ export async function gitComposeCommand(
   env?: Record<string, string | undefined>,
 ): Promise<GitComposeCommand> {
   const plain: GitComposeCommand = { spawnArgs: args, fileKeys: [], runInputs: [] };
-  if (args[0] !== 'compose' || args[composeActionIndex(args)] === 'version') return plain;
   const action = args[composeActionIndex(args)];
-  const keeps = KEPT_BY.has(action);
+  if (args[0] !== 'compose' || action === 'version') return plain;
   const command = { args, cwd, nodeId, ...(env ? { env } : {}) };
   // Compose runs in a folder of its own then, and none of its output is shown.
   const decrypted = decryptedComposeOperation();
   if (decrypted) {
-    const unread = keeps && (await commandReads(decrypted.stackName, command)).unread;
-    return unread ? { ...plain, unreadStack: decrypted.stackName } : plain;
+    if (!READ_ONLY.has(action)) await commandReads(decrypted.stackName, command);
+    return plain;
   }
   const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
   const stackDir = path.resolve(cwd);
   if (path.dirname(stackDir) !== composeDir) return plain;
   const stackName = path.basename(stackDir);
-  const reads = await (QUOTED_BY.build.has(action) ? commandReads(stackName, command) : gitProjectReads(stackName, nodeId));
+  const reads = await (READ_ONLY.has(action) ? gitProjectReads(stackName, nodeId) : commandReads(stackName, command));
   const runInputs = quotedRunInputs(args, reads.runInputs);
   // This flag leaves the env files unread. A label file is still read.
   const fileKeys = args.includes('--no-env-resolution') ? reads.fileKeys.filter((key) => key !== 'env_file') : reads.fileKeys;
@@ -286,7 +291,6 @@ export async function gitComposeCommand(
     spawnArgs: fileKeys.length === 0 ? args : ['--log-level', 'error', ...args],
     fileKeys,
     runInputs,
-    ...(reads.unread && keeps ? { unreadStack: stackName } : {}),
   };
 }
 
@@ -354,15 +358,40 @@ async function checkProject(command: ComposeCommandContext, flags: readonly stri
   return code === 0 ? null : stderr.trim() || `docker compose config exited with code ${code}`;
 }
 
-/** The run inputs outside the stack folder in a rendered model. Null when it is not one. */
-async function runInputsOfModel(stackName: string, nodeId: number, rendered: string, cwd: string, projectDir: string): Promise<RunInput[] | null> {
-  const model: unknown = JSON.parse(rendered);
-  if (typeof model !== 'object' || model === null) return null;
+/** What a rendered model says of the project of `stackName`. Null when it is not a model. */
+async function readModelOf(stackName: string, nodeId: number, rendered: string, cwd: string, projectDir: string): Promise<RenderedReads | null> {
+  let model: unknown;
+  try {
+    model = JSON.parse(rendered);
+  } catch {
+    return null;
+  }
   // A decrypted project runs in a folder of its own, and can still name its stack folder.
   const ownFolder = path.join(NodeRegistry.getInstance().getComposeDir(nodeId), stackName);
   const folders = [stackFolder(cwd, nodeId), stackFolder(ownFolder, nodeId)];
   const roots = [...folders, ...await Promise.all(folders.map((dir) => fsPromises.realpath(dir).catch(() => dir)))];
-  return renderedRunInputs(model, { roots, projectDir });
+  return readRenderedModel(model, { roots, projectDir });
+}
+
+/** Compose would run a program for this project, and the repository can supply that program. */
+export const PROVIDER_REFUSAL = 'A service of this stack uses "provider", which makes Docker Compose run a program on the host. '
+  + 'A stack from Git cannot use it, so Sencho did not run the command. '
+  + 'Remove "provider" from the compose files in the repository, pull the change, then try again.';
+
+/** Compose accepts a project that Sencho cannot read, so nothing says whether it would run a program. */
+export const UNREAD_PROVIDER_REFUSAL = 'Sencho could not read this project the way Docker Compose does, so it cannot tell whether a service uses "provider", which a stack from Git cannot use. '
+  + 'Sencho did not run the command. Correct the compose files in the repository, pull the change, then try again.';
+
+/**
+ * Refuse to take a project from Git down with a model that names a provider.
+ * `rendered` is the model that the command runs on.
+ */
+export async function refuseProvider(stackName: string, nodeId: number, rendered: string): Promise<void> {
+  if (!await isGitProject(stackName, nodeId)) return;
+  const stackDir = path.join(NodeRegistry.getInstance().getComposeDir(nodeId), stackName);
+  const model = await readModelOf(stackName, nodeId, rendered, stackDir, stackDir);
+  if (model === null) throw new ComposeExpansionRefusal(UNREAD_PROVIDER_REFUSAL);
+  if (model.hasProvider) throw new ComposeExpansionRefusal(PROVIDER_REFUSAL);
 }
 
 /**
@@ -374,65 +403,69 @@ export async function namesQuotableFile(stackName: string, nodeId: number): Prom
   const { fileKeys, runInputs } = await gitProjectReads(stackName, nodeId);
   if (fileKeys.length > 0 || runInputs.length > 0) return true;
   const { ComposeService } = await import('../services/ComposeService');
-  const { rendered } = await ComposeService.getInstance(nodeId).renderConfig(stackName, { allProfiles: true, noEnvResolution: true });
+  const render = (allProfiles: boolean) => ComposeService.getInstance(nodeId).renderConfig(stackName, { allProfiles, noEnvResolution: true });
+  const rendered = (await render(true)).rendered ?? (await render(false)).rendered;
   if (rendered === null) return true;
   const stackDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName);
-  return (await runInputsOfModel(stackName, nodeId, rendered, stackDir, stackDir))?.length !== 0;
+  return (await readModelOf(stackName, nodeId, rendered, stackDir, stackDir))?.runInputs.length !== 0;
 }
 
 /**
- * The run inputs outside the stack folder in the model that Compose renders for
- * a command, with every profile, because a service can build one that the command
- * does not name. Null when there is no such model.
+ * What the model that Compose renders says: of every profile, or of what the
+ * command itself uses. Null when there is no such model.
  */
-async function modelRunInputs(stackName: string, command: ComposeCommandContext): Promise<RunInput[] | null> {
-  const args = ['compose', '--profile', '*', ...command.args.slice(1, composeActionIndex(command.args)), 'config', '--format', 'json', '--no-env-resolution'];
+async function commandModel(stackName: string, command: ComposeCommandContext, of: 'every-profile' | 'command'): Promise<RenderedReads | null> {
+  const [profiles, services] = of === 'command' ? [[], actionServices(command.args)] : [['--profile', '*'], []];
+  const args = ['compose', ...profiles, ...command.args.slice(1, composeActionIndex(command.args)), 'config', '--format', 'json', '--no-env-resolution', ...services];
   try {
     const { code, stdout } = await runConfig(command, args);
     if (code !== 0 || stdout.length > MAX_MODEL_CHARS) return null;
-    return await runInputsOfModel(stackName, command.nodeId, stdout, command.cwd, initialProjectDirectory(command.args, command.cwd));
+    return await readModelOf(stackName, command.nodeId, stdout, command.cwd, initialProjectDirectory(command.args, command.cwd));
   } catch (error) {
-    console.warn('[GitComposeOutput] Could not read the model of %s: %s', sanitizeForLog(stackName), error instanceof SyntaxError ? 'not JSON' : sanitizeForLog(getErrorMessage(error, 'unknown')));
+    console.warn('[GitComposeOutput] Could not read the model of %s: %s', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
     return null;
   }
 }
 
+/** Whether Compose can run a command on a project of which it renders no model. */
+async function canStillRun(command: ComposeCommandContext): Promise<boolean> {
+  try {
+    return await checkProject(command, []) === null;
+  } catch (error) {
+    // Compose can still accept the project after a check that took too long. Without a Docker CLI nothing runs.
+    return error instanceof CheckTimeoutError;
+  }
+}
+
 /**
- * What the project of a command that builds, creates or starts names: what its
- * compose files say and what Compose makes of them. `unread` when one of the two
- * is missing for a project that Compose can still accept.
+ * What the project of a command names: what its compose files say and what
+ * Compose makes of them. Both are remembered, and an input of a project that
+ * neither can read is remembered only when Compose accepts the project: a
+ * mistake in a compose file, or a folder that is not there for a moment, ends
+ * with its cause.
  */
 async function commandReads(stackName: string, command: ComposeCommandContext): Promise<ProjectReads> {
   if (!await isGitProject(stackName, command.nodeId)) return NO_READS;
   const reads = await gitProjectReads(stackName, command.nodeId);
-  if (reads.unread || RUN_INPUTS.every((input) => reads.runInputs.includes(input))) return reads;
-  const rendered = await modelRunInputs(stackName, command);
-  if (rendered === null) {
-    // Compose does not run the command for a project that it refuses.
-    const refused = await checkProject(command, []).then((message) => message !== null, () => false);
-    return refused ? reads : { ...reads, runInputs: RUN_INPUTS, unread: true };
+  // A profile can build what the command does not name. Profiles that never run
+  // together can be at odds, and Compose still accepts the command.
+  const model = await commandModel(stackName, command, 'every-profile') ?? await commandModel(stackName, command, 'command');
+  if (model?.hasProvider) throw new ComposeExpansionRefusal(PROVIDER_REFUSAL);
+  const remembered = (named: ProjectReads): ProjectReads => {
+    const known = rememberOutsideInputs(stackName, command.nodeId, named);
+    return { ...reads, runInputs: RUN_INPUTS.filter((input) => known.has(input)) };
+  };
+  if (model !== null) {
+    // Of a project that Sencho could not read, only the model says what it names.
+    return remembered(reads.unread
+      ? { ...reads, hostFileKeys: model.hostLabelFile ? ['label_file'] : [], runInputs: model.runInputs }
+      : { ...reads, runInputs: [...reads.runInputs, ...model.runInputs] });
   }
-  const known = rememberOutsideInputs(stackName, command.nodeId, { ...reads, runInputs: [...reads.runInputs, ...rendered] });
-  return { ...reads, runInputs: RUN_INPUTS.filter((input) => known.has(input)) };
-}
-
-/**
- * Remember the inputs of a project that Sencho could not read, right before a
- * command builds or creates from it. Compose runs the command only for a project
- * it accepts, so nothing is remembered for one it refuses: a mistake in a compose
- * file, or a folder that is not there for a moment, ends with its cause.
- */
-export async function rememberUnreadProject(command: ComposeCommandContext, { unreadStack }: GitComposeCommand): Promise<void> {
-  if (unreadStack === undefined) return;
-  try {
-    if (await checkProject(command, []) !== null) return;
-  } catch (error) {
-    // Compose can still accept the project after a check that took too long.
-    if (!(error instanceof CheckTimeoutError)) return;
-  }
-  // What could not be read a moment ago can be there now.
-  const reads = await commandReads(unreadStack, command);
-  if (reads.unread) rememberOutsideInputs(unreadStack, command.nodeId, reads);
+  // Compose does not run the command for a project that it refuses.
+  if (!await canStillRun(command)) return reads;
+  if (reads.unread) throw new ComposeExpansionRefusal(UNREAD_PROVIDER_REFUSAL);
+  const everything = { ...reads, runInputs: RUN_INPUTS };
+  return KEPT_BY.has(command.args[composeActionIndex(command.args)]) ? remembered(everything) : everything;
 }
 
 /**

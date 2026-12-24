@@ -55,7 +55,7 @@ import {
   LeftOutComposeError,
   leftOutMessage,
   leftOutReason,
-  rememberUnreadProject,
+  refuseProvider,
   shownComposeFailure,
 } from '../helpers/gitComposeOutput';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
@@ -1747,7 +1747,6 @@ export class ComposeService {
     // shown is known before the command starts. The command runs either way: not
     // every action reads the files that Compose does not accept.
     const leaveOut = withholdOutput ? null : await leftOutReason(inProject, rule);
-    await rememberUnreadProject(inProject, rule);
 
     // The files this command opens are matched against a data restore's
     // directory fences here, whatever its caller asked earlier, and admitted
@@ -4565,6 +4564,7 @@ export class ComposeService {
         throw this.teardownSnapshotRefusal(stackName, 'The model could not be rendered.');
       }
       const project = this.verifiedTeardownProject(stackName, result.rendered);
+      await refuseProvider(stackName, this.nodeId, result.rendered);
       // A project name claimed twice would make Compose stop the project's
       // containers wherever they run, including a copied stack's live original.
       // Refuse before anything is stopped.

@@ -707,8 +707,8 @@ export async function releaseRestoreFence(
       failed.add(member.containerId);
       const { containerId } = member;
       const { shownStartError } = await import('../shownRuntimeLabels');
-      const shown = options.nodeId === undefined ? err : await shownStartError(options.nodeId, err, async () =>
-        (await (docker.getContainer(containerId) as unknown as InspectableContainer).inspect()).Config?.Labels);
+      const shown = options.nodeId === undefined ? err : await shownStartError(options.nodeId, err, () =>
+        (docker.getContainer(containerId) as unknown as InspectableContainer).inspect());
       console.warn(
         '[Recovery] Could not release the fence on container %s:',
         sanitizeForLog(member.containerName),

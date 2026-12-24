@@ -5606,7 +5606,7 @@ class DockerController {
       return await startContainerUnderFence(this.docker, containerId, start);
     } catch (error) {
       const { shownStartError } = await import('./shownRuntimeLabels');
-      throw await shownStartError(this.nodeId, error, async () => (await this.docker.getContainer(containerId).inspect()).Config?.Labels);
+      throw await shownStartError(this.nodeId, error, () => this.docker.getContainer(containerId).inspect());
     }
   }
 

@@ -75,8 +75,8 @@ if grep -qsE 'build:|seccomp|include:|extends:' compose.yaml || [ -e "$bin/kept"
   esac
 fi
 case " $* " in
-  *" --profile "*" config "*json*) if [ -e model.json ]; then cat model.json; else echo '{"name":"p","services":{}}'; fi ;;
-  *" config "*json*) echo '{"name":"p","services":{"web":{"image":"nginx"}}}' ;;
+  *" --profile "*" config "*json*) if [ -e at-odds ]; then echo "services conflict" >&2; exit 1; fi; if [ -e model.json ]; then cat model.json; else echo '{"name":"p","services":{}}'; fi ;;
+  *" config "*json*) if [ -e own-model.json ]; then cat own-model.json; else echo '{"name":"p","services":{"web":{"image":"nginx"}}}'; fi ;;
   *" config "*) ;;
   *) echo "${REASON}" >&2; exit 1 ;;
 esac
@@ -143,13 +143,15 @@ describe('the output of Docker Compose for a Git project', () => {
         cleanupTestDb(tmpDir);
     });
 
-    function commit(compose: string): string {
+    function commit(compose: string, others: Record<string, string> = {}, composePath = 'compose.yaml'): string {
         const sha = (++counter).toString(16).padStart(40, '0');
         mockResolveRef.mockResolvedValue({ commitSha: sha, kind: 'branch', ref: 'main' });
         mockFetchAtCommit.mockImplementation(async (req: { workspaceRoot: string }) => {
             const dir = path.join(req.workspaceRoot, 'repo');
-            await fsp.mkdir(dir, { recursive: true });
-            await fsp.writeFile(path.join(dir, 'compose.yaml'), compose);
+            for (const [file, content] of Object.entries({ ...others, [composePath]: compose })) {
+                await fsp.mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+                await fsp.writeFile(path.join(dir, file), content);
+            }
             return { commitSha: sha, dir };
         });
         return sha;
@@ -177,7 +179,7 @@ describe('the output of Docker Compose for a Git project', () => {
         return JSON.stringify(tables.map(({ name }) => db.prepare(`SELECT * FROM "${name}"`).all())) + logged.join('\n');
     }
 
-    async function applied(compose: string): Promise<{ stackName: string; result: unknown }> {
+    async function applied(compose: string, others?: Record<string, string>): Promise<{ stackName: string; result: unknown }> {
         const stackName = `warn-${counter}`;
         commit(WEB);
         await GitSourceService.getInstance().createStackFromGit({
@@ -185,7 +187,7 @@ describe('the output of Docker Compose for a Git project', () => {
             contextDir: null, syncEnv: false, envPath: null, authType: 'none', token: null,
             autoApplyOnWebhook: false, autoDeployOnApply: false,
         });
-        const sha = commit(compose);
+        const sha = commit(compose, others);
         expect((await GitSourceService.getInstance().pull(stackName)).validation).toEqual({ ok: true });
         const result = await GitSourceService.getInstance().apply(stackName, sha, { requirePlanFingerprint: false, deploy: true, actor: 'test' });
         return { stackName, result };
@@ -573,18 +575,20 @@ describe('the output of Docker Compose for a Git project', () => {
     /** Compose follows this path. Sencho does not. */
     const UNREADABLE_BY_SENCHO = `include: [ "\${PART:-part}.yaml" ]\n${WEB}`;
 
-    it.each(['stack', 'decrypted'])('remembers a project that only Compose can read when a command creates from it, not when a view does: %s folder', async (folder) => {
+    it.each(['stack', 'decrypted'])('remembers what the model names of a project that only Compose can read when a command creates from it, not when a view does: %s folder', async (folder) => {
         const { stackName } = await applied(WEB);
         await write(stackName, UNREADABLE_BY_SENCHO);
+        await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), JSON.stringify({ services: { web: { build: { context: HOST_FOLDER }, label_file: ['/srv/app.labels'] } } }));
         await call('get', stackName, 'env-inventory');
         expect(recorded(stackName)).toBeNull();
         const deploy = () => ComposeService.getInstance(nodeId).deployStack(stackName).then(() => '', (e: Error) => e.message);
         const { runWithDecryptedComposeOutput } = await import('../helpers/decryptedComposeOutput');
         const message = await (folder === 'decrypted' ? runWithDecryptedComposeOutput({ stackName, nodeId }, deploy) : deploy());
         expect(message).not.toContain(RUN_TEXT);
-        expect(recorded(stackName)).toBe('label_file,build,seccomp');
+        expect(recorded(stackName)).toBe('label_file,build');
         // The containers hold what the project named, also after it changes.
         await write(stackName, WEB);
+        await fsp.rm(path.join(stackDir(stackName), 'model.json'));
         await withFlag('kept', '', async () => expect(await deploy()).toContain(messages.RUN_INPUT_FAILURE));
         expect(kept()).not.toContain(RUN_TEXT);
     });
@@ -596,6 +600,10 @@ describe('the output of Docker Compose for a Git project', () => {
         ['a seccomp profile behind a merge key', 'seccomp',
             { 'compose.yaml': 'x-a: &a\n  security_opt: [ "seccomp:../profile.json" ]\nservices:\n  web:\n    <<: *a\n    image: nginx\n' },
             { security_opt: ['seccomp:../profile.json'] }],
+        ['a seccomp profile in the home folder behind a merge key', 'seccomp',
+            { 'compose.yaml': 'x-a: &a\n  security_opt: [ "seccomp:~/profile.json" ]\nservices:\n  web:\n    <<: *a\n    image: nginx\n' },
+            { security_opt: ['seccomp:~/profile.json'] }],
+        ['an SSH agent', 'build', { 'compose.yaml': building('{ context: ., ssh: [ default ] }') }, { build: { context: 'DIR', dockerfile: 'Dockerfile', ssh: ['default'] } }],
         ['a context that is reset', 'build',
             { 'compose.yaml': building('{ context: !reset x, dockerfile: ../Dockerfile }') },
             { build: { context: 'DIR', dockerfile: '../Dockerfile' } }],
@@ -606,6 +614,9 @@ describe('the output of Docker Compose for a Git project', () => {
         ...['github.com', 'git@x', 'service:x'].map((name): [string, string, Record<string, string>, object] => [
             `an included folder that starts with ${name}`, 'build',
             included(`{ context: "${name}/../../../../.." }`), { build: { context: `${name}/../../../../..`, dockerfile: 'Dockerfile' } }]),
+        ...['http', 'https', 'git', 'ssh'].map((scheme): [string, string, Record<string, string>, object] => [
+            `a folder that is spelled like a URL, ${scheme}://`, 'build',
+            { 'compose.yaml': building(`"${scheme}://x/../../.."`) }, { build: { context: `${scheme}://x/../../..`, dockerfile: 'Dockerfile' } }]),
         ['an extended folder that starts with github.com', 'build',
             { 'compose.yaml': 'services:\n  web:\n    extends: { file: a/part.yaml, service: web }\n', 'a/part.yaml': building('{ context: "github.com/../../.." }') },
             { build: { context: 'github.com/../../..', dockerfile: 'Dockerfile' } }],
@@ -633,25 +644,101 @@ describe('the output of Docker Compose for a Git project', () => {
         expect(recorded(stackName)?.split(',')).toContain(input);
     });
 
-    it('takes everything as named when Compose accepts a project whose model cannot be read', async () => {
+    it.each(['not a model', '[]', '{"name":"p"}', '{"services":[]}'])('takes everything as named when Compose accepts a project whose model cannot be read: %s', async (answer) => {
         const { stackName } = await applied(WEB);
-        await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), 'not a model');
-        const { ws, text } = progress();
-        await withFlag('kept', '', () => expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(messages.RUN_INPUT_FAILURE));
-        expect(text() + kept()).not.toContain(RUN_TEXT);
+        for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), answer);
+        expect(await messages.namesQuotableFile(stackName, nodeId)).toBe(true);
+        const ruleOf = (...action: string[]) => messages.gitComposeCommand(['compose', ...action], stackDir(stackName), nodeId);
+        expect((await ruleOf('start')).runInputs).toEqual(['build', 'seccomp']);
+        expect(recorded(stackName)).toBeNull();
+        expect((await ruleOf('up', '-d')).runInputs).toEqual(['build', 'seccomp']);
         expect(recorded(stackName)).toBe('build,seccomp');
     });
 
-    it('remembers a project that Sencho cannot read only when Compose accepts it', async () => {
+    it('finds what the command itself uses when the profiles of a project are at odds', async () => {
         const { stackName } = await applied(WEB);
-        const command = { args: ['compose', 'up', '-d'], cwd: stackDir(stackName), nodeId };
-        const run = async () => messages.rememberUnreadProject(command, await messages.gitComposeCommand(command.args, command.cwd, nodeId));
+        await fsp.writeFile(path.join(stackDir(stackName), 'at-odds'), '');
+        await fsp.writeFile(path.join(stackDir(stackName), 'own-model.json'), JSON.stringify({ services: { web: { build: { context: HOST_FOLDER } } } }));
+        const { ws, text } = progress();
+        await withFlag('kept', '', () => expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(messages.RUN_INPUT_FAILURE));
+        expect(text() + kept()).not.toContain(RUN_TEXT);
+        expect(recorded(stackName)).toBe('build');
+        await messages.gitComposeCommand(['compose', '-p', 'x', 'build', 'web'], stackDir(stackName), nodeId);
+        expect(await fsp.readFile(path.join(tmpDir, 'bin', 'argv'), 'utf8')).toMatch(/compose -p x config --format json --no-env-resolution web\n/);
+    });
+
+    it('does not run a command on a project that neither Sencho nor a model says anything about, unless Compose refuses it', async () => {
+        const { stackName } = await applied(WEB);
+        const rule = () => messages.gitComposeCommand(['compose', 'down'], stackDir(stackName), nodeId);
         await write(stackName, 'services: [\n');
-        await run();
-        expect(recorded(stackName)).toBeNull();
+        expect((await rule()).fileKeys).toEqual(['env_file', 'label_file']);
         await write(stackName, UNREADABLE_BY_SENCHO);
-        await run();
-        expect(recorded(stackName)).toBe('label_file,build,seccomp');
+        for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), '[]');
+        await expect(rule()).rejects.toThrow(messages.UNREAD_PROVIDER_REFUSAL);
+        await hanging('check', () => expect(rule()).rejects.toThrow(messages.UNREAD_PROVIDER_REFUSAL));
+        expect(recorded(stackName)).toBeNull();
+    });
+
+    describe('with a service that names a program', () => {
+        const PROVIDER = 'services:\n  web:\n    provider: { type: sh }\n';
+        const MODEL = JSON.stringify({ name: 'p', services: { web: { image: 'nginx', provider: { type: 'sh' } } } });
+        const argv = () => fsp.readFile(path.join(tmpDir, 'bin', 'argv'), 'utf8');
+        /** The commands that Compose ran, without the ones that only read. */
+        const ran = async (before: string) => (await argv()).slice(before.length).split('\n').filter((line) => line !== '' && !/ (config|version|ps|images) ?/.test(`${line} `));
+
+        it('refuses to create, pull or apply it', async () => {
+            commit(PROVIDER);
+            const service = GitSourceService.getInstance();
+            const stackName = `warn-provider-${counter}`;
+            await expect(service.createStackFromGit({
+                stackName, repoUrl: 'https://github.com/example/repo.git', branch: 'main', composePaths: ['compose.yaml'],
+                contextDir: null, syncEnv: false, envPath: null, authType: 'none', token: null,
+                autoApplyOnWebhook: false, autoDeployOnApply: false,
+            })).rejects.toThrow(/"provider"/);
+            const { stackName: existing } = await applied(WEB);
+            const before = await argv();
+            const sha = commit(PROVIDER);
+            const pulled = await service.pull(existing).then((result) => JSON.stringify(result.validation), (e: Error) => e.message);
+            expect(pulled).toContain('provider');
+            expect(pulled).not.toContain('"ok":true');
+            await expect(service.apply(existing, sha, { requirePlanFingerprint: false, deploy: true, actor: 'test' })).rejects.toThrow();
+            expect(await fsp.readFile(path.join(stackDir(existing), 'compose.yaml'), 'utf8')).toBe(WEB);
+            expect(await ran(before)).toEqual([]);
+        });
+
+        it.each(['model.json', 'own-model.json'])('runs no command on a project whose model has one: %s', async (file) => {
+            const { stackName } = await applied(WEB);
+            await fsp.writeFile(path.join(stackDir(stackName), file), MODEL);
+            if (file === 'own-model.json') await fsp.writeFile(path.join(stackDir(stackName), 'at-odds'), '');
+            const compose = ComposeService.getInstance(nodeId);
+            const before = await argv();
+            const { runWithDecryptedComposeOutput } = await import('../helpers/decryptedComposeOutput');
+            for (const run of [
+                () => compose.deployStack(stackName), () => compose.runCommand(stackName, 'stop'), () => compose.runCommand(stackName, 'restart'),
+                () => runWithDecryptedComposeOutput({ stackName, nodeId }, () => compose.deployStack(stackName)),
+            ]) await expect(run()).rejects.toThrow(messages.PROVIDER_REFUSAL);
+            const deploy = await call('post', stackName, 'deploy');
+            expect(deploy.body.error).toContain(messages.PROVIDER_REFUSAL);
+            expect(await ran(before)).toEqual([]);
+        });
+
+        it.each([{}, { removeVolumes: true }, { allowUnverifiedRender: true }])('takes no stack down whose model has one: %j', async (options) => {
+            const { stackName } = await applied(WEB);
+            for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), MODEL);
+            const before = await argv();
+            await expect(ComposeService.getInstance(nodeId).downStack(stackName, options)).rejects.toThrow(messages.PROVIDER_REFUSAL);
+            expect(await ran(before)).toEqual([]);
+        });
+
+        it('leaves a stack that is not from Git as it is', async () => {
+            const stackName = await localStack(PROVIDER);
+            for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), MODEL);
+            const before = await argv();
+            await expect(ComposeService.getInstance(nodeId).runCommand(stackName, 'stop')).rejects.toThrow(REASON);
+            await expect(ComposeService.getInstance(nodeId).deployStack(stackName)).rejects.toThrow(REASON);
+            await ComposeService.getInstance(nodeId).downStack(stackName).catch(() => undefined);
+            expect((await ran(before)).map((line) => / (stop|up|down)( |$)/.exec(line)?.[1])).toEqual(['stop', 'up', 'down']);
+        });
     });
 
     it.each([
@@ -733,6 +820,32 @@ describe('the output of Docker Compose for a Git project', () => {
         expect((await call('post', stackName, 'deploy')).status).not.toBe(200);
         expect(recorded(stackName)).toBeNull();
         await write(stackName, OWN_BUILD);
+        await expectVisibleError(stackName);
+    });
+
+    it('still shows the output of a project whose profiles are at odds with each other', async () => {
+        const { stackName } = await applied(OWN_BUILD);
+        await fsp.writeFile(path.join(stackDir(stackName), 'at-odds'), '');
+        expect(await messages.namesQuotableFile(stackName, nodeId)).toBe(false);
+        await expectVisibleError(stackName);
+    });
+
+    it('shows the output of a build whose Dockerfile is in another folder of the repository', async () => {
+        const { stackName } = await applied(building('{ context: ./api, dockerfile: ../docker/api.Dockerfile }'), { 'api/app.txt': '', 'docker/api.Dockerfile': 'FROM nginx\n' });
+        await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), JSON.stringify({ services: { web: { build: { context: path.join(stackDir(stackName), 'api'), dockerfile: '../docker/api.Dockerfile' } } } }));
+        await expectVisibleError(stackName);
+    });
+
+    it('shows the output of a build whose compose file is in a subfolder and builds the folder above it', async () => {
+        const stackName = `warn-sub-${counter}`;
+        commit(building('{ context: .. }'), { Dockerfile: 'FROM nginx\n' }, 'deploy/compose.yaml');
+        await GitSourceService.getInstance().createStackFromGit({
+            stackName, repoUrl: 'https://github.com/example/repo.git', branch: 'main', composePaths: ['deploy/compose.yaml'],
+            contextDir: 'deploy', syncEnv: false, envPath: null, authType: 'none', token: null,
+            autoApplyOnWebhook: false, autoDeployOnApply: false,
+        });
+        expect((await messages.gitProjectReads(stackName, nodeId)).unread).toBeUndefined();
+        await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), JSON.stringify({ services: { web: { build: { context: stackDir(stackName), dockerfile: 'Dockerfile' } } } }));
         await expectVisibleError(stackName);
     });
 
