@@ -96,8 +96,9 @@ Click the eye icon on any image row to open a detail sheet with these sections. 
 - **Overview** lists the ID (with a copy button), size, creation date, architecture and OS, author, and all repository tags.
 - **Config** shows the default `Cmd`, `Entrypoint`, `WorkingDir`, `User`, exposed ports, environment variables, and labels. Env vars and labels are collapsible.
 - **Layers** lists the layer history in build order. Each row shows the layer index, size, age, and the build command (`CreatedBy`). Empty layers (metadata-only, zero bytes) are dimmed.
-- For an image that a stack from Git can build from files outside its project folder, Overview does not show the author, Config shows only the Docker Compose labels, and each layer says that its command is left out. See [What a pull materializes](/features/git-sources#what-a-pull-materializes).
 - **Registry tags** (admins) lists remote tag names from a matching configured registry, with a **Load more** button when the registry has additional pages. See [Private registries](/features/private-registries#browse-tags-from-resources) for credential and failure behavior. Vulnerability history and caching use the image digest when available; see [Tags vs digests](/features/vulnerability-scanning#tags-vs-digests).
+
+For an image that a stack from Git can build from files outside its stack folder, Overview does not show the author, Config shows only the Docker Compose labels, and each layer says that its command is left out. When Docker has no buildx plugin, that can include images that other stacks on the server built. See [What a pull materializes](/features/git-sources#what-a-pull-materializes).
 
 The inspect sheet is available to all roles. Registry tag browsing is admin-only.
 
