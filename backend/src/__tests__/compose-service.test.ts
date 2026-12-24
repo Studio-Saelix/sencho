@@ -1862,7 +1862,8 @@ describe('ComposeService - same-named Compose project', () => {
       await deploy();
       const [, args, { env }] = stepCall();
       expect(args).toEqual(['compose', 'up', '--no-start', '--no-recreate']);
-      expect(env.COMPOSE_FILE).toMatch(new RegExp(`^${files.replace(/[.]/g, '\\.')}\\S+/image-step\\.json$`));
+      expect(env.COMPOSE_FILE.startsWith(files)).toBe(true);
+      expect(env.COMPOSE_FILE.slice(files.length)).toMatch(/^\/\S+\/image-step\.json$/);
       expect(env.COMPOSE_PATH_SEPARATOR).toBe(separator);
       const up = mockSpawn.mock.calls.find(([, args]) => (args as string[]).join(' ') === UP) as [string, string[], { env: Record<string, string> }];
       expect(up[2].env.COMPOSE_FILE).toBeUndefined();
