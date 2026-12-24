@@ -11,6 +11,7 @@
  *   - the composeCopy branch of buildSelfUpdateComposeCmd,
  *   - the repinWritable branch of buildSelfUpdateRunArgs.
  */
+import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -370,6 +371,25 @@ describe('buildSelfUpdateComposeCmd (dependencies)', () => {
     const cmd = buildSelfUpdateComposeCmd(['-f', '/opt/sencho/docker-compose.yml'], 'sencho', '/tmp/_sencho_err', '/app/data/.sencho-update-error', false);
     expect(cmd).toContain("up -d --no-deps --force-recreate 'sencho'");
     expect(cmd).not.toContain('--always-recreate-deps');
+  });
+});
+
+describe('buildSelfUpdateComposeCmd (failure text)', () => {
+  it.each([[undefined, 'zorp'], ["Sencho's words", "Sencho's words"]])('records what Compose wrote unless it is given a text: %s', (text, recorded) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sencho-failure-text-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'docker'), '#!/bin/sh\necho zorp >&2\nexit 7\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(dir, 'sleep'), '#!/bin/sh\n', { mode: 0o755 });
+      const errorFile = path.join(dir, 'error');
+      const cmd = buildSelfUpdateComposeCmd(['-f', 'compose.yaml'], 'sencho', path.join(dir, 'stderr'), errorFile, false,
+        undefined, undefined, undefined, undefined, undefined, text);
+      const run = spawnSync('sh', ['-c', cmd], { env: { PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8' });
+      expect(run.status).toBe(7);
+      expect(run.stderr.trim()).toBe(recorded);
+      expect(fs.readFileSync(errorFile, 'utf8').trim()).toBe(`exit=7\n${recorded}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

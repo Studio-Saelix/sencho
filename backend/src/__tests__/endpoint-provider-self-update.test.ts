@@ -10,19 +10,32 @@ import path from 'path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DockerEndpointProvider } from '../services/DockerEndpointProvider';
 
-const { mockExecFile, mockExecFileAsync, mockResolveProvider } = vi.hoisted(() => ({
+const { mockExecFile, mockExecFileAsync, mockFromGit, mockQuotable, mockHidesPulls, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
   mockExecFile: vi.fn(),
   mockExecFileAsync: vi.fn(),
+  mockFromGit: vi.fn(),
+  mockQuotable: vi.fn(),
+  mockHidesPulls: vi.fn(),
+  mockLocalNodeId: vi.fn(),
   mockResolveProvider: vi.fn(),
 }));
+
 
 vi.mock('child_process', () => ({ exec: vi.fn(), execFile: mockExecFile }));
 vi.mock('util', () => ({ promisify: () => mockExecFileAsync }));
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: { getInstance: () => ({ getGlobalSettings: () => ({ prune_on_update: '1' }) }) },
 }));
+vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 2, getLocalNodeId: mockLocalNodeId, getComposeDir: () => '/srv' }) } }));
+vi.mock('../helpers/gitComposeOutput', async (original) => ({
+  ...(await original<typeof import('../helpers/gitComposeOutput')>()),
+  isGitProject: mockFromGit,
+  namesQuotableFile: mockQuotable,
+  hidesPulls: mockHidesPulls,
+}));
 vi.mock('../services/DockerEndpointProvider', () => ({ resolveDockerEndpointProvider: mockResolveProvider }));
 
+import { OWN_PROJECT_FAILURE, OWN_PROJECT_UNREAD_REFUSAL, PROVIDER_REFUSAL } from '../helpers/gitComposeOutput';
 import SelfUpdateService, { buildEndpointProviderHelperArgs, parseStageResult, type EndpointProviderRequest } from '../services/SelfUpdateService';
 
 const OP = '3f2b8c1e-5a4d-4e7f-9b2a-1c3d5e7f9a0b';
@@ -73,6 +86,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   fs.rmSync(handoffDir, { recursive: true, force: true });
   mockResolveProvider.mockResolvedValue(resolved());
+  mockFromGit.mockResolvedValue(false);
+  mockQuotable.mockResolvedValue(false);
+  mockHidesPulls.mockResolvedValue(false);
+  mockLocalNodeId.mockReturnValue(1);
 });
 
 describe('getEndpointProviderOption', () => {
@@ -332,6 +349,150 @@ describe('triggerComposeReapply with the Docker endpoint', () => {
     expect(mockExecFile).not.toHaveBeenCalled();
   });
 
+  it.each(['reapply', 'endpoint'])('leaves out what Compose says of a project from Git that names an env or label file: %s', async (kind) => {
+    mockQuotable.mockImplementation(async (stackName: string) => stackName === 'stack');
+    mockExecFileAsync.mockRejectedValue(Object.assign(new Error('exit 1'), { stderr: 'zorp <<line-of-the-file>>' }));
+    const instance = service();
+    await instance.triggerComposeReapply(kind === 'endpoint' ? { endpointProvider: request } : {});
+    expect(instance.getLastError()).toContain(OWN_PROJECT_FAILURE);
+    expect(instance.getLastError()).not.toContain('line-of-the-file');
+  });
+
+  it.each<[string, () => void]>([
+    ['is on the local node while a remote node is the default', () => mockQuotable.mockImplementation(async (_stack: string, nodeId: number) => nodeId === 1)],
+    ['has no local node to be looked up on', () => mockLocalNodeId.mockReturnValue(null)],
+    ['cannot be looked up', () => mockQuotable.mockRejectedValue(new Error('no database'))],
+  ])('leaves out what Compose says of the project of Sencho when it %s', async (_label, arrange) => {
+    arrange();
+    mockExecFileAsync.mockRejectedValue(Object.assign(new Error('exit 1'), { stderr: 'zorp <<line-of-the-file>>' }));
+    const instance = service();
+    await instance.triggerComposeReapply({});
+    expect(instance.getLastError()).toBe(OWN_PROJECT_FAILURE);
+  });
+
+  it('hands both helpers the text to say in place of what Compose writes', async () => {
+    mockQuotable.mockResolvedValue(true);
+    mockExecFileAsync.mockImplementation(async (_cmd: string, args: string[]) => {
+      if (args.includes('stage')) return { stdout: JSON.stringify({ ok: true, providerImage: 'p:2', previousImageId: 'sha256:old', previousImageRef: 'p:1' }), stderr: '' };
+      return { stdout: '', stderr: '' };
+    });
+    await service().triggerComposeReapply({ endpointProvider: request });
+    expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).composeFailureText).toBe(OWN_PROJECT_FAILURE);
+    await service().triggerComposeReapply();
+    expect((mockExecFile.mock.calls[0][1] as string[]).join(' ')).toContain(OWN_PROJECT_FAILURE);
+  });
+
+  describe('of a project from Git', () => {
+    const PROVIDER_MODEL = JSON.stringify({ services: { sencho: { image: 'sencho', provider: { type: 'sh' } } } });
+    const PLAIN_MODEL = JSON.stringify({ services: { sencho: { image: 'sencho' } } });
+    const command = (args: string[]) => args[args.length - 1];
+    /** Answer a render of every profile, and one of the services that the helper recreates. */
+    function answer(every: string | Error, own: string | Error = every): void {
+      mockExecFileAsync.mockImplementation(async (_cmd: string, args: string[]) => {
+        if (args.includes('stage')) return { stdout: JSON.stringify({ ok: true, providerImage: 'p:2', previousImageId: 'sha256:old', previousImageRef: 'p:1' }), stderr: '' };
+        if (!command(args).includes("'json'")) return { stdout: '', stderr: '' };
+        const model = command(args).includes('--profile') ? every : own;
+        if (model instanceof Error) throw model;
+        return { stdout: model, stderr: '' };
+      });
+    }
+    const conflict = Object.assign(new Error('exit 1'), { stderr: 'zorp <<line-of-the-file>>' });
+    const actions: Array<[string, (instance: ReturnType<typeof service>) => Promise<void>]> = [
+      ['an update', (instance) => instance.triggerUpdate()],
+      ['a reapply', (instance) => instance.triggerComposeReapply()],
+      ['a reapply with the Docker endpoint', (instance) => instance.triggerComposeReapply({ endpointProvider: request })],
+      ['an update with the Docker endpoint', (instance) => instance.triggerUpdate({ endpointProvider: request })],
+    ];
+
+    beforeEach(() => { mockFromGit.mockResolvedValue(true); });
+
+    it.each(actions)('starts no helper for %s when a service names a program, or the model cannot be read', async (name, run) => {
+      const cases: Array<[string | Error, string | Error, string]> = [
+        [PROVIDER_MODEL, PLAIN_MODEL, PROVIDER_REFUSAL],
+        [conflict, PROVIDER_MODEL, PROVIDER_REFUSAL],
+        [conflict, conflict, OWN_PROJECT_UNREAD_REFUSAL],
+        ['not a model', '[]', OWN_PROJECT_UNREAD_REFUSAL],
+      ];
+      for (const [every, own, refusal] of cases) {
+        answer(every, own);
+        const instance = service();
+        await run(instance);
+        expect(instance.getLastError()).toBe(name.includes('endpoint') ? `Nothing was stopped. ${refusal}` : refusal);
+        if (name.includes('endpoint')) expect(instance.getLastErrorCode()).toBe('endpoint_provider_refused');
+      }
+      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(dockerCalls().some((args) => ['stage', 'replace', 'start'].some((word) => args.includes(word)))).toBe(false);
+      expect(fs.existsSync(planFile)).toBe(false);
+    });
+
+    it.each(actions)('starts the helper for %s when no service names a program', async (name, run) => {
+      for (const every of [PLAIN_MODEL, conflict]) {
+        vi.clearAllMocks();
+        answer(every, PLAIN_MODEL);
+        const instance = service();
+        await run(instance);
+        expect(instance.getLastError()).toBeNull();
+        if (name.includes('endpoint')) expect(dockerCalls().some((args) => args.includes('replace'))).toBe(true);
+        else expect(mockExecFile).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('reads the model with the files, the project and the variables of the helper', async () => {
+      process.env.SENCHO_ENDPOINT_TEST_TOKEN = 'compose-value';
+      try {
+        answer(conflict, PLAIN_MODEL);
+        await service().triggerComposeReapply({ endpointProvider: request });
+        await service().triggerComposeReapply();
+        const renders = dockerCalls().filter((args) => command(args).includes("'json'"));
+        const files = "'-f' '/srv/stack/compose.yaml'";
+        expect(renders.map(command)).toEqual([
+          `docker compose '-p' 'stack' ${files} '--profile' '*' config '--format' 'json' '--no-env-resolution'`,
+          `docker compose '-p' 'stack' ${files} config '--format' 'json' '--no-env-resolution' 'socket-proxy' 'sencho'`,
+          `docker compose ${files} '--profile' '*' config '--format' 'json' '--no-env-resolution'`,
+          `docker compose ${files} config '--format' 'json' '--no-env-resolution' 'sencho'`,
+        ]);
+        for (const args of renders) expect(args).toContain('SENCHO_ENDPOINT_TEST_TOKEN');
+      } finally {
+        delete process.env.SENCHO_ENDPOINT_TEST_TOKEN;
+      }
+    });
+
+    it.each<[string, () => void]>([
+      ['has the name of a stack from Git', () => mockFromGit.mockImplementation(async (stack: string) => stack === 'stack')],
+      ['runs in a folder below the one of a stack from Git', () => mockFromGit.mockImplementation(async (stack: string) => stack === 'outer')],
+      ['is on the local node while a remote node is the default', () => mockFromGit.mockImplementation(async (_stack: string, nodeId: number) => nodeId === 1)],
+      ['has no local node to be looked up on', () => mockLocalNodeId.mockReturnValue(null)],
+      ['cannot be looked up', () => mockFromGit.mockRejectedValue(new Error('no database'))],
+    ])('checks the project of Sencho when it %s', async (_label, arrange) => {
+      arrange();
+      answer(PROVIDER_MODEL);
+      const instance = service();
+      if (_label.includes('below')) (instance as unknown as { composeContext: typeof context }).composeContext.workingDir = '/srv/outer/deploy';
+      await instance.triggerComposeReapply();
+      expect(instance.getLastError()).toBe(PROVIDER_REFUSAL);
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
+
+    it('leaves out what Compose says when the project runs in a folder below the one of the stack', async () => {
+      mockQuotable.mockImplementation(async (stack: string) => stack === 'outer');
+      mockExecFileAsync.mockRejectedValue(conflict);
+      const instance = service();
+      (instance as unknown as { composeContext: typeof context }).composeContext.workingDir = '/srv/outer/deploy';
+      await instance.triggerComposeReapply();
+      expect(instance.getLastError()).toBe(OWN_PROJECT_FAILURE);
+    });
+
+    it('asks for no model of a project that is not from Git', async () => {
+      mockFromGit.mockResolvedValue(false);
+      answer(PROVIDER_MODEL);
+      const instance = service();
+      await instance.triggerComposeReapply();
+      expect(instance.getLastError()).toBeNull();
+      expect(mockExecFile).toHaveBeenCalledTimes(1);
+      expect(dockerCalls().some((args) => command(args).includes("'json'"))).toBe(false);
+    });
+  });
+
   it('marks a Compose validation refusal before an endpoint reapply as endpoint_provider_refused', async () => {
     mockExecFileAsync.mockImplementation(async (_cmd: string, args: string[]) => {
       if (args.some(arg => typeof arg === 'string' && arg.endsWith(' config'))) {
@@ -545,6 +706,33 @@ describe('triggerUpdate with the Docker endpoint', () => {
     await instance.triggerUpdate({ endpointProvider: { operationId: OP, service: 'socket-proxy', scope: 'stack', handoffDir, planFile } });
     expect(instance.getLastError()).toBe('manifest unknown');
     expect(mockExecFileAsync.mock.calls.some(call => (call[1] as string[]).includes('stage'))).toBe(false);
+  });
+
+  it('names the image of a failed pull only when the project of Sencho can be read', async () => {
+    const said = 'failed to resolve reference "localhost:5055/sencho:tag_of_the_file": not found';
+    mockQuotable.mockResolvedValue(true);
+    mockExecFileAsync.mockRejectedValue(Object.assign(new Error(`Command failed: docker pull ${said}`), { stderr: said }));
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const instance = service();
+    await instance.triggerUpdate();
+    expect(instance.getLastError()).toBe(said);
+
+    logged.mockClear();
+    mockHidesPulls.mockImplementation(async (stackName: string, nodeId: number) => stackName === 'stack' && nodeId === 1);
+    await instance.triggerUpdate();
+    expect(instance.getLastError()).toBe(OWN_PROJECT_FAILURE);
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('tag_of_the_file');
+    logged.mockRestore();
+  });
+
+  it('tells the staging helper what to say of a failed pull when the project of Sencho cannot be read', async () => {
+    mockExecFileAsync.mockResolvedValue({ stdout: JSON.stringify({ ok: true, providerImage: 'p:2', previousImageId: 'sha256:old', previousImageRef: 'p:1' }), stderr: '' });
+    const endpointProvider = { operationId: OP, service: 'socket-proxy', scope: 'stack' as const, handoffDir, planFile };
+    await service().triggerComposeReapply({ endpointProvider });
+    expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).pullFailureText).toBeUndefined();
+    mockHidesPulls.mockResolvedValue(true);
+    await service().triggerComposeReapply({ endpointProvider });
+    expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).pullFailureText).toBe(OWN_PROJECT_FAILURE);
   });
 });
 

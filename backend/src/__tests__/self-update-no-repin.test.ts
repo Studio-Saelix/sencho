@@ -31,6 +31,12 @@ vi.mock('util', () => ({
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: { getInstance: () => ({ getGlobalSettings: () => ({}) }) },
 }));
+vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getLocalNodeId: () => 1, getComposeDir: () => '/opt' }) } }));
+vi.mock('../helpers/gitComposeOutput', async (original) => ({
+  ...(await original<typeof import('../helpers/gitComposeOutput')>()),
+  isGitProject: async () => false,
+  namesQuotableFile: async () => false,
+}));
 // SelfUpdateService imports `fs` as a namespace; spying on the real ESM
 // namespace object throws ("Module namespace is not configurable"), so the
 // write path is swapped for a mock while every other fs function stays real.

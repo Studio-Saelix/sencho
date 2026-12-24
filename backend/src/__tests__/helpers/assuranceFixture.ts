@@ -177,6 +177,7 @@ export function maximalContext(over: Partial<PreflightContext> = {}): PreflightC
     hasAccessUrls: false,
     exposureAvailable: true,
     envContextAvailable: true,
+    envFileVariablesChecked: true,
     isSelfStack: true,
     meshManaged: false,
     healthchecks: HEALTHCHECKS,
@@ -273,6 +274,10 @@ export function dropEvidence(ctx: PreflightContext, requirement: EvidenceRequire
         literalDollarWarnings: ctx.literalDollarWarnings.length > 0 ? [{ likelySecret: false }] : [],
         missingEnvFiles: [],
       };
+    case 'env-file-variables':
+      // The most that is lost: a project that reads a label file has no
+      // render that covers the compose files alone.
+      return { ...ctx, envFileVariablesChecked: false, unsetEnvVars: [], literalDollarWarnings: [] };
     case 'node-state':
       return {
         ...ctx,

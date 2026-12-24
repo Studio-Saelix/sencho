@@ -26,6 +26,7 @@ import { getErrorMessage, isDockerNotFoundError } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { withTimeout, TimeoutError } from '../utils/withTimeout';
 import { buildNodeLabelInventory } from '../services/LabelInventoryService';
+import { shownImage } from '../services/shownRuntimeLabels';
 import { labelInventoryOptionsFromRequest, requireRevealAdmin } from '../helpers/labelInventoryRequest';
 import { requirePermission } from '../middleware/permissions';
 import { buildStackNetworkFacts } from '../services/network/composeNetworkInspector';
@@ -592,7 +593,7 @@ systemMaintenanceRouter.get('/images/:id', async (req: Request, res: Response) =
       return res.status(400).json({ error: 'Invalid image ID format' });
     }
     const result = await DockerController.getInstance(req.nodeId).inspectImage(hexId);
-    res.json(result);
+    res.json(await shownImage(req.nodeId, result));
   } catch (error: unknown) {
     console.error('Failed to inspect image:', error);
     const is404 = isDockerNotFoundError(error);

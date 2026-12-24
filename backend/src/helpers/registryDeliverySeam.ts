@@ -10,6 +10,7 @@ import { RegistryDeliveryService } from '../services/RegistryDeliveryService';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
 import { StackOpLockService } from '../services/StackOpLockService';
 import { discoverRegistryReferences } from '../services/registryReferenceDiscovery';
+import { isGitProject } from './gitComposeOutput';
 import { REMOTE_REGISTRY_EXACT_REF_CONTRACT_VERSION } from '../services/CapabilityRegistry';
 import { normalizePullRefList } from './registryPullReference';
 import type { RegistryDeliveryEnvelope, RegistryDeliveryAuthEntry } from './registryDeliveryContext';
@@ -170,6 +171,7 @@ export async function resolveRegistryAuthAtSeam(
       selection.envVars,
       input.service,
       selection.composeFiles,
+      entry.sourceKind === 'git-candidate' || await isGitProject(input.stack, input.nodeId),
     );
     referencedHosts = discovery.referencedHosts;
     rawPullRefs = discovery.referencedPullRefs;
@@ -199,6 +201,7 @@ export async function resolveRegistryAuthAtSeam(
       selection.envVars,
       input.service,
       selection.composeFiles,
+      await isGitProject(input.stack, input.nodeId),
     );
     referencedHosts = discovery.referencedHosts;
     rawPullRefs = discovery.referencedPullRefs;
