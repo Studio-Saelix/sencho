@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import Database from 'better-sqlite3';
 import { cleanupTestDb, setupTestDb } from './helpers/setupTestDb';
 
 const NODE = 1;
@@ -398,4 +399,98 @@ describe('deleting a stack', () => {
     expect(await deleteStack('linked')).toMatchObject({ ok: true });
     expect(fs.readFileSync(path.join(outside, 'keep'), 'utf8')).toBe('keep');
   });
+});
+
+describe('with the project check and the data restore check', () => {
+  const nodeDocker = async (containers: Array<Record<string, unknown>>) => {
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    const { CacheService } = await import('../services/CacheService');
+    CacheService.getInstance().flush();
+    vi.spyOn(NodeRegistry.getInstance(), 'getDocker').mockReturnValue({
+      listContainers: async () => containers,
+      listVolumes: async () => ({ Volumes: [] }),
+    } as unknown as ReturnType<typeof NodeRegistry.prototype.getDocker>);
+  };
+
+  it('lets the next deploy run over a container whose overlay the startup cleanup removed', async () => {
+    const { child, overlayDir } = await processHoldingOverlay('demo');
+    await kill(child);
+    expect(await overlays().sweepLeftovers()).toEqual({ status: 'swept', removed: 1, failed: 0 });
+    await nodeDocker([{
+      Id: 'web', State: 'running',
+      Labels: {
+        'com.docker.compose.project': 'demo',
+        'com.docker.compose.project.working_dir': overlayDir,
+        'com.docker.compose.project.config_files': path.join(overlayDir, 'compose.yaml'),
+      },
+    }]);
+
+    expect(await DockerController.getInstance(nodeId).upProjectClaim('demo', 'demo')).toEqual({ safe: true });
+  }, 60_000);
+
+  it('records an overlay once its lock is held and before its folder exists', async () => {
+    const db = DatabaseService.getInstance();
+    const record = db.recordStackDecryptOverlay.bind(db);
+    let seen: { folder: boolean; lock: string } | undefined;
+    vi.spyOn(db, 'recordStackDecryptOverlay').mockImplementation((node, stack, operation) => {
+      const probe = new Database(lockFile(), { timeout: 0 });
+      let lock = 'free';
+      try {
+        probe.exec('BEGIN EXCLUSIVE');
+      } catch (err) {
+        lock = (err as { code: string }).code;
+      } finally {
+        probe.close();
+      }
+      seen = { folder: fs.existsSync(path.join(secretsRoot, String(node), stack, operation)), lock };
+      record(node, stack, operation);
+    });
+
+    const running = await buildOverlay('demo');
+    expect(seen).toEqual({ folder: false, lock: 'SQLITE_BUSY' });
+    expect(db.hasStackDecryptOverlay(nodeId, 'demo', running.binding.operationId)).toBe(true);
+    await overlays().destroy(nodeId, 'demo', running.binding.operationId);
+  });
+
+  it('builds nothing and frees the lock when the overlay cannot be recorded', async () => {
+    vi.spyOn(DatabaseService.getInstance(), 'recordStackDecryptOverlay').mockImplementation(() => {
+      throw new Error('database is read-only');
+    });
+
+    await expect(buildOverlay('demo', LEFT_OP)).rejects.toThrow('database is read-only');
+    expect(fs.existsSync(path.join(secretsRoot, String(nodeId), 'demo', LEFT_OP))).toBe(false);
+    expect((await overlays().sweepLeftovers()).status).toBe('swept');
+  });
+
+  it('refuses a deploy from an overlay that mounts restored data, and removes the overlay after it', async () => {
+    const { RestoreFenceStore } = await import('../services/recovery/restoreFence');
+    const { default: SelfIdentityService } = await import('../services/SelfIdentityService');
+    const { prepareComposeAdmission } = await import('../helpers/composeArgvFence');
+    const held = path.join(fs.realpathSync(dataDir), 'library');
+    fs.mkdirSync(held, { recursive: true });
+    await nodeDocker([]);
+    vi.spyOn(SelfIdentityService.getInstance(), 'getBindMounts').mockResolvedValue(null);
+    const store = RestoreFenceStore.getInstance();
+    vi.spyOn(store, 'liveFencedFsTargets').mockReturnValue([{ senchoPath: held, hostPath: held, aliases: [] }]);
+    vi.spyOn(store, 'liveFencedVolumeNames').mockReturnValue(['fs:key-0']);
+
+    // The mount source comes from the env file, so only the overlay names it.
+    const source = stackSource('library');
+    const admit = async (mounted: string) => {
+      fs.writeFileSync(path.join(source, 'compose.yaml'), 'services:\n  web:\n    image: alpine\n    volumes: ["${LIBRARY}:/data"]\n');
+      const binding = { applicationId: 'app', commitSha: 'a'.repeat(40), generationId: 'gen', operationId: overlayModule.newOverlayOperationId(), stackName: 'library', nodeId };
+      fs.writeFileSync(path.join(source, '.env'), `LIBRARY=${mounted}\n`);
+      const cwd = await overlays().buildFromTree({ sourceRoot: source, binding, inputs: [], identityByRecipient: new Map() });
+      try {
+        (await prepareComposeAdmission({ cwd, args: ['compose', 'up', '-d'] })).admit().release();
+      } finally {
+        await overlays().destroy(nodeId, 'library', binding.operationId);
+        expect(fs.existsSync(cwd)).toBe(false);
+      }
+    };
+
+    await expect(admit(held)).rejects.toMatchObject({ code: 'data_restore', message: expect.stringContaining(`uses the directory "${held}"`) });
+    await expect(admit(path.join(dataDir, 'elsewhere'))).resolves.toBeUndefined();
+    expect((await overlays().sweepLeftovers()).status).toBe('swept');
+  }, 60_000);
 });
