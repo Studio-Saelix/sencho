@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
+import { parseRetiredKeys } from '@/lib/operatorKeyRetirement';
 import type { OperatorIdentityView, OperatorPinView } from '@/lib/operatorTrust';
 
 interface ReadError {
@@ -36,10 +37,11 @@ function parseIdentity(value: unknown): OperatorIdentityView {
         || typeof candidate.activeFingerprint !== 'string'
         || !Array.isArray(candidate.reportedKeyIds)
         || !Array.isArray(candidate.retiredKids)
+        || !Array.isArray(candidate.retiredKeys)
     ) {
         throw new Error('The hub returned an unreadable administration state.');
     }
-    return candidate as OperatorIdentityView;
+    return { ...candidate, retiredKeys: parseRetiredKeys(candidate.retiredKeys) } as OperatorIdentityView;
 }
 
 export interface OperatorTrustOptions {
