@@ -606,7 +606,8 @@ export function removeStoredGitStackMessages(db: Database.Database, dataDir: str
   if (entriesDone && filesDone) return;
 
   const firstRunAt = firstRun === null ? null : Date.parse(firstRun);
-  const scope = new GitStackScope(db);
-  if (!entriesDone) removeStoredMessages(db, firstRunAt === null ? scope : new GitStackScope(db, true), firstRunAt);
-  if (!filesDone && removeFromOperationFiles(dataDir, scope, firstRunAt ?? Infinity)) writeState(db, FILES_MARKER);
+  const until = firstRunAt ?? Infinity;
+  const scope = new GitStackScope(db, until);
+  if (!entriesDone) removeStoredMessages(db, firstRunAt === null ? scope : new GitStackScope(db, until, true), firstRunAt);
+  if (!filesDone && removeFromOperationFiles(dataDir, scope, until)) writeState(db, FILES_MARKER);
 }

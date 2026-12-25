@@ -64,9 +64,14 @@ export class GitStackScope {
   /**
    * With `placedOnly`, only the stacks another instance placed here, and nothing
    * that a stored entry leaves open: a later look at entries that were already
-   * judged once must not go by what changed since.
+   * judged once must not go by what changed since. For the same reason a marker
+   * counts only when it was applied by `placedUntil`.
    */
-  constructor(private readonly db: Database.Database, private readonly placedOnly = false) {
+  constructor(
+    private readonly db: Database.Database,
+    private readonly placedUntil = Infinity,
+    private readonly placedOnly = false,
+  ) {
     const nodes = db.prepare('SELECT id, type, compose_dir, is_default FROM nodes').all() as Array<{
       id: number; type: string; compose_dir: string | null; is_default: number;
     }>;
@@ -229,7 +234,8 @@ export class GitStackScope {
       try {
         const content = readRegularFile(path.join(composeDir, entry.name, BLUEPRINT_MARKER_FILENAME), stat => stat.size <= MAX_MARKER_BYTES);
         const marker = content === null ? null : parseBlueprintMarker(content);
-        if (marker?.applicationId || marker?.rolloutGenerationId) this.addLocal(entry.name);
+        const fromGit = marker?.applicationId || marker?.rolloutGenerationId;
+        if (fromGit && marker.lastApplied <= this.placedUntil) this.addLocal(entry.name);
       } catch (error) {
         this.reportUnreadable('a Blueprint marker', error);
       }

@@ -132,6 +132,17 @@ function audit(method: string, requestPath: string, nodeId: number | null, extra
   db().flushAuditLogBuffer();
 }
 
+/** Add a stack folder that cannot be read until the mock is restored. */
+function unreadableFolder(name: string) {
+  const folder = path.join(dataDir, 'compose', name);
+  fs.mkdirSync(folder);
+  const open = fs.openSync;
+  return vi.spyOn(fs, 'openSync').mockImplementation(((file: string, ...rest: [number]) => {
+    if (file.startsWith(folder)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return open(file, ...rest);
+  }) as never);
+}
+
 function webhookRun(nodeId: number | null, stackName: string, action: string, status: 'success' | 'failure', error: string) {
   const id = db().addWebhook({ node_id: nodeId, name: `${stackName}-${action}`, stack_name: stackName, action: action as never, secret: 's', enabled: true } as never);
   const run = db().addWebhookExecution({ webhook_id: id, action, status, trigger_source: 'test', duration_ms: 1, error, executed_at: Date.now() + 1000 } as never);
@@ -285,13 +296,7 @@ describe('stack actions', () => {
 
   it('replaces nothing of an ordinary stack that was changed after the first start, when it looks again', async () => {
     gitSource('shop');
-    const folder = path.join(dataDir, 'compose', 'neighbour');
-    fs.mkdirSync(folder);
-    const open = fs.openSync;
-    const denied = vi.spyOn(fs, 'openSync').mockImplementation(((file: string, ...rest: [number]) => {
-      if (file.startsWith(folder)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
-      return open(file, ...rest);
-    }) as never);
+    const denied = unreadableFolder('neighbour');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const hook = webhookRun(localId, 'plain', 'deploy', 'failure', OUTPUT);
     const start = task('Start plain', 'auto_start', 'plain', localId, { error: OUTPUT });
@@ -314,6 +319,27 @@ describe('stack actions', () => {
       denied.mockRestore();
       warn.mockRestore();
     }
+  });
+
+  it('replaces nothing of a stack that came from Git only after the first start, when it looks again', async () => {
+    const marker = path.join(dataDir, 'compose', 'web', '.blueprint.json');
+    fs.mkdirSync(path.dirname(marker));
+    fs.writeFileSync(marker, JSON.stringify({ blueprintId: 4, revision: 1, lastApplied: 1 }));
+    const alert = notify('deploy_failure', OUTPUT, 'web');
+    const denied = unreadableFolder('neighbour');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await restartForTheFirstTime();
+      expect(db().getSystemState(messages.PLACED_PENDING)).not.toBeNull();
+    } finally {
+      denied.mockRestore();
+      warn.mockRestore();
+    }
+
+    fs.writeFileSync(marker, JSON.stringify({ blueprintId: 4, revision: 2, lastApplied: Date.now() + 5000, applicationId: 'app-hub', rolloutGenerationId: 'r1' }));
+    await restart();
+    expect(db().getSystemState(messages.PLACED_PENDING)).toBeNull();
+    expect(alertText(alert)).toBe(OUTPUT);
   });
 
   it('looks again for a failed mesh redeploy of a placed stack', async () => {
