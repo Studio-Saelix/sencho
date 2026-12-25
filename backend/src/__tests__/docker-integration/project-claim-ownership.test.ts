@@ -302,6 +302,11 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
       'com.docker.compose.project.working_dir': path.join(composeDir, own),
       'com.docker.compose.project.config_files': path.join(composeDir, other, 'compose.yaml'),
     }), /whose Compose labels name the folders of more than one stack/],
+    ['comes with a Compose v1 file name', (own: string) => ({
+      'com.docker.compose.project.working_dir': path.join(composeDir, own),
+      'com.docker.compose.project.config_files': '../docker-compose.yml',
+      'com.docker.compose.version': '1.29.2',
+    }), /whose labels do not tell which Compose files started it/],
   ])('keeps a container whose folder label %s until it is stopped and confirmed', async (_label, labels, reason) => {
     const [stack, other] = [newProject('claimlabel'), newProject('claimother')];
     for (const name of [stack, other]) {
@@ -793,6 +798,39 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(readData(stack)).toBe('theirs');
   });
 
+  // Compose v1 writes a file name as it was given, relative to the folder it was run in.
+  it.each([
+    ['a folder outside the stacks folder with an override from the stack', (stackDir: string, elsewhere: string) => ({
+      dir: elsewhere, files: `${elsewhere}/a.yml,${path.relative(path.join(elsewhere, 'x', 'y'), stackDir)}/over.yml`,
+    })],
+    ['a folder inside the stack folder, run from a folder below it', (stackDir: string) => ({
+      dir: path.join(stackDir, 'ext'), files: '../docker-compose.yml',
+    })],
+  ])('leaves a Compose v1 project alone from %s', async (_label, record) => {
+    const stack = newProject('claimv1');
+    const stackDir = path.join(composeDir, stack);
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'elsewhere-'));
+    fs.mkdirSync(path.join(stackDir, 'ext'), { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), compose('mine'));
+    const { dir, files } = record(stackDir, elsewhere);
+    const theirs = startLabelled(stack, `${stack}_web_1`, {
+      'com.docker.compose.project.working_dir': dir,
+      'com.docker.compose.project.config_files': files,
+      'com.docker.compose.version': '1.29.2',
+    });
+    writeData(theirs, 'theirs');
+    try {
+      await expectRefused(stack, /from another folder/);
+      docker('stop', '-t', '1', theirs);
+      await expectRefused(stack, /from another folder/);
+      expect((await call('post', `${stack}/down`)).body).not.toHaveProperty('confirmContainers');
+      expect(only(stack)).toBe(theirs);
+      expect(readData(stack)).toBe('theirs');
+    } finally {
+      fs.rmSync(elsewhere, { recursive: true });
+    }
+  });
+
   // Compose lists a container's files with commas between them and escapes none.
   it.each([
     ['ext,db', 'its own folder'], ['ext,db', 'the stack folder'],
@@ -817,9 +855,10 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
   });
 
   it.each([
-    ['in the name of its Compose file', '', 'sub/a,b.yaml'],
-    ['at the end of the name of a folder above it', 'a,/stacks', null],
-  ])('acts on its own containers with a comma %s', async (_label, above, selected) => {
+    ['a comma in the name of its Compose file', '', 'sub/a,b.yaml'],
+    ['a space at the end of the name of its Compose file', '', 'sub/a.yaml '],
+    ['a comma at the end of the name of a folder above it', 'a,/stacks', null],
+  ])('acts on its own containers with %s', async (_label, above, selected) => {
     const stack = newProject('claimcommaown');
     const base = path.join(composeDir, above);
     const stackDir = path.join(base, stack);
@@ -827,7 +866,7 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     fs.writeFileSync(path.join(stackDir, 'compose.yaml'), withSide(compose('plain')));
     if (selected) {
       fs.writeFileSync(path.join(stackDir, selected), `name: ${stack}\n${withSide(compose('selected'))}`);
-      fs.writeFileSync(path.join(stackDir, '.env'), `COMPOSE_FILE=${selected}\n`);
+      fs.writeFileSync(path.join(stackDir, '.env'), `COMPOSE_FILE="${selected}"\n`);
     }
     const before = DatabaseService.getInstance().getNode(nodeId)!.compose_dir;
     DatabaseService.getInstance().updateNode(nodeId, { compose_dir: base });

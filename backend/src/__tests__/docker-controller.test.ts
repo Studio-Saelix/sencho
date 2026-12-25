@@ -3492,7 +3492,13 @@ function spyOrphanDc(
   return vi.spyOn(dc as unknown as OrphanDcSpies, method);
 }
 
-const ownLegacy = (id: string) => ({ Id: id, Labels: { 'com.docker.compose.project.working_dir': '/test/compose/my-stack' } });
+const ownLegacy = (id: string) => ({
+  Id: id,
+  Labels: {
+    'com.docker.compose.project.working_dir': '/test/compose/my-stack',
+    'com.docker.compose.project.config_files': '/test/compose/my-stack/compose.yaml',
+  },
+});
 
 describe('DockerController - getLegacyOrphanContainersByStack', () => {
   it('returns [] when compose ps already manages containers', async () => {
@@ -3767,6 +3773,11 @@ describe('DockerController - smartFallback stack-dir evidence', () => {
     return { Id: id, Names: [name], Labels: labels, State: 'running', Status: 'Up', Ports: [] };
   }
 
+  const startedHere = () => ({
+    'com.docker.compose.project.working_dir': stackDir,
+    'com.docker.compose.project.config_files': path.join(stackDir, 'docker-compose.yml'),
+  });
+
   async function orphansWithEmptyPs() {
     const dc = DockerController.getInstance(1);
     spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
@@ -3822,7 +3833,7 @@ describe('DockerController - smartFallback stack-dir evidence', () => {
     await fs.writeFile(path.join(stackDir, 'docker-compose.yml'), compose);
     mockDocker.listContainers.mockResolvedValue([
       runningContainer('legacy-web', '/web', {
-        'com.docker.compose.project.working_dir': stackDir,
+        ...startedHere(),
       }),
     ]);
     await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web' }]);
@@ -3837,7 +3848,7 @@ services:
 `);
     mockDocker.listContainers.mockResolvedValue([
       runningContainer('legacy-web', '/web', {
-        'com.docker.compose.project.working_dir': stackDir,
+        ...startedHere(),
       }),
     ]);
     await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web' }]);
@@ -3854,7 +3865,7 @@ services:
     spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
     mockDocker.listContainers.mockResolvedValue([
       runningContainer('legacy-web', '/web', {
-        'com.docker.compose.project.working_dir': stackDir,
+        ...startedHere(),
       }),
     ]);
     await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({
@@ -3875,7 +3886,7 @@ services:
     ].join('\n'));
     mockDocker.listContainers.mockResolvedValue([
       runningContainer('legacy-special', '/legacy-special', {
-        'com.docker.compose.project.working_dir': stackDir,
+        ...startedHere(),
       }),
     ]);
     await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-special' }]);
@@ -3890,7 +3901,7 @@ services:
     spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
     mockDocker.listContainers.mockResolvedValue([
       runningContainer('legacy-web', '/web', {
-        'com.docker.compose.project.working_dir': stackDir,
+        ...startedHere(),
       }),
     ]);
     await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({
@@ -3902,10 +3913,20 @@ services:
   it('includes name-matched containers whose working_dir equals the stack dir', async () => {
     mockDocker.listContainers.mockResolvedValue([
       runningContainer('legacy-web', '/web', {
-        'com.docker.compose.project.working_dir': stackDir,
+        ...startedHere(),
       }),
     ]);
     await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web' }]);
+  });
+
+  it.each([
+    ['no Compose file', {}],
+    ['a name relative to an unknown folder', { 'com.docker.compose.project.config_files': 'docker-compose.yml' }],
+  ])('leaves a name match alone that records %s', async (_label, files) => {
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/web', { 'com.docker.compose.project.working_dir': stackDir, ...files }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([]);
   });
 
   it('lists a name match without its labels', async () => {

@@ -131,12 +131,12 @@ function splitComposeEnvFileList(value: string): string[] {
 /**
  * `COMPOSE_FILE` is a chain whose separator is `COMPOSE_PATH_SEPARATOR` or the
  * OS path delimiter, not a comma. It is read from the same environment the
- * project name is, so a separator the stack `.env` supplies applies.
+ * project name is, so a separator the stack `.env` supplies applies. Compose
+ * takes each name as written, so a space at either end is part of it.
  */
 function splitComposeFileList(value: string, separator: string | undefined): string[] {
   return value
     .split(separator === undefined || separator === '' ? path.delimiter : separator)
-    .map((entry) => entry.trim())
     .filter(Boolean);
 }
 

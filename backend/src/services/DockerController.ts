@@ -11,7 +11,7 @@ import WebSocket from 'ws';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import path from 'path';
-import { realpathSync } from 'fs';
+import { realpathSync, statSync } from 'fs';
 import fs from 'fs/promises';
 
 import { NodeRegistry } from './NodeRegistry';
@@ -207,7 +207,7 @@ interface ForeignFolder {
   dir: string;
   onDisk: boolean;
   /** Why the labels cannot tell which folder started the container. */
-  unusable?: 'missing' | 'not-a-path' | 'disagree';
+  unusable?: 'missing' | 'not-a-path' | 'disagree' | 'files-unclear';
 }
 
 /** How many container ids a refusal repeats; the take down dialog lists them all. */
@@ -1841,6 +1841,7 @@ class DockerController {
       case 'missing': return 'that records no Compose folder';
       case 'not-a-path': return `whose recorded Compose folder is not a path on this host (${folder.dir})`;
       case 'disagree': return 'whose Compose labels name the folders of more than one stack';
+      case 'files-unclear': return 'whose labels do not tell which Compose files started it, as with Compose v1 (docker-compose)';
       default: return `from a folder Sencho cannot find (${path.basename(folder.dir)})`;
     }
   }
@@ -4518,9 +4519,11 @@ class DockerController {
   }
 
   /**
-   * A lifecycle path label as an absolute path. A relative label is relative to
-   * the project working directory, as Compose resolves it. Null means the label
-   * cannot be resolved and therefore proves nothing.
+   * A lifecycle path label as an absolute path. A relative one is read against
+   * the project directory. Compose v1 wrote it against the folder it was run in,
+   * which no label records, so the result can only speak against a stack, never
+   * show that a container is its own (see `recordedConfigFiles`). Null means the
+   * label cannot be resolved and therefore proves nothing.
    */
   private static resolvePathLabel(label: string, workingDir: string | undefined): string | null {
     if (path.isAbsolute(label)) return label;
@@ -4584,13 +4587,12 @@ class DockerController {
     absDirToStack: Map<string, string>,
   ): { stack: string | null; contradiction: boolean } {
     const workingDir = labels['com.docker.compose.project.working_dir'];
-    const pathLabels = DockerController.recordedConfigFiles(labels);
+    const pathLabels = [...DockerController.recordedConfigFiles(labels).files];
     if (workingDir) pathLabels.unshift(workingDir);
 
     let pathStack: string | null = null;
     for (const label of pathLabels) {
-      // Compose resolves a relative config_files entry against working_dir. A
-      // relative path with no absolute working_dir proves nothing, so it is
+      // A relative path with no absolute working_dir proves nothing, so it is
       // treated like any other unreadable path evidence and fails closed.
       const resolved = DockerController.resolvePathLabel(label, workingDir);
       if (resolved === null) return { stack: null, contradiction: true };
@@ -5400,6 +5402,10 @@ class DockerController {
    * project can live there. Nor is the stack folder as the project directory of
    * a Compose file from elsewhere.
    *
+   * The files count only when the label tells which they are. When it does not,
+   * nothing shows that the container is this stack's. One that records a folder
+   * this stack is deployed from may still be, so an operator can confirm it.
+   *
    * It is never this stack's when the folder is not recorded, is not a path on
    * this host (a project started on another system), or disagrees with the
    * config files about which stack it is. Such labels do not tell which folder
@@ -5423,8 +5429,10 @@ class DockerController {
     const lexical = path.resolve(workingDir);
     if (DockerController.stackForPathLabels(labels, absDirToStack).contradiction) {
       if (DockerController.pathIsWithin(lexical, stackDir)) return { dir: lexical, onDisk: false, unusable: 'disagree' };
-    } else if (!hasDecryptOverlayForm(workingDir) && await this.startedFromStackFiles(labels, stackName, stackDir)) {
-      return null;
+    } else if (!hasDecryptOverlayForm(workingDir)) {
+      const started = await this.startedFromStackFiles(labels, stackName, stackDir);
+      if (started === 'own') return null;
+      if (started === 'unclear') return { dir: lexical, onDisk: false, unusable: 'files-unclear' };
     }
     const [firstFile] = DockerController.composeConfigFiles(labels);
     const startedIn = firstFile && DockerController.sameFolder(lexical, stackDir) ? path.dirname(firstFile) : lexical;
@@ -5433,30 +5441,34 @@ class DockerController {
     return { dir, onDisk };
   }
 
-  /** Whether the Compose files a container records are the ones this stack is deployed from. */
+  /**
+   * Whether the Compose files a container records are the ones this stack is
+   * deployed from. `unclear` when the label does not tell which files they are
+   * and the project directory is one this stack is deployed from.
+   */
   private async startedFromStackFiles(
     labels: Record<string, string>,
     stackName: string,
     stackDir: string,
-  ): Promise<boolean> {
+  ): Promise<'own' | 'other' | 'unclear'> {
     const workingDir = labels['com.docker.compose.project.working_dir'];
-    const files = DockerController.composeConfigFiles(labels);
-    // Without a recorded file, the project directory is all there is to go by.
-    // Compose records `-` for a file it read from standard input.
-    const folders = files.length > 0
-      ? files.filter((file) => path.basename(file) !== '-').map((file) => path.dirname(file))
-      : [workingDir];
-    if (folders.some((folder) => DockerController.sameFolder(folder, stackDir))) return true;
-    return (await this.stackComposeFiles(stackName)).some((file) => {
+    const { files, certain } = DockerController.recordedConfigFiles(labels);
+    const inStackFolder = certain
+      ? files.some((file) => DockerController.sameFolder(path.dirname(file), stackDir))
+      : DockerController.sameFolder(workingDir, stackDir);
+    if (inStackFolder) return certain ? 'own' : 'unclear';
+    const fromSelected = (await this.stackComposeFiles(stackName)).some((file) => {
       const written = DockerController.pathInStackAsWritten(file, stackDir);
-      if (written !== null && files.length > 0
-        && DockerController.pathInStackAsWritten(files[0], stackDir) === written
+      if (written !== null
+        && (!certain || DockerController.pathInStackAsWritten(files[0], stackDir) === written)
         && DockerController.pathInStackAsWritten(workingDir, stackDir) === path.dirname(written)) return true;
       return DockerController.isInStackFolder(file, stackDir)
         && DockerController.sameFolder(workingDir, path.dirname(file))
-        && (files.length === 0
+        && (!certain
           || (DockerController.sameFolder(path.dirname(files[0]), path.dirname(file)) && path.basename(files[0]) === path.basename(file)));
     });
+    if (!fromSelected) return 'other';
+    return certain ? 'own' : 'unclear';
   }
 
   /**
@@ -5488,51 +5500,68 @@ class DockerController {
     DatabaseService.getInstance().recordStackComposeFile(this.nodeId, stackName, selected);
   }
 
-  /** The Compose files a container records, in order, as absolute paths. */
+  /** The Compose files a container records, in order, as absolute paths. Not proof of ownership, see `resolvePathLabel`. */
   private static composeConfigFiles(labels: Record<string, string>): string[] {
     const workingDir = labels['com.docker.compose.project.working_dir'];
-    return DockerController.recordedConfigFiles(labels)
+    return DockerController.recordedConfigFiles(labels).files
       .map((file) => DockerController.resolvePathLabel(file, workingDir))
       .filter((file): file is string => file !== null);
   }
 
   /**
-   * The Compose files a container records, in order, exactly as written. Every
-   * check here reads the label through this: Compose joins the paths with
-   * commas and escapes nothing, so a comma, or a space at either end, can be
-   * part of a name.
+   * The Compose files a container records, in order and exactly as written, and
+   * whether the label tells for certain which files they are. Every check here
+   * reads the label through this. Compose joins the names with commas and
+   * escapes nothing, so a comma, or a space at either end, can be in a name.
+   *
+   * Compose v2 and later write every name as a clean absolute path, or `-` for
+   * standard input, so a name can only end at a comma before a slash. Compose v1
+   * writes a name as it was given, relative to the folder it was run in, and
+   * records neither that folder nor standard input. The same text then stands
+   * for a stack's own file and for one from elsewhere, so a label with a
+   * relative name, no name or `-` is not certain. Nor is one where a comma may
+   * precede a relative name, unless the version label rules that out.
    */
-  private static recordedConfigFiles(labels: Record<string, string>): string[] {
+  private static recordedConfigFiles(labels: Record<string, string>): { files: string[]; certain: boolean } {
     const label = labels['com.docker.compose.project.config_files'] ?? '';
+    const absoluteOnly = Number.parseInt(labels['com.docker.compose.version'] ?? '', 10) >= 2;
+    const certain = path.isAbsolute(label)
+      && !/,-(,|$)/.test(label)
+      && (absoluteOnly || !/,(?!\/)/.test(label));
+    if (!certain) return { files: label.split(',').filter(Boolean), certain };
     const workingDir = labels['com.docker.compose.project.working_dir'];
     const files: string[] = [];
     let start = 0;
-    for (let comma = label.indexOf(','); comma !== -1; comma = label.indexOf(',', comma + 1)) {
+    for (let comma = label.indexOf(',/'); comma !== -1; comma = label.indexOf(',/', comma + 1)) {
       if (!DockerController.commaEndsConfigFile(label, start, comma, workingDir)) continue;
       files.push(label.slice(start, comma));
       start = comma + 1;
     }
     files.push(label.slice(start));
-    return files.filter(Boolean);
+    return { files, certain };
   }
 
   /**
-   * Whether the comma ends the file name that begins at `start`, or is part of
-   * it. Compose writes absolute paths, so after one only a comma before another
-   * absolute path can end it. Compose v1 also wrote relative names, which any
-   * comma can end.
-   *
-   * Such a comma can still be in a folder name (`<stack>/a,/b/compose.yaml`).
-   * Ending the name there would turn another project's folder into a file of the
-   * stack, so it counts as part of the name when the project folder the
-   * container records contains it, or when the path with the comma is on disk.
+   * Whether a comma before a slash ends the file name that begins at `start`. It
+   * can also end the name of a folder (`<stack>/a,/b/compose.yaml`), and ending
+   * the file name there would turn another project's folder into a file of the
+   * stack. So it does only when what is before it is a Compose file by its
+   * extension or on disk, and neither the recorded project directory nor a
+   * folder on disk has the comma in its name.
    */
   private static commaEndsConfigFile(label: string, start: number, comma: number, workingDir: string | undefined): boolean {
-    if (path.isAbsolute(label.slice(start, comma)) && !path.isAbsolute(label.slice(comma + 1))) return false;
     if (workingDir && comma < start + workingDir.length && label.startsWith(workingDir + path.sep, start)) return false;
-    const partEnd = label.indexOf(path.sep, comma);
-    const withComma = DockerController.resolvePathLabel(label.slice(start, partEnd === -1 ? undefined : partEnd), workingDir);
-    return withComma === null || DockerController.realPathOrNull(withComma) === null;
+    if (DockerController.realPathOrNull(label.slice(start, comma + 1)) !== null) return false;
+    const file = label.slice(start, comma);
+    return /\.ya?ml$/i.test(file) || DockerController.isFileOnDisk(file);
+  }
+
+  private static isFileOnDisk(target: string): boolean {
+    try {
+      return statSync(target).isFile();
+    } catch {
+      return false;
+    }
   }
 
   /**

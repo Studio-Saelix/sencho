@@ -252,6 +252,18 @@ describe('readComposeProjectIdentity - env file selection', () => {
       .resolves.toEqual({ project: 'last-project', unknown: false });
   });
 
+  it.each(['a.yaml ', ' a.yaml'])('takes the COMPOSE_FILE name "%s" with its space', async (file) => {
+    const dir = await fixture(TEST_STACK, {
+      'compose.yaml': COMPOSE,
+      '.env': `COMPOSE_FILE="${file}"\n`,
+      'a.yaml': COMPOSE,
+      [file]: COMPOSE.replace('root-project', 'spaced-project'),
+    });
+
+    await expect(readComposeProjectIdentity(TEST_STACK, 1, dir))
+      .resolves.toEqual({ project: 'spaced-project', unknown: false });
+  });
+
   it('reports unknown when a listed COMPOSE_ENV_FILES entry is missing', async () => {
     vi.stubEnv('COMPOSE_ENV_FILES', 'first.env,missing.env');
     const dir = await fixture(TEST_STACK, {
