@@ -1723,15 +1723,17 @@ export class BlueprintService {
                 let recoveryId: string | null = null;
                 let handedOff = false;
                 let tookUpUnfinished = false;
+                let unfinishedId: string | null = null;
                 // Set for an apply that has no file to change.
                 let reapplies = false;
                 let handOffRecovery: (() => void) | undefined;
                 const { BLUEPRINT_ROLLOUT_CAPTURE, StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                 const recoverySvc = StackUpdateRecoveryService.getInstance();
-                if (options.captureRecovery === true && !createdStack) {
-                    const sameComposeFile = previousComposeContent === composeContent;
-                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, sameComposeFile);
+                if (options.captureRecovery === true && previousComposeContent !== null) {
+                    const compose = { onDisk: previousComposeContent, given: composeContent };
+                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, compose);
                     if (unfinished) {
+                        unfinishedId = unfinished.id;
                         // An earlier apply of this rollout never finished and
                         // its point is the current one. This apply takes it up
                         // with the up. Refused before that, it owns no point and
@@ -1745,7 +1747,7 @@ export class BlueprintService {
                     } else {
                         // The version the node had last, with nothing to
                         // write: the earlier point stays the current one.
-                        reapplies = sameComposeFile
+                        reapplies = compose.onDisk === compose.given
                             && onDisk !== null
                             && recoverySvc.getCurrent(nodeId, stackName) !== undefined
                             && recoverySvc.isLastProven(nodeId, stackName, onDisk, expected)
@@ -1796,7 +1798,9 @@ export class BlueprintService {
                 let forgetApply: () => void = () => undefined;
                 let composeWritten = false;
                 try {
-                    forgetApply = recoverySvc.recordApply(nodeId, stackName, onDisk, expected, composeContent);
+                    forgetApply = await recoverySvc.recordApply(
+                        nodeId, stackName, onDisk, expected, composeContent, reapplies ? null : unfinishedId ?? recoveryId,
+                    );
                     if (!reapplies) {
                         if (recoveryId !== null) await recoverySvc.markFilesReplaced(recoveryId);
                         await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);

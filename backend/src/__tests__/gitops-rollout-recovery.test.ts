@@ -332,12 +332,27 @@ describe('resolveRollbackTargets', () => {
       .toMatchObject({ ok: true, nodeIds: [1], skipped: [{ nodeId: 2, code: 'TARGET_ALREADY_CURRENT' }] });
   });
 
-  it('keeps no history past the window for a node that is no longer a target', () => {
+  it('still asks a node that was withdrawn longer ago than the window and is a target again without a deploy', () => {
     const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
-    finishedOn(app, 2, { target_status: 'tombstoned' }, { stage: 'target_tombstoned', proven: true, at: Date.now() - 40 * DAY_MS });
+    seedRolloutGeneration(app, [1, 2]);
+    const store = GitOpsStore.getInstance();
+    const at = Date.now() - 40 * DAY_MS;
+    finishedOn(app, 2, {}, { stage: 'blueprint_ack_recorded', proven: true, at });
+    finishedOn(app, 2, { target_status: 'tombstoned' }, { stage: 'blueprint_withdrawn', proven: true, at: at + 1 });
     finishedOn(app, 1);
     DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
-    expect(historyOf(app, 2)).toEqual([]);
+    expect(historyOf(app, 2)).toEqual(['blueprint_withdrawn']);
+    store.upsertTarget({ ...store.getTarget(app.id, 2)!, target_status: 'active' });
+    expect(resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore'))
+      .toMatchObject({ ok: true, nodeIds: [2], skipped: [{ nodeId: 1, code: 'TARGET_ALREADY_CURRENT' }] });
+  });
+
+  it('keeps no history of a target past the window once its application is retired', () => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    finishedOn(app, 1, {}, { stage: 'blueprint_ack_recorded', proven: true, at: Date.now() - 40 * DAY_MS });
+    DatabaseService.getInstance().getDb().prepare("UPDATE gitops_applications SET lifecycle_status = 'tombstoned' WHERE id = ?").run(app.id);
+    DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
+    expect(historyOf(app, 1)).toEqual([]);
   });
 
   // An earlier release pruned these rows too, so after an update they can be missing.

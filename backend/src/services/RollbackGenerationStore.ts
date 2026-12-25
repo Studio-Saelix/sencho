@@ -1175,6 +1175,18 @@ export class RollbackGenerationStore {
     }
   }
 
+  /** Checksum of the compose file a generation holds, or null when it holds none or cannot be read. */
+  static async capturedComposeSha256(nodeId: number, stackName: string, generationId: string): Promise<string | null> {
+    try {
+      const { entries } = await this.readVerifiedGeneration(nodeId, stackName, generationId);
+      const entry = entries.find(({ relativePath }) => relativePath === PRIMARY_COMPOSE_FILENAME);
+      return entry?.state === 'present' ? entry.contentSha256 : null;
+    } catch (error) {
+      console.warn('[RollbackGeneration] Could not read the compose file captured for %s: %s', sanitizeForLog(stackName), sanitizeForLog((error as Error).message));
+      return null;
+    }
+  }
+
   /** Checksum of a stack file as it is now, comparable with a captured entry's; null when it is absent. */
   static async liveFileSha256(nodeId: number, stackName: string, rel: string): Promise<string | null> {
     assertSafeStackName(stackName);

@@ -133,7 +133,7 @@ const docker = {
   listContainers: async (query?: { filters?: { label?: string[] } }) => {
     const service = query?.filters?.label?.map((label) => /^com\.docker\.compose\.service=(.*)/.exec(label)?.[1]).find(Boolean);
     return world.containers.filter((c) => !service || (c.service ?? 'web') === service).map((c) => ({
-      Id: c.id, State: c.state, Names: [`/${c.id}`], Mounts: [],
+      Id: c.id, ImageID: c.image, State: c.state, Names: [`/${c.id}`], Mounts: [],
       Labels: {
         'com.docker.compose.project': STACK,
         'com.docker.compose.service': c.service ?? 'web',
@@ -2824,7 +2824,7 @@ describe.each<[string, Apply]>([
     world.up = async () => {
       composeUp([]);
       vi.mocked(real).mockReturnValue({ ...docker, listContainers: async (query?: Parameters<typeof list>[0]) => {
-        if (/listStackContainerIds/.test(new Error().stack ?? '')) throw new Error('daemon busy');
+        if (/listStackContainers/.test(new Error().stack ?? '')) throw new Error('daemon busy');
         return list(query);
       } } as never);
     };
@@ -2840,5 +2840,233 @@ describe.each<[string, Apply]>([
     const res = await rollBack('Z');
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/holds another version than the one selected.*own Rollback restores the one it holds.*roll it out again/);
+  });
+});
+
+describe.each<[string, Apply]>([
+  ['the control instance itself', onControlInstance],
+  ['a remote node', onRemoteNode],
+])('what a node holds after a rollout that did not finish, on %s', (_where, apply) => {
+  const edited = `${compose('Z')}    command: edited\n`;
+  /** The new container is created, and ends at once. */
+  const crashingUp = async () => {
+    composeUp([]);
+    world.containers.forEach((c) => { c.state = 'exited'; });
+    throw new Error('container exited');
+  };
+  const crashesTwice = async () => { world.up = crashingUp; await crashingUp(); };
+
+  beforeEach(async () => { world.containers = []; composeUp([]); provenToRun('A'); });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['a rollout was cut short after Compose started', () => stopDuringUp(apply, 'B', 'A')],
+    ['a repair after the own Rollback was cut short before Compose', async () => {
+      await applies(apply, 'B', 'A');
+      expect((await rollBack()).status).toBe(200);
+      await stopsBeforeUp(() => enforce('B'));
+    }],
+  ])('captures an edited compose file before the next version overwrites it, when %s', async (_what, cut) => {
+    await cut();
+    await editFile('compose.yaml', edited);
+    await applies(apply, 'C', 'A');
+    expect(fileText('compose.yaml')).toBe(compose('C'));
+    expect(await ask('A')).toBe('409 C running');
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(edited);
+  });
+
+  it.each(['A', 'B'])('keeps the point of A for the next version while the compose file is still the one of %s', async (version) => {
+    await stopDuringUp(apply, 'B', 'A');
+    await editFile('compose.yaml', compose(version));
+    const point = current()!.id;
+    await applies(apply, 'C', 'A');
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+  });
+
+  it.each([['', 'MODE=one\n'], [' and an env file was edited to fix the cause', 'MODE=two\n']])(
+    'keeps the good point when a version and its automatic restore both crash%s, and it is sent again', async (_what, env) => {
+      world.up = crashesTwice;
+      expect((await apply('B', 'A')).ok).toBe(false);
+      const point = current()!.id;
+      expect(whatRuns()).toBe('A exited');
+      expect(fileText('compose.yaml')).toBe(compose('A'));
+      await editFile('.env', env);
+      await applies(apply, 'B', 'A');
+      expect(current()?.id).toBe(point);
+      await expectRollbackReturnsA();
+      expect(whatRuns()).toBe('A running');
+    });
+
+  it('keeps the good point when the repeat crashes as well', async () => {
+    world.up = crashesTwice;
+    expect((await apply('B', 'A')).ok).toBe(false);
+    const point = current()!.id;
+    world.up = crashesTwice;
+    expect((await apply('B', 'A')).ok).toBe(false);
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+  });
+
+  it('takes a new point for the repeat when the automatic restore worked and an env file was edited since', async () => {
+    world.up = crashingUp;
+    expect((await apply('B', 'A')).ok).toBe(false);
+    expect(whatRuns()).toBe('A running');
+    await editFile('.env', 'MODE=two\n');
+    composeUp([]);
+    await applies(apply, 'B', 'A');
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('.env')).toBe('MODE=two\n');
+    expect(whatRuns()).toBe('A running');
+  });
+
+  it.each(['{"version":', '{}', 'null'])('goes on without a version record that cannot be read: %s', async (unreadable) => {
+    await applies(apply, 'B', 'A');
+    db.setStackVersion(nodeId, STACK, unreadable);
+    expect((await rollBack()).status).toBe(200);
+    db.setStackVersion(nodeId, STACK, unreadable);
+    await byLabel();
+    await applies(apply, 'C', 'A');
+    expect(await ask('A')).toBe('409 C running');
+    await applies(apply, 'D', 'C');
+    expect(await ask('C')).toBe('200 C running');
+  });
+
+  it('names a point by the compose file it captured, not by one saved since', async () => {
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    const attach = RollbackGenerationStore.attachImages.bind(RollbackGenerationStore);
+    await editFile('compose.yaml', edited);
+    vi.spyOn(RollbackGenerationStore, 'attachImages').mockImplementationOnce(async (...args) => {
+      await editFile('compose.yaml', compose('A'));
+      return attach(...args);
+    });
+    await applies(apply, 'B', 'A');
+    expect(await ask('A')).toBe('409 B running');
+  });
+
+  it('does not take a compose file that was saved right after a Rollback for the one it restored', async () => {
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    const commit = RollbackGenerationStore.commitRestoreTransaction.bind(RollbackGenerationStore);
+    await applies(apply, 'B', 'A');
+    vi.spyOn(RollbackGenerationStore, 'commitRestoreTransaction').mockImplementationOnce(async (...args) => {
+      await commit(...args);
+      await editFile('compose.yaml', edited);
+    });
+    expect((await rollBack('A')).status).toBe(200);
+    await applies(apply, 'C', 'A');
+    expect(await ask('A')).toBe('409 C running');
+  });
+
+  // A point can name the version that runs and still not hold what runs: the
+  // image behind its tag moved, or a service was stopped when it was taken.
+  describe('when the current point names the version that runs', () => {
+    const failsBeforeAnyChange = (send: () => Promise<unknown>) => async () => {
+      world.up = async () => { throw new Error('port is already allocated'); };
+      await send();
+      world.up = null;
+    };
+    const unfinished: [string, () => Promise<unknown>][] = [
+      ['a repair of it failed', failsBeforeAnyChange(() => enforce('A'))],
+      ['it was authorized again and failed', failsBeforeAnyChange(() => apply('A', 'A'))],
+      ['a repair of it was cut short before Compose', () => stopsBeforeUp(() => enforce('A'))],
+      ['a repair of it was cut short after Compose started', () => stopDuringUp(async () => ({ ok: await enforce('A') === 200 }), 'A', 'A')],
+      ['another version failed without a point', failsBeforeAnyChange(() => enforce('B'))],
+      ['another version was cut short before Compose', () => stopsBeforeUp(() => enforce('B'))],
+    ];
+    const service = async () => (await import('../services/ComposeService')).ComposeService.getInstance(nodeId);
+    const moveTag = () => { world.tags.set('web:A', 'sha256:web:A2'); };
+    const setAll = (state: 'running' | 'exited') => world.containers.forEach((c) => { c.state = state; });
+    const outdated: [string, string, () => Promise<unknown>][] = [
+      ['holds an older image, after a stack update', 'A2 running', async () => { moveTag(); await (await service()).updateStack(STACK); }],
+      ['holds an older image, after a deploy', 'A2 running', async () => { moveTag(); await (await service()).deployStack(STACK, undefined, true); }],
+      ['holds an older image, after a backup and a deploy', 'A2 running', async () => { await backup(); moveTag(); await byLabel(); }],
+      ['holds an older image, after the own Rollback and a deploy', 'A2 running', async () => {
+        await applies(apply, 'B', 'A');
+        expect((await rollBack()).status).toBe(200);
+        moveTag();
+        world.containers = [];
+        await byLabel();
+      }],
+      ['was taken while the service was stopped, and it was started since', 'A running', async () => { setAll('exited'); await backup(); setAll('running'); }],
+      ['was taken while the service was stopped, and it was deployed since', 'A running', async () => {
+        setAll('exited');
+        await (await service()).deployStack(STACK, undefined, true);
+      }],
+    ];
+    const cases = outdated.flatMap(([how, ran, prepare]) => unfinished.map(([what, stop]) => [how, what, ran, prepare, stop] as const));
+
+    beforeEach(async () => {
+      const { default: DockerController } = await import('../services/DockerController');
+      vi.spyOn(DockerController.prototype, 'classifyLegacyOrphansForUpdate').mockResolvedValue({ status: 'none' } as never);
+    });
+    afterEach(() => { world.tags.delete('web:A'); });
+
+    it.each(cases)('and %s, brings back what ran after %s', async (_how, _what, ran, prepare, stop) => {
+      await prepare();
+      expect(whatRuns()).toBe(ran);
+      expect(current()).toMatchObject({ gitops_generation_id: 'A' });
+      await stop();
+      expect(whatRuns()).toBe(ran);
+      world.up = failingUp;
+      expect((await apply('C', 'A')).ok).toBe(false);
+      expect(whatRuns()).toBe(ran);
+      await applies(apply, 'C', 'A');
+      expect((await rollBack()).status).toBe(200);
+      expect(whatRuns()).toBe(ran);
+    });
+
+    it.each(outdated)('and %s, brings back what ran when the repeat of a cut-short repair fails', async (_how, ran, prepare) => {
+      await prepare();
+      await stopDuringUp(async () => ({ ok: await enforce('A') === 200 }), 'A', 'A');
+      world.up = failingUp;
+      expect((await apply('A', 'A')).ok).toBe(false);
+      expect(whatRuns()).toBe(ran);
+    });
+
+    it.each(unfinished)('and holds what runs, keeps it after %s', async (_what, stop) => {
+      await applies(apply, 'B', 'A');
+      expect((await rollBack()).status).toBe(200);
+      const point = current()!.id;
+      await stop();
+      await applies(apply, 'C', 'A');
+      expect(current()?.id).toBe(point);
+      expect(await ask('A')).toBe('200 A running');
+    });
+
+    it.each([['A', 'C'], ['B', 'C'], ['B', 'B']])('leaves a service running that was started after %s was cut short before Compose, when %s fails', async (cut, next) => {
+      setAll('exited');
+      await stopsBeforeUp(() => apply(cut, 'A'));
+      setAll('running');
+      world.up = failingUp;
+      expect((await apply(next, 'A')).ok).toBe(false);
+      expect(whatRuns()).toBe('A running');
+    });
+  });
+
+  it('keeps the good point when the container the failed restore left has recovered by itself', async () => {
+    world.up = crashesTwice;
+    expect((await apply('B', 'A')).ok).toBe(false);
+    const point = current()!.id;
+    world.containers.forEach((c) => { c.state = 'running'; });
+    await applies(apply, 'B', 'A');
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+  });
+
+  it.each<[string, () => Promise<unknown>, string]>([
+    ['another image', async () => { world.tags.set('web:A', 'sha256:web:A2'); }, 'A2 running'],
+    ['an edited env file', () => editFile('.env', 'MODE=two\n'), 'A running'],
+  ])('takes a new point when both crashed and someone brought the stack up with %s since', async (_what, change, ran) => {
+    world.up = crashesTwice;
+    expect((await apply('B', 'A')).ok).toBe(false);
+    await change();
+    composeUp([]);
+    expect(whatRuns()).toBe(ran);
+    const env = fileText('.env');
+    await applies(apply, 'B', 'A');
+    world.tags.delete('web:A');
+    expect((await rollBack()).status).toBe(200);
+    expect(whatRuns()).toBe(ran);
+    expect(fileText('.env')).toBe(env);
   });
 });

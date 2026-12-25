@@ -190,10 +190,12 @@ export const GITOPS_PRUNE_CHUNK_ROWS = 5000;
 // newest row, which is the quiet-application case. Keeping every unsettled row
 // would retain attempts the store documents as staying unsettled forever.
 //
-// The newest row that says how the last operation of an active target ended is
-// kept as well, one per target. A rollback reads it to tell a node that still
-// runs the selected version from one that may not. Without it, a node that has
-// been quiet for longer than the window would be restored for no reason.
+// The newest row that says how the last operation of a target ended is kept as
+// well, one per target of a live application. A rollback reads it to tell a
+// node that still runs the selected version from one that may not. Without it,
+// a node that has been quiet for longer than the window would be restored for
+// no reason. A withdrawn target keeps its row too: it can come back without a
+// deploy, and its own record then still names the version it had.
 // idx_gitops_history_target_operation serves the newer-row probe.
 const GITOPS_HISTORY_PRUNEABLE = `created_at < ?
   AND (
@@ -204,7 +206,7 @@ const GITOPS_HISTORY_PRUNEABLE = `created_at < ?
         AND application.lifecycle_status IN ('active','creating')
     )
     -- Or this row is neither the newest one of its application, nor the last
-    -- operation of an active target.
+    -- operation of a target.
     OR (
       EXISTS (
         SELECT 1 FROM gitops_history newer
@@ -218,7 +220,6 @@ const GITOPS_HISTORY_PRUNEABLE = `created_at < ?
           SELECT 1 FROM gitops_target_current target
           WHERE target.application_id = gitops_history.application_id
             AND target.node_id = gitops_history.node_id
-            AND target.target_status = 'active'
         )
         AND NOT EXISTS (
           -- The stage named below is the one of the later row: the innermost table wins.

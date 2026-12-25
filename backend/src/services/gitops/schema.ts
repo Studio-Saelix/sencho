@@ -9,7 +9,7 @@
 /**
  * The stages that say how the last deploy, withdrawal or restore of a target
  * ended. One list for the lookup that reads them, the prune that keeps the
- * newest of them for each active target, and the partial index that serves
+ * newest of them for each target, and the partial index that serves
  * both: SQLite uses that index only for a query that repeats its condition.
  */
 export const TARGET_OPERATION_STAGE_SQL = `stage IN (

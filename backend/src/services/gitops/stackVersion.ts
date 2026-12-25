@@ -27,11 +27,35 @@ export interface StackVersion {
   containers: string[];
   /** What the last apply set out to bring, until an up of the whole stack goes through. It proves nothing. */
   next?: VersionFile;
+  /**
+   * The recovery point that holds what ran before the first apply that has not
+   * finished, or what runs when every one has. That can be seen only while
+   * nothing is under way, so it is noted then. The name of a point does not say
+   * it: one of the same version can hold an older image or a stopped service.
+   */
+  held?: HeldPoint;
 }
 
+export interface HeldPoint {
+  point: string;
+  /** The containers the stack had then, and whether each one ran. */
+  containers: Record<string, boolean>;
+}
+
+export interface StackContainer { id: string; service: string; imageId: string; isRunning: boolean }
+
+/** The record of the stack. One that cannot be read proves nothing, so it counts as none. */
 export function readStackVersion(nodeId: number, stackName: string): StackVersion | null {
   const stored = DatabaseService.getInstance().getStackVersion(nodeId, stackName);
-  return stored === null ? null : JSON.parse(stored) as StackVersion;
+  if (stored === null) return null;
+  try {
+    const record = JSON.parse(stored) as Partial<StackVersion> | null;
+    if (record?.version && Array.isArray(record.containers)) return record as StackVersion;
+  } catch {
+    // Reported below, like one of another shape.
+  }
+  console.warn('[StackVersion] The version record of %s cannot be read, so its version counts as unknown', sanitizeForLog(stackName));
+  return null;
 }
 
 export function writeStackVersion(nodeId: number, stackName: string, record: StackVersion | null): void {
@@ -44,34 +68,51 @@ export function isComposeOneOff(labels: Record<string, string> | undefined): boo
 }
 
 /** The containers of the stack, without the one-off ones. */
-export async function listStackContainerIds(nodeId: number, stackName: string): Promise<string[]> {
+export async function listStackContainers(nodeId: number, stackName: string): Promise<StackContainer[]> {
   const containers = await DockerController.getInstance(nodeId).getDocker().listContainers({
     all: true, filters: { label: [`com.docker.compose.project=${stackName}`] },
   });
-  return containers.filter((info) => !isComposeOneOff(info.Labels)).map((info) => info.Id);
+  return containers.filter((info) => !isComposeOneOff(info.Labels)).map((info) => ({
+    id: info.Id,
+    service: info.Labels?.['com.docker.compose.service'] ?? '',
+    imageId: info.ImageID,
+    isRunning: info.State === 'running',
+  }));
+}
+
+export function heldBy(point: string, containers: StackContainer[]): HeldPoint {
+  return { point, containers: Object.fromEntries(containers.map(({ id, isRunning }) => [id, isRunning])) };
+}
+
+/** Whether the stack has exactly these containers, each running or not as then. */
+export function isAsHeld(held: HeldPoint, containers: StackContainer[]): boolean {
+  return containers.length === Object.keys(held.containers).length
+    && containers.every(({ id, isRunning }) => held.containers[id] === isRunning);
 }
 
 /** Whether the stack has no container but these. Some of them can be gone. */
 export async function hasOnlyContainers(nodeId: number, stackName: string, ids: string[]): Promise<boolean> {
-  return (await listStackContainerIds(nodeId, stackName)).every((id) => ids.includes(id));
+  return (await listStackContainers(nodeId, stackName)).every(({ id }) => ids.includes(id));
 }
 
 /**
  * The version the stack is proven to have now: its compose file is on disk, and
  * the stack has no container that was not made from it. Null in every other
  * case, whatever changed it: Sencho, a shell, or another release of Sencho.
+ * A capture passes the checksum of the compose file it holds.
  */
-export async function provenVersion(nodeId: number, stackName: string): Promise<VersionFile | null> {
+export async function provenVersion(nodeId: number, stackName: string, captured?: string | null): Promise<VersionFile | null> {
   const record = readStackVersion(nodeId, stackName);
   if (!record || record.version.composeSha256 === null) return null;
-  if (await RollbackGenerationStore.composeFileSha256(nodeId, stackName) !== record.version.composeSha256) return null;
+  const composeSha256 = captured === undefined ? await RollbackGenerationStore.composeFileSha256(nodeId, stackName) : captured;
+  if (composeSha256 !== record.version.composeSha256) return null;
   return await hasOnlyContainers(nodeId, stackName, record.containers) ? record.version : null;
 }
 
 /** The containers to record after an up or a restore that went through. A stack that cannot be read proves nothing. */
-export async function containersOrNone(nodeId: number, stackName: string): Promise<string[]> {
+export async function containersOrNone(nodeId: number, stackName: string): Promise<StackContainer[]> {
   try {
-    return await listStackContainerIds(nodeId, stackName);
+    return await listStackContainers(nodeId, stackName);
   } catch (error) {
     console.warn(
       '[StackVersion] Could not list the containers of %s, so its version counts as unknown: %s',
@@ -86,10 +127,15 @@ export async function containersOrNone(nodeId: number, stackName: string): Promi
 export async function stackWentThrough(nodeId: number, stackName: string, given: string | null): Promise<void> {
   const record = readStackVersion(nodeId, stackName);
   if (!record) return;
-  const { version, next } = record;
+  const { version, next, held } = record;
   const brought = [next, version].find((file) => file && given !== null && file.composeSha256 === given);
   writeStackVersion(nodeId, stackName, brought
-    ? { version: brought, containers: await containersOrNone(nodeId, stackName) }
+    ? {
+      version: brought,
+      containers: (await containersOrNone(nodeId, stackName)).map(({ id }) => id),
+      // Whether it still holds is seen when the next apply begins.
+      ...(held && brought.generationId === version.generationId ? { held } : {}),
+    }
     // The file can be an edited one of the apply that is forgotten here.
     : { version: { ...version, fromGit: version.fromGit || next?.fromGit === true }, containers: [] });
 }
@@ -97,5 +143,6 @@ export async function stackWentThrough(nodeId: number, stackName: string, given:
 /** An up of part of a stack that had this proven version when it began went through. */
 export async function partWentThrough(nodeId: number, stackName: string): Promise<void> {
   const record = readStackVersion(nodeId, stackName);
-  if (record) writeStackVersion(nodeId, stackName, { ...record, containers: await containersOrNone(nodeId, stackName) });
+  if (!record) return;
+  writeStackVersion(nodeId, stackName, { ...record, containers: (await containersOrNone(nodeId, stackName)).map(({ id }) => id) });
 }
