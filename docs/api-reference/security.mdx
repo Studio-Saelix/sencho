@@ -298,6 +298,8 @@ HTTP 409 Conflict. The response body is parseable JSON so CI pipelines can branc
 
 A violation's `scanId` can name a scan another stack wrote first, because Sencho reuses a recent scan of the same image. Read it with [`?stack=<stackName>`](#get-a-scan) to see the verdict of the policy that blocked your stack.
 
+An image that could not be evaluated is also a violation. It carries an `error` with the reason. For a stack from Git, `imageRef` can hold the name of a service in parentheses, such as `(image of service web)`, when the image takes its name from an encrypted value or its reference cannot be read. Do not parse such a value as an image reference. See [Which project the policy reads](/features/deploy-enforcement#which-project-the-policy-reads).
+
 ### Bypassing a block
 
 Admins can bypass the gate on a per-deploy basis by passing `?ignorePolicy=true` on the deploy URL. The flag is only honored when the calling session resolves to an admin user; API tokens with observe-only, read-only, or deploy-only scope cannot bypass a policy.

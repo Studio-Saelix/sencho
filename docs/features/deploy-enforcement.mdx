@@ -63,8 +63,9 @@ On every one of these actions, Sencho:
 2. If the policy has **Block on deploy** off, lets the deploy proceed and evaluates the post-deploy scan against the policy for alerting.
 3. If **Block on deploy** is on, enumerates the stack's images with `docker compose config --images` and decides, per service, which image the operation will actually run: the registry image for anything the operation pulls, and the installed image for everything else (a digest-pinned reference, a build-only service, or an image Compose will not fetch). A registry image is resolved to its digest for the [platform the service runs](#the-platform-each-service-runs) and scanned as `repo@sha256:<platform digest>`, so a floating tag is evaluated as the image it points at now, in the variant the service will run. An installed image that names a different child than the one the daemon holds for that reference (a service `platform:`, the project's `DOCKER_DEFAULT_PLATFORM`, or a digest pin of a multi-arch index) is read from the registry for that child, addressed by the image's own digest with the platform selector, because the Docker image source Trivy uses always reads the daemon's default child. A scan whose report describes another platform is refused instead of being filed under the requested one, so a child that cannot be read is not replaced by another child's findings; the scan then fails and the evidence setting decides the deploy. Each enabled block condition (known-exploited, fixable, severity threshold) is then evaluated against the scan's non-suppressed findings.
 4. If no image matches a block condition, the deploy proceeds. A post-deploy drift scan still runs in the background.
-5. If the compose file fails to parse, enforcement fails closed: the deploy is rejected with a single synthetic violation labeled `(compose parse error)` so a malformed file cannot slip past the gate.
-6. If any image matches a block condition, the deploy is rejected with HTTP `409 Conflict` and the stack never starts. The UI opens a dialog listing the offending images and the conditions each one matched.
+5. If an image reference cannot be read, counts that image as a failed scan. See [Image references that cannot be read](#image-references-that-cannot-be-read).
+6. If the compose file fails to parse, enforcement fails closed: the deploy is rejected with a single synthetic violation labeled `(compose parse error)` so a malformed file cannot slip past the gate.
+7. If any image matches a block condition, the deploy is rejected with HTTP `409 Conflict` and the stack never starts. The UI opens a dialog listing the offending images and the conditions each one matched.
 
 Pre-flight scans are cached by digest and platform for 24 hours, so the second deploy of the same image on the same platform does not pay the full scan time, while one child of a multi-arch image cannot answer for another. A multi-arch child whose platform comes from a service's `platform:` or the project's `DOCKER_DEFAULT_PLATFORM` is scanned fresh on every deploy, and so is an installed entry that names a platform: the digest and platform key is shared with rows a scan could have written for another child, so that scan never reuses one. For the gate's own pre-flight scan there is one extra condition: the cached row must have been produced by the same Trivy vulnerability-database build the node holds now, and that build must not be past its own next-update time. A database refresh that adds a CVE to an image therefore invalidates the cached answer and the image is scanned again, instead of being allowed on findings that predate the advisory. Scans you start by hand, on a schedule, or after a deploy keep the 24-hour rule without the database-build condition, and still use the platform when the node reports it.
 
@@ -81,6 +82,20 @@ Every path that pulls is evaluated on the image it will pull:
 Nothing is pulled, tagged, or retagged to evaluate an image. The tag on the node is untouched until the operation's own pull, so a refused update leaves the node exactly as it was.
 
 After that pull and before the containers are replaced, Sencho compares the digest that was evaluated with the digest that actually landed. A tag can move between the two, so if they differ the pulled image (local by then, and not yet running) is evaluated on its own merits. A block at that point stops the operation with the previous containers still running. The platform variant is chosen before the pull, so the child that lands is the one the gate scanned, and an image that moved is evaluated again as that same variant.
+
+### Which project the policy reads
+
+The policy judges the project the operation runs:
+
+- For most operations that is the stack folder, with its Compose files, env files and active profiles.
+- A deploy from Git with [encrypted files](/features/git-secrets) runs a decrypted copy. The policy reads the images, the active profiles (`COMPOSE_PROFILES`), the `pre_start` hooks, the pull policies and the platforms from that copy, and Sencho removes the copy when the run ends.
+- A version from Git that is accepted automatically is judged before its files reach the stack folder, from the staged version. For a Git-managed Blueprint that covers the services of every profile, because each node activates its own.
+
+An image can take its name from an encrypted value. Sencho names such an image by the service that runs it, for example `(image of service web)` or `(hook image of service web)`, in the block message, the alert, the Audit Log and the scan the policy stores. When Sencho cannot scan or resolve one, the reason leaves the details out. An image whose full reference is in plain text in the repository keeps its name.
+
+### Image references that cannot be read
+
+Sometimes the text left after Compose fills in the variables is not an image reference Sencho can scan: for example, a variable is empty, so `web:${TAG}` becomes `web:`, or its value holds a space. Sencho scans the other images and treats this one as a failed scan, so [Evidence availability](#evidence-availability) decides: **Scan failed** when you start the operation, or **Candidate not evaluated** for an automatic operation that pulls. Both block by default. The message names the image, or its service for a stack from Git, and says what to do next: correct the image or its variables in the Compose files, or deploy a stack with encrypted files through Git apply.
 
 ### The platform each service runs
 
@@ -105,7 +120,7 @@ A block policy can only block on what it managed to find out. When the scanner c
 | Setting | Applies when | Default | Allow | Warn | Block |
 |---|---|---|---|---|---|
 | **Scanner unavailable** | The vulnerability scanner is not installed or not responding on this node. | Allow | Deploy proceeds, with a warning alert once per hour per stack. | Deploy proceeds, with a warning alert. | The deploy is rejected. |
-| **Scan failed** | A scan started for an image and did not finish. | Block | Deploy proceeds. | Deploy proceeds, with a warning alert. | The deploy is rejected. |
+| **Scan failed** | A scan started for an image and did not finish, or the image reference cannot be read. | Block | Deploy proceeds. | Deploy proceeds, with a warning alert. | The deploy is rejected. |
 | **Candidate not evaluated** | The image an automatic update, scheduled run, webhook, or Git-managed source would run cannot be evaluated. | Block | The operation proceeds. | The operation proceeds, with a warning alert. | The operation is held. |
 
 Some details worth knowing:
@@ -203,6 +218,12 @@ Neither drift mechanism blocks, stops, or quarantines a running stack automatica
   </Accordion>
   <Accordion title="The block dialog says (compose parse error)">
     Enforcement fails closed when the compose file cannot be parsed. The synthetic `(compose parse error)` violation prevents a malformed file from slipping past the gate. Open the stack's [file explorer](/features/stack-file-explorer) and fix the YAML; the deploy succeeds once the file parses cleanly and every image clears the threshold.
+  </Accordion>
+  <Accordion title="The block dialog says Sencho could not read the image reference">
+    The reference of that image is not valid once its variables are filled in. Check that every variable in the service's `image:` line has a value in the stack's `.env` or [project environment files](/features/environment-guardrails#project-environment-file), and that the tag uses only letters, digits, `.`, `_` and `-` and ends with a letter or a digit. When the message says the stack's files are encrypted, deploy from **Git Source** with **Deploy after apply** instead. See [Image references that cannot be read](#image-references-that-cannot-be-read).
+  </Accordion>
+  <Accordion title="The block dialog names a service instead of an image">
+    A row such as `(image of service web)` stands for an image whose name can come from an encrypted value, or whose reference cannot be read in a stack from Git. Find the image in that service's `image:` line and the variables it uses.
   </Accordion>
   <Accordion title="The auto-update scheduler skipped a stack I expected to roll forward">
     A scheduled auto-update that pulls an image violating a matching policy is skipped, not blocked with a 409. The skip is announced through a `scan_finding` warning alert naming the policy and the offending images. To unblock the schedule, either upgrade the image to a compliant version or relax the policy threshold for that stack.
