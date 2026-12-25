@@ -4613,7 +4613,20 @@ paths:
                 code: restore_link_refused
                 failureClass: pre_mutation
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: The rollback failed. When a file backup was restored and the rollback failed before any container changed, the previous files are put back and `failureClass` is `pre_mutation`, or `post_mutation` when a file could not be put back.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                  failureClass:
+                    type: string
+                    enum: [pre_mutation, post_mutation]
 
   /api/stacks/{stackName}/backup:
     get:

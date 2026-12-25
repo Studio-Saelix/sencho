@@ -6,6 +6,7 @@ import {
   dockerEndpointRefusal,
   isRecord,
   isSelfStackProtectedResponse,
+  parseRefusalThatLeftChanges,
   parseStackActionError,
   parseStackOpInProgress,
   parseTakeDownConfirmation,
@@ -2288,7 +2289,10 @@ export function useStackActions(options: UseStackActionsOptions) {
           }
           const blockedBy = tryOpenPolicyBlock(rawBody, stackName, stackFile, 'rollback', opNodeId);
           if (blockedBy) {
-            toast.error(`Rollback blocked by policy "${blockedBy}"`);
+            // The dialog explains the block, not that some files are not back.
+            const leftChanges = parseRefusalThatLeftChanges(rawBody);
+            if (leftChanges) toast.error(leftChanges, { duration: 30_000 });
+            else toast.error(`Rollback blocked by policy "${blockedBy}"`);
             return;
           }
         }

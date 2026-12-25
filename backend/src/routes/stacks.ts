@@ -3781,6 +3781,9 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
   // finally fires.
   if (!tryAcquireStackOpLock(req, res, stackName, 'rollback')) return;
   let revertRestore: (() => Promise<void>) | null = null;
+  // Set once nothing can refuse the deploy any more: from then on the restored
+  // files are what the containers may run, so they stay.
+  let upStarted = false;
   let backupFileLease: { release(): void } | null = null;
   // Undoes the restore a refusal leaves behind, then words the refusal.
   const undoAndDescribe = (message: string) => (
@@ -3952,7 +3955,10 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       stackName,
       getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
       false,
-      req.deployContext ?? { source: 'rollback', actor: req.user?.username ?? null },
+      {
+        ...(req.deployContext ?? { source: 'rollback', actor: req.user?.username ?? null }),
+        beforeUp: () => { upStarted = true; },
+      },
       pulledDeployCandidateVerification(req, res, stackName, req.nodeId),
     );
     invalidateNodeCaches(req.nodeId);
@@ -4038,6 +4044,14 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     }
     const message = getErrorMessage(error, 'Rollback failed.');
     notifyActionFailure('rollback', stackName, error, req.user?.username ?? 'system');
+    if (revertRestore && !upStarted) {
+      // Failed before Compose ran (a required variable that is not set, a
+      // registry sign-in, a restore that stopped part way), so the containers
+      // still run the previous files and those are put back.
+      const described = await undoAndDescribe(message);
+      if (!res.headersSent) res.status(500).json({ failureClass: 'pre_mutation', ...described });
+      return;
+    }
     if (!res.headersSent) {
       // A compensation failure classified by the service rides out even on
       // this generic path: the hub restoring through this node must get the

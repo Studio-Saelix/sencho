@@ -45,19 +45,24 @@ export class RestoreLinkRefusedError extends Error {
   }
 }
 
+/** Why the undo of a refused rollback leaves one file as it found it. */
+export class RestoreEntryChangedError extends Error {
+  constructor(reason = 'is no longer the file or link it was before') {
+    super(reason);
+    this.name = 'RestoreEntryChangedError';
+  }
+}
+
 /**
  * Thrown by the undo of a refused rollback when some files are not back as they
  * were. Every other file is. Unlike the refusal above, it always means that the
  * stack folder is not what it was before the rollback.
  */
 export class RestoreUndoIncompleteError extends Error {
-  /**
-   * `failures` holds what stopped each file, by path relative to the stack
-   * folder: the error, or the reason in words.
-   */
+  /** `failures` holds what stopped each file, by path relative to the stack folder. */
   constructor(failures: ReadonlyMap<string, unknown>) {
     const reason = (cause: unknown): string => {
-      if (typeof cause === 'string') return cause;
+      if (cause instanceof RestoreEntryChangedError) return cause.message;
       if (cause instanceof RestoreLinkRefusedError) return DESTINATION_TEXT[cause.destination];
       return `failed with ${(cause as NodeJS.ErrnoException | null)?.code ?? 'an unknown error'}`;
     };

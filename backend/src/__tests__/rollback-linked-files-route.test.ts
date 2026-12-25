@@ -194,6 +194,17 @@ describe('rollback from the backup slot', () => {
     expectRefused(await rollback(), before, /^The stack folder is reached through a link into another stack/);
   });
 
+  it.each([
+    ['the backup slot', async () => rollback()],
+    ['a delivered source', async () => { await deliver({ 'compose.yaml': OLD }); return deliveredRollback(); }],
+  ])('writes nothing from %s when the stack folder is a link out of the compose folder', async (_name, send) => {
+    await captureSlot();
+    put('../outside/live/compose.yaml', LIVE);
+    link('a', '../outside/live');
+    const before = listing();
+    expectRefused(await send(), before, /^The stack folder is reached through a link that leaves the compose folder/);
+  });
+
   it('follows a chain of links to its end', async () => {
     await captureSlot();
     fs.mkdirSync(at('shared'));
@@ -461,11 +472,132 @@ describe('putting the files back after a refused rollback', () => {
     expect(alerts.mock.calls[0][2]).toContain('"compose.yaml" is reached through a link that leaves the compose folder');
   });
 
-  it('leaves a link into another stack alone when it holds what was captured', async () => {
+  it.each([
+    ['into another stack', '../b/compose.yaml', 'is reached through a link into another stack'],
+    ['into a shared folder', '../shared/same.yaml', 'is no longer the file or link it was before'],
+  ])('says so when a file has become a link %s, even one that holds the same content', async (_name, target, reason) => {
     put('a/compose.yaml', OTHER);
-    await refuseWith('data restore', () => link('a/compose.yaml', '../b/compose.yaml'));
+    put('shared/same.yaml', OTHER);
+    const before = listing();
+    await refuseWith('data restore', () => link('a/compose.yaml', target));
+    expect((await rollback()).body.failureClass).toBe('post_mutation');
+    expect(listing()).toEqual({ ...before, [at('a/compose.yaml')]: `-> ${target}` });
+    expect(alerts.mock.calls[0][2]).toContain(`"compose.yaml" ${reason}`);
+  });
+
+  it.each([
+    ['a file has become a link', () => link('a/compose.yaml', '../shared/other.yaml'), { 'a/compose.yaml': '-> ../shared/other.yaml' }],
+    ['a link was pointed elsewhere', () => link('a/.env', '../shared/other.env'), { 'a/.env': '-> ../shared/other.env' }],
+    ['a link was replaced by a file', () => { fs.rmSync(at('a/.env')); put('a/.env', 'TAG=mine\n'); }, { 'a/.env': 'TAG=mine\n' }],
+  ])('writes nothing into a shared folder and says so when %s while the rollback ran', async (_name, meanwhile, changed) => {
+    put('shared/app.env', 'TAG=old\n');
+    put('shared/other.env', 'TAG=other\n');
+    put('shared/other.yaml', OTHER);
+    link('a/.env', '../shared/app.env');
+    await captureSlot();
+    put('a/compose.yaml', LIVE);
+    const before = listing();
+    await refuseWith('data restore', meanwhile);
+    const res = await rollback();
+    expect(listing()).toEqual({ ...before, ...Object.fromEntries(Object.entries(changed).map(([rel, now]) => [at(rel), now])) });
+    expect(res.body.failureClass).toBe('post_mutation');
+    expect(alerts).toHaveBeenCalledTimes(1);
+    expect(alerts.mock.calls[0][2]).toContain(`"${Object.keys(changed)[0].slice(2)}" is no longer the file or link it was before`);
+  });
+
+  it('puts a link back that the restore replaced by copying through another link to it', async () => {
+    fs.mkdirSync(at('shared'));
+    put('shared/base.yaml', LIVE);
+    link('a/docker-compose.yml', '../shared/base.yaml');
+    link('a/compose.yaml', 'docker-compose.yml');
+    const before = listing();
+    let replaced = false;
+    await refuseWith('data restore', () => { replaced = fs.lstatSync(at('a/docker-compose.yml')).isFile(); });
     expect((await rollback()).body.failureClass).toBe('pre_mutation');
-    expect(read('b/compose.yaml')).toBe(OTHER);
+    expect(replaced).toBe(true);
+    expect(listing()).toEqual(before);
+    expect(alerts).not.toHaveBeenCalled();
+  });
+
+  it('never removes a new file from a shared folder that a folder of the stack was pointed at', async () => {
+    fs.mkdirSync(at('a/conf'));
+    await selectEnvFiles(['conf/new.env']);
+    await refuseWith('data restore', () => {
+      put('shared/new.env', 'S=1\n');
+      link('a/conf', '../shared');
+    });
+    expect((await rollback()).body.failureClass).toBe('post_mutation');
+    expect(read('shared/new.env')).toBe('S=1\n');
+  });
+
+  it('never removes a new file of another stack behind a folder that was linked all along', async () => {
+    fs.mkdirSync(at('b/conf'));
+    link('a/conf', '../b/conf');
+    await selectEnvFiles(['conf/new.env']);
+    await refuseWith('data restore', () => put('b/conf/new.env', 'B=1\n'));
+    expect((await rollback()).body.failureClass).toBe('post_mutation');
+    expect(read('b/conf/new.env')).toBe('B=1\n');
+  });
+
+  it.each(Object.keys(sources) as Array<keyof typeof sources>)('leaves everything as it was when %s is restored and the deploy fails before it changes a container', async (source) => {
+    put('a/compose.yaml', LIVE);
+    const before = listing();
+    let restored = '';
+    mockDeployStack.mockImplementationOnce(async () => {
+      restored = read('a/compose.yaml');
+      throw new Error('Deploy blocked: required environment variable TAG is missing');
+    });
+    const res = await sources[source]();
+    expect(restored).toBe(OLD);
+    expect(listing()).toEqual(before);
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: 'Deploy blocked: required environment variable TAG is missing', failureClass: 'pre_mutation' });
+    expect(alerts).toHaveBeenCalledTimes(1);
+  });
+
+  it('says so when such a failure leaves a file that could not be put back', async () => {
+    put('a/compose.yaml', LIVE);
+    mockDeployStack.mockImplementationOnce(async () => {
+      link('a/compose.yaml', '../b/compose.yaml');
+      throw new Error('registry sign-in failed');
+    });
+    const res = await rollback();
+    expect(res.body.failureClass).toBe('post_mutation');
+    expect(res.body.error).toMatch(/^registry sign-in failed .*could not be put back/);
+  });
+
+  it('keeps the restored files when the deploy fails after it started changing containers', async () => {
+    put('a/compose.yaml', LIVE);
+    mockDeployStack.mockImplementationOnce(async (...args: unknown[]) => {
+      (args[3] as { beforeUp: () => void }).beforeUp();
+      throw new Error('container exited');
+    });
+    const res = await rollback();
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: 'container exited' });
+    expect(read('a/compose.yaml')).toBe(OLD);
+  });
+
+  it('leaves everything as it was when the restore itself stops part way', async () => {
+    put('a/.env', 'TAG=old\n');
+    await captureSlot();
+    put('a/compose.yaml', LIVE);
+    put('a/.env', 'TAG=live\n');
+    const before = listing();
+    const copy = fs.promises.copyFile;
+    const copied: string[] = [];
+    const failing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to) => {
+      if (copied.length === 1) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      copied.push(String(to));
+      await copy(from, to);
+    });
+    const res = await rollback();
+    failing.mockRestore();
+    expect(copied).toHaveLength(1);
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: 'disk full', failureClass: 'pre_mutation' });
+    expect(mockDeployStack).not.toHaveBeenCalled();
+    expect(listing()).toEqual(before);
   });
 
   it('puts the content of a shared file back through its link', async () => {
@@ -500,22 +632,37 @@ describe('putting the files back after a refused rollback', () => {
     expect(read('b/conf/new.env')).toBe('B=1\n');
   });
 
-  it('removes a file the restore created through a link, and only then judges the others', async () => {
+  it.each([
+    ['before', 'compose.yaml', 'docker-compose.yml'],
+    ['after', 'docker-compose.yml', 'compose.yaml'],
+  ])('removes a file the restore created through a link, and only then judges the one %s it', async (_name, kept, created) => {
     // Creating shared/compose.yaml makes the shared folder a stack until it is gone again.
     put('shared/compose.yaml', OLD);
-    put('shared/app.env', 'TAG=old\n');
-    put('a/docker-compose.yml', OLD);
-    link('a/compose.yaml', '../shared/compose.yaml');
-    link('a/.env', '../shared/app.env');
+    put('shared/base.yaml', OLD);
+    link(`a/${created}`, '../shared/compose.yaml');
+    link(`a/${kept}`, '../shared/base.yaml');
     await captureSlot();
     fs.rmSync(at('shared/compose.yaml'));
-    put('shared/app.env', 'TAG=live\n');
+    put('shared/base.yaml', LIVE);
     const before = listing();
     let written = '';
-    await refuseWith('data restore', () => { written = read('shared/compose.yaml') + read('shared/app.env'); });
+    await refuseWith('data restore', () => { written = read('shared/compose.yaml') + read('shared/base.yaml'); });
     expect((await rollback()).body.failureClass).toBe('pre_mutation');
-    expect(written).toBe(`${OLD}TAG=old\n`);
+    expect(written).toBe(OLD + OLD);
     expect(listing()).toEqual(before);
+  });
+
+  it.each([
+    ['another stack', 'b/prod.env', 'is reached through a link into another stack'],
+    ['a file outside the compose folder', '../outside/prod.env', 'is reached through a link that leaves the compose folder'],
+  ])('never writes into %s when a linked file changed there while the rollback ran', async (_name, rel, reason) => {
+    put(rel, 'P=1\n');
+    link('a/prod.env', `../${rel}`);
+    await selectEnvFiles(['prod.env']);
+    await refuseWith('data restore', () => put(rel, 'P=2\n'));
+    expect((await rollback()).body.failureClass).toBe('post_mutation');
+    expect(read(rel)).toBe('P=2\n');
+    expect(alerts.mock.calls[0][2]).toContain(`"prod.env" ${reason}`);
   });
 
   it('keeps a file changed since the restore created it through a link, and says so', async () => {
