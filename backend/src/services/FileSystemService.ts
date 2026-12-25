@@ -362,10 +362,11 @@ const EXPLORER_PROTECTED_STACK_FILES = new Set([
   '.blueprint.json',
 ]);
 
-// Bookkeeping markers Sencho writes into the backup slot. They are never copied
+// What the backup slot holds besides the backed-up files. It is never copied
 // back into the stack directory on restore: `.timestamp` records when the backup
-// was taken; `.checksums` is the integrity manifest verified before a restore.
-const BACKUP_MARKER_FILES = new Set(['.timestamp', '.checksums']);
+// was taken; `.checksums` is the integrity manifest verified before a restore;
+// `generations` is the folder RollbackGenerationStore keeps recovery points in.
+const BACKUP_MARKER_FILES = new Set(['.timestamp', '.checksums', 'generations']);
 
 // Compose filenames Sencho recognizes as a managed stack, in the resolution
 // order Compose itself uses. Used by getStacks / hasComposeFile /

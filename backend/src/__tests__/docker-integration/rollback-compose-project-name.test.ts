@@ -436,6 +436,53 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     });
   });
 
+  describe('when the stack still has a file backup from a version before recovery points', () => {
+    /** What such a version left behind: the files as they are now, in the stack's backup folder. */
+    async function fileBackup(stack: string): Promise<void> {
+      const { FileSystemService } = await import('../../services/FileSystemService');
+      await FileSystemService.getInstance(1).backupStackFiles(stack);
+    }
+
+    async function expectRolledBackToV1(stack: string): Promise<void> {
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(running(stack).map((c) => c.image)).toEqual([imageId(GOOD_V1)]);
+    }
+
+    it('restores it when the first deploy with recovery points failed', async () => {
+      const stack = `${RUN}fb`;
+      await editorStack(stack, composeText(null, GOOD_V1));
+      const dir = path.join(process.env.COMPOSE_DIR!, stack);
+      docker(['compose', '--project-directory', dir, '-f', path.join(dir, 'compose.yaml'), 'up', '-d']);
+      await fileBackup(stack);
+      await save(stack, composeText(null, `127.0.0.1:1/${RUN}-missing:1`).replace('pull_policy: never', 'pull_policy: always'));
+      expect((await call('post', `/${stack}/deploy`, {})).status).toBe(500);
+
+      await expectRolledBackToV1(stack);
+    });
+
+    it('restores it when the recovery point was released', async () => {
+      const stack = `${RUN}fr`;
+      const api = (method: 'get' | 'post' | 'patch', url: string) => request(app)[method](`/api${url}`).set('Cookie', cookie);
+      expect((await api('patch', '/settings').send({ health_gate_enabled: '0' })).status).toBe(200);
+      await editorStack(stack, composeText(null, GOOD_V1));
+      await deploy(stack);
+      await fileBackup(stack);
+      await save(stack, composeText(null, GOOD_V2));
+      await deploy(stack);
+      const listed = await api('get', '/system/rollback/generations');
+      expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+      const point = (listed.body as Array<{ id: string; stackName: string; isCurrent: boolean }>)
+        .find((entry) => entry.stackName === stack && entry.isCurrent)!;
+      const released = await api('post', `/system/rollback/generations/${point.id}/release`).send({});
+      expect(released.status, JSON.stringify(released.body)).toBe(200);
+      expect((await api('patch', '/settings').send({ health_gate_enabled: '1' })).status).toBe(200);
+
+      await expectRolledBackToV1(stack);
+    });
+  });
+
   describe('when a commit renamed the project and its previous containers are gone', () => {
     async function renamedStack(stack: string): Promise<string[]> {
       await gitStack(stack, { 'compose.yaml': composeText(`${stack}-one`, BASE_IMAGE, [STAY_UP]) }, false);
