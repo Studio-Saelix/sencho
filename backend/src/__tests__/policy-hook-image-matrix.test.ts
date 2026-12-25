@@ -160,9 +160,9 @@ const compose = {
     for (const { image, policy, platform } of jobs) {
       const runs = platform ?? fallback ?? NODE;
       if (compose.pulls(policy, image, false, !node.get(image)?.variants.includes(runs))) compose.pullImage(image, runs);
+      // `up` registers a job that has no image to run, and it then starts nothing.
       const held = node.get(image);
-      if (!held?.variants.includes(runs)) throw new Error(`no ${runs} of ${image}`);
-      started.push(contentOf(held, runs));
+      if (held?.variants.includes(runs)) started.push(contentOf(held, runs));
     }
   },
 };
@@ -451,11 +451,12 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('a 
       registry.set(X, { index: moved ? NEW : OLD, variants: [NODE, OTHER] });
       refused = new Set([bad]);
       const before = new Map(node);
-      // A deploy pulls the image for the node before `up`, which can replace the variant of a job that never pulls.
-      const composeStarts = await execute(operation, null, false) === 'started' && !(operation === 'deploy' && job === 'never');
-      node = before;
+      const composeStarts = await execute(operation, null, false) === 'started';
+      node = new Map(before);
       const { outcome } = await run(operation);
-      if (started.some((content) => refused.has(content)) || (bad === 'none' && composeStarts && outcome !== 'started')) wrong.push(JSON.stringify({ projectPlatform, variants, moved, bad: bad.slice(7, 9) + bad.slice(-6), outcome }));
+      const ran = started;
+      if (ran.some((content) => refused.has(content)) || (bad === 'none' && composeStarts && outcome !== 'started')
+        || (outcome !== 'started' && await completesWithoutHookChecks(operation, before))) wrong.push(JSON.stringify({ projectPlatform, variants, moved, bad: bad.slice(7, 9) + bad.slice(-6), outcome }));
     }
     expect(wrong).toEqual([]);
   });

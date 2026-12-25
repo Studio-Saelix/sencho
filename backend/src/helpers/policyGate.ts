@@ -13,7 +13,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { heldImage } from '../services/candidateImage';
+import { heldImage, heldVariants } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
@@ -337,7 +337,9 @@ export async function verifyPulledCandidates(
     const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
     if (hook) {
       const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
-      const undecided = hook.variants.filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
+      const onNode = hook.ifHeld.length > 0 && held?.id ? await heldVariants(nodeId, held.id) ?? [held.platform] : [];
+      const variants = [...hook.variants, ...hook.ifHeld.filter((variant) => onNode.includes(variantOf(variant)))];
+      const undecided = [...new Set(variants)].filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
         decided.platform === variantOf(variant) && holds(decided.digests)));
       // What Docker picks is checked once when a service names that variant.
       checks.push(...undecided

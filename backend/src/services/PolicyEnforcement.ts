@@ -219,6 +219,8 @@ export interface HookImage {
     variants: Array<string | null>;
     /** The images the decision covers: a digest that names the image, and the variant of it. */
     decided: Array<{ digests: string[]; platform: string | null }>;
+    /** The variants of jobs that never pull. One the node does not hold then does not start. */
+    ifHeld: string[];
     /** `compose pull` of the service that owns the hook fails for it: a local ID names it, or a service builds it. */
     unpullable?: true;
 }
@@ -699,8 +701,8 @@ async function planCandidates(
     };
     /**
      * The jobs that run the image of a hook. A job pulls it with its own policy,
-     * for its own platform, after the services start. It starts a variant that is
-     * on the node by then (`held`), or one it pulls (`pulls`).
+     * for its own platform, after the services start. It can start the variant
+     * the node holds now (`held`), or one it pulls (`pulls`).
      */
     const jobs = await Promise.all((platforms.jobs ?? []).map(async (job) => {
         const held = heldHookImages.get(job.image);
@@ -708,7 +710,7 @@ async function planCandidates(
         const holds = variants.includes(keyOf(job.platform));
         const policy = normalizedPullPolicy(job.pullPolicy);
         const ifMissing = ['', 'missing', 'if_not_present', 'build'].includes(policy);
-        return { ...job, held: holds || policy === 'never', pulls: policy !== 'never' && !(ifMissing && holds) };
+        return { ...job, held: holds && policy !== 'always', never: policy === 'never', pulls: policy !== 'never' && !(ifMissing && holds) };
     }));
     // An update of one service pulls and starts nothing of the others, but it
     // does register the jobs.
@@ -1083,16 +1085,17 @@ async function planCandidates(
     for (const [ref, held] of heldHookImages) {
         const users = [
             ...starting.filter((service) => service.image === ref),
-            ...jobs.filter((job) => job.image === ref && job.held),
+            ...jobs.filter((job) => job.image === ref && job.held && !job.never),
         ];
-        const variants = users.flatMap(({ platform }): Array<string | null> => {
+        const variantsOf = (runners: Array<{ platform: string | null }>) => runners.flatMap(({ platform }): Array<string | null> => {
             const effective = effectiveServicePlatform(platform, nodePlatform);
             if (!effective.ok) return [];
             return [platform && effective.platform ? platformKey(effective.platform) : null];
         });
         hookImages.push({
             ref,
-            variants: [...new Set([...variants, null])],
+            variants: [...new Set([...variantsOf(users), null])],
+            ifHeld: variantsOf(jobs.filter((job) => job.image === ref && job.never)).filter((variant) => variant !== null),
             decided: (plan.get(ref) ?? []).flatMap((entry) => {
                 if (entry.kind === 'unresolved' || (entry.kind === 'installed' && entry.unproven)) return [];
                 const digests = entry.kind === 'candidate'
