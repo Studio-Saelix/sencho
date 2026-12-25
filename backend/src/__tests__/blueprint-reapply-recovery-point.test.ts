@@ -20,6 +20,7 @@ import path from 'path';
 import { existsSync, promises as fsPromises, readFileSync } from 'fs';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import { parse as parseYaml } from 'yaml';
 import { inlineBlueprintSource } from '../services/gitops/generationSource';
 import { generationFixture } from './helpers/gitopsFixtures';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
@@ -63,26 +64,34 @@ const imageOf = (args: readonly string[]) => {
   return (/image:\s*"?([^"\s]+)/.exec(text) ?? [])[1] ?? 'none';
 };
 
+type Services = Record<string, { image?: string; scale?: number }>;
+const servicesOf = (text: string): Services => (parseYaml(text) as { services?: Services } | null)?.services ?? {};
+
 /**
- * `docker compose up`: keep the container whose configuration is unchanged,
- * replace any other. One an earlier up created and never started stays that
- * way, and the up still succeeds. A service at scale 0 keeps no container.
+ * `docker compose up` of these services, or of all of them: keep the container
+ * whose configuration is unchanged, replace any other. One an earlier up
+ * created and never started stays that way, and the up still succeeds. A
+ * service at scale 0 keeps no container, and neither does one the file lacks.
  */
-function composeUp(args: readonly string[]): void {
-  if (/scale: 0/.test(overrideOf(args) ?? '')) {
-    world.containers = [];
-    return;
+function composeUp(args: readonly string[], only?: string[]): void {
+  const [file, override] = [servicesOf(fileText('compose.yaml')), servicesOf(overrideOf(args) ?? '')];
+  const known = Object.keys({ ...file, ...override });
+  const named = only ?? args.slice(args.lastIndexOf('up') + 1).filter((arg) => known.includes(arg));
+  if (named.length === 0) world.containers = world.containers.filter((c) => known.includes(c.service ?? 'web'));
+  for (const service of named.length > 0 ? named : known) {
+    const others = world.containers.filter((c) => (c.service ?? 'web') !== service);
+    if (override[service]?.scale === 0) {
+      world.containers = others;
+      continue;
+    }
+    const ref = override[service]?.image ?? file[service]?.image ?? 'none';
+    const image = world.tags.get(ref) ?? `sha256:${ref}`;
+    const config = `${image}|${JSON.stringify(file[service])}|${fileText('.env')}`;
+    const kept = world.containers.find((c) => (c.service ?? 'web') === service && c.config === config);
+    if (kept && kept.state !== 'created') kept.state = 'running';
+    world.created += 1;
+    world.containers = [...others, kept ?? { id: `container-${world.created}`, image, config, state: 'running', service }];
   }
-  const image = imageOf(args);
-  const config = `${world.tags.get(image) ?? image}|${fileText('compose.yaml')}|${fileText('.env')}`;
-  const kept = world.containers.find((c) => c.config === config);
-  if (kept) {
-    if (kept.state !== 'created') kept.state = 'running';
-    world.containers = world.containers.filter((c) => c === kept || (c.service ?? 'web') !== 'web');
-    return;
-  }
-  world.created += 1;
-  world.containers = [{ id: `container-${world.created}`, image: world.tags.get(image) ?? `sha256:${image}`, config, state: 'running' }];
 }
 
 vi.mock('child_process', async () => {
@@ -112,7 +121,7 @@ vi.mock('child_process', async () => {
           child.stderr.emit('data', Buffer.from(world.refusal));
           code = 1;
         }
-        child.stdout.emit('data', Buffer.from(JSON.stringify({ name: STACK, services: world.services ?? { web: { image: imageOf([]) } } })));
+        child.stdout.emit('data', Buffer.from(JSON.stringify({ name: STACK, services: world.services ?? servicesOf(fileText('compose.yaml')) })));
         child.emit('close', code);
       });
       return child;
@@ -2095,11 +2104,16 @@ describe('a rollout after one that Sencho stopped while Compose ran', () => {
     await expectRollbackReturnsA();
   });
 
-  it.each<[string, () => void]>([
-    ['replaced the container', () => composeUp([])],
-    ['created the container that replaces the old one', successorCreated],
-  ])('takes a point of what is there, which names no version, when Compose had %s', async (_what, partial) => {
-    await stopDuringUp(apply, 'B', 'A', partial);
+  it('keeps the point of A when the container Compose had created to replace the old one never ran', async () => {
+    await stopDuringUp(apply, 'B', 'A', successorCreated);
+    const point = current()!.id;
+    await applies(apply, 'C', 'A');
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+  });
+
+  it('takes a point of what is there, which names no version, when Compose had replaced the container', async () => {
+    await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
     const point = current()!.id;
     await applies(apply, 'C', 'A');
     expect(current()?.id).not.toBe(point);
@@ -3072,13 +3086,17 @@ describe.each<[string, Apply]>([
       expect(whatRuns()).toBe('A running');
     });
 
-    it('keeps the service running and an env file that was edited since B was cut short', async () => {
-      await stopDuringUp(apply, 'B', 'A');
+    it.each<[string, () => Promise<unknown>]>([
+      ['before Compose', () => stopsBeforeUp(() => apply('B', 'A'))],
+      ['during the up', () => stopDuringUp(apply, 'B', 'A')],
+    ])('keeps the service running and an env file that was edited since B was cut short %s', async (_when, stop) => {
+      await stop();
       const point = current()!.id;
       await editFile('.env', 'MODE=two\n');
       await fails('B');
       expect(whatRuns()).toBe('A running');
       expect(fileText('.env')).toBe('MODE=two\n');
+      expect(fileText('compose.yaml')).toBe(compose('B'));
       expect(current()?.id).toBe(point);
     });
 
@@ -3325,5 +3343,115 @@ describe.each<[string, Apply]>([
     expect((await rollBack()).status).toBe(200);
     expect(whatRuns()).toBe(ran);
     expect(fileText('.env')).toBe(env);
+  });
+});
+
+describe('a stack with several services, when the rollout after one that was cut short fails', () => {
+  /** `web` and `worker` change with every version and `db` never does. Only A has `old`, and only B has `extra`. */
+  const several = (version: string) => {
+    const only: Record<string, string> = { A: 'old', B: 'extra' };
+    return ['web', 'worker', ...(only[version] ? [only[version]] : [])]
+      .reduce((text, service) => `${text}  ${service}:\n    image: ${service}:${version}\n`, 'services:\n  db:\n    image: db:one\n');
+  };
+  const apply: Apply = (version, running) => onRemoteNode(version, running, several(version));
+  const service = (name: string) => world.containers.find((c) => c.service === name)!;
+  const images = () => world.containers.map((c) => `${c.image.replace('sha256:', '')} ${c.state}`).sort();
+  /** The compose file on disk, and for each service its image, its state and what it was made from. */
+  const project = () => ({
+    file: fileText('compose.yaml'),
+    services: world.containers.map((c) => `${c.service} ${c.state} ${c.config}`).sort(),
+  });
+  const remove = (name: string) => { world.containers = world.containers.filter((c) => c.service !== name); };
+  const updateByHand = async (name: string) => {
+    const { image } = servicesOf(fileText('compose.yaml'))[name];
+    world.tags.set(image!, `sha256:${image}2`);
+    await (await import('../services/ComposeService')).ComposeService.getInstance(nodeId).updateService(STACK, name, false);
+    expect(service(name).image).toBe(`sha256:${image}2`);
+  };
+  const fails = async (version: string) => {
+    world.up = failingUp;
+    expect((await apply(version, 'A')).ok).toBe(false);
+  };
+
+  beforeEach(async () => {
+    const { default: DockerController } = await import('../services/DockerController');
+    vi.spyOn(DockerController.prototype, 'classifyLegacyOrphansForUpdate').mockResolvedValue({ status: 'none' } as never);
+    await editFile('compose.yaml', several('A'));
+    composeUp([]);
+    provenToRun('A');
+    await backup();
+  });
+  afterEach(() => { for (const version of ['A', 'B']) world.tags.delete(`worker:${version}`); });
+
+  const beforeCompose = () => stopsBeforeUp(() => apply('B', 'A'));
+  const changes: [string, () => unknown][] = [
+    ['nothing changed since', () => undefined],
+    ['one service stopped since', () => { service('worker').state = 'exited'; }],
+    ['the service B drops is gone', () => remove('old')],
+    ['one service was updated by hand', () => updateByHand('worker')],
+    ['one service was updated by hand and another stopped', async () => { await updateByHand('worker'); service('web').state = 'exited'; }],
+    ['one service was replaced by hand', () => { Object.assign(service('worker'), { id: 'by-hand', image: 'sha256:worker:X', config: 'by hand' }); }],
+  ];
+  const cuts: [string, () => Promise<unknown>, typeof changes][] = [
+    ['before Compose', beforeCompose, changes],
+    ['before it had stopped anything', () => stopDuringUp(apply, 'B', 'A'), changes.slice(0, 3)],
+    ['after it had removed a service', () => stopDuringUp(apply, 'B', 'A', () => remove('web')), changes.slice(0, 3)],
+    ['after it had created a service and not started it', () => stopDuringUp(apply, 'B', 'A', () => {
+      composeUp([], ['web']);
+      service('web').state = 'created';
+    }), changes.slice(0, 3)],
+  ];
+  it.each(cuts.flatMap(([when, cut, since]) => since.flatMap(([what, change]) => (
+    ['A', 'B', 'C'].map((next) => [next, when, what, cut, change] as const)
+  ))))('puts all of A back when %s fails after B was cut short %s and %s', async (next, _when, _what, cut, change) => {
+    const [before, point] = [project(), current()!.id];
+    expect(before.services).toHaveLength(4);
+    await cut();
+    await change();
+    await fails(next);
+    expect(project()).toEqual(before);
+    expect(current()?.gitops_generation_id).toBe('A');
+    expect(current()?.id).not.toBe(point);
+    service('web').state = 'exited';
+    expect((await rollBack('A')).status).toBe(200);
+    expect(project()).toEqual(before);
+  });
+
+  it.each(['A', 'B', 'C'])('puts A back with the service that was down then, when it was started before %s fails', async (next) => {
+    service('worker').state = 'exited';
+    await backup();
+    await beforeCompose();
+    service('worker').state = 'running';
+    await fails(next);
+    expect(images()).toEqual(['db:one running', 'old:A running', 'web:A running']);
+    expect(fileText('compose.yaml')).toBe(several('A'));
+  });
+
+  it.each(['B', 'C'])('puts back a new service that already ran, with the file it was made from, when %s fails', async (next) => {
+    await stopDuringUp(apply, 'B', 'A', () => composeUp([], ['web']));
+    await fails(next);
+    expect(images()).toEqual(['db:one running', 'web:B running', 'worker:A running']);
+    expect(fileText('compose.yaml')).toBe(several('B'));
+  });
+
+  it('leaves a service stopped that someone stopped, when A was cut short and fails again', async () => {
+    await stopsBeforeUp(() => apply('A', 'A'));
+    service('worker').state = 'exited';
+    await fails('A');
+    expect(images()).toEqual(['db:one running', 'old:A running', 'web:A running']);
+    expect(fileText('compose.yaml')).toBe(several('A'));
+    expect((await rollBack('A')).status).toBe(200);
+    expect(images()).toEqual(['db:one running', 'old:A running', 'web:A running', 'worker:A running']);
+  });
+
+  it('puts all of A back when an earlier release had cut B short, and a service was down for one more try', async () => {
+    const before = project();
+    await beforeCompose();
+    takenByAnEarlierRelease();
+    service('web').state = 'exited';
+    await stopDuringUp(apply, 'B', 'A');
+    service('web').state = 'running';
+    await fails('B');
+    expect(project()).toEqual(before);
   });
 });
