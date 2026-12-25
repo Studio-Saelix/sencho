@@ -185,11 +185,27 @@ describe('evaluatedDeployCandidateVerification', () => {
     expect(verification?.verifyPulled).toBeTypeOf('function');
   });
 
-  it('pulls a hook image by its reference only when no service pulls it', () => {
-    const image = { ref: 'registry.example.com/tool:1', variants: [null], decided: [] };
-    expect(evaluatedDeployCandidateVerification('web', 1, [image], OPTIONS, ['web'])).toMatchObject({ pullServices: ['web'], pullRefs: [] });
-    expect(evaluatedDeployCandidateVerification('web', 1, [{ ...image, pull: { platform: 'linux/arm64' } }], OPTIONS))
-      .toMatchObject({ pullServices: [], pullRefs: [{ ref: image.ref, platform: 'linux/arm64' }] });
+  describe('with the image of a hook', () => {
+    const hook = { ref: 'registry.example.com/tool:1', variants: [null], decided: [] };
+    const localId = { ...hook, ref: `sha256:${'d'.repeat(64)}` };
+    const web = { ...CANDIDATES[0], services: ['web'] };
+
+    it('leaves the pulls to up when the gate evaluated no registry image', () => {
+      expect(evaluatedDeployCandidateVerification('web', 1, [hook], OPTIONS, ['web']))
+        .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'pull', verifyPulled: expect.any(Function) });
+    });
+
+    it('keeps up from fetching over an evaluated registry image', () => {
+      expect(evaluatedDeployCandidateVerification('web', 1, [hook, web], OPTIONS))
+        .toEqual({ pullServices: ['web'], pullRefs: [], imagesFirst: 'build', verifyPulled: expect.any(Function) });
+      expect(evaluatedDeployCandidateVerification('web', 1, [hook], OPTIONS, undefined, true))
+        .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'build', verifyPulled: expect.any(Function) });
+    });
+
+    it('lets up fetch the other images of a service with a hook that names a local ID', () => {
+      expect(evaluatedDeployCandidateVerification('web', 1, [localId, web], OPTIONS)?.imagesFirst).toBe('pull');
+      expect(evaluatedDeployCandidateVerification('web', 1, [localId, web], OPTIONS, undefined, true)?.imagesFirst).toBe('build');
+    });
   });
 
   it('does not open a pull boundary when nothing was evaluated', () => {

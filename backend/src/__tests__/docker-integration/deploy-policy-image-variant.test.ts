@@ -201,10 +201,10 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       ['its own image and a platform', hook(...own, 'platform: linux/386'), SETTING,
         { update: ['web:1 linux/arm64', 'hook:1 linux/amd64'], deploy: ['linux/arm64'], installed: ['linux/arm64', null] }],
       ['the image of its service, on a platform the service names', ['platform: linux/386', ...hook()], '',
-        { update: ['web:1 linux/386'], deploy: ['linux/386', null], installed: ['linux/386', null] }],
+        { update: ['web:1 linux/386'], deploy: ['linux/386'], installed: ['linux/386', null] }],
       ['the image of its service', hook(), SETTING,
-        { update: ['web:1 linux/arm64'], deploy: ['linux/arm64', null], installed: ['linux/arm64', null] }],
-    ])('is the one the node starts as well, with %s', async (_name, lines, env, expected) => {
+        { update: ['web:1 linux/arm64'], deploy: ['linux/arm64'], installed: ['linux/arm64', null] }],
+    ])('is the one of the node as well, with %s', async (_name, lines, env, expected) => {
       write('compose.yaml', web(...lines));
       write('.env', env);
       const result = await checked();
@@ -231,18 +231,18 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       }
     });
 
-    it.skipIf(!composeKnowsJobs())('is asked of the registry when a job runs the image of the hook', async () => {
+    it.skipIf(!composeKnowsJobs())('is the one of a job too when a job runs the image of the hook', async () => {
       const project = web('pull_policy: never', ...hook(...own));
-      write('compose.yaml', project);
-      await gate('compose');
-      expect(resolved).toEqual([]);
-      write('compose.yaml', project + JOB);
-      await gate('compose');
-      expect(resolved).toEqual(['hook:1 linux/amd64']);
-      for (const content of [project, web('pull_policy: never')]) {
-        write('compose.yaml', `${content}${JOB}    platform: linux/386\n`);
+      for (const [content, asked] of [
+        [project, ['linux/amd64']],
+        [project + JOB, ['linux/amd64']],
+        [`${project}${JOB}    platform: linux/386\n`, ['linux/386', 'linux/amd64']],
+        [`${project}${JOB}    platform: linux/386\n    pull_policy: never\n`, ['linux/amd64']],
+        [`${web('pull_policy: never')}${JOB}    platform: linux/386\n`, ['linux/386']],
+      ] as const) {
+        write('compose.yaml', content);
         await gate('compose');
-        expect(resolved).toEqual(['hook:1 linux/386']);
+        expect([...resolved].sort()).toEqual(asked.map((platform) => `hook:1 ${platform}`));
       }
     });
 
@@ -254,7 +254,7 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
           web: { image: 'web:1', platform: 'linux/386', pre_start: [{ platform: 'linux/386' }, { image: 'hook:1', platform: 'linux/386' }] },
           api: { pre_start: [{ image: 'web:1' }, {}] },
         },
-        jobs: { nightly: { image: 'job:1' }, weekly: { platform: 'linux/386' } },
+        jobs: { nightly: { image: 'job:1' }, weekly: { platform: 'linux/386', pull_policy: 'always' } },
       }));
       write('compose.yaml', web());
       expect(await ComposeService.getInstance(nodeId).projectPlatforms(stack)).toEqual({
@@ -262,7 +262,10 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
           { name: 'web', image: 'web:1', platform: 'linux/386', hooks: ['web:1', 'hook:1'] },
           { name: 'api', image: `${stack}-api`, platform: 'linux/arm64', hooks: ['web:1', `${stack}-api`] },
         ],
-        jobs: [{ image: 'job:1', platform: 'linux/arm64' }, { image: `${stack}-weekly`, platform: 'linux/386' }],
+        jobs: [
+          { image: 'job:1', platform: 'linux/arm64', pullPolicy: null },
+          { image: `${stack}-weekly`, platform: 'linux/386', pullPolicy: 'always' },
+        ],
         fallback: 'linux/arm64',
       });
     });

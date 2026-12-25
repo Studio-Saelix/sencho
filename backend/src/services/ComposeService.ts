@@ -3007,7 +3007,7 @@ export class ComposeService {
           // letting `up` fetch again would reopen the window the verification
           // closed. Only services the gate evaluated as candidates are pulled,
           // so a service with no pull_policy is not re-fetched here.
-          if (verification) upAction.push('--pull', 'never');
+          if (verification && verification.imagesFirst !== 'pull') upAction.push('--pull', 'never');
           let args: string[];
           if (digestPins && Object.keys(digestPins).length > 0) {
             const pinned = await this.withDigestPinOverlay(
@@ -3059,13 +3059,16 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
-            if (verification.verifyPulled) await verification.verifyPulled();
+            if (!verification.imagesFirst) await verification.verifyPulled?.();
           }
           // The images the up would still pull or build itself are fetched
           // here, so the claim check below runs after the slow part and not
           // before it.
           sendOutput('=== Preparing images ===\n');
           args.push(...await this.acquireImagesForUp(stackName, args, stackDir, ws, env));
+          // Nothing fetches or builds after this, so what the node holds now is
+          // what the services and their hooks start.
+          if (verification?.imagesFirst) await verification.verifyPulled?.();
           // The up's own files are admitted against a data restore's directory
           // fences here, after the pulls and the verification and before the
           // first irreversible step (orphan removal, retiring the gates), and
@@ -3648,7 +3651,7 @@ export class ComposeService {
     let model: {
       name?: string;
       services?: Record<string, { platform?: string; image?: string; pre_start?: unknown } | null>;
-      jobs?: Record<string, { platform?: string; image?: string } | null>;
+      jobs?: Record<string, { platform?: string; image?: string; pull_policy?: string } | null>;
       [PLATFORM_LAYER_KEY]?: unknown;
     };
     let inputs: string[] = [];
@@ -3701,7 +3704,9 @@ export class ComposeService {
         const image = imageOf(name, service);
         return { name, image, platform: shown(service?.platform || fallback), hooks: hookImages(service?.pre_start, image) };
       }),
-      jobs: Object.entries(model.jobs ?? {}).map(([name, job]) => ({ image: imageOf(name, job), platform: shown(job?.platform || fallback) })),
+      jobs: Object.entries(model.jobs ?? {}).map(([name, job]) => ({
+        image: imageOf(name, job), platform: shown(job?.platform || fallback), pullPolicy: job?.pull_policy ?? null,
+      })),
       fallback: shown(fallback),
     };
   }

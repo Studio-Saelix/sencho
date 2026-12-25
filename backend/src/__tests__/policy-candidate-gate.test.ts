@@ -1911,37 +1911,55 @@ describe('the image of a hook', () => {
     beforeEach(() => {
       project([spec('web', REF, { hooks: [HOOK] })], ARM, [REF, HOOK]);
       node.set(REF, holds(ARM));
+      trivyStub.scanImagePreflight.mockImplementation(async (ref: string, ...rest: [number, string]) =>
+        (ref === REF ? mkScan() : scan(ref, ...rest)));
     });
 
     it.each([
-      ['compose', 'only the variant of the node', holds(NODE), 'refused before the pull'],
-      ['compose', 'both variants', holds(NODE, ARM), 'refused before the pull'],
-      ['compose', 'only the default variant', holds(ARM), 'started'],
       ['installed', 'both variants', holds(NODE, ARM), 'refused before the pull'],
       ['installed', 'only the default variant', holds(ARM), 'started'],
-      ['registry', 'the variant of the node of the image the tag names', holds(NODE), 'refused before the pull'],
-    ] as const)('is judged as the variant the node holds (%s, %s)', async (imageSource, _name, held, outcome) => {
+      ['compose', 'only the variant of the node', holds(NODE), 'refused before the pull'],
+      ['compose', 'only the default variant', holds(ARM), 'refused before the pull'],
+      ['registry', 'only the default variant', holds(ARM), 'refused before the pull'],
+    ] as const)('is judged as the variant the node holds, or as the one the registry has for the node (%s, %s)', async (imageSource, _name, held, outcome) => {
       node.set(HOOK, { ...held });
       expect(await operation(imageSource)).toBe(outcome);
     });
 
     it.each([
-      ['compose', null, [ARM], 'started'],
-      ['compose', null, [NODE, ARM], 'refused after the pull'],
-      ['registry', null, [ARM], 'started'],
-      ['registry', null, [NODE, ARM], 'refused after the pull'],
-      ['registry', NODE, [ARM], 'started'],
-      ['registry', NODE, [NODE, ARM], 'refused after the pull'],
+      ['compose', null, [ARM], 'refused after the pull'],
+      ['compose', null, [NODE, ARM], 'started'],
+      ['registry', null, [ARM], 'refused after the pull'],
+      ['registry', null, [NODE, ARM], 'started'],
+      ['registry', NODE, [ARM], 'refused after the pull'],
+      ['registry', NODE, [NODE, ARM], 'started'],
     ] as const)('is judged again as the variant the pull leaves (%s, held %s, then %s)', async (imageSource, held, left, outcome) => {
+      refused = ARM;
       if (held) node.set(HOOK, { variants: [held], index: NEW_INDEX });
       expect(await operation(imageSource, () => node.set(HOOK, holds(...left)))).toBe(outcome);
     });
 
     it('is judged as the variant an update puts in the place of the held one', async () => {
       keepsVariants = false;
+      refused = ARM;
       node.set(HOOK, holds(NODE));
-      expect(await operation('registry', () => node.set(HOOK, holds(ARM)))).toBe('started');
-      expect(await operation('registry', () => node.set(HOOK, holds(NODE)))).toBe('refused after the pull');
+      expect(await operation('registry', () => node.set(HOOK, holds(ARM)))).toBe('refused after the pull');
+      node.set(HOOK, holds(NODE));
+      expect(await operation('registry')).toBe('started');
+    });
+
+    it('is judged as the default variant when the registry has none for the node', async () => {
+      const resolve = candidates.resolve.getMockImplementation();
+      candidates.resolve.mockImplementation(async (nodeId: number, ref: string, platform: { architecture: string }) => (ref === HOOK && platform.architecture === 'amd64'
+        ? { kind: 'unresolved', ref, state: 'unavailable', failureClass: 'platform_ambiguity', reason: 'no such variant' }
+        : resolve?.(nodeId, ref, platform)));
+      const brings = () => { node.set(HOOK, holds(ARM)); };
+      expect(await operation('compose', brings)).toBe('started');
+      const { evaluatedCandidates } = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose' });
+      expect(evaluatedDeployCandidateVerification('web', 1, evaluatedCandidates, { bypass: false, actor: 'u' })?.pullRefs)
+        .toContainEqual({ ref: HOOK, platform: ARM });
+      refused = ARM;
+      expect(await operation('compose', brings)).toBe('refused before the pull');
     });
 
     it('is judged the same when it is named by digest', async () => {
@@ -1952,19 +1970,18 @@ describe('the image of a hook', () => {
       expect(await operation('compose')).toBe('refused before the pull');
       // An update pulls the default variant, and only a store that keeps the held one still starts that.
       refused = ARM;
-      expect(await operation('registry')).toBe('started');
-      expect(await operation('compose')).toBe('started');
-      keepsVariants = false;
-      expect(await operation('registry')).toBe('refused before the pull');
+      expect(await operation('registry', () => node.set(pinned, holds(NODE, ARM)))).toBe('started');
+      expect(await operation('registry', () => node.set(pinned, holds(ARM)))).toBe('refused after the pull');
     });
 
     it('is still judged after the pull when a scan that failed before it is accepted', async () => {
+      refused = ARM;
       dbStub.getGlobalSettings.mockReturnValue({ security_scan_failure: 'allow' });
       trivyStub.scanImagePreflight.mockImplementation(async (ref: string, nodeId: number, stack: string, options?: { scanRef?: string; platform?: string }) => {
         if (options?.scanRef) throw new Error('scanner stopped');
         return scan(ref, nodeId, stack, options);
       });
-      expect(await operation('registry', () => node.set(HOOK, holds(NODE, ARM)))).toBe('refused after the pull');
+      expect(await operation('registry', () => node.set(HOOK, holds(ARM)))).toBe('refused after the pull');
     });
 
     it('is judged for references supplied without a model', async () => {
@@ -1996,7 +2013,8 @@ describe('the image of a hook', () => {
 
       it.each(['compose', 'installed'] as const)('is judged as the variant the node holds as well (%s)', async (imageSource) => {
         node.set(REF, { variants: [NODE, ARM], index: INDEX });
-        expect(await operation(imageSource)).toBe('refused before the pull');
+        // Only what nothing can pull over is judged at once.
+        expect(await operation(imageSource)).toBe(imageSource === 'installed' ? 'refused before the pull' : 'refused after the pull');
         node.set(REF, { variants: [ARM], index: INDEX });
         expect(await operation(imageSource)).toBe('started');
       });

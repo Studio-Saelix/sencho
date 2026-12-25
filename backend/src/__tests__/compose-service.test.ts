@@ -2303,6 +2303,31 @@ describe('ComposeService - deployStack', () => {
     expect(upArgs).toEqual(expect.arrayContaining(['--pull', 'never']));
   });
 
+  it('lets the image step fetch by the pull policies and verifies what it leaves when the gate asks for that', async () => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([]);
+    const ups: string[][] = [];
+    const seenByVerifier: number[] = [];
+    const base = mockSpawn.getMockImplementation()!;
+    mockSpawn.mockImplementation((command: string, args: string[], opts: { cwd?: string }) => {
+      if (args.includes('up')) ups.push(args);
+      return base(command, args, opts);
+    });
+
+    const promise = ComposeService.getInstance(1).deployStack('my-stack', undefined, false, undefined, {
+      pullServices: [], pullRefs: [], imagesFirst: 'pull', verifyPulled: async () => { seenByVerifier.push(ups.length); },
+    });
+    await vi.advanceTimersByTimeAsync(3100);
+    await promise;
+
+    // The step that only fetches and builds, the verifier, then the up that starts what was verified.
+    expect(seenByVerifier).toEqual([1]);
+    expect(ups).toHaveLength(2);
+    expect(ups[0]).toContain('--no-start');
+    expect(ups[0]).not.toContain('--pull');
+    expect(ups[1]).toEqual(expect.arrayContaining(['--pull', 'never', '--no-build']));
+  });
+
   it('runs up with pulls disabled when an interval policy is not due yet', async () => {
     setupAutoCloseSpawn();
     mockListContainers.mockResolvedValue([]);

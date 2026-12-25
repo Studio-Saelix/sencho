@@ -75,7 +75,7 @@ export interface ProjectPlatforms {
     hooks: string[];
   }>;
   /** Its jobs. `up` pulls the image of a scheduled one for the job itself, whatever the services declare. */
-  jobs?: Array<{ image: string; platform: string | null }>;
+  jobs?: Array<{ image: string; platform: string | null; pullPolicy: string | null }>;
   /**
    * The platform an image that belongs to no service is pulled for. A hook's
    * container does not run as it: Compose names no platform there, so Docker
@@ -302,6 +302,9 @@ export async function localImageExists(
   }
 }
 
+/** A reference that names an image by its local ID, which no registry can answer for. */
+export const LOCAL_IMAGE_ID = /^(sha256:)?[a-f0-9]{64}$/;
+
 /** What a node holds under a reference. */
 export interface HeldImage {
   id: string | null;
@@ -309,12 +312,6 @@ export interface HeldImage {
   platform: string | null;
   /** The registry digests of the image. */
   digests: string[];
-  /**
-   * A pull of another variant of the same image leaves this one there. The
-   * containerd image store, which alone reports a descriptor, does that; the
-   * older store replaces it.
-   */
-  keepsVariant: boolean;
 }
 
 /**
@@ -329,10 +326,47 @@ export async function heldImage(nodeId: number, ref: string): Promise<HeldImage 
       id: info.Id ?? null,
       platform: imagePlatformLabel(info),
       digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
-      keepsVariant: Boolean((info as { Descriptor?: unknown }).Descriptor),
     };
   } catch (error) {
-    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [], keepsVariant: false };
+    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [] };
+  }
+}
+
+interface LocalManifest {
+  Kind?: string;
+  Available?: boolean;
+  ImageData?: { Platform?: { os?: string; architecture?: string; variant?: string } };
+}
+
+/** The variants of an index this node really holds, or null when the daemon cannot list them. */
+export async function heldVariants(nodeId: number, imageId: string): Promise<string[] | null> {
+  try {
+    // The client's `inspect()` drops query options, so the call is made directly.
+    const { modem } = DockerController.getInstance(nodeId).getDocker();
+    const detail = await new Promise<unknown>((resolve, reject) => {
+      modem.dial({
+        path: `/images/${imageId}/json?`,
+        method: 'GET',
+        options: { manifests: true },
+        statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
+      }, (error, data) => (error ? reject(error) : resolve(data)));
+    });
+    const manifests = (detail as { Manifests?: LocalManifest[] } | null)?.Manifests;
+    if (!Array.isArray(manifests)) return null;
+    const labels: string[] = [];
+    for (const manifest of manifests) {
+      if (manifest.Kind !== 'image' || manifest.Available !== true) continue;
+      const platform = manifest.ImageData?.Platform;
+      const label = imagePlatformLabel({
+        Os: platform?.os, Architecture: platform?.architecture, Variant: platform?.variant,
+      });
+      if (!label) return null;
+      labels.push(label);
+    }
+    return labels.sort();
+  } catch {
+    // An older daemon has no such list; the caller then proves the variant another way.
+    return null;
   }
 }
 
