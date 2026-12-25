@@ -212,12 +212,12 @@ describe('resolveRollbackTargets', () => {
     app: GitOpsApplicationRow,
     nodeId: number,
     row: Partial<GitOpsTargetCurrentRow> = {},
-    last: { stage: 'blueprint_ack_recorded' | 'recovery_succeeded'; proven: boolean } = { stage: 'blueprint_ack_recorded', proven: true },
+    last: { stage: Parameters<typeof insertHistory>[1]['stage']; proven: boolean } = { stage: 'blueprint_ack_recorded', proven: true },
   ): void {
     const store = GitOpsStore.getInstance();
     store.upsertTarget({ ...store.getTarget(app.id, nodeId)!, applied_generation_id: 'gen-restore', ...row });
     insertHistory(DatabaseService.getInstance().getDb(), {
-      application: store.getApplication(app.id)!, nodeId, dedupeTarget: `node:${nodeId}`, operationId: `op-${nodeId}`,
+      application: store.getApplication(app.id)!, nodeId, dedupeTarget: `node:${nodeId}`, operationId: `op-${nodeId}-${last.stage}`,
       stage: last.stage, outcome: 'committed', trigger: 'test', actor: 'tester',
       before: {}, after: { proven: last.proven }, commitSha: null, at: Date.now(),
     });
@@ -286,6 +286,26 @@ describe('resolveRollbackTargets', () => {
     for (const scope of [{ kind: 'all_changed' }, { kind: 'target', nodeId: 1 }] as const) {
       expect(resolveRollbackTargets(row, scope, 'gen-restore')).toEqual({ ok: true, nodeIds: [1], skipped: [] });
     }
+  });
+
+  it('takes a target as current once a restore finished on it, whatever failed before', () => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1]);
+    finishedOn(app, 1, {}, { stage: 'blueprint_deploy_failed', proven: true });
+    finishedOn(app, 1, {}, { stage: 'recovery_succeeded', proven: true });
+    expect(resolveRollbackTargets(GitOpsStore.getInstance().getApplication(app.id)!, { kind: 'target', nodeId: 1 }, 'gen-restore'))
+      .toMatchObject({ ok: false, code: 'TARGET_ALREADY_CURRENT' });
+  });
+
+  it.each([
+    'blueprint_withdraw_started', 'blueprint_withdraw_failed', 'blueprint_withdrawn', 'target_tombstoned',
+  ] as const)('does not take a target as current when a %s came after its last deploy', (stage) => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1]);
+    finishedOn(app, 1);
+    finishedOn(app, 1, {}, { stage, proven: true });
+    expect(resolveRollbackTargets(GitOpsStore.getInstance().getApplication(app.id)!, { kind: 'target', nodeId: 1 }, 'gen-restore'))
+      .toEqual({ ok: true, nodeIds: [1], skipped: [] });
   });
 
   it('does not take a target as current when nothing records how its last deploy ended', () => {

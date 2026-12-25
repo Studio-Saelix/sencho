@@ -981,8 +981,8 @@ export class RollbackGenerationStore {
     await fsPromises.writeFile(markPath, '', { flush: true });
   }
 
-  /** Take back a mark. Succeeds when there is none. */
-  static async clearMark(nodeId: number, stackName: string, generationId: string, mark: GenerationMark): Promise<void> {
+  /** Take back a mark. Returns whether there was one. */
+  static async clearMark(nodeId: number, stackName: string, generationId: string, mark: GenerationMark): Promise<boolean> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
     const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
@@ -991,7 +991,13 @@ export class RollbackGenerationStore {
     if (!markPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
     }
-    await fsPromises.rm(markPath, { force: true });
+    try {
+      await fsPromises.rm(markPath);
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw e;
+    }
   }
 
   /** Whether this mark was recorded on this generation. */

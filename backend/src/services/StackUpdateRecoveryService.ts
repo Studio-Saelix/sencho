@@ -512,14 +512,71 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Close a restore of the current point that was cut short or failed, once an
-   * apply of the version the node had before it has gone through. That does not
-   * prove that its containers run. The point stays the current one.
+   * Whether this point holds what the stack runs, and not what it ran before:
+   * nothing was applied since a restore of it, or since it was taken after one.
+   * The Blueprint marker, which no restore writes, is outdated then. An apply
+   * ends it, and one that has only begun leaves it open.
    */
-  public settleHalfRestored(nodeId: number, stackName: string): void {
+  public async holdsWhatRuns(point: StackUpdateRecoveryGenerationRow): Promise<boolean> {
+    if (point.phase !== 'immediate_verified') return false;
+    if (point.status === 'restored_current') return true;
+    // The rollout that took a point brought another version.
+    return point.status === 'active' && point.created_by !== BLUEPRINT_ROLLOUT_CAPTURE
+      && this.hasMark(point, 'marker-outdated');
+  }
+
+  /**
+   * Record that an apply which takes no point begins, where the current point
+   * and the marker are right about what runs only until then. If it is cut
+   * short, neither is taken for proof. A point that holds what runs becomes the
+   * point of this apply, so sending the version again keeps it. Returns the
+   * point to hand to `cancelApplyWithoutPoint` if nothing was started.
+   */
+  public async beginApplyWithoutPoint(
+    nodeId: number,
+    stackName: string,
+    apply: { version: string | undefined; isMarkerVersion: boolean },
+  ): Promise<string | null> {
     const current = this.getCurrent(nodeId, stackName);
-    if (current?.status !== 'recovery_required' || current.phase !== 'immediate_verified') return;
-    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(current.id, { status: 'active' });
+    if (!current || current.phase !== 'immediate_verified' || current.status === 'recovery_required') return null;
+    const holdsWhatRuns = await this.holdsWhatRuns(current);
+    // The version that runs already is put back over itself.
+    if (apply.isMarkerVersion && (!holdsWhatRuns || current.gitops_generation_id === apply.version)) return null;
+    const isTakenUp = holdsWhatRuns && !!current.content_path;
+    if (isTakenUp) await this.markFilesReplaced(current.id);
+    // It holds an older version than the one that runs, so no apply takes it up.
+    else if (current.content_path) await RollbackGenerationStore.clearMark(nodeId, stackName, current.content_path, 'files-replaced');
+    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(current.id, {
+      phase: isTakenUp ? 'handoff_committed' : 'reconciling',
+      operation_lease_expires_at: Date.now() + getComposeCommandTimeoutMs() + RECOVERY_TTL_BUFFER_MS,
+    });
+    return current.id;
+  }
+
+  public cancelApplyWithoutPoint(id: string): void {
+    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, {
+      phase: 'immediate_verified', operation_lease_expires_at: null,
+    });
+  }
+
+  /**
+   * An apply has gone through and wrote the marker, so the marker names what
+   * runs. That ends whatever the current point said against it: an operation or
+   * a restore that did not finish, and a restore no apply had followed. The
+   * point stays the current one.
+   */
+  public async settleAfterApply(nodeId: number, stackName: string): Promise<void> {
+    const current = this.getCurrent(nodeId, stackName);
+    if (!current) return;
+    try {
+      if (current.content_path) await RollbackGenerationStore.clearMark(nodeId, stackName, current.content_path, 'marker-outdated');
+    } catch (error) {
+      // The next point then names no version, which is safe.
+      this.warnUnbound(stackName, error);
+    }
+    if (current.phase === 'handoff_committed') this.markReconciling(current.id);
+    if (current.phase !== 'immediate_verified') this.markImmediateVerified(current.id);
+    if (current.status !== 'active') DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(current.id, { status: 'active' });
   }
 
   /**
@@ -957,7 +1014,7 @@ export class StackUpdateRecoveryService {
     if (!isApplied && !(marker ? isMarkerFromGit(marker) : isGitGeneration(db.getDb(), known.gitops_generation_id))) return false;
     // A Rollback to a project from before Git leaves the marker as it was. Only a
     // recorded no outweighs it: a point of an earlier release proves nothing.
-    return !(point?.from_git === 0 && point.status === 'restored_current' && await this.hasCapturedComposeFile(point));
+    return !(point?.from_git === 0 && await this.holdsWhatRuns(point) && await this.hasCapturedComposeFile(point));
   }
 
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
@@ -1659,6 +1716,7 @@ export class StackUpdateRecoveryService {
     const gitopsRecovery = this.beginGitOpsRecovery(row);
 
     let filesRestored = false;
+    let wasReplaced = false;
     try {
       // Eligibility (integrity + held images) before mutation. The security
       // posture is decided by the policy gate below, which carries the caller's
@@ -1709,7 +1767,8 @@ export class StackUpdateRecoveryService {
       }
 
       const context = await resolveRestoreContext(row);
-      if (row.content_path) await RollbackGenerationStore.clearMark(row.node_id, row.stack_name, row.content_path, 'project-replaced');
+      wasReplaced = !!row.content_path
+        && await RollbackGenerationStore.clearMark(row.node_id, row.stack_name, row.content_path, 'project-replaced');
       const restoredManifest = await context.restoreFromContext(transactionMeta);
       filesRestored = true;
       const restoredInvocation = restoredManifest?.invocation ?? null;
@@ -1835,6 +1894,8 @@ export class StackUpdateRecoveryService {
           );
         }
       }
+      // The project that had replaced the captured one is back on disk.
+      if (wasReplaced && filesRevertedClean && !revertFailed) await this.markProjectReplaced(row.node_id, row.stack_name);
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, or a data restore's fence on a compose file the recovery up
       // names, refused that up before Compose ran, and the files are back where
