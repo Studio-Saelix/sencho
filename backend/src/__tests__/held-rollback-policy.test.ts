@@ -12,8 +12,9 @@
  * of held tags).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'child_process';
 import { EventEmitter } from 'events';
-import { mkdirSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
@@ -25,7 +26,7 @@ import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJs
 const { restoreFromContext, project } = vi.hoisted(() => ({
   restoreFromContext: vi.fn(),
   /** What Compose answers for the project files: each service's platform, and the project's default one. */
-  project: { services: {} as Record<string, { platform?: string }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null },
+  project: { services: {} as Record<string, { platform?: string }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null, images: null as string | null },
 }));
 
 vi.mock('../services/composeProjectContext', async () => {
@@ -45,7 +46,7 @@ vi.mock('child_process', async () => {
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
       setImmediate(() => {
         child.stdout.emit('data', Buffer.from(
-          project.output ?? JSON.stringify({ services: project.services, 'x-sencho-platform': project.defaultPlatform }),
+          (args.includes('--images') ? project.images : null) ?? project.output ?? JSON.stringify({ services: project.services, 'x-sencho-platform': project.defaultPlatform }),
         ));
         if (project.fails) child.stderr.emit('data', Buffer.from(project.stderr));
         child.emit('close', project.fails && args.includes('config') ? 1 : 0);
@@ -193,7 +194,7 @@ beforeEach(() => {
   scanned.length = 0;
   variants.clear();
   listsVariants = true;
-  Object.assign(project, { services: {}, defaultPlatform: '', fails: false, stderr: '', output: null });
+  Object.assign(project, { services: {}, defaultPlatform: '', fails: false, stderr: '', output: null, images: null });
   for (const imageId of [PASSING, BLOCKED, OTHER]) local.set(imageId, imageId);
   restoreFromContext.mockReset().mockResolvedValue(undefined);
   m.db.updateGlobalSettings({ security_scanner_unavailable: 'block', security_scan_failure: 'block', deploy_block_honor_suppressions: '1' });
@@ -755,5 +756,260 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     const { outcome } = await crashOver(PASSING);
     expect(outcome.error).toMatch(/\nThe automatic rollback failed: The held image for service "web" could not be checked\. It did not restore the previous version\.$/);
     expect(outcome.error).not.toContain('daemon timeout');
+  });
+});
+
+describe('a rollback that the policy and the check of whose containers these are both look at', () => {
+  const RECOVERY_ID = 'service-recovery-point';
+  let api: import('supertest').Agent;
+  let steps: string[];
+  let containers: Array<Record<string, unknown>>;
+  /** Runs once the ownership check passed. */
+  let afterOwnership: () => void;
+  let afterStart: () => void;
+  const runCompose = vi.mocked(spawn).getMockImplementation()!;
+
+  const stackDir = () => path.join(process.env.COMPOSE_DIR as string, STACK);
+  const container = (dir: string, State = 'running') => ({
+    Id: (dir === stackDir() ? '1' : '2').repeat(64), Names: ['/app-web-1'], State,
+    Labels: {
+      'com.docker.compose.project': STACK, 'com.docker.compose.service': 'web',
+      'com.docker.compose.project.working_dir': dir, 'com.docker.compose.project.config_files': path.join(dir, 'compose.yaml'),
+    },
+  });
+  const ofAnotherProject = () => container('/srv/other');
+  /** What happened, each step once per run of the same step. */
+  const order = () => steps.filter((step, i) => step !== steps[i - 1]);
+
+  beforeAll(async () => {
+    const [{ default: request }, { app }, { loginAsTestAdmin }] = await Promise.all([
+      import('supertest'), import('../index'), import('./helpers/setupTestDb'),
+    ]);
+    api = request.agent(app).set('Cookie', await loginAsTestAdmin(app)) as unknown as import('supertest').Agent;
+  });
+
+  beforeEach(async () => {
+    steps = [];
+    containers = [container(stackDir())];
+    afterOwnership = () => undefined;
+    afterStart = () => undefined;
+    project.output = JSON.stringify({
+      name: STACK, services: Object.fromEntries(['web', 'api'].map((name) => [name, { image: `${name}:latest`, pull_policy: 'never' }])), 'x-sencho-platform': '',
+    });
+    project.images = 'web:latest\napi:latest\n';
+    local.set('web:latest', PASSING);
+    local.set('api:latest', PASSING);
+
+    vi.mocked(spawn).mockImplementation(((command: string, args: string[], options: object) => {
+      // An image step starts and replaces nothing.
+      if (args.includes('up') && !args.includes('--no-start')) {
+        steps.push('up');
+        afterStart();
+      }
+      return runCompose(command, args, options);
+    }) as never);
+    vi.mocked(m.trivy.scanImagePreflight).mockImplementation((async (...args: Parameters<typeof fakeScan>) => {
+      steps.push('policy');
+      return fakeScan(...args);
+    }) as never);
+    const daemon = {
+      ...m.docker.getDocker(),
+      listContainers: async () => containers,
+      getContainer: () => ({
+        inspect: async () => ({ State: { Status: 'running', ExitCode: 1 }, Image: PASSING, Config: {}, Mounts: [] }),
+        logs: async () => Buffer.from(''),
+      }),
+    } as never;
+    vi.mocked(m.docker.getDocker).mockReturnValue(daemon);
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    vi.spyOn(NodeRegistry.getInstance(), 'getDocker').mockReturnValue(daemon);
+    const claim = m.docker.upProjectClaim;
+    vi.spyOn(m.docker, 'upProjectClaim').mockImplementation(async function (this: typeof m.docker, ...args) {
+      steps.push('ownership');
+      const answer = await claim.apply(this, args);
+      if (answer.safe) afterOwnership();
+      return answer;
+    });
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.mocked(spawn).mockImplementation(runCompose);
+    m.db.getDb().prepare('DELETE FROM service_update_recovery').run();
+  });
+
+  const refusedBy = {
+    policy: { status: 409, body: expect.objectContaining({ error: expect.stringContaining('no-criticals') }) },
+    ownership: { status: 409, body: expect.objectContaining({ code: 'project_claim_conflict', error: expect.stringContaining('Nothing was started or replaced') }) },
+  };
+
+  describe('from a rollback point', () => {
+    const post = () => api.post(`/api/stacks/${STACK}/rollback`).send({});
+    const point = (imageId: string) => {
+      local.set(HOLD_WEB, imageId);
+      insertPoint([service('web', [replica(imageId, HOLD_WEB)])], {
+        content_path: '11111111-1111-4111-8111-111111111111', override_path: path.join(tmpDir, 'recovery-override.yml'),
+      });
+      writeFileSync(path.join(tmpDir, 'recovery-override.yml'), 'services: {}\n');
+    };
+    const pointIsIntact = () => expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'active', is_current: 1 });
+
+    it('asks the policy, then whose containers these are, and only then starts the previous version', async () => {
+      point(PASSING);
+      const answer = await post();
+      expect(answer.body).toMatchObject({ recoveryId: GEN });
+      expect(order()).toEqual(['policy', 'ownership', 'up']);
+    });
+
+    it('is refused for a container of another project although the policy allows it, with the files put back', async () => {
+      point(PASSING);
+      containers.push(ofAnotherProject());
+      const answer = await post();
+      expect(answer).toMatchObject(refusedBy.ownership);
+      expect(answer.body.failureClass).toBe('pre_mutation');
+      expect(order()).toEqual(['policy', 'ownership']);
+      expect(restoreFromContext).toHaveBeenCalledTimes(1);
+      expect(m.store.reconcileInterruptedRestore).toHaveBeenCalledTimes(2);
+      pointIsIntact();
+    });
+
+    it('is refused by the policy before any file moves when both would refuse it', async () => {
+      point(BLOCKED);
+      containers.push(ofAnotherProject());
+      const answer = await post();
+      expect(answer).toMatchObject(refusedBy.policy);
+      expect(answer.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      expect(order()).toEqual(['policy']);
+      expect(restoreFromContext).not.toHaveBeenCalled();
+      pointIsIntact();
+    });
+
+    it('is still refused for another project when an administrator overrides the policy', async () => {
+      point(BLOCKED);
+      containers.push(ofAnotherProject());
+      const answer = await api.post(`/api/stacks/${STACK}/rollback?ignorePolicy=true`).send({});
+      expect(answer).toMatchObject(refusedBy.ownership);
+      expect(steps).not.toContain('up');
+      pointIsIntact();
+    });
+
+    it('is refused when the held image moves after the containers were checked', async () => {
+      point(PASSING);
+      afterOwnership = () => { local.set(HOLD_WEB, BLOCKED); };
+      const answer = await post();
+      expect(answer).toMatchObject({ status: 409, body: { code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' } });
+      expect(answer.body.error).toContain('Deploy the version you want again.');
+      expect(order()).toEqual(['policy', 'ownership']);
+      pointIsIntact();
+    });
+  });
+
+  describe('from the backup of the files, on a stack without a rollback point', () => {
+    const post = () => api.post(`/api/stacks/${STACK}/rollback`).send({});
+    const composeFile = () => path.join(stackDir(), 'compose.yaml');
+    const [BACKED_UP, CURRENT] = ['1', '2'].map((tag) => `services:\n  web:\n    image: web:latest\n    labels: { version: "${tag}" }\n`);
+
+    beforeEach(async () => {
+      const { FileSystemService } = await import('../services/FileSystemService');
+      writeFileSync(composeFile(), BACKED_UP);
+      await FileSystemService.getInstance(nodeId).backupStackFiles(STACK);
+      writeFileSync(composeFile(), CURRENT);
+    });
+
+    it('asks the policy, then whose containers these are, and only then starts the previous version', async () => {
+      const answer = await post();
+      expect(answer.body).toMatchObject({ message: expect.stringContaining('rolled back') });
+      expect(order()).toEqual(['policy', 'ownership', 'up']);
+      expect(readFileSync(composeFile(), 'utf8')).toBe(BACKED_UP);
+    });
+
+    it.each<[string, string, boolean, keyof typeof refusedBy, string[]]>([
+      ['the policy', BLOCKED, false, 'policy', ['policy']],
+      ['the policy when both would refuse it', BLOCKED, true, 'policy', ['policy']],
+      ['the check of the containers although the policy allows it', PASSING, true, 'ownership', ['policy', 'ownership']],
+    ])('is refused by %s, with the files put back', async (_name, image, foreign, by, asked) => {
+      local.set('web:latest', image);
+      if (foreign) containers.push(ofAnotherProject());
+      expect(await post()).toMatchObject(refusedBy[by]);
+      expect(order()).toEqual(asked);
+      // A policy refusal is answered first; the files follow right after.
+      await vi.waitFor(() => expect(readFileSync(composeFile(), 'utf8')).toBe(CURRENT));
+    });
+  });
+
+  describe('of one service', () => {
+    const post = () => api.post(`/api/stacks/${STACK}/services/web/restore`).send({ recoveryId: RECOVERY_ID });
+    const point = (imageId: string) => m.db.insertServiceUpdateRecovery({
+      id: RECOVERY_ID, node_id: nodeId, stack_name: STACK, service_name: 'web',
+      replicas_json: JSON.stringify([{ imageId, repoDigest: null, imageRef: 'web:latest' }]), majority_image_id: imageId,
+      declared_image_ref: 'web:latest', weak_floating_tag: 0, health_gate_id: null, status: 'active',
+      expires_at: Date.now() + 3_600_000, claim_expires_at: null, created_at: Date.now(), created_by: 'admin',
+    });
+
+    it('asks whose containers these are, then the policy, and the first again right before the start', async () => {
+      point(PASSING);
+      await post();
+      expect(order()).toEqual(['ownership', 'policy', 'ownership', 'up']);
+    });
+
+    it.each<[string, string, boolean, keyof typeof refusedBy, string[]]>([
+      ['the policy although the containers are its own', BLOCKED, false, 'policy', ['ownership', 'policy']],
+      ['the check of the containers when both would refuse it', BLOCKED, true, 'ownership', ['ownership']],
+      ['the check of the containers although the policy allows it', PASSING, true, 'ownership', ['ownership']],
+    ])('is refused by %s', async (_name, image, foreign, by, asked) => {
+      point(image);
+      if (foreign) containers.push(ofAnotherProject());
+      expect(await post()).toMatchObject(refusedBy[by]);
+      expect(order()).toEqual(asked);
+      expect(m.db.getServiceUpdateRecovery(RECOVERY_ID)).toMatchObject({ status: 'active' });
+    });
+
+    it('is refused for a container that appears while the policy is asked', async () => {
+      point(PASSING);
+      let checks = 0;
+      afterOwnership = () => { if (++checks === 1) containers.push(ofAnotherProject()); };
+      expect(await post()).toMatchObject(refusedBy.ownership);
+      expect(order()).toEqual(['ownership', 'policy', 'ownership']);
+      expect(m.db.getServiceUpdateRecovery(RECOVERY_ID)).toMatchObject({ status: 'active' });
+    });
+  });
+
+  describe('after a deploy that crashed', () => {
+    /** The deploy starts, and its container has exited when Sencho looks. */
+    async function crashOver(imageId: string, foreign = false) {
+      local.set(HOLD_WEB, imageId);
+      const override = path.join(tmpDir, 'recovery-override.yml');
+      writeFileSync(override, 'services: {}\n');
+      vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
+        [service('web', [replica(imageId, HOLD_WEB)])],
+        { status: 'candidate', phase: 'captured', is_current: 0, override_path: override, content_path: '11111111-1111-4111-8111-111111111111' },
+      ) as never);
+      afterStart = () => {
+        containers = [container(stackDir(), 'exited'), ...(foreign ? [ofAnotherProject()] : [])];
+        afterStart = () => undefined;
+      };
+      return api.post(`/api/stacks/${STACK}/deploy`).send({});
+    }
+
+    it('starts the previous version after both checks', async () => {
+      const answer = await crashOver(PASSING);
+      expect(answer.body).toMatchObject({ rolledBack: true, error: expect.stringContaining(CRASH) });
+      expect(order().slice(-4)).toEqual(['up', 'policy', 'ownership', 'up']);
+    });
+
+    it('does not start it over a container of another project, and says so with the reason of the crash', async () => {
+      const answer = await crashOver(PASSING, true);
+      expect(answer.body).toMatchObject({ rolledBack: false, error: expect.stringContaining(CRASH) });
+      expect(answer.body.error).toMatch(/The rollback did not run: Sencho cannot run this operation/);
+      expect(order().slice(-3)).toEqual(['up', 'policy', 'ownership']);
+    });
+
+    it('does not start an image the policy blocks, whoever the containers belong to', async () => {
+      const answer = await crashOver(BLOCKED, true);
+      expect(answer.body).toMatchObject({ rolledBack: false, error: expect.stringContaining(CRASH) });
+      expect(answer.body.error).toContain('The rollback did not run: Policy "no-criticals" blocked rollback');
+      expect(order().slice(-2)).toEqual(['up', 'policy']);
+    });
   });
 });
