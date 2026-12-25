@@ -133,9 +133,9 @@ function audit(method: string, requestPath: string, nodeId: number | null, extra
 }
 
 /** Add a stack folder that cannot be read until the mock is restored. */
-function unreadableFolder(name: string) {
-  const folder = path.join(dataDir, 'compose', name);
-  fs.mkdirSync(folder);
+function unreadableFolder(name: string, compose = 'compose') {
+  const folder = path.join(dataDir, compose, name);
+  fs.mkdirSync(folder, { recursive: true });
   const open = fs.openSync;
   return vi.spyOn(fs, 'openSync').mockImplementation(((file: string, ...rest: [number]) => {
     if (file.startsWith(folder)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
@@ -175,7 +175,8 @@ beforeEach(() => {
   for (const name of ['image-operations', 'image-operation-current.json', 'endpoint-provider']) {
     fs.rmSync(path.join(dataDir, name), { recursive: true, force: true });
   }
-  fs.rmSync(path.join(dataDir, 'compose'), { recursive: true, force: true });
+  sql().prepare("DELETE FROM nodes WHERE name = 'second'").run();
+  for (const name of ['compose', 'compose-second']) fs.rmSync(path.join(dataDir, name), { recursive: true, force: true });
   fs.mkdirSync(path.join(dataDir, 'compose'));
 });
 
@@ -404,6 +405,33 @@ describe('stack actions', () => {
       await restart();
       expect(placed().join()).not.toContain(TEXT);
     });
+  });
+
+  it.each(['compose directory', 'marker'])('looks again when a %s of a second local node could not be read, also for a name the first one has', async (missing) => {
+    const second = path.join(dataDir, 'compose-second');
+    // Not possible to add today, but a database from before that rule keeps it.
+    sql().prepare("INSERT INTO nodes (name, type, compose_dir, is_default, status, created_at) VALUES ('second', 'local', ?, 0, 'online', 1)").run(second);
+    fs.mkdirSync(path.join(dataDir, 'compose', 'web'));
+    const placeStack = () => {
+      fs.mkdirSync(path.join(second, 'web'), { recursive: true });
+      fs.writeFileSync(path.join(second, 'web', '.blueprint.json'), JSON.stringify({ blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' }));
+    };
+    const alert = notify('deploy_failure', OUTPUT, 'web');
+    const denied = missing === 'marker' ? unreadableFolder('web', 'compose-second') : null;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await restartForTheFirstTime();
+      expect(alertText(alert)).toBe(OUTPUT);
+      expect(db().getSystemState(messages.PLACED_PENDING)).not.toBeNull();
+    } finally {
+      denied?.mockRestore();
+      warn.mockRestore();
+    }
+
+    placeStack();
+    await restart();
+    expect(alertText(alert)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+    expect(db().getSystemState(messages.PLACED_PENDING)).toBeNull();
   });
 
   it('is done at once when every stack with a failure has its folder', async () => {
@@ -860,6 +888,22 @@ describe('operation files', () => {
     write('compose/sencho-self/.blueprint.json', { blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' });
     await restart();
     expect(read(files[0])).not.toContain(TEXT);
+    expect(db().getSystemState(messages.FILES_MARKER)).not.toBeNull();
+  });
+
+  it('looks again for the files when the compose directory could not be read, whatever path they name', async () => {
+    seed('sencho-self');
+    const compose = path.join(dataDir, 'compose');
+    write('compose/sencho-self/.blueprint.json', { blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' });
+    fs.renameSync(compose, `${compose}-hidden`);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await restartForTheFirstTime();
+    warn.mockRestore();
+    expect(db().getSystemState(messages.FILES_MARKER)).toBeNull();
+    fs.rmSync(compose, { recursive: true, force: true });
+    fs.renameSync(`${compose}-hidden`, compose);
+    await restart();
+    expect(files.map(read).join()).not.toContain(TEXT);
     expect(db().getSystemState(messages.FILES_MARKER)).not.toBeNull();
   });
 

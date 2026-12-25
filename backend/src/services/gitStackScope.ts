@@ -56,9 +56,12 @@ export class GitStackScope {
   private readonly names = new Set<string>();
   /** The nodes a Blueprint was sent to while its content came from Git. */
   private readonly blueprintNodes = new Set<string>();
-  /** The stacks whose folder here tells whether they were placed from Git, and the compose directories looked at. */
-  private readonly folders = new Set<string>();
+  /** The compose directories looked at, the stacks with a folder in one, and those with a folder that does not tell. */
   private readonly composeDirs = new Set<string>();
+  private readonly folders = new Set<string>();
+  private readonly untold = new Set<string>();
+  /** Whether a compose directory could not be read, so that any stack may be missing. */
+  private unreadable = false;
   /** The stacks that `judge` was asked for and nothing here could tell. */
   readonly unjudged = new Set<string>();
   readonly blueprintNames = new Set<string>();
@@ -114,17 +117,24 @@ export class GitStackScope {
    * known to be from Git needs a folder here that tells, by its marker file or
    * by having none. The compose directory can be empty or another one while its
    * mount is not ready, so a stack without such a folder is noted as not judged.
+   * A directory or marker file that cannot be read leaves the name open too, also
+   * when another local node has a folder of that name.
    */
   judge(node: EntryNode, stackName: string): boolean {
     if (this.has(node, stackName)) return true;
     const here = node === 'local' || (node !== 'any' && this.isLocal(node ?? this.defaultNodeId));
-    if (here && !this.folders.has(stackName)) this.unjudged.add(stackName);
+    if (here && !this.isTold(stackName)) this.unjudged.add(stackName);
     return false;
   }
 
-  /** Whether a Compose project should have such a folder here and has none. Any other project was not placed by another instance. */
+  /** Whether a Compose project may miss such a folder here. One outside the compose directories was not placed by another instance. */
   missesFolder(directory: string): boolean {
-    return this.composeDirs.has(path.dirname(directory)) && !this.folders.has(path.basename(directory));
+    const name = path.basename(directory);
+    return this.unreadable || this.untold.has(name) || (this.composeDirs.has(path.dirname(directory)) && !this.folders.has(name));
+  }
+
+  private isTold(stackName: string): boolean {
+    return !this.unreadable && this.folders.has(stackName) && !this.untold.has(stackName);
   }
 
   /** Whether a Blueprint was sent to a node while its content came from Git. */
@@ -240,20 +250,22 @@ export class GitStackScope {
     try {
       entries = fs.readdirSync(composeDir, { withFileTypes: true });
     } catch (error) {
+      this.unreadable = true;
       this.reportUnreadable('a compose directory', error);
       return;
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
+      this.folders.add(entry.name);
       try {
         const content = readRegularFile(path.join(composeDir, entry.name, BLUEPRINT_MARKER_FILENAME), stat => stat.size <= MAX_MARKER_BYTES);
         const marker = content === null ? null : parseBlueprintMarker(content);
         const fromGit = marker?.applicationId || marker?.rolloutGenerationId;
         // Placed again since: it can have come from Git before that too, or not.
-        if (fromGit && !(marker.lastApplied <= this.placedUntil)) continue;
-        if (fromGit) this.addLocal(entry.name);
-        this.folders.add(entry.name);
+        if (fromGit && !(marker.lastApplied <= this.placedUntil)) this.untold.add(entry.name);
+        else if (fromGit) this.addLocal(entry.name);
       } catch (error) {
+        this.untold.add(entry.name);
         this.reportUnreadable('a Blueprint marker', error);
       }
     }
