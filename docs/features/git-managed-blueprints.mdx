@@ -151,7 +151,7 @@ Each node in the scope must hold a recovery generation that names the selected a
 - Only a rollback that may have changed a target holds automated work.
 - A target can have one rollback at a time. Another request is refused until the restore finishes.
 
-Rollback restores the authored project. It does not restore application data, and a locally built image is rebuilt from its authored inputs unless the node's recovery generation still holds the previous image. The per-target result states what happened.
+Rollback restores the authored project. It does not restore application data, and a locally built image is rebuilt from its authored inputs unless the node's recovery generation still holds the previous image. The per-target result states what happened. When a target is back without something the earlier version had, such as a service or the volumes of an earlier Compose project name, the message after the rollback says so and names the node.
 
 A Blueprint with drift mode **Enforce** keeps enforcing its current revision and will re-apply the accepted generation on the next reconciliation after a rollback. Switch it to Observe or Suggest while the rollback should stand.
 
