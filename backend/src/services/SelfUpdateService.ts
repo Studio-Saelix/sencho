@@ -15,6 +15,8 @@ import {
 } from '../helpers/selfUpdateEligibility';
 import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './DockerEndpointProvider';
 import { isDebugEnabled } from '../utils/debug';
+import { hidesPulls, isGitProject, modelHasProvider, namesQuotableFile, OWN_PROJECT_FAILURE, OWN_PROJECT_UNREAD_REFUSAL, PROVIDER_REFUSAL } from '../helpers/gitComposeOutput';
+import { NodeRegistry } from './NodeRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import {
@@ -201,7 +203,8 @@ export function buildComposeReadArgs(workingDir: string, imageName: string, conf
  * update never runs. The recreate writes the error file only on failure; the
  * optional prune request marker runs only on success, so the branches never
  * overlap. The helper never prunes: the new gateway process consumes the marker
- * so the verified prune can read rollback holds.
+ * so the verified prune can read rollback holds. `composeFailureText` replaces
+ * what Compose writes when the recreate fails.
  */
 export function buildSelfUpdateComposeCmd(
   fFlags: string[],
@@ -214,6 +217,7 @@ export function buildSelfUpdateComposeCmd(
   successMarkerContent = '{"ok":true}',
   pruneMarkerFile = POST_UPDATE_PRUNE_FILE,
   prunePendingFile = POST_UPDATE_PRUNE_PENDING_FILE,
+  composeFailureText?: string,
 ): string {
   // --no-deps: only Sencho is recreated, never a dependency Compose would
   // otherwise restart with it (such as the proxy carrying the Docker API).
@@ -232,6 +236,7 @@ export function buildSelfUpdateComposeCmd(
       : []),
     recreate,
     'ec=$?',
+    ...(composeFailureText ? [`if [ $ec -ne 0 ]; then echo ${shQuote(composeFailureText)} > ${stderrTmp}; fi`] : []),
     `if [ $ec -ne 0 ]; then { echo "exit=$ec"; cat ${stderrTmp}; } > ${errorFile} 2>/dev/null; fi`,
     ...(pruneOnUpdate
       ? [`if [ $ec -ne 0 ]; then rm -f ${shQuote(prunePendingFile)} 2>/dev/null || true; fi`]
@@ -421,15 +426,19 @@ export function buildComposeConfigValidateArgs(
     envKeys?: ReadonlyArray<string>;
     /** Compose project of Sencho's own container, when it advertises one. */
     project?: string | null;
+    /** What the command adds to `config`, to write the model that Compose makes of these services. */
+    model?: { allProfiles: boolean; services: ReadonlyArray<string> };
   },
 ): string[] {
-  const { workingDir, imageName, hostBindMounts, configFiles, envKeys, project } = ctx;
+  const { workingDir, imageName, hostBindMounts, configFiles, envKeys, project, model } = ctx;
   const fFlags = configFiles.split(',').flatMap(f => {
     const trimmed = f.trim();
     return trimmed ? ['-f', trimmed] : [];
   });
   const projectFlags = project ? ['-p', project] : [];
-  const composeCmd = ['docker compose', ...projectFlags.map(shQuote), ...fFlags.map(shQuote), 'config'].join(' ');
+  const profileFlags = model?.allProfiles ? ['--profile', '*'] : [];
+  const modelArgs = model ? ['--format', 'json', '--no-env-resolution', ...model.services] : [];
+  const composeCmd = ['docker compose', ...[...projectFlags, ...fFlags, ...profileFlags].map(shQuote), 'config', ...modelArgs.map(shQuote)].join(' ');
   return buildSelfUpdateRunArgs(
     { workingDir, imageName, dataDirHost: null, hostBindMounts, envKeys },
     composeCmd,
@@ -1279,7 +1288,7 @@ class SelfUpdateService {
       if (debug) console.debug('[SelfUpdate:debug] Pull completed in', Math.round((Date.now() - pullStart) / 1000) + 's');
     } catch (error) {
       const stderr = (error as { stderr?: Buffer | string })?.stderr?.toString().trim();
-      this.lastUpdateError = stderr || (error as Error).message;
+      this.lastUpdateError = await this.pullFailureText() ?? (stderr || (error as Error).message);
       console.error('[SelfUpdate] Pull failed:', this.lastUpdateError);
       return;
     }
@@ -1306,7 +1315,7 @@ class SelfUpdateService {
       await this.runEndpointProviderReplacement(env, options.endpointProvider, 'update', composeCopy ?? null);
       return;
     }
-    this.spawnHelper(env, this.helperEnvKeys(env), composeCopy, options?.successMarkerFile, options?.successMarkerContent);
+    await this.spawnHelper(env, this.helperEnvKeys(env), composeCopy, options?.successMarkerFile, options?.successMarkerContent);
   }
 
   /**
@@ -1348,7 +1357,8 @@ class SelfUpdateService {
     } catch (error) {
       const stderr = (error as { stderr?: Buffer | string })?.stderr?.toString().trim();
       const stdout = (error as { stdout?: Buffer | string })?.stdout?.toString().trim();
-      const detail = stderr || stdout || (error as Error).message || 'Compose configuration validation failed.';
+      const detail = await this.composeFailureText()
+        ?? (stderr || stdout || (error as Error).message || 'Compose configuration validation failed.');
       if (options?.endpointProvider) {
         this.refuseEndpointProviderReplacement(`Nothing was stopped. ${detail}`);
       } else {
@@ -1364,7 +1374,7 @@ class SelfUpdateService {
       await this.runEndpointProviderReplacement(env, options.endpointProvider, 'reapply', null);
       return;
     }
-    this.spawnHelper(env, envKeys, undefined, options?.successMarkerFile, options?.successMarkerContent, false);
+    await this.spawnHelper(env, envKeys, undefined, options?.successMarkerFile, options?.successMarkerContent, false);
   }
 
   /** Whether Update and Reapply can also recreate the container carrying this node's Docker API. */
@@ -1473,6 +1483,11 @@ class SelfUpdateService {
       this.refuseEndpointProviderReplacement('An image update recreates Sencho, so it cannot replace only the Docker endpoint. Use Reapply.');
       return;
     }
+    const refusal = await this.providerRefusal(env, this.helperEnvKeys(env), ctx.project, [provider.service, ctx.serviceName]);
+    if (refusal !== null) {
+      this.refuseEndpointProviderReplacement(`Nothing was stopped. ${refusal}`);
+      return;
+    }
     const plan: ProviderReplacePlan = {
       schemaVersion: 1,
       operationId: request.operationId,
@@ -1488,6 +1503,8 @@ class SelfUpdateService {
       pruneOnUpdate: mode === 'update' && DatabaseService.getInstance().getGlobalSettings()['prune_on_update'] === '1',
       providerReadySeconds: PROVIDER_READY_SECONDS,
       ackSeconds: PROVIDER_ACK_SECONDS,
+      composeFailureText: await this.composeFailureText(),
+      pullFailureText: await this.pullFailureText(),
     };
 
     try {
@@ -1608,21 +1625,117 @@ class SelfUpdateService {
     }
   }
 
+  /** The stacks that Sencho's own project can be, by its folder, the stack folder around it, and its name. */
+  private async ownStackNames(nodeId: number): Promise<Set<string>> {
+    const { project, workingDir } = this.composeContext!;
+    const { stackOfContainer } = await import('./shownRuntimeLabels');
+    const stackName = stackOfContainer({ 'com.docker.compose.project.working_dir': workingDir }, nodeId);
+    return new Set([path.basename(workingDir), ...(stackName ? [stackName] : []), ...(project ? [project] : [])]);
+  }
+
+  /** Whether Sencho's own project is from Git. True when it cannot be looked up. */
+  private async isOwnProjectFromGit(): Promise<boolean> {
+    try {
+      const nodeId = NodeRegistry.getInstance().getLocalNodeId();
+      if (nodeId === null) return true;
+      for (const stackName of await this.ownStackNames(nodeId)) {
+        if (await isGitProject(stackName, nodeId)) return true;
+      }
+      return false;
+    } catch (error) {
+      console.warn('[SelfUpdate] Could not look up the project that runs Sencho:', getErrorMessage(error, 'unknown'));
+      return true;
+    }
+  }
+
+  /**
+   * Why a helper container must not run Compose on Sencho's own project, or null
+   * when it can: Compose would run a program that a project from Git names. The
+   * model is read in a container like the helper, with its files and variables,
+   * first with every profile. `project` is the name the helper passes, if any.
+   */
+  private async providerRefusal(
+    env: NodeJS.ProcessEnv,
+    envKeys: ReadonlyArray<string>,
+    project: string | null,
+    services: ReadonlyArray<string>,
+  ): Promise<string | null> {
+    if (!await this.isOwnProjectFromGit()) return null;
+    const { workingDir, configFiles, imageName, hostBindMounts } = this.composeContext!;
+    for (const model of [{ allProfiles: true, services: [] }, { allProfiles: false, services }]) {
+      try {
+        const { stdout } = await execFileAsync(
+          'docker',
+          buildComposeConfigValidateArgs({ workingDir, imageName, hostBindMounts, configFiles, envKeys, project, model }),
+          { env, timeout: 60_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        const hasProvider = modelHasProvider(stdout);
+        if (hasProvider !== null) return hasProvider ? PROVIDER_REFUSAL : null;
+      } catch {
+        // The message can quote a file that the project names.
+        console.warn('[SelfUpdate] Docker Compose did not write the model of the project that runs Sencho');
+      }
+    }
+    return OWN_PROJECT_UNREAD_REFUSAL;
+  }
+
+  /**
+   * What to say when Compose fails for Sencho's own project, or undefined when
+   * its message can be shown: it can quote a file that the project names, and
+   * for a project from Git Sencho does not repeat it. That project is on the
+   * local node, which is not always the default one. When it cannot be looked
+   * up, the message is left out.
+   */
+  private composeFailureText(): Promise<string | undefined> {
+    return this.ownProjectFailureText(namesQuotableFile);
+  }
+
+  /**
+   * The same for a failed image pull. Its message names only the image, which
+   * can come from outside the repository when Sencho cannot read the project.
+   * After a correction it can still be the image that Sencho runs from.
+   */
+  private pullFailureText(): Promise<string | undefined> {
+    return this.ownProjectFailureText(hidesPulls);
+  }
+
+  /** The general message when `leavesOut` says so of Sencho's own project, or when that cannot be told. */
+  private async ownProjectFailureText(leavesOut: (stackName: string, nodeId: number) => Promise<boolean>): Promise<string | undefined> {
+    try {
+      const nodeId = NodeRegistry.getInstance().getLocalNodeId();
+      if (nodeId === null) return OWN_PROJECT_FAILURE;
+      for (const stackName of await this.ownStackNames(nodeId)) {
+        if (await leavesOut(stackName, nodeId)) return OWN_PROJECT_FAILURE;
+      }
+      return undefined;
+    } catch (error) {
+      console.warn('[SelfUpdate] Could not look up the project that runs Sencho:', getErrorMessage(error, 'unknown'));
+      return OWN_PROJECT_FAILURE;
+    }
+  }
+
   /**
    * Spawn the "last breath" helper container that recreates Sencho (and, when a
    * repin is staged, copies the rewritten compose file onto the host first).
    * Runs attached (no -d): if the recreate fails before it kills us, execFile's
    * callback receives the helper's exit code and stderr directly.
    */
-  private spawnHelper(
+  private async spawnHelper(
     env: NodeJS.ProcessEnv,
     envKeys: ReadonlyArray<string>,
     composeCopy?: ComposeCopy,
     successMarkerFile?: string,
     successMarkerContent?: string,
     pruneOnUpdateOverride?: boolean,
-  ): void {
+  ): Promise<void> {
     if (!this.composeContext) return;
+    const refusal = await this.providerRefusal(env, envKeys, null, [this.composeContext.serviceName]);
+    if (refusal !== null) {
+      this.lastUpdateError = refusal;
+      console.error('[SelfUpdate] Update refused:', refusal);
+      return;
+    }
+    const composeFailureText = await this.composeFailureText();
     const { workingDir, configFiles, serviceName, imageName, dataDirHost, hostBindMounts } = this.composeContext;
 
     console.log('[SelfUpdate] Spawning updater container... (last breath)');
@@ -1646,6 +1759,9 @@ class SelfUpdateService {
       composeCopy,
       successMarkerFile,
       successMarkerContent,
+      undefined,
+      undefined,
+      composeFailureText,
     );
     const args = buildSelfUpdateRunArgs({ workingDir, imageName, dataDirHost, hostBindMounts, repinWritable: !!composeCopy, envKeys }, composeCmd);
 

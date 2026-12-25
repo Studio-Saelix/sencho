@@ -261,7 +261,15 @@ export interface ParsedDeclaredInputs {
   inputs: DeclaredInput[];
   dynamic: DynamicInput[];
   parseErrors: string[];
+  /** What the project can open outside the stack folder while Compose runs a command. */
+  runInputs: RunInput[];
 }
+
+/**
+ * An input that `docker compose config` does not open: what a build reads, or a
+ * seccomp profile, which Compose reads when it creates a container.
+ */
+export type RunInput = 'build' | 'seccomp';
 
 /** Classification of every declared input against the cloned tree. */
 export interface InventoryResult {

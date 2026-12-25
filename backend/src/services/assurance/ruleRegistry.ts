@@ -140,7 +140,7 @@ export const ASSURANCE_RULES: readonly AssuranceRule[] = [
     category: 'environment',
     defaultSeverity: 'high',
     findingClass: 'reliability',
-    requires: ['env-context'],
+    requires: ['env-context', 'env-file-variables'],
     subject: 'env-var',
   }),
   doctorRule({
@@ -153,6 +153,7 @@ export const ASSURANCE_RULES: readonly AssuranceRule[] = [
     // Reads a prepared summary of Compose's own warnings, so it does not need the
     // authored env context: when that context is unreadable the service still
     // emits a generic warning from the raw stderr names.
+    requires: ['env-file-variables'],
     confidence: 'inferred',
     subject: 'env-var',
   }),

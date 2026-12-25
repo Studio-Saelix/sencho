@@ -78,6 +78,61 @@ describe('rollback capture with inputs outside the stack', () => {
     await fsPromises.rm(dataDir, { recursive: true, force: true });
   });
 
+  // The shape rules of a Git source do not apply to a local stack.
+  const ENV = '    env_file: app.env\n';
+  it.each<[string, string | Buffer, string[]]>([
+    ['a line separator in a quoted label', `services:\n  web:\n    image: nginx\n    labels: { note: "a\u2028b" }\n${ENV}`, ['app.env']],
+    ['a line separator in a comment', `# a\u2028b\nservices:\n  web:\n    image: nginx\n${ENV}`, ['app.env']],
+    ['a byte order mark in a comment', `services:\n  web:\n    image: nginx # \ufeffnote\n${ENV}`, ['app.env']],
+    ['a boolean additional context', `services:\n  web:\n    build: { context: ., additional_contexts: { a: true } }\n${ENV}`, ['app.env']],
+    ['a binary value and a tag of its own', `services:\n  web:\n    image: nginx\n    environment: { A: !!binary eA== }\n    command: !own x\n${ENV}`, ['app.env']],
+    ['a reset beside a merge', `x-a: &a { restart: always }\nservices:\n  web:\n    <<: *a\n    image: nginx\n    ports: !reset []\n${ENV}`, ['app.env']],
+    ['a literal $ in an include path', `include: [part$.yaml]\nservices:\n  web:\n    image: nginx\n${ENV}`, ['app.env', 'part$.yaml']],
+    ['a job, which it does not read', `services:\n  web:\n    image: nginx\n${ENV}jobs:\n  nightly:\n    image: nginx\n    env_file: part$.yaml\n`, ['app.env']],
+    ['jobs behind a merge key', `x-j: &j { jobs: { nightly: { image: nginx } } }\n<<: *j\nservices:\n  web:\n    image: nginx\n${ENV}`, ['app.env']],
+    ['a job with a merge key of its own', `x-e: &e { env_file: part$.yaml }\nservices:\n  web:\n    image: nginx\n${ENV}jobs:\n  nightly:\n    <<: *e\n    image: nginx\n`, ['app.env']],
+    ['UTF-16 text', Buffer.from('\ufeffservices:\n  web:\n    image: nginx\n', 'utf16le'), []],
+  ])('captures a compose file with %s', async (_name, compose, captured) => {
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), compose);
+    await fsPromises.writeFile(path.join(stackDir, 'app.env'), 'A=1\n', 'utf8');
+    await fsPromises.writeFile(path.join(stackDir, 'part$.yaml'), 'services: {}\n', 'utf8');
+
+    const inventory = await resolveRollbackInventory(NODE, STACK);
+
+    expect(inventory.coverageRefusal).toBeNull();
+    expect(inventory.entries.map((e) => e.relativePath).sort()).toEqual([...captured, 'compose.yaml'].sort());
+  });
+
+  it('captures a stack past the read limits of a Git source', async () => {
+    const names = Array.from({ length: 520 }, (_, i) => `f${i}.yaml`);
+    // Nine files near the size limit of one file pass the total; the rest pass the count.
+    const large = `# ${'x'.repeat(1024 * 1024 - 100)}\nservices: {}\n`;
+    await Promise.all(names.map((name, i) => fsPromises.writeFile(path.join(stackDir, name), i < 9 ? large : 'services: {}\n', 'utf8')));
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), `include: [${names.join(', ')}]\nservices: {}\n`, 'utf8');
+
+    const inventory = await resolveRollbackInventory(NODE, STACK);
+
+    expect(inventory.coverageRefusal).toBeNull();
+    expect(inventory.entries).toHaveLength(names.length + 1);
+  });
+
+  it('leaves out the .env of an include with interpolation off and notes an env_file outside the stack', async () => {
+    await fsPromises.mkdir(path.join(stackDir, 'inc'));
+    await fsPromises.writeFile(path.join(stackDir, 'inc', 'base.yaml'), 'services: {}\n', 'utf8');
+    await fsPromises.writeFile(path.join(stackDir, 'inc', '.env'), 'A=1\n', 'utf8');
+    await fsPromises.writeFile(
+      path.join(stackDir, 'compose.yaml'),
+      'include:\n  - path: inc/base.yaml\n    interpolation: false\n    env_file: ../shared-common/app.env\nservices: {}\n',
+      'utf8',
+    );
+
+    const inventory = await resolveRollbackInventory(NODE, STACK);
+
+    expect(inventory.coverageRefusal).toBeNull();
+    expect(inventory.entries.map((e) => e.relativePath)).toEqual(['compose.yaml', 'inc/base.yaml']);
+    expect(inventory.uncapturedInputs).toEqual([expect.stringContaining('../shared-common/app.env')]);
+  });
+
   it('captures what the inventory admits and records what it left out', async () => {
     await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), [
       'include:',

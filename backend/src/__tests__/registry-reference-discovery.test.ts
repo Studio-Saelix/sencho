@@ -632,6 +632,20 @@ describe('registryReferenceDiscovery', () => {
     }
   });
 
+  it.each([false, true])('logs what Compose says of a failed render unless the project is from Git: %s', async (fromGit) => {
+    const dir = path.join(process.env.TMPDIR || '/tmp', `sencho-refdisc-log-${fromGit}-${Date.now()}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await discoverRegistryReferences(dir, {}, 'web', undefined, fromGit);
+      const details = warn.mock.calls.find(([text]) => String(text).includes('EFFECTIVE_RENDER_FAILED'))?.[1] as object;
+      expect('stderr' in details).toBe(!fromGit);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('falls back to the per-file union when the render exits 0 with unparseable stdout', async () => {
     const dir = path.join(process.env.TMPDIR || '/tmp', `sencho-refdisc-garbage-${Date.now()}`);
     fs.mkdirSync(dir, { recursive: true });
