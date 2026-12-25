@@ -29,8 +29,8 @@ export function readRegularFile(file: string, accept: (stat: fs.Stats) => boolea
   }
 }
 
-/** A node a stored entry names: its id, `null` for the default node, or `any` when the entry does not say. */
-export type EntryNode = number | null | 'any';
+/** The node of a stored entry: its id, `null` for the default node, `local` for this instance, or `any` when the entry does not say. */
+export type EntryNode = number | null | 'local' | 'any';
 
 /** A request that succeeds only for a stack with a source. Most others under this path also answer without one. */
 const SOURCE_REQUEST = /^(?:PUT \/api\/stacks\/([^/]+)\/git-source|POST \/api\/stacks\/([^/]+)\/git-source\/(?:pull|apply))\/?$/;
@@ -56,7 +56,11 @@ export class GitStackScope {
   private readonly names = new Set<string>();
   /** The nodes a Blueprint was sent to while its content came from Git. */
   private readonly blueprintNodes = new Set<string>();
-  private unreadable = false;
+  /** The stacks whose folder here tells whether they were placed from Git, and the compose directories looked at. */
+  private readonly folders = new Set<string>();
+  private readonly composeDirs = new Set<string>();
+  /** The stacks that `judge` was asked for and nothing here could tell. */
+  readonly unjudged = new Set<string>();
   readonly blueprintNames = new Set<string>();
   private readonly localNodeIds: Set<number>;
   private readonly defaultNodeId: number | null;
@@ -99,19 +103,28 @@ export class GitStackScope {
     return !this.placedOnly && !this.empty;
   }
 
-  /** Whether a compose directory or a marker file could not be read, so a stack placed here may be missing. */
-  get incomplete(): boolean {
-    return this.unreadable;
-  }
-
   has(node: EntryNode, stackName: string): boolean {
     if (node === 'any') return !this.placedOnly && this.names.has(stackName);
-    const id = node ?? this.defaultNodeId;
-    return this.isLocal(id) ? this.local.has(stackName) : this.remote.has(`${id}\0${stackName}`);
+    if (node === 'local' || this.isLocal(node ?? this.defaultNodeId)) return this.local.has(stackName);
+    return this.remote.has(`${node ?? this.defaultNodeId}\0${stackName}`);
   }
 
-  hasLocal(stackName: string | null): boolean {
-    return stackName !== null && this.local.has(stackName);
+  /**
+   * `has`, for an entry that has a message to remove. A stack here that is not
+   * known to be from Git needs a folder here that tells, by its marker file or
+   * by having none. The compose directory can be empty or another one while its
+   * mount is not ready, so a stack without such a folder is noted as not judged.
+   */
+  judge(node: EntryNode, stackName: string): boolean {
+    if (this.has(node, stackName)) return true;
+    const here = node === 'local' || (node !== 'any' && this.isLocal(node ?? this.defaultNodeId));
+    if (here && !this.folders.has(stackName)) this.unjudged.add(stackName);
+    return false;
+  }
+
+  /** Whether a Compose project should have such a folder here and has none. Any other project was not placed by another instance. */
+  missesFolder(directory: string): boolean {
+    return this.composeDirs.has(path.dirname(directory)) && !this.folders.has(path.basename(directory));
   }
 
   /** Whether a Blueprint was sent to a node while its content came from Git. */
@@ -222,6 +235,7 @@ export class GitStackScope {
    * it restores. An Inline Blueprint writes neither.
    */
   private readBlueprintMarkers(composeDir: string): void {
+    this.composeDirs.add(path.resolve(composeDir));
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(composeDir, { withFileTypes: true });
@@ -235,7 +249,10 @@ export class GitStackScope {
         const content = readRegularFile(path.join(composeDir, entry.name, BLUEPRINT_MARKER_FILENAME), stat => stat.size <= MAX_MARKER_BYTES);
         const marker = content === null ? null : parseBlueprintMarker(content);
         const fromGit = marker?.applicationId || marker?.rolloutGenerationId;
-        if (fromGit && marker.lastApplied <= this.placedUntil) this.addLocal(entry.name);
+        // Placed again since: it can have come from Git before that too, or not.
+        if (fromGit && !(marker.lastApplied <= this.placedUntil)) continue;
+        if (fromGit) this.addLocal(entry.name);
+        this.folders.add(entry.name);
       } catch (error) {
         this.reportUnreadable('a Blueprint marker', error);
       }
@@ -243,7 +260,6 @@ export class GitStackScope {
   }
 
   private reportUnreadable(what: string, error: unknown): void {
-    this.unreadable = true;
     console.warn(`[GitStackMessages] Could not read ${what}:`, (error as NodeJS.ErrnoException).code ?? 'unknown');
   }
 }

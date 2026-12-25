@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { ENDPOINT_PROVIDER_DIR } from '../helpers/endpointProviderReplace';
 import { GitStackScope, readRegularFile, type EntryNode } from './gitStackScope';
-import { requestCompaction } from './databaseCompaction';
+import { mebibytes, requestCompaction, roomForCopy } from './databaseCompaction';
 import { isRecord } from './gitops/json';
 
 /**
@@ -21,7 +21,7 @@ export const REMOVED_COMPOSE_MESSAGE = 'The Compose message for this entry is no
 export const ENTRIES_MARKER = 'git_stack_messages_removed';
 /** `system_state` key: when the operation files were rewritten (ISO time). */
 export const FILES_MARKER = 'git_stack_message_files_removed';
-/** `system_state` key: present while stacks another instance placed here could not all be looked up. */
+/** `system_state` key: present while an entry names a stack here that has no readable folder, so nothing can place it. */
 export const PLACED_PENDING = 'git_stack_messages_placed_pending';
 
 /** Sentences Sencho writes where a Compose message can also stand. */
@@ -101,6 +101,11 @@ function removeTaskFailure(text: string): string {
   return disabled ? `${REMOVED_COMPOSE_MESSAGE}${disabled[0].slice(1)}` : removeFailure(text);
 }
 
+/** What an entry about a stack reads afterwards. One with nothing to remove needs no judging. */
+function ifFromGit(scope: GitStackScope, node: EntryNode, stackName: string, text: string, next: string): string {
+  return next !== text && scope.judge(node, stackName) ? next : text;
+}
+
 /** Rewrite the failed stacks of a scheduled update report, one report line (and what it wraps onto) at a time. */
 function removeFromUpdateReport(text: string, taskNode: EntryNode, scope: GitStackScope): string {
   const kept: string[] = [];
@@ -112,7 +117,7 @@ function removeFromUpdateReport(text: string, taskNode: EntryNode, scope: GitSta
       dropping = false;
       if (start[4]) node = Number(start[3]);
       const message = line.slice(start[0].length);
-      if (start[2] && scope.has(node, start[1]) && !FIXED_FAILURE.test(message)) {
+      if (start[2] && ifFromGit(scope, node, start[1], message, removeFailure(message)) !== message) {
         kept.push(start[0] + REMOVED_COMPOSE_MESSAGE);
         dropping = true;
         continue;
@@ -254,9 +259,10 @@ function removeFromBlueprints(db: Database.Database, scope: GitStackScope): numb
 function removeFromStackActions(db: Database.Database, scope: GitStackScope, until: number): number {
   const alerts = rewrite(
     db, 'notification_history', 'message',
-    (db.prepare("SELECT id, message AS text, stack_name FROM notification_history WHERE category = 'deploy_failure' AND timestamp <= ?")
-      .all(until) as Array<TextRow & { stack_name: string | null }>).filter(row => scope.hasLocal(row.stack_name)),
-    row => removeFailure(row.text),
+    db.prepare(`SELECT id, message AS text, stack_name FROM notification_history
+      WHERE category = 'deploy_failure' AND stack_name IS NOT NULL AND timestamp <= ?`)
+      .all(until) as Array<TextRow & { stack_name: string }>,
+    row => ifFromGit(scope, 'local', row.stack_name, row.text, removeFailure(row.text)),
   );
   return alerts + removeFromWebhookRuns(db, scope, until);
 }
@@ -278,23 +284,20 @@ function removeFromWebhookRuns(db: Database.Database, scope: GitStackScope, unti
     // What a pull says in front of the message is only ever written for a Git stack.
     if (run.action === 'git-pull') return removeGitMessage(run.text);
     const edited = run.updated_at >= run.executed_at - (run.duration_ms ?? 0);
-    const ofGitStack = edited ? scope.countsUnplaced : scope.has(run.node_id || null, run.stack_name);
-    return ofGitStack ? removeFailure(run.text) : run.text;
+    if (edited) return scope.countsUnplaced ? removeFailure(run.text) : run.text;
+    return ifFromGit(scope, run.node_id || null, run.stack_name, run.text, removeFailure(run.text));
   });
 }
-
-/** The audit entry of a failed mesh redeploy, as a condition on `audit_log`. */
-const FAILED_MESH_REDEPLOY = "path LIKE '/api/mesh/nodes/%/redeploy' AND summary LIKE 'Sencho Mesh: redeploy failed for %'";
 
 function removeFromMeshRedeploys(db: Database.Database, scope: GitStackScope, until: number): number {
   return rewrite(
     db, 'audit_log', 'summary',
     db.prepare(`SELECT id, summary AS text, node_id FROM audit_log
-      WHERE ${FAILED_MESH_REDEPLOY} AND timestamp <= ?`)
+      WHERE path LIKE '/api/mesh/nodes/%/redeploy' AND summary LIKE 'Sencho Mesh: redeploy failed for %' AND timestamp <= ?`)
       .all(until) as Array<TextRow & { node_id: number | null }>,
     (row) => {
       const match = /^Sencho Mesh: redeploy failed for ([^:\s]+): /.exec(row.text);
-      return match && scope.has(row.node_id, match[1]) ? withoutMessage(row.text, match[0].length) : row.text;
+      return match ? ifFromGit(scope, row.node_id, match[1], row.text, withoutMessage(row.text, match[0].length)) : row.text;
     },
   );
 }
@@ -376,7 +379,7 @@ class TaskHistory {
 function removeFromTaskText(text: string, target: TaskTarget, scope: GitStackScope): string {
   if (target.action === 'update') return removeFromUpdateReport(text, target.node, scope);
   if (!(COMPOSE_TASK_ACTIONS as readonly string[]).includes(target.action)) return text;
-  return target.target_id !== null && scope.has(target.node, target.target_id) ? removeTaskFailure(text) : text;
+  return target.target_id !== null ? ifFromGit(scope, target.node, target.target_id, text, removeTaskFailure(text)) : text;
 }
 
 function removeFromTaskFailure(text: string, targets: TaskTarget[] | null, scope: GitStackScope): string {
@@ -450,13 +453,14 @@ function writeState(db: Database.Database, key: string): void {
   db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)').run(key, new Date().toISOString());
 }
 
-/** Whether anything is stored that only the name of its stack can place. */
-function hasFailuresByName(db: Database.Database): boolean {
-  return db.prepare(`SELECT 1 FROM notification_history WHERE category = 'deploy_failure' OR message LIKE 'Scheduled task "%'
-    UNION ALL SELECT 1 FROM audit_log WHERE ${FAILED_MESH_REDEPLOY}
-    UNION ALL SELECT 1 FROM webhook_executions WHERE error IS NOT NULL
-    UNION ALL SELECT 1 FROM scheduled_task_runs WHERE error IS NOT NULL OR output IS NOT NULL
-    UNION ALL SELECT 1 FROM scheduled_tasks WHERE last_error IS NOT NULL LIMIT 1`).get() !== undefined;
+/** Record whether entries are left that could not be judged. Writes only on a change: most later starts find what the last one left. */
+function writePending(db: Database.Database, scope: GitStackScope): void {
+  const pending = readState(db, PLACED_PENDING) !== null;
+  if (scope.unjudged.size > 0 && !pending) {
+    writeState(db, PLACED_PENDING);
+    console.warn(`[GitStackMessages] No readable folder here for ${scope.unjudged.size} of the stacks with stored failures. Later starts look for them again.`);
+  }
+  if (scope.unjudged.size === 0 && pending) db.prepare('DELETE FROM system_state WHERE key = ?').run(PLACED_PENDING);
 }
 
 /**
@@ -464,9 +468,9 @@ function hasFailuresByName(db: Database.Database): boolean {
  *
  * The marker commits with the rows, so an interrupted run leaves neither and
  * the next start does the whole step again, and an entry written after it is
- * never looked at. When the stacks another instance placed here could not all
- * be read, a later start looks for theirs again, and for nothing else, among
- * the entries stored before the first run.
+ * never looked at. While an entry names a stack that has no readable folder
+ * here, every start looks again for the stacks another instance placed, and for
+ * nothing else, among the entries stored before the first run.
  */
 function removeStoredMessages(db: Database.Database, scope: GitStackScope, firstRunAt: number | null): void {
   const changed = db.transaction(() => {
@@ -478,8 +482,7 @@ function removeStoredMessages(db: Database.Database, scope: GitStackScope, first
       count += removeFromGitResults(db) + removeFromHolds(db) + removeFromBlueprints(db, scope);
       writeState(db, ENTRIES_MARKER);
     }
-    if (scope.incomplete && hasFailuresByName(db)) writeState(db, PLACED_PENDING);
-    else db.prepare('DELETE FROM system_state WHERE key = ?').run(PLACED_PENDING);
+    writePending(db, scope);
     // An entry deleted earlier can still have its text in the file.
     if (count > 0 || (firstRunAt === null && !scope.empty)) requestCompaction(db);
     return count;
@@ -487,12 +490,38 @@ function removeStoredMessages(db: Database.Database, scope: GitStackScope, first
   if (changed > 0) console.log(`[GitStackMessages] Replaced the Compose message on ${changed} stored entries`);
 }
 
-/** The stack directory and Compose project an operation on Sencho's own containers ran in. */
+/** The first run, before which nothing is served. Without room for it Sencho does not start, so the error says what to do. */
+function removeStoredMessagesFirst(db: Database.Database, scope: GitStackScope): void {
+  try {
+    removeStoredMessages(db, scope, null);
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'SQLITE_FULL') throw error;
+    throw new Error(`The disk of ${path.dirname(db.name)} is full. Sencho was replacing the stored Docker Compose messages of stacks from Git and `
+      + `needs up to ${mebibytes(roomForCopy(db))} MiB of free space there. Nothing was changed. Free that space and start Sencho again.`, { cause: error });
+  }
+}
+
+/** Work a later start can finish must not keep Sencho from starting. */
+function attemptAgain(work: () => void): void {
+  try {
+    work();
+  } catch (error) {
+    console.warn('[GitStackMessages] Could not finish; the next start tries again:', (error as { code?: string }).code ?? 'unknown');
+  }
+}
+
+/** The stack directory an operation on Sencho's own containers ran in. */
+function operationFolders(record: Record<string, unknown>): string[] {
+  const folders: string[] = [];
+  if (typeof record.workingDir === 'string') folders.push(path.resolve(record.workingDir));
+  if (typeof record.composeFilePath === 'string') folders.push(path.resolve(path.dirname(record.composeFilePath)));
+  return folders;
+}
+
+/** That directory and the Compose project, by name. */
 function operationStacks(record: Record<string, unknown>): string[] {
-  const names: unknown[] = [record.project];
+  const names: unknown[] = [record.project, ...operationFolders(record).map(folder => path.basename(folder))];
   if (isRecord(record.endpointProvider)) names.push(record.endpointProvider.project);
-  if (typeof record.workingDir === 'string') names.push(path.basename(record.workingDir));
-  if (typeof record.composeFilePath === 'string') names.push(path.basename(path.dirname(record.composeFilePath)));
   return names.filter((name): name is string => typeof name === 'string' && name.length > 0);
 }
 
@@ -559,9 +588,8 @@ function removeFromOperationFiles(dataDir: string, scope: GitStackScope, until: 
     }
   };
   const ofGitStack = (record: Record<string, unknown>) => {
-    // Without every marker file, a project that is not known to be from Git may still be.
-    const known = operationStacks(record).some(name => scope.hasLocal(name));
-    if (!known && scope.incomplete) complete = false;
+    const known = operationStacks(record).some(name => scope.has('local', name));
+    if (!known && operationFolders(record).some(folder => scope.missesFolder(folder))) complete = false;
     return known;
   };
   const rewriteRecord = (file: string) => attempt(path.basename(file), () => {
@@ -595,9 +623,9 @@ function removeFromOperationFiles(dataDir: string, scope: GitStackScope, until: 
  * the entries or turns a waiting GitOps event into a notification.
  *
  * The files follow the entries and have their own marker: they cannot join the
- * transaction, and a file that cannot be rewritten must not keep Sencho from
- * starting. What is left is tried again on the next start, and then only on
- * what is older than the first run.
+ * transaction. What is left of either is tried again on the next start, and then
+ * only on what is older than the first run. Only the first run of the entries
+ * can keep Sencho from starting.
  */
 export function removeStoredGitStackMessages(db: Database.Database, dataDir: string): void {
   const firstRun = readState(db, ENTRIES_MARKER);
@@ -608,6 +636,7 @@ export function removeStoredGitStackMessages(db: Database.Database, dataDir: str
   const firstRunAt = firstRun === null ? null : Date.parse(firstRun);
   const until = firstRunAt ?? Infinity;
   const scope = new GitStackScope(db, until);
-  if (!entriesDone) removeStoredMessages(db, firstRunAt === null ? scope : new GitStackScope(db, until, true), firstRunAt);
-  if (!filesDone && removeFromOperationFiles(dataDir, scope, until)) writeState(db, FILES_MARKER);
+  if (firstRunAt === null) removeStoredMessagesFirst(db, scope);
+  else if (!entriesDone) attemptAgain(() => removeStoredMessages(db, new GitStackScope(db, until, true), firstRunAt));
+  if (!filesDone) attemptAgain(() => { if (removeFromOperationFiles(dataDir, scope, until)) writeState(db, FILES_MARKER); });
 }

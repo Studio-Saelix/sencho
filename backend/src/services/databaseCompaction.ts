@@ -30,15 +30,19 @@ function sqliteTempDir(): string {
   return '.';
 }
 
+/** Room for a copy of everything the database holds. Pages that hold nothing are not written. */
+export function roomForCopy(db: Database.Database): number {
+  const pages = (db.pragma('page_count', { simple: true }) as number) - (db.pragma('freelist_count', { simple: true }) as number);
+  return pages * (db.pragma('page_size', { simple: true }) as number) * SPACE_MARGIN;
+}
+
 /**
  * The first folder without room for a rebuild, or `null`. A rebuild writes a
  * copy to the temporary folder and then a journal next to the database, each up
  * to the size of what the database holds, and both at once when they share a disk.
  */
 function folderWithoutRoom(db: Database.Database): { folder: string; needed: number; free: number } | null {
-  // Pages that hold nothing are not written.
-  const pages = (db.pragma('page_count', { simple: true }) as number) - (db.pragma('freelist_count', { simple: true }) as number);
-  const size = pages * (db.pragma('page_size', { simple: true }) as number) * SPACE_MARGIN;
+  const size = roomForCopy(db);
   const data = path.dirname(db.name);
   const temporary = sqliteTempDir();
   const shared = fs.statSync(data).dev === fs.statSync(temporary).dev;
@@ -50,7 +54,7 @@ function folderWithoutRoom(db: Database.Database): { folder: string; needed: num
   return null;
 }
 
-const mebibytes = (bytes: number) => Math.ceil(bytes / (1024 * 1024));
+export const mebibytes = (bytes: number) => Math.ceil(bytes / (1024 * 1024));
 
 /**
  * Compact the database file when that was asked for.

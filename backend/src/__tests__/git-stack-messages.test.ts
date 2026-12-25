@@ -326,6 +326,7 @@ describe('stack actions', () => {
     fs.mkdirSync(path.dirname(marker));
     fs.writeFileSync(marker, JSON.stringify({ blueprintId: 4, revision: 1, lastApplied: 1 }));
     const alert = notify('deploy_failure', OUTPUT, 'web');
+    notify('deploy_failure', OUTPUT, 'neighbour');
     const denied = unreadableFolder('neighbour');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
@@ -338,8 +339,82 @@ describe('stack actions', () => {
 
     fs.writeFileSync(marker, JSON.stringify({ blueprintId: 4, revision: 2, lastApplied: Date.now() + 5000, applicationId: 'app-hub', rolloutGenerationId: 'r1' }));
     await restart();
-    expect(db().getSystemState(messages.PLACED_PENDING)).toBeNull();
     expect(alertText(alert)).toBe(OUTPUT);
+  });
+
+  describe.each([['empty', []], ['another one', ['unrelated']]])('when the compose directory of the first start is %s', (_, others) => {
+    const compose = () => path.join(dataDir, 'compose');
+    const marker = (lastApplied: number) => {
+      fs.mkdirSync(path.join(compose(), 'placed'), { recursive: true });
+      fs.writeFileSync(path.join(compose(), 'placed', '.blueprint.json'), JSON.stringify({ blueprintId: 4, revision: 2, lastApplied, applicationId: 'app-hub' }));
+    };
+    const entries = (stack: string) => {
+      const alert = notify('deploy_failure', OUTPUT, stack);
+      const hook = webhookRun(localId, stack, 'deploy', 'failure', OUTPUT);
+      sql().prepare('UPDATE webhook_executions SET executed_at = ?').run(Date.now());
+      sql().prepare('UPDATE webhooks SET updated_at = 1').run();
+      const start = task(`Start ${stack}`, 'auto_start', stack, localId, { error: OUTPUT });
+      const report = task(`Update ${stack}`, 'update', null, localId, { output: `Stack "${stack}" failed: ${OUTPUT}` });
+      return () => [alertText(alert), hook(), start.error(), start.last(), report.output()];
+    };
+    const kept = (stack: string) => [OUTPUT, OUTPUT, OUTPUT, OUTPUT, `Stack "${stack}" failed: ${OUTPUT}`];
+    const pending = () => db().getSystemState(messages.PLACED_PENDING);
+
+    /** The first start with the wrong directory. Returns how to bring the right one back. */
+    async function firstStart(): Promise<() => void> {
+      marker(1);
+      fs.mkdirSync(path.join(compose(), 'plain'));
+      fs.renameSync(compose(), `${compose()}-right`);
+      for (const name of ['', ...others]) fs.mkdirSync(path.join(compose(), name));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      await restartForTheFirstTime();
+      expect(warn.mock.calls.flat().join(' ')).toContain('No readable folder here for ');
+      warn.mockRestore();
+      return () => {
+        fs.rmSync(compose(), { recursive: true });
+        fs.renameSync(`${compose()}-right`, compose());
+      };
+    }
+
+    it('replaces the messages of a placed stack once the right one is there', async () => {
+      const placed = entries('placed');
+      const plain = entries('plain');
+      const bringBack = await firstStart();
+      expect([placed(), plain()]).toEqual([kept('placed'), kept('plain')]);
+      const since = pending();
+      expect(since).not.toBeNull();
+      await restart();
+      expect([placed(), pending()]).toEqual([kept('placed'), since]);
+
+      bringBack();
+      await restart();
+      expect(placed().join()).not.toContain(TEXT);
+      expect(plain()).toEqual(kept('plain'));
+      expect(pending()).toBeNull();
+    });
+
+    it('still does when the stack was placed again in the wrong one', async () => {
+      const placed = entries('placed');
+      const bringBack = await firstStart();
+      marker(Date.now() + 5000);
+      await restart();
+      expect(placed()).toEqual(kept('placed'));
+      expect(pending()).not.toBeNull();
+      bringBack();
+      await restart();
+      expect(placed().join()).not.toContain(TEXT);
+    });
+  });
+
+  it('is done at once when every stack with a failure has its folder', async () => {
+    fs.mkdirSync(path.join(dataDir, 'compose', 'plain'));
+    gitSource('shop');
+    for (const stack of ['shop', 'plain']) notify('deploy_failure', OUTPUT, stack);
+    // Neither has a message to remove, so nobody needs to know where they come from.
+    task('Start gone', 'auto_start', 'gone', localId, { error: 'Stack "gone" not found' });
+    notify('deploy_success', 'gone deployed', 'gone');
+    await restartForTheFirstTime();
+    expect(db().getSystemState(messages.PLACED_PENDING)).toBeNull();
   });
 
   it('looks again for a failed mesh redeploy of a placed stack', async () => {
@@ -776,6 +851,18 @@ describe('operation files', () => {
     expect(db().getSystemState(messages.FILES_MARKER)).not.toBeNull();
   });
 
+  it('replaces the message on a later start when the folder of Sencho itself was missing on the first', async () => {
+    seed('sencho-self');
+    const folder = path.join(dataDir, 'compose', 'sencho-self');
+    write(files[0], { ...operationFor('sencho-self'), composeFilePath: path.join(folder, 'compose.yaml') });
+    await restartForTheFirstTime();
+    expect(db().getSystemState(messages.FILES_MARKER)).toBeNull();
+    write('compose/sencho-self/.blueprint.json', { blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' });
+    await restart();
+    expect(read(files[0])).not.toContain(TEXT);
+    expect(db().getSystemState(messages.FILES_MARKER)).not.toBeNull();
+  });
+
   it('does not go by the time of a file on the first run', async () => {
     gitSource('sencho-self');
     seed('sencho-self');
@@ -840,6 +927,46 @@ describe('running once', () => {
     raw.exec('DROP TRIGGER stop_here');
     raw.close();
     expect([alertText(alert), run()]).toEqual(Array(2).fill(messages.REMOVED_COMPOSE_MESSAGE));
+  });
+
+  /** Open the file with no room to grow, and make every change of an alert need some. */
+  function withFullDisk(work: (raw: Database.Database) => void): void {
+    sql().exec('CREATE TABLE filler (data BLOB); CREATE TRIGGER grow BEFORE UPDATE ON notification_history BEGIN INSERT INTO filler VALUES (zeroblob(4000000)); END');
+    close();
+    const raw = new Database(path.join(dataDir, 'sencho.db'));
+    try {
+      raw.pragma(`max_page_count = ${raw.pragma('page_count', { simple: true })}`);
+      work(raw);
+    } finally {
+      raw.exec('DROP TRIGGER grow; DROP TABLE filler');
+      raw.close();
+    }
+  }
+
+  it('says what it was doing and how much room it needs when the disk is full', () => {
+    gitSource('shop');
+    const alert = notify('deploy_failure', OUTPUT, 'shop');
+    sql().prepare('DELETE FROM system_state WHERE key IN (?, ?)').run(messages.ENTRIES_MARKER, messages.FILES_MARKER);
+    withFullDisk((raw) => {
+      expect(() => messages.removeStoredGitStackMessages(raw, dataDir))
+        .toThrow(/^The disk of .* is full\. Sencho was replacing the stored Docker Compose messages .* needs up to [1-9]\d* MiB of free space there\. Nothing was changed\./);
+      expect(raw.prepare('SELECT message FROM notification_history WHERE id = ?').pluck().get(alert)).toBe(OUTPUT);
+      expect(raw.prepare('SELECT COUNT(*) FROM system_state WHERE key = ?').pluck().get(messages.ENTRIES_MARKER)).toBe(0);
+    });
+    expect(alertText(alert)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
+  });
+
+  it('starts with a full disk when only a later look is left', async () => {
+    const alert = notify('deploy_failure', OUTPUT, 'placed');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await restartForTheFirstTime();
+    const folder = path.join(dataDir, 'compose', 'placed');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, '.blueprint.json'), JSON.stringify({ blueprintId: 4, revision: 2, lastApplied: 1, applicationId: 'app-hub' }));
+    withFullDisk(raw => messages.removeStoredGitStackMessages(raw, dataDir));
+    expect(warn.mock.calls.flat().join(' ')).toContain('Could not finish; the next start tries again: SQLITE_FULL');
+    warn.mockRestore();
+    expect(alertText(alert)).toBe(messages.REMOVED_COMPOSE_MESSAGE);
   });
 
   it('compacts the file for a Git stack whose entries were already deleted', async () => {
