@@ -11896,6 +11896,7 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
 
             expect(await Promise.all(platformsSpy.mock.results.map((result) => result.value))).toEqual([{
                 services: [{ name: 'web', image: 'nginx:1.27-alpine', platform: 'linux/arm64', hooks: [] }],
+                jobs: [],
                 fallback: 'linux/arm64',
             }]);
             expect(executed).toEqual([]);

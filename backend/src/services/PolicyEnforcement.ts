@@ -584,6 +584,9 @@ async function readProjectPlatforms(
     }
 }
 
+/** A reference that names an image by its local ID, which no registry can answer for. */
+const LOCAL_IMAGE_ID = /^(sha256:)?[a-f0-9]{64}$/;
+
 /**
  * Decide, for each reference, whether this operation will run the registry image
  * or the one already on the node, and resolve the registry image.
@@ -651,6 +654,7 @@ async function planCandidates(
     const starting = services
         ? platforms.services.filter(({ name }) => services.some((spec) => spec.name === name))
         : platforms.services;
+    const jobs = platforms.jobs ?? [];
     const projectName = modelServices && modelServices.renderable ? modelServices.projectName ?? null : null;
     const nodePlatform = await nodePlatformFor(nodeId);
     const registryMode = mode === 'registry';
@@ -659,7 +663,7 @@ async function planCandidates(
     // fails for one named by a local image ID. A deploy pulls the own image of
     // such a service by reference instead.
     const pulledByReference = new Set(registryMode ? [] : services
-        ?.filter((spec) => spec.hookImages?.some((image) => /^(sha256:)?[a-f0-9]{64}$/.test(image)))
+        ?.filter((spec) => spec.hookImages?.some((image) => LOCAL_IMAGE_ID.test(image)))
         .map((spec) => spec.name));
     const resolveEntry = async (
         ref: string,
@@ -685,7 +689,8 @@ async function planCandidates(
     /** The platforms a reference runs as, for one the plan reads without its service. */
     const platformsFor = (ref: string, spec?: EffectiveServiceSpec): Array<string | null> => {
         if (spec) return [spec.platform ?? null];
-        const users = starting.filter((service) => service.image === ref);
+        const running = starting.filter((service) => service.image === ref);
+        const users = running.length > 0 ? running : jobs.filter((job) => job.image === ref);
         return users.length > 0
             ? [...new Set(users.map((service) => service.platform))]
             : [platforms.fallback];
@@ -709,9 +714,13 @@ async function planCandidates(
     );
 
     const hookRefs = new Set(starting.flatMap((service) => service.hooks));
-    // The plan of an image only hooks run is made below, with the hooks.
-    const undeclaredEntries = async (ref: string): Promise<CandidatePlanEntry[]> =>
-        (hookRefs.has(ref) && !starting.some((service) => service.image === ref) ? [] : resolvedEntries(ref));
+    // The plan of an image only hooks run is made below, with the hooks. A job
+    // can pull its image on its own, unless a local ID names it.
+    const undeclaredEntries = async (ref: string): Promise<CandidatePlanEntry[]> => {
+        const run = starting.some((service) => service.image === ref)
+            || (!LOCAL_IMAGE_ID.test(ref) && jobs.some((job) => job.image === ref));
+        return hookRefs.has(ref) && !run ? [] : resolvedEntries(ref);
+    };
 
     for (const ref of imageRefs) {
         if (mode === 'installed') {
@@ -1103,6 +1112,13 @@ async function planCandidates(
             if (!effective.ok) return [];
             return [service.platform && effective.platform ? platformKey(effective.platform) : null];
         });
+        // A job that does not pull runs the variant the node holds for it.
+        for (const job of users.length === 0 ? jobs.filter(({ image }) => image === ref) : []) {
+            const effective = effectiveServicePlatform(job.platform, nodePlatform);
+            if (job.platform && effective.ok && effective.platform && await localImageExists(nodeId, ref, effective.platform)) {
+                variants.push(platformKey(effective.platform));
+            }
+        }
         hookPulls.push({
             ref,
             variants: [...new Set([...variants, null])],
@@ -1555,6 +1571,7 @@ async function evaluatePreDeploy(
         imageRefs = await ComposeService.getInstance(nodeId).listStackImages(
             stackName,
             opts.composeInvocation ?? null,
+            true,
         );
     } catch (err) {
         const message = getErrorMessage(err, 'compose parse failed');
@@ -1577,7 +1594,7 @@ async function evaluatePreDeploy(
         };
     }
 
-    return evaluateImageRefs(stackName, nodeId, imageRefs, opts, policy, false, await candidateModelFor(nodeId, stackName, opts));
+    return evaluateImageRefs(stackName, nodeId, imageRefs, opts, policy, false, await candidateModelFor(nodeId, stackName, opts), [], true);
 }
 
 /**
@@ -1636,16 +1653,20 @@ export async function enforcePolicyForCapturedImages(
  * not write the allowed-evidence audit row: a candidate is not an operation, its
  * decision is persisted with the generation it describes, and a deploy-shaped
  * row for it would attribute an acceptance to a deploy that never happened.
+ *
+ * `composeList` says that the references are the image list of the project. An
+ * image named by its local ID is evaluated there only when a hook runs it.
  */
 async function evaluateImageRefs(
     stackName: string,
     nodeId: number,
-    imageRefs: string[],
+    requestedRefs: string[],
     opts: PolicyEnforcementOptions,
     matchedPolicy?: ScanPolicy,
     failClosedInvalidRefs = false,
     candidateModel: Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null = null,
     capturedImages: CapturedImageTarget[] = [],
+    composeList = false,
 ): Promise<PolicyEnforcementResult> {
     const db = DatabaseService.getInstance();
     const policy = matchedPolicy ?? db.getMatchingPolicy(nodeId, stackName, FleetSyncService.getSelfIdentity());
@@ -1665,7 +1686,7 @@ async function evaluateImageRefs(
     if (debug) {
         console.log(
             '[Policy:debug] Evaluating "%s" against policy "%s" (inputs=%s, images=%d, honorSuppressions=%s)',
-            sanitizeForLog(stackName), sanitizeForLog(policy.name), describePolicyInputs(policyInputs(policy)), imageRefs.length + capturedImages.length, honorSuppressions,
+            sanitizeForLog(stackName), sanitizeForLog(policy.name), describePolicyInputs(policyInputs(policy)), requestedRefs.length + capturedImages.length, honorSuppressions,
         );
     }
 
@@ -1681,12 +1702,13 @@ async function evaluateImageRefs(
     const imageSource = opts.imageSource ?? 'installed';
     // Resolved once, before the loop: one registry probe per candidate and one
     // platform read per gate call, not one per image.
-    const planned = imageRefs.length === 0
+    const platforms = requestedRefs.length === 0
         ? null
-        : await planCandidates(
-            nodeId, imageRefs, imageSource, candidateModel,
-            await readProjectPlatforms(stackName, nodeId, opts, candidateModel),
-        );
+        : await readProjectPlatforms(stackName, nodeId, opts, candidateModel);
+    const imageRefs = composeList && platforms && !('failure' in platforms)
+        ? requestedRefs.filter((ref) => !ref.startsWith('sha256:') || platforms.services.some(({ hooks }) => hooks.includes(ref)))
+        : requestedRefs;
+    const planned = platforms && await planCandidates(nodeId, imageRefs, imageSource, candidateModel, platforms);
     const candidatePlan = planned?.plan ?? null;
     const plannedPullServices = planned && planned.pullServices.size > 0
         ? [...planned.pullServices]

@@ -74,6 +74,8 @@ export interface ProjectPlatforms {
     /** The images its `pre_start` hooks run, its own `image` included when a hook names none. */
     hooks: string[];
   }>;
+  /** Its jobs. `up` pulls the image of a scheduled one for the job itself, whatever the services declare. */
+  jobs?: Array<{ image: string; platform: string | null }>;
   /**
    * The platform an image that belongs to no service is pulled for. A hook's
    * container does not run as it: Compose names no platform there, so Docker

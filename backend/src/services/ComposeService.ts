@@ -3648,6 +3648,7 @@ export class ComposeService {
     let model: {
       name?: string;
       services?: Record<string, { platform?: string; image?: string; pre_start?: unknown } | null>;
+      jobs?: Record<string, { platform?: string; image?: string } | null>;
       [PLATFORM_LAYER_KEY]?: unknown;
     };
     let inputs: string[] = [];
@@ -3693,12 +3694,14 @@ export class ComposeService {
     const hides = Boolean(overlayDir || prepared || fromGit);
     const shown = (platform: string | undefined) =>
       (platform && hides && !isKnownPlatform(platform) ? HIDDEN_PLATFORM : platform || null);
+    // Compose names an image it builds for a service or a job that names none.
+    const imageOf = (name: string, spec: { image?: string } | null) => spec?.image || `${model.name ?? stackName}-${name}`;
     return {
       services: Object.entries(model.services ?? {}).map(([name, service]) => {
-        // The name Compose gives an image it builds for a service that names none.
-        const image = service?.image || `${model.name ?? stackName}-${name}`;
+        const image = imageOf(name, service);
         return { name, image, platform: shown(service?.platform || fallback), hooks: hookImages(service?.pre_start, image) };
       }),
+      jobs: Object.entries(model.jobs ?? {}).map(([name, job]) => ({ image: imageOf(name, job), platform: shown(job?.platform || fallback) })),
       fallback: shown(fallback),
     };
   }
@@ -4957,11 +4960,13 @@ export class ComposeService {
    * `docker compose up` runs. Path traversal is guarded against the node's
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
-   * block the deploy rather than silently allow it.
+   * block the deploy rather than silently allow it. An image named by a local
+   * ID is left out unless `keepIds` asks for it.
    */
   public async listStackImages(
     stackName: string,
     invocation?: RollbackInvocationRecord | null,
+    keepIds = false,
   ): Promise<string[]> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
@@ -4989,7 +4994,7 @@ export class ComposeService {
     for (const raw of stdout.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
-      if (line.startsWith('sha256:')) continue;
+      if (!keepIds && line.startsWith('sha256:')) continue;
       if (seen.has(line)) continue;
       seen.add(line);
       images.push(line);
