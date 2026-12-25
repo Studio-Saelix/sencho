@@ -27,6 +27,7 @@ import { resolveRollbackInventory } from './rollbackInventory';
 import type { RollbackGenerationManifest } from '../types/rollbackGeneration';
 import { getErrorMessage } from '../utils/errors';
 import { validateImageRef } from '../utils/image-ref';
+import { sanitizeForLog } from '../utils/safeLog';
 import { isSenchoRollbackHoldRef } from '../utils/senchoRollbackHold';
 
 /** One captured image as the policy gate judges it. */
@@ -268,10 +269,15 @@ export async function checkHeldImages(
         held = await inspectLocalImage(nodeId, rollbackTag);
         if (held?.Id && coversSeveralPlatforms(held)) variants = await heldVariants(nodeId, held.Id);
       } catch (error) {
+        // The refusal is stored and notified, so Docker's own words stay in the log.
+        console.error(
+          '[Recovery] Could not read the held image of service "%s": %s',
+          sanitizeForLog(serviceName), sanitizeForLog(getErrorMessage(error, 'unknown')),
+        );
         return {
           ok: false,
           reason: 'unreadable',
-          error: `The held image for service "${serviceName}" could not be checked: ${getErrorMessage(error, 'unknown')}`,
+          error: `The held image for service "${serviceName}" could not be checked.`,
         };
       }
       if (!held) continue;

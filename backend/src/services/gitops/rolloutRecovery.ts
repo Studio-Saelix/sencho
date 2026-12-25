@@ -513,7 +513,10 @@ async function restoreRemote(args: {
     }
     const code = typeof body?.code === 'string' && body.code.length > 0
       ? body.code
-      : res.status === 403 ? 'PERMISSION_DENIED' : 'ROLLBACK_FAILED';
+      : res.status === 403 ? 'PERMISSION_DENIED'
+        // A gateway or tunnel between the two answered, not the node, so the
+        // restore may still have run.
+        : res.status >= 502 && res.status <= 504 ? 'NODE_UNREACHABLE' : 'ROLLBACK_FAILED';
     const message = typeof body?.error === 'string' && body.error.length > 0
       ? body.error
       : `The node answered HTTP ${res.status} to the restore request.`;

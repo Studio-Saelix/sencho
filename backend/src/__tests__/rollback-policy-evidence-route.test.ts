@@ -188,6 +188,22 @@ describe('rollback with the scanner unavailable and the policy set to block', ()
     expect(mockComposeUp).not.toHaveBeenCalled();
   });
 
+  it('takes what the last automatic rollback said off the node once it restored the stack', async () => {
+    const database = await db();
+    const blueprint = database.createBlueprint({
+      name: 'web', description: null, compose_content: 'services: {}\n', selector: { type: 'nodes', ids: [1] },
+      drift_mode: 'suggest', classification: 'stateless', classification_reasons: [], enabled: true, created_by: 'admin',
+    });
+    const note = 'The automatic rollback failed: blocked. It did not restore the previous version.';
+    database.upsertDeployment({ blueprint_id: blueprint.id, node_id: 1, status: 'failed', last_error: `CONTAINER_CRASHED\n${note}` });
+    const shown = () => database.getDeployment(blueprint.id, 1);
+
+    await request(app).post('/api/stacks/web/rollback').set('Cookie', authCookie).expect(409);
+    expect(shown()?.last_error).toContain(note);
+    await request(app).post('/api/stacks/web/rollback?ignorePolicy=true').set('Cookie', authCookie).expect(200);
+    expect(shown()).toMatchObject({ status: 'failed', last_error: 'CONTAINER_CRASHED' });
+  });
+
   it('lets an admin bypass it, and records the bypass once with the evidence clause', async () => {
     const res = await request(app).post('/api/stacks/web/rollback?ignorePolicy=true').set('Cookie', authCookie);
 

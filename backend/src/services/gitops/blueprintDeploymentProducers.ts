@@ -137,6 +137,22 @@ export function noteRollbackOnDeployment(blueprintId: number | null, nodeId: num
   }
 }
 
+/**
+ * Take the note off once a rollback of the stack itself put the previous
+ * version back. A Blueprint's stack carries its name.
+ */
+export function clearRollbackNoteForStack(nodeId: number, stackName: string): void {
+  try {
+    const blueprint = DatabaseService.getInstance().getBlueprintByName(stackName);
+    if (blueprint) noteRollbackOnDeployment(blueprint.id, nodeId, null);
+  } catch (error) {
+    console.error(
+      '[GitOps] Could not clear the rollback note of "%s" on node %d: %s',
+      sanitizeForLog(stackName), nodeId, sanitizeForLog(error instanceof Error ? error.message : String(error)),
+    );
+  }
+}
+
 function record(
   cause: BlueprintDeploymentCause,
   blueprintId: number,

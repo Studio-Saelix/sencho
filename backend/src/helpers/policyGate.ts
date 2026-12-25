@@ -18,8 +18,8 @@ import { probeRemoteCapability } from './remoteCapabilities';
 import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
-import { summarizeBlockReasons } from '../utils/policy-risk';
-import { NODE_WIDE_EVIDENCE_TARGET, type EvidenceGateDecision } from '../services/securityEvidence';
+import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
+import { NODE_WIDE_EVIDENCE_TARGET, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
 
 export { allowedPolicyEvidence, type AllowedPolicyEvidence };
 
@@ -141,6 +141,25 @@ export function describePolicyBlock(
     .map((v) => v.imageRef)
     .filter((ref) => !NON_IMAGE_TARGETS.has(ref));
   return `Policy "${name}" blocked ${action}: ${violations.length} image(s) could not be evaluated${namedImages(unevaluated)}`;
+}
+
+/**
+ * Whether a text is, from start to end, a sentence `describePolicyBlock` writes
+ * for a rollback. A caller that stores what another node answered uses it to
+ * keep out anything else that arrives under the same refusal code.
+ */
+export function isRollbackPolicyBlock(text: string): boolean {
+  const image = '[A-Za-z0-9][A-Za-z0-9._/:@+-]*';
+  const images = ` images=\\[(?:${image}(?:, ${image})*)?\\]`;
+  const count = '\\d+ image\\(s\\)';
+  const input = `(?:${(['severity', 'kev', 'fixable'] as const)
+    .map((reason) => describeReason(reason).replace(/[()]/g, '\\$&')).join('|')})`;
+  const unevaluated = `${count} could not be evaluated`;
+  return new RegExp(`^Policy "[^\\n]+?" blocked rollback(?:${[
+    `: ${count} matched (?:${input}(?: \\+ ${input})*|scan policy conditions)${images}(?:; ${unevaluated}${images})?`,
+    ` because required security evidence was unavailable: ${evidenceSummaryPattern()}(?:${images})?`,
+    `: ${unevaluated}(?:${images})?`,
+  ].join('|')})$`).test(text);
 }
 
 // Bypass requires `?ignorePolicy=true` AND `req.user.role === 'admin'`. The

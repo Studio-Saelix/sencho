@@ -1884,6 +1884,7 @@ async function runRollbackTarget(
   }
 
   if (outcome.ok) {
+    noteRollbackOnDeployment(ctx.app.blueprint_id, nodeId, null);
     const store = GitOpsStore.getInstance();
     try {
       tx.rollbackCompleted({
@@ -1898,7 +1899,6 @@ async function runRollbackTarget(
         capturedSourceAcceptanceRef: store.newestSourceAcceptanceId(ctx.app.id, ctx.generationId),
         envelope: ctx.envelope,
       });
-      noteRollbackOnDeployment(ctx.app.blueprint_id, nodeId, null);
       return {
         nodeId,
         status: 'restored',

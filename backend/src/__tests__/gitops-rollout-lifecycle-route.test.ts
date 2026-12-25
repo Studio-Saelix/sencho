@@ -696,7 +696,7 @@ describe('POST /api/gitops/applications/:id/rollout/rollback', () => {
     // What an automatic rollback that did not restore the node left on its row.
     const row = { blueprint_id: seeded.blueprintId, node_id: seeded.nodeIds[0], status: 'failed' as const };
     DatabaseService.getInstance().upsertDeployment({
-      ...row, last_error: 'CONTAINER_CRASHED\nThe automatic rollback failed: blocked. The previous version was not restored.',
+      ...row, last_error: 'CONTAINER_CRASHED\nThe automatic rollback failed: blocked. It did not restore the previous version.',
     });
 
     const res = await request(app)

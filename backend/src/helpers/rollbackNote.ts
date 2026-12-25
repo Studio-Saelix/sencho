@@ -2,68 +2,86 @@
  * What a failed deployment or health check says about the automatic rollback
  * that did not bring the previous version back.
  *
+ * The note is stored and notified, so it holds only Sencho's own words. A
+ * restore's message is not that: most of its sentences carry a Compose, Docker
+ * or filesystem error, which can quote a value from the project, and a node on
+ * another version writes its own. The code therefore picks a fixed sentence,
+ * and a message is repeated only when all of it has a known shape.
+ *
+ * It tells what the automatic rollback did, not what runs now: a later rollback
+ * this instance never hears of must not make it untrue.
+ *
  * The note is the last line of the text it is added to, so it can be taken off
- * again once a later rollback does put the previous version back.
+ * again once a rollback does put the previous version back.
  */
 import { DATA_RESTORE_FENCE_CODE } from './dataRestoreFenceError';
 import { DOCKER_ENDPOINT_PROTECTED_CODE } from './dockerEndpointError';
+import { isRollbackPolicyBlock } from './policyGate';
 import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
 
 const NOTE_START = 'The automatic rollback failed';
-const NOTE_LINE = new RegExp(`(?:^|\\n)${NOTE_START}[^\\n]*$`);
+/** For a restore that may have worked: its answer or the record of it was lost. */
+export const UNCONFIRMED_ROLLBACK_NOTE = 'Sencho could not confirm the automatic rollback.';
+const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${NOTE_START}[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
 
-/**
- * Failures whose message Sencho wrote. Any other can quote Docker, Compose or
- * the filesystem, and the note is stored and shown.
- */
-const EXPLAINED_CODES: ReadonlySet<unknown> = new Set([
-  'ROLLBACK_PROHIBITED',
-  'GENERATION_CONTENT_MISSING',
-  'HELD_IMAGE_MISSING',
-  'RECOVERY_PROBE_FAILED',
-  'project_claim_conflict',
-  // Answers of the restore a control instance asks a node for.
-  'NO_RECOVERY_POINT',
-  'RECOVERY_POINT_MISMATCH',
-  'RECOVERY_POINT_UNCONFIRMED',
-  'RESTORE_NOT_SENT',
-  'NODE_UNREACHABLE',
-  'STACK_BUSY',
-  'STACK_NOT_FOUND',
-  'PERMISSION_DENIED',
-  'stack_op_in_progress',
-  'self_stack_protected',
-  DATA_RESTORE_FENCE_CODE,
-  DOCKER_ENDPOINT_PROTECTED_CODE,
-  SECRET_VOLUME_PROTECTED_CODE,
+const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
+  [DOCKER_ENDPOINT_PROTECTED_CODE, 'the check that protects the Docker connection of this node refused it'],
+  [SECRET_VOLUME_PROTECTED_CODE, 'the check that protects volumes holding secrets refused it'],
+  ['project_claim_conflict', 'the check that no other folder uses this Compose project refused it'],
+  [DATA_RESTORE_FENCE_CODE, 'a data restore stood in its way'],
+  ['self_stack_protected', 'the stack is the running Sencho instance'],
+  ['GENERATION_CONTENT_MISSING', 'the files of the rollback point are missing or incomplete'],
+  ['HELD_IMAGE_MISSING', 'an image held for the rollback is missing'],
+  ['RECOVERY_PROBE_FAILED', 'the restored containers did not pass the check after the start'],
+  ['NO_RECOVERY_POINT', 'the node holds no rollback point for this stack'],
+  ['RECOVERY_POINT_MISMATCH', 'the rollback point on the node is for another version'],
+  ['RESTORE_NOT_SENT', 'Sencho could not send the request to the node'],
+  ['STACK_NOT_FOUND', 'the stack is not on the node'],
+  ['STACK_BUSY', 'another operation was running on the stack'],
+  ['stack_op_in_progress', 'another operation was running on the stack'],
+  ['PERMISSION_DENIED', 'the node did not allow it'],
 ]);
 
-/** A node picks its own code and text, so what is kept of the text has a limit. */
-const MAX_REASON = 2000;
+const UNCONFIRMED_CODES: ReadonlySet<unknown> = new Set(['NODE_UNREACHABLE', 'RECOVERY_POINT_UNCONFIRMED']);
 
-function explained(code: unknown, message: string): string | null {
-  if (!EXPLAINED_CODES.has(code)) return null;
-  return message.length > MAX_REASON ? `${message.slice(0, MAX_REASON)}...` : message;
+/** Refusals under `ROLLBACK_PROHIBITED` that are not the policy's. */
+const PROHIBITED_MESSAGES: readonly RegExp[] = [
+  /^Rollback is prohibited for this generation$/,
+  /^Recovery generation has malformed services state; refusing rollback$/,
+  /^Recovery generation has no held image references for running services$/,
+  /^The held image for service "[\w.-]+" could not be checked$/,
+  /^The held image for service "[\w.-]+" is no longer the one this rollback point captured\. Deploy the version you want again$/,
+];
+
+/** No refusal is longer; text a node sends beyond this is not looked at. */
+const MAX_MESSAGE = 4000;
+
+function reasonFor(code: unknown, message: string): string | null {
+  if (code !== 'ROLLBACK_PROHIBITED') return FIXED_REASONS.get(code) ?? null;
+  if (message.length > MAX_MESSAGE) return null;
+  const text = message.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  return isRollbackPolicyBlock(text) || PROHIBITED_MESSAGES.some((shape) => shape.test(text)) ? text : null;
 }
 
-/** `changedNothing` is set when the rollback was refused before it touched the stack. */
-export function rollbackNote(reason: string | null, changedNothing: boolean): string {
-  const why = reason?.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
-  return `${NOTE_START}${why ? `: ${why}` : ''}. ${changedNothing
-    ? 'The previous version was not restored.'
-    : 'The previous version may not be running.'}`;
+/**
+ * The note for a restore that did not complete. `changedNothing` is set when it
+ * was refused before it touched the stack.
+ */
+export function rollbackNote(failure: { code?: unknown; error?: string } | null, changedNothing: boolean): string {
+  if (UNCONFIRMED_CODES.has(failure?.code)) return UNCONFIRMED_ROLLBACK_NOTE;
+  const reason = reasonFor(failure?.code, failure?.error ?? '');
+  return `${NOTE_START}${reason ? `: ${reason}` : ''}. ${changedNothing
+    ? 'It did not restore the previous version.'
+    : 'It may not have started the previous version.'}`;
 }
 
-/** The note for the error a rollback ended with. */
+/** The note for the error a rollback on this node ended with. */
 export function rollbackErrorNote(error: unknown): string {
   const { code, failureClass } = (error ?? {}) as { code?: unknown; failureClass?: unknown };
-  const reason = error instanceof Error ? explained(code, error.message) : null;
-  return rollbackNote(reason, failureClass === 'pre_mutation');
-}
-
-/** The note for the answer to a restore asked of a node, this one included. */
-export function restoreOutcomeNote(outcome: { code: string; error: string }, changedNothing: boolean): string {
-  return rollbackNote(explained(outcome.code, outcome.error), changedNothing);
+  return rollbackNote(
+    { code, error: error instanceof Error ? error.message : '' },
+    failureClass === 'pre_mutation',
+  );
 }
 
 export function withoutRollbackNote(text: string | null): string | null {

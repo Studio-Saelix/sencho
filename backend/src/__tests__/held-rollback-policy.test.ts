@@ -16,6 +16,10 @@ import { EventEmitter } from 'events';
 import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
+import { DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
+import { SecretVolumeProtectedError } from '../helpers/secretVolume';
 import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJson';
 
 const { restoreFromContext, project } = vi.hoisted(() => ({
@@ -287,7 +291,7 @@ describe('a rollback is judged by the image it will run', () => {
     unreadable.add(HOLD_WEB);
     insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
     expect(await panel()).toBe('unknown');
-    expect(await rollback({ bypass: false })).toEqual({ policy: false, refused: expect.stringContaining('could not be checked') });
+    expect(await rollback({ bypass: false })).toEqual({ policy: false, refused: 'The held image for service "web" could not be checked.' });
   });
 
   it.each([
@@ -615,10 +619,16 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
 
 describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashes on %s', (where) => {
   const markerFile = () => path.join(process.env.COMPOSE_DIR as string, STACK, '.blueprint.json');
+  const NOT_RESTORED = 'It did not restore the previous version.';
+  const MAYBE_DOWN = 'It may not have started the previous version.';
   const CRASHED = `${CRASH}\nExit Code: 1\nContainer exited after deployment. Check container logs for details.`;
 
   /** Roll the crashing version out over `imageId`, and return the answer and the row the console lists. */
-  async function crashOver(imageId: string, up: () => Promise<unknown> = async () => ({ mutatedByCompose: true })) {
+  async function crashOver(
+    imageId: string,
+    up: () => Promise<unknown> = async () => ({ mutatedByCompose: true }),
+    contentPath: string | null = null,
+  ) {
     const { BlueprintService } = await import('../services/BlueprintService');
     const { FileSystemService } = await import('../services/FileSystemService');
     const blueprint = m.db.createBlueprint({
@@ -634,7 +644,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     vi.spyOn(m.recovery, 'getUnstartedCurrent').mockResolvedValue(null as never);
     vi.spyOn(m.recovery, 'markFilesReplaced').mockResolvedValue(undefined);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
-      [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0 },
+      [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
     ) as never);
     const proto = Object.getPrototypeOf(m.compose) as typeof m.compose;
     vi.spyOn(proto, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, context) => {
@@ -679,7 +689,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     expect(outcome.status).toBe('failed');
     expect(outcome.error).toContain(CRASHED);
     expect(outcome.error).toMatch(new RegExp(
-      `\\nThe automatic rollback failed: Policy "no-criticals" blocked rollback: .*matched severity threshold.*${BLOCKED}.*\\. The previous version was not restored\\.$`,
+      `\\nThe automatic rollback failed: Policy "no-criticals" blocked rollback: .*matched severity threshold.*${BLOCKED}.*\\. It did not restore the previous version\\.$`,
     ));
     expect(row).toMatchObject({ status: 'failed', last_error: outcome.error });
     expect(upPrevious).not.toHaveBeenCalled();
@@ -694,6 +704,30 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
 
   it('quotes nothing of a rollback that Compose failed, and does not claim to know what runs', async () => {
     const { outcome } = await crashOver(PASSING, async () => { throw new Error('/srv/private.env: line 3: TOKEN=abc'); });
-    expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed\. The previous version may not be running\.$/);
+    expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed\. It may not have started the previous version\.$/);
+  });
+
+  it.each<[code: string, ending: string, refuse: () => Error | Promise<Error>]>([
+    ['docker_endpoint_protected', NOT_RESTORED, () => new DockerEndpointProtectedError({ reason: 'unresolved', service: null, message: RAW_ROLLBACK_ERROR })],
+    ['secret_volume_protected', NOT_RESTORED, () => new SecretVolumeProtectedError(RAW_ROLLBACK_ERROR)],
+    ['project_claim_conflict', NOT_RESTORED, async () => new (await import('../services/ComposeService')).ComposeProjectClaimError(RAW_ROLLBACK_ERROR)],
+    ['data_restore', NOT_RESTORED, () => new DataRestoreFenceError(RAW_ROLLBACK_ERROR, 'stack', 'directory')],
+    ['ROLLBACK_PROHIBITED', NOT_RESTORED, () => new Error(RAW_ROLLBACK_ERROR)],
+    ['GENERATION_CONTENT_MISSING', MAYBE_DOWN, () => new Error(RAW_ROLLBACK_ERROR)],
+    ['HELD_IMAGE_MISSING', MAYBE_DOWN, () => new Error(RAW_ROLLBACK_ERROR)],
+    ['RECOVERY_PROBE_FAILED', MAYBE_DOWN, () => new Error(RAW_ROLLBACK_ERROR)],
+  ])('words %s itself when the start of the previous version ends with it', async (code, ending, refuse) => {
+    const up = async () => { throw Object.assign(await refuse(), { code }); };
+    const { outcome, row } = await crashOver(PASSING, up, '11111111-1111-4111-8111-111111111111');
+    const reason = QUOTED_ROLLBACK_CODES[code];
+    expect(outcome.error?.split('\n').at(-1)).toBe(`The automatic rollback failed${reason ? `: ${reason}` : ''}. ${ending}`);
+    expect(`${outcome.error}${row?.last_error}`).not.toContain('S3cretPw');
+  });
+
+  it('says that the held image could not be checked, without what Docker answered', async () => {
+    unreadable.add(HOLD_WEB);
+    const { outcome } = await crashOver(PASSING);
+    expect(outcome.error).toMatch(/\nThe automatic rollback failed: The held image for service "web" could not be checked\. It did not restore the previous version\.$/);
+    expect(outcome.error).not.toContain('daemon timeout');
   });
 });
