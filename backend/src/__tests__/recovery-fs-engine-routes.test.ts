@@ -30,6 +30,8 @@ const models = vi.hoisted(() => ({
   volumesByStack: {} as Record<string, string[]>,
   /** Stacks whose only service is in a profile that is not active, so a plain render leaves its storage out. */
   inactiveProfile: [] as string[],
+  /** Stacks that render, except with every profile on. */
+  everyProfileFails: [] as string[],
   /** The stack of each render with every profile on. */
   everyProfileRenders: [] as string[],
 }));
@@ -39,7 +41,7 @@ vi.mock('../services/ComposeService', () => ({
     getInstance: () => ({
       renderConfig: async (stackName: string, opts?: { allProfiles?: boolean }) => {
         if (opts?.allProfiles) models.everyProfileRenders.push(stackName);
-        if (stackName === 'broken') return { rendered: null, stderr: 'yaml: line 3: bad', timedOut: false };
+        if (stackName === 'broken' || (opts?.allProfiles && models.everyProfileFails.includes(stackName))) return { rendered: null, stderr: 'yaml: line 3: bad', timedOut: false };
         // Compose resolves the stack's own root files, so a stack whose file was
         // removed or left dangling mid-swap does not render. The services list
         // and the editors read through the real FileSystemService; this keeps
@@ -371,6 +373,7 @@ beforeEach(async () => {
   volumes = [];
   models.volumesByStack = {};
   models.inactiveProfile = [];
+  models.everyProfileFails = [];
   models.everyProfileRenders = [];
   daemonView = {};
   nestedMounts = [];
@@ -4104,7 +4107,11 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     declared?: true;
     /** True when the service that declares it is in a profile that is not active, and a capture recorded only its container. */
     inactiveProfile?: true;
-    /** True when a saved row says the stack declares the volume, and Sencho has started since. */
+    /** True when that service also mounts a named volume that cannot be compared with a directory. */
+    uncomparableVolume?: true;
+    /** True when that stack does not render with every profile on. */
+    everyProfileFails?: true;
+    /** True when a saved row says the stack declares the storage, and Sencho has started since. */
     savedDeclaration?: true;
     /** True when another stack on the node has a model that does not render. */
     besideBroken?: true;
@@ -4114,9 +4121,32 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     stoppedByHand?: true;
     /** True when the overwrite recorded a stack that has been deleted since. */
     recordedDeleted?: true;
+    /** Who may browse a point, where it is not `read`. */
+    browse?: readonly Account[];
     /** Who may cancel, where it is not `edit`. */
     cancel?: readonly Account[];
   }
+  /** The stack is on record and nothing but a service in an inactive profile declares the storage. */
+  const ONLY_IN_INACTIVE_PROFILE = { stack: true, declared: true, inactiveProfile: true } as const;
+  /** Each holds the same way whether the stack is on record from a container or from a saved declaration. */
+  const INACTIVE_PROFILE_CASES: Record<string, Case> = {
+    'a volume only a service in an inactive profile declares': { ...ONLY_IN_INACTIVE_PROFILE, kind: 'volume', mountedBy: [], browse: ADMINISTRATOR, read: EVERYONE, edit: STACK },
+    'a volume only a service in an inactive profile declares, beside a stack that does not render': {
+      ...ONLY_IN_INACTIVE_PROFILE, kind: 'volume', mountedBy: [], besideBroken: true, browse: ADMINISTRATOR, read: EVERYONE, edit: ADMINISTRATOR, cancel: STACK,
+    },
+    'a volume only a service in an inactive profile declares and another project of the same name mounts': { ...ONLY_IN_INACTIVE_PROFILE, kind: 'volume', mountedBy: [OF_ANOTHER_WEB], read: EVERYONE, edit: NODE_WIDE },
+    'a directory only a service in an inactive profile declares': { ...ONLY_IN_INACTIVE_PROFILE, kind: 'directory', outside: true, mountedBy: [], browse: ADMINISTRATOR, read: EVERYONE, edit: STACK },
+    'a directory only a service in an inactive profile declares, next to a volume that cannot be compared with it': {
+      ...ONLY_IN_INACTIVE_PROFILE, kind: 'directory', outside: true, mountedBy: [], uncomparableVolume: true, browse: ADMINISTRATOR, read: EVERYONE, edit: STACK,
+    },
+    'a directory only a service in an inactive profile declares, beside a stack that does not render': {
+      ...ONLY_IN_INACTIVE_PROFILE, kind: 'directory', outside: true, mountedBy: [], besideBroken: true, read: ADMINISTRATOR, edit: ADMINISTRATOR,
+    },
+    'a directory only a service in an inactive profile declares and a container started by hand binds': {
+      ...ONLY_IN_INACTIVE_PROFILE, kind: 'directory', outside: true, mountedBy: [HAND_STARTED], read: ADMINISTRATOR, edit: ADMINISTRATOR,
+    },
+    'a directory only a service in an inactive profile declares and another project of the same name binds': { ...ONLY_IN_INACTIVE_PROFILE, kind: 'directory', outside: true, mountedBy: [OF_ANOTHER_WEB], read: EVERYONE, edit: NODE_WIDE },
+  };
   const CASES: Record<string, Case> = {
     'a directory only a container started by hand binds': { kind: 'directory', stack: false, mountedBy: [HAND_STARTED], read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory Sencho cannot place and nothing binds': { kind: 'directory', stack: false, mountedBy: [], placed: false, read: ADMINISTRATOR, edit: ADMINISTRATOR },
@@ -4150,10 +4180,12 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     'a volume a saved row says a stack declares, and nothing else does': { kind: 'volume', stack: true, mountedBy: [], savedDeclaration: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a volume a saved row says a stack declares, and another project of the same name mounts': { kind: 'volume', stack: true, mountedBy: [OF_ANOTHER_WEB], savedDeclaration: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a volume a saved row and the Compose file say a stack declares': { kind: 'volume', stack: true, mountedBy: [], savedDeclaration: true, declared: true, read: EVERYONE, edit: STACK },
-    'a volume only a service in an inactive profile declares, with the stack on record from a container': { kind: 'volume', stack: true, mountedBy: [], declared: true, inactiveProfile: true, read: EVERYONE, edit: STACK },
-    'a volume only a service in an inactive profile declares and another project of the same name mounts': { kind: 'volume', stack: true, mountedBy: [OF_ANOTHER_WEB], declared: true, inactiveProfile: true, read: EVERYONE, edit: NODE_WIDE },
-    'a directory only a service in an inactive profile declares, with the stack on record from a container': { kind: 'directory', outside: true, stack: true, mountedBy: [], declared: true, inactiveProfile: true, read: EVERYONE, edit: STACK },
-    'a directory only a service in an inactive profile declares and another project of the same name binds': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], declared: true, inactiveProfile: true, read: EVERYONE, edit: NODE_WIDE },
+    ...Object.fromEntries(Object.entries(INACTIVE_PROFILE_CASES).flatMap(([name, c]) => [
+      [`${name}, with the stack on record from a container`, c],
+      [`${name}, with a saved declaration`, { ...c, savedDeclaration: true }],
+    ] satisfies Array<[string, Case]>)),
+    'a volume whose stack does not render with every profile on, with the stack on record from a container': { ...ONLY_IN_INACTIVE_PROFILE, kind: 'volume', mountedBy: [], everyProfileFails: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a directory whose stack does not render with every profile on, with the stack on record from a container': { ...ONLY_IN_INACTIVE_PROFILE, kind: 'directory', outside: true, mountedBy: [], everyProfileFails: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory another project of the same name binds': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], unrecorded: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory another project of the same name binds, with the stack on record': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory nothing binds now, with the stack on record from a container': { kind: 'directory', outside: true, stack: true, mountedBy: [], read: ADMINISTRATOR, edit: ADMINISTRATOR },
@@ -4191,6 +4223,8 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     if (c.declared && c.kind === 'volume') models.volumesByStack.web = [locator];
     if (c.declared && c.kind === 'directory') models.byStack.web = [{ source: locator, target: '/data' }];
     if (c.inactiveProfile) models.inactiveProfile = ['web'];
+    if (c.uncomparableVolume) models.volumeDeviceByStack.web = 'media/web';
+    if (c.everyProfileFails) models.everyProfileFails = ['web'];
     containers = c.mountedBy.map(({ labels }, index) => ({
       Id: `c${index}`, Names: [`/c${index}`], State: 'running', Labels: labels(),
       Mounts: [c.kind === 'volume' ? { Type: 'volume', Name: locator, RW: true } : { Type: 'bind', Source: locator, RW: true }],
@@ -4272,7 +4306,8 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     const expected: Record<string, Account[]> = {};
     for (const [route, { access }] of Object.entries(ROUTES)) {
       answers[route] = [];
-      expected[route] = [...(route === 'operation cancel' && c.cancel ? c.cancel : c[access])];
+      const own = { browse: c.browse, 'operation cancel': c.cancel }[route];
+      expected[route] = [...(own ?? c[access])];
     }
     const w = await world(c);
     for (const [route, { send }] of Object.entries(ROUTES)) {
@@ -4467,6 +4502,38 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_storage_dependents').run();
     expect((await ROUTES['operation read'].send(w, 'editor')).status).toBe(200);
     expect((await ROUTES['operation cancel'].send(w, 'editor')).status).not.toBe(403);
+  });
+
+  it.each([
+    ['volume', 'off'],
+    ['volume', 'on'],
+    ['directory', 'on'],
+  ] as const)('gives a %s only a service in an inactive profile declares the same answers after a capture with the profile %s', async (kind, profile) => {
+    const w = await world(CASES[`a ${kind} only a service in an inactive profile declares, with the stack on record from a container`]);
+    const db = recoveryDbModule.recoveryDb();
+    db.prepare('DELETE FROM recovery_restore_fence_members').run();
+    db.prepare('DELETE FROM recovery_restore_intents').run();
+    const answers = async (): Promise<Record<string, number[]>> => {
+      const statuses: Record<string, number[]> = {};
+      for (const route of ['browse', 'history', 'operation read']) {
+        statuses[route] = [];
+        for (const who of ACCOUNTS) statuses[route].push((await ROUTES[route].send(w, who)).status === 403 ? 403 : 200);
+      }
+      return statuses;
+    };
+    const before = await answers();
+    expect(before).toEqual({ browse: [200, 403, 403, 403], history: [200, 200, 200, 200], 'operation read': [200, 200, 200, 200] });
+    if (profile === 'on') models.inactiveProfile = [];
+    StackFileRoots.StackFileRootsService.invalidateNode(nodeId);
+    volumes = kind === 'volume' ? [{ Name: 'web_data' }] : [];
+    const res = kind === 'volume'
+      ? await post('/api/recovery/storage/points', 'editor', { volumeName: 'web_data', idempotencyKey: randomUUID() })
+      : await capture('web', await rootIdOf('web'), cookies.editor);
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    await service().whenIdleForTests();
+    models.inactiveProfile = ['web'];
+    StackFileRoots.StackFileRootsService.invalidateNode(nodeId);
+    expect(await answers()).toEqual(before);
   });
 
   it('lists storage only a service in an inactive profile declares, and renders the stack once for all of it', async () => {

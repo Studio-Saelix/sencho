@@ -25,11 +25,10 @@ import { StorageIdentityStore } from './storageIdentity';
 import { parseFsTargetPaths, type FsTargetPaths } from './fsTargets';
 import { RECOVERY_WORK_DIR_PREFIX } from './restoreIntents';
 import {
+  confirmRecordedRows,
   everyProfileModel,
-  existingStacksOf,
   mapLimited,
   RENDER_CONCURRENCY,
-  unconfirmedRowsRemain,
   type DependentResolution,
   type EveryProfileModels,
   type InUseObservation,
@@ -1025,6 +1024,7 @@ export async function resolveFsRootDependents(input: {
   const ownershipOf = await DockerController.getInstance(input.nodeId).containerOwnershipResolver(input.knownStackNames);
   let mountedByContainer = false;
   let unownedContainer = false;
+  const claimedStacks = new Set<string>();
   const observers: string[] = [];
   for (const container of containers) {
     if (self.isOwnContainer(container.Id)) continue;
@@ -1041,7 +1041,8 @@ export async function resolveFsRootDependents(input: {
     // nothing about its stack, so the stack is not recorded for it.
     if (!match.depends && !match.unproven) continue;
     mountedByContainer = true;
-    const { owner: stack } = await ownershipOf(container.Labels);
+    const { owner: stack, claimed } = await ownershipOf(container.Labels);
+    if (match.depends && claimed) claimedStacks.add(claimed);
     const service = container.Labels?.['com.docker.compose.service'] ?? null;
     if (match.depends && stack) add(stack, service);
     else if (match.unknownVolume || !stack) unownedContainer = true;
@@ -1057,15 +1058,16 @@ export async function resolveFsRootDependents(input: {
     environment: input.environment,
   });
   const uncomparedStacks = new Set<string>();
-  const matchDeclared = async (stackName: string, listed: FsRootCandidates): Promise<void> => {
+  const reachOf = async (listed: FsRootCandidates): Promise<{ uses: boolean; possible: boolean; uncompared: boolean }> => {
+    const reach = { uses: false, possible: false, uncompared: false };
     for (const candidate of listed.candidates) {
       const relation = await relateWithIdentity(candidate.senchoPath, input.root.senchoPath, rootIdentity);
       // A declaration that cannot be proven clear of the root joins the access
       // check as a possible dependent, but is not a current one (see above).
       if (relation === 'unknown') {
-        recordPossible(stackName, null);
+        reach.possible = true;
       } else if (dependsOnRoot(relation, candidate.writable)) {
-        add(stackName, null);
+        reach.uses = true;
         break;
       }
     }
@@ -1077,12 +1079,11 @@ export async function resolveFsRootDependents(input: {
       for (const binds of [new Map([[mount.name, mount.bindDevice]]), ...existing]) {
         const mounts = [{ Type: 'volume', Name: mount.name, RW: !mount.readOnly }];
         const match = await matchContainerToRoot({ Mounts: mounts }, input.root, ownMounts, binds);
-        if (match.unknownVolume) {
-          unownedContainer = true;
-          uncomparedStacks.add(stackName);
-        } else if (match.unproven) recordPossible(stackName, null);
+        if (match.unknownVolume) reach.uncompared = true;
+        else if (match.unproven) reach.possible = true;
       }
     }
+    return reach;
   };
   let unread: string | null = null;
   for (const stackName of stacks) {
@@ -1092,21 +1093,40 @@ export async function resolveFsRootDependents(input: {
     // not depend on the order of the stacks. An unrenderable listing still
     // holds the stack's source directory, which is matched below.
     if (!listed || listed.outcome === 'unrenderable') unread ??= stackName;
-    if (listed) await matchDeclared(stackName, listed);
+    if (!listed) continue;
+    const reach = await reachOf(listed);
+    if (reach.possible) recordPossible(stackName, null);
+    if (reach.uses) add(stackName, null);
+    if (reach.uncompared) {
+      unownedContainer = true;
+      uncomparedStacks.add(stackName);
+    }
   }
 
-  const unconfirmed = (): boolean => current.size === 0 && !possibleDependent && unconfirmedRowsRemain(recorded, input.knownStackNames);
-  if (unconfirmed() && input.onlyStacks?.length !== 0) {
-    const everyProfileListings = await listFsRootsByStack({
-      nodeId: input.nodeId,
-      stackNames: existingStacksOf(recorded, input.knownStackNames),
-      read: 'every_profile',
-      everyProfile: input.everyProfile,
-      environment: input.environment,
+  if (current.size === 0 && !possibleDependent) {
+    const rows = await confirmRecordedRows({
+      recorded,
+      knownStackNames: input.knownStackNames,
+      claimed: claimedStacks,
+      declares: async (stackName) => {
+        if (input.onlyStacks?.length === 0) return 'no';
+        const listed = (await listFsRootsByStack({
+          nodeId: input.nodeId,
+          stackNames: [stackName],
+          read: 'every_profile',
+          everyProfile: input.everyProfile,
+          environment: input.environment,
+        })).get(stackName);
+        // A volume that cannot be compared asks for nothing more here: the stack
+        // is on record, so its access is needed and an overwrite closes it.
+        const reach = listed ? await reachOf(listed) : null;
+        if (reach?.uses) return 'yes';
+        return reach?.possible ? 'possible' : 'no';
+      },
     });
-    for (const [stackName, listed] of everyProfileListings) if (listed) await matchDeclared(stackName, listed);
+    for (const row of rows.current) record(row.stackName, row.serviceName, current);
+    if (rows.unconfirmed) unownedContainer = true;
   }
-  if (unconfirmed()) unownedContainer = true;
   const known = {
     dependents: [...found.values()],
     current: [...current.values()],

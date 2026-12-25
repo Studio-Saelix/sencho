@@ -407,8 +407,7 @@ export async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (
  * it was last seen, so with nothing found now to confirm it, it gives its stack
  * no access of its own. A recorded declaration carries no service name and still
  * counts. A row of a stack that no longer exists never counts. Before the rows are
- * held to be unconfirmed, the resolvers read the models of their stacks with every
- * profile on, because Compose leaves out what only a disabled profile uses.
+ * held to be unconfirmed, `confirmRecordedRows` reads the models of their stacks.
  */
 export function unconfirmedRowsRemain(
   recorded: readonly StorageDependent[],
@@ -419,15 +418,44 @@ export function unconfirmedRowsRemain(
 }
 
 /**
+ * Asks the models of the recorded stacks, with every profile on, when nothing
+ * found now names a stack: Compose leaves out what only a disabled profile uses.
+ *
+ * A declaration there keeps the recorded rows valid, but the stack does not use
+ * the storage now, so its rows are `current` only when a container that carries
+ * its project name uses the storage as well (`claimed`). `unconfirmed` is true
+ * when `unconfirmedRowsRemain` and no model names the storage.
+ */
+export async function confirmRecordedRows(input: {
+  recorded: readonly StorageDependent[];
+  knownStackNames: readonly string[];
+  claimed: ReadonlySet<string>;
+  /** `possible` when the model cannot be proven clear of the storage. */
+  declares: (stackName: string) => Promise<'yes' | 'possible' | 'no'>;
+}): Promise<{ current: StorageDependent[]; unconfirmed: boolean }> {
+  const { recorded, claimed } = input;
+  const unconfirmed = unconfirmedRowsRemain(recorded, input.knownStackNames);
+  const stackNames = [...new Set(recorded.map((row) => row.stackName))]
+    .filter((stackName) => input.knownStackNames.includes(stackName) && (unconfirmed || claimed.has(stackName)));
+  const answers = new Map(await mapLimited(stackNames, RENDER_CONCURRENCY, async (stackName) => (
+    [stackName, await input.declares(stackName)] as const
+  )));
+  return {
+    current: recorded.filter((row) => claimed.has(row.stackName) && answers.get(row.stackName) === 'yes'),
+    unconfirmed: unconfirmed && [...answers.values()].every((answer) => answer === 'no'),
+  };
+}
+
+/**
  * Every stack that depends on a volume. A container counts for the stack it
  * belongs to (see `DockerController.containerOwnershipResolver`), never for one
  * whose project name it only shares.
  *
  * `render` is false for a listing read, which may not pay for a Compose render
  * per stack; the recorded dependents and the containers still describe the
- * volume, and only the stacks of rows nothing else confirms are rendered. A mutating route passes `true`, because it is about
- * to change the data and must cover an `external` volume that a stopped stack
- * still owns.
+ * volume, and only the stacks of rows nothing else confirms are rendered. A
+ * mutating route passes `true`, because it is about to change the data and must
+ * cover an `external` volume that a stopped stack still owns.
  */
 export async function resolveVolumeDependents(input: {
   nodeId: number;
@@ -468,6 +496,7 @@ export async function resolveVolumeDependents(input: {
   const ownershipOf = await DockerController.getInstance(input.nodeId).containerOwnershipResolver(input.knownStackNames);
   let mountedByContainer = false;
   let unownedContainer = false;
+  const claimedStacks = new Set<string>();
   for (const container of containers) {
     const mounts = container.Mounts ?? [];
     if (!mounts.some((m) => m.Type === 'volume' && m.Name === input.volumeName)) continue;
@@ -476,7 +505,10 @@ export async function resolveVolumeDependents(input: {
     if (owner) add(owner, container.Labels?.['com.docker.compose.service'] ?? null);
     // The default name of a volume comes from the project name, so this can be
     // the other project's volume even when a stack declares one of that name.
-    else if (claimed) unownedContainer = true;
+    else if (claimed) {
+      unownedContainer = true;
+      claimedStacks.add(claimed);
+    }
   }
 
   // The volume's own Compose project label is deliberately not read here. It
@@ -500,13 +532,19 @@ export async function resolveVolumeDependents(input: {
     }
   }
 
-  if (current.size === 0 && unconfirmedRowsRemain(recorded, input.knownStackNames)) {
+  if (current.size === 0) {
     const models = input.everyProfile ?? new Map();
-    await mapLimited(existingStacksOf(recorded, input.knownStackNames), RENDER_CONCURRENCY, async (stackName) => {
-      const model = await everyProfileModel(input.nodeId, stackName, models);
-      if (model !== 'unrenderable' && declaresVolume(model, input.volumeName)) add(stackName, null);
+    const rows = await confirmRecordedRows({
+      recorded,
+      knownStackNames: input.knownStackNames,
+      claimed: claimedStacks,
+      declares: async (stackName) => {
+        const model = await everyProfileModel(input.nodeId, stackName, models);
+        return model !== 'unrenderable' && declaresVolume(model, input.volumeName) ? 'yes' : 'no';
+      },
     });
-    if (current.size === 0) unownedContainer = true;
+    for (const row of rows.current) record(row.stackName, row.serviceName, current);
+    if (rows.unconfirmed) unownedContainer = true;
   }
   const known = { dependents: [...found.values()], current: [...current.values()], mountedByContainer, unownedContainer };
   return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
@@ -573,11 +611,6 @@ export function everyProfileModel(nodeId: number, stackName: string, models: Eve
 
 function declaresVolume(model: Exclude<RenderResult, 'unrenderable'>, volumeName: string): boolean {
   return model !== null && Object.values(model.volumes).some((volume) => volume.name === volumeName);
-}
-
-/** The stacks the recorded rows name that still exist, each once. */
-export function existingStacksOf(recorded: readonly StorageDependent[], knownStackNames: readonly string[]): string[] {
-  return [...new Set(recorded.map((row) => row.stackName))].filter((stackName) => knownStackNames.includes(stackName));
 }
 
 /** Set once every saved declaration has been compared with its stack's model. */
