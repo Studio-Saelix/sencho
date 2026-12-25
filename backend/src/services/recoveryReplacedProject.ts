@@ -47,8 +47,7 @@ const slotOf = ({ service, number }: ProjectMember): string => `${service}/${num
 
 /** The start of `leftRunningNote`. */
 export const LEFT_RUNNING =
-  'Containers from this stack\'s folder still run under another project name. '
-  + 'Sencho left them alone, because a rollback removes only containers that its last deploy started under a new project name';
+  'Containers from this stack\'s folder still run under another project name, and Sencho left them alone';
 
 /** A stored note repeats this refusal in the shapes `helpers/rollbackNote` lists. */
 const REPLACEMENT_NOT_RECORDED =
