@@ -21,6 +21,7 @@ import YAML from 'yaml';
 import { NodeRegistry } from './NodeRegistry';
 import { FileSystemService, type DeclarationSetPublication } from './FileSystemService';
 import { StackFileRootsService } from './StackFileRootsService';
+import { isWrittenBySencho } from './senchoStackFiles';
 import { DatabaseService } from './DatabaseService';
 import { ComposeInputDiscoveryService, type ContextCopyPlan, type CopyEntry } from './ComposeInputDiscoveryService';
 import { authoredComposeFileArgs, authoredComposeEnvFileArgs } from '../utils/authoredComposeArgs';
@@ -725,6 +726,8 @@ export class GitProjectManifestService {
      * following, and owned descendants beneath them are not inspected.
      * Scan limits count every visited entry (files and directories), plus
      * depth and on-disk bytes, and fail closed with `. (scan limit exceeded)`.
+     * An entry Sencho itself wrote into the stack folder is neither reported nor
+     * counted, unless the repository claims its path.
      * `boundsOverride` is for tests.
      */
     async verifyContextOnDisk(
@@ -749,7 +752,8 @@ export class GitProjectManifestService {
         if (!isValidStackName(stackName) || !isSafeRelPath(context.repoPath)) {
             throw new Error('Invalid stack file path');
         }
-        const composeDir = NodeRegistry.getInstance().getComposeDir(NodeRegistry.getInstance().getDefaultNodeId());
+        const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+        const composeDir = NodeRegistry.getInstance().getComposeDir(nodeId);
         const diverged: string[] = [];
         const expectedByPath = new Map(context.files.map((f) => [f.path, f.sha256]));
         const symlinkPrefixes: string[] = [];
@@ -782,6 +786,9 @@ export class GitProjectManifestService {
                 if (limitExceeded) return;
                 const childRel = rel ? `${rel}/${entry.name}` : entry.name;
                 if (!isSafeRelPath(childRel)) continue;
+                const stackRel = context.repoPath ? `${context.repoPath}/${childRel}` : childRel;
+                const claimed = expectedByPath.has(childRel) || managedInputPaths?.has(stackRel) === true;
+                if (!claimed && await isWrittenBySencho(nodeId, stackName, stackRel, entry)) continue;
                 filesSeen += 1;
                 if (filesSeen > bounds.maxFiles) {
                     exceedLimit();
@@ -800,7 +807,6 @@ export class GitProjectManifestService {
                     diverged.push(`${childRel} (special file node)`);
                     continue;
                 }
-                const stackRel = context.repoPath ? `${context.repoPath}/${childRel}` : childRel;
                 if (!expectedByPath.has(childRel)) {
                     if (managedInputPaths?.has(stackRel)) continue;
                     diverged.push(`${childRel} (locally added, not in the managed context)`);
