@@ -2401,6 +2401,13 @@ describe('a version is only named when Compose was given its file', () => {
       expect(await ask('A')).toBe('409 D running');
     });
 
+    it("does not name a backup after A when only its file was put back", async () => {
+      await editFile('compose.yaml', compose('A'));
+      expect(whatRuns()).toBe('B running');
+      expect(await backup()).toMatchObject({ gitops_generation_id: null });
+      expect(await ask('A')).toBe('409 B running');
+    });
+
     it('keeps the project of B to go back to', async () => {
       await applies(apply, 'D', 'A');
       expect((await rollBack()).status).toBe(200);
