@@ -9,6 +9,8 @@ export interface StackRecoveryReplicaCapture {
   containerId: string | null;
   imageId: string | null;
   repoDigest: string | null;
+  /** The reference the container was created from. Absent on captures made before it was recorded. */
+  imageRef?: string | null;
   state: 'running' | 'stopped' | 'none';
   rollbackTag: string | null;
 }
@@ -49,6 +51,7 @@ function parseReplicaCapture(raw: unknown): StackRecoveryReplicaCapture | null {
   if (!isNullableString(r.containerId)
     || !isNullableString(r.imageId)
     || !isNullableString(r.repoDigest)
+    || !isNullableString(r.imageRef)
     || !isNullableString(r.rollbackTag)) {
     return null;
   }
@@ -64,6 +67,7 @@ function parseReplicaCapture(raw: unknown): StackRecoveryReplicaCapture | null {
     containerId: asNullableString(r.containerId),
     imageId,
     repoDigest: asNullableString(r.repoDigest),
+    ...(typeof r.imageRef === 'string' ? { imageRef: r.imageRef } : {}),
     state,
     rollbackTag: asNullableString(r.rollbackTag),
   };

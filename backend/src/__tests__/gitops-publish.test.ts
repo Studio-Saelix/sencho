@@ -35,7 +35,7 @@ import {
 import {
   GITOPS_NOTIFICATION_META,
   gitOpsAttemptNotificationKey,
-  gitOpsPauseReason,
+  gitOpsEventReason,
 } from '../services/gitops/notifications';
 import { isReconcileOutcome } from '../services/gitops/outcomes';
 import { GitOpsTransitions, type EventEnvelope } from '../services/gitops/transitions';
@@ -1310,10 +1310,11 @@ describe('GitOps notification mapping', () => {
   });
 
   it('reads the pause reason a transition recorded, and ignores an empty one', () => {
-    expect(gitOpsPauseReason({})).toBeNull();
-    expect(gitOpsPauseReason({ pauseReason: 'window' })).toBe('window');
-    expect(gitOpsPauseReason({ pauseReason: '' })).toBeNull();
-    expect(gitOpsPauseReason({ pauseReason: 7 })).toBeNull();
+    expect(gitOpsEventReason({})).toBeNull();
+    expect(gitOpsEventReason({ pauseReason: 'window' })).toBe('window');
+    expect(gitOpsEventReason({ pauseReason: '' })).toBeNull();
+    expect(gitOpsEventReason({ pauseReason: 7 })).toBeNull();
+    expect(gitOpsEventReason({ recoveryFailureReason: 'refused' })).toBe('refused');
   });
 });
 

@@ -1,0 +1,130 @@
+/**
+ * What a failed deployment or health check says about the automatic rollback
+ * that did not bring the previous version back.
+ *
+ * The note is stored and notified, so it holds only Sencho's own words. A
+ * restore's message is not that: most of its sentences carry a Compose, Docker
+ * or filesystem error, which can quote a value from the project, and a node on
+ * another version writes its own. The code therefore picks a fixed sentence,
+ * and a message is repeated only when all of it has a known shape.
+ *
+ * It tells what the automatic rollback did, not what runs now: a later rollback
+ * this instance never hears of must not make it untrue.
+ *
+ * The note is the last line of the text it is added to, so it can be taken off
+ * again once a rollback does put the previous version back.
+ */
+import { DATA_RESTORE_FENCE_CODE } from './dataRestoreFenceError';
+import { DOCKER_ENDPOINT_PROTECTED_CODE } from './dockerEndpointError';
+import { isRollbackPolicyBlock } from './policyGate';
+import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
+
+const NOTE_START = 'The automatic rollback failed';
+/** For a restore that may have worked: its answer or the record of it was lost. */
+export const UNCONFIRMED_ROLLBACK_NOTE = 'Sencho could not confirm the automatic rollback.';
+/** Stands before a note that is older than the text above it. */
+const EARLIER = 'Earlier: ';
+const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:${NOTE_START}[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
+
+const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
+  [DOCKER_ENDPOINT_PROTECTED_CODE, 'the check that protects the Docker connection of this node refused it'],
+  [SECRET_VOLUME_PROTECTED_CODE, 'the check that protects volumes holding secrets refused it'],
+  ['project_claim_conflict', 'the check that no other folder uses this Compose project refused it'],
+  [DATA_RESTORE_FENCE_CODE, 'a data restore stood in its way'],
+  ['self_stack_protected', 'the stack is the running Sencho instance'],
+  ['GENERATION_CONTENT_MISSING', 'the files of the rollback point are missing or incomplete'],
+  ['HELD_IMAGE_MISSING', 'an image held for the rollback is missing'],
+  ['RECOVERY_PROBE_FAILED', 'the restored containers did not pass the check after the start'],
+  ['NO_RECOVERY_POINT', 'the node holds no rollback point for this stack'],
+  ['RECOVERY_POINT_MISMATCH', 'the rollback point on the node is for another version'],
+  ['RESTORE_NOT_SENT', 'Sencho could not send the request to the node'],
+  ['STACK_NOT_FOUND', 'the stack is not on the node'],
+  ['STACK_BUSY', 'another operation was running on the stack'],
+  ['stack_op_in_progress', 'another operation was running on the stack'],
+  ['PERMISSION_DENIED', 'the node did not allow it'],
+]);
+
+const UNCONFIRMED_CODES: ReadonlySet<unknown> = new Set(['NODE_UNREACHABLE', 'RECOVERY_POINT_UNCONFIRMED']);
+
+/** Refusals under `ROLLBACK_PROHIBITED` that are not the policy's. */
+const PROHIBITED_MESSAGES: readonly RegExp[] = [
+  /^Rollback is prohibited for this generation$/,
+  /^Recovery generation has malformed services state; refusing rollback$/,
+  /^Recovery generation has no held image references for running services$/,
+  /^The held image for service "[\w.-]+" could not be checked$/,
+  /^The held image for service "[\w.-]+" is no longer the one this rollback point captured\. Deploy the version you want again$/,
+];
+
+/** Text beyond this is not looked at: some 900 images named by digest. */
+const MAX_MESSAGE = 100_000;
+/** What is stored and notified. A longer refusal names fewer images. */
+const MAX_REASON = 4000;
+const MAX_IMAGE_LIST = 1500;
+
+/** Keep the first images of each list, at least one, and count the others. */
+function shortenImageLists(text: string): string {
+  return text.replace(/images=\[([^\]]+)\]/g, (_list, names: string) => {
+    const images = names.split(', ');
+    let kept = 1;
+    let length = images[0].length;
+    while (kept < images.length && (length += images[kept].length + 2) <= MAX_IMAGE_LIST) kept += 1;
+    const rest = images.length - kept;
+    return `images=[${images.slice(0, kept).join(', ')}${rest > 0 ? ` and ${rest} more` : ''}]`;
+  });
+}
+
+function reasonFor(code: unknown, message: string): string | null {
+  if (code !== 'ROLLBACK_PROHIBITED') return FIXED_REASONS.get(code) ?? null;
+  if (message.length > MAX_MESSAGE) return null;
+  const text = message.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if (!isRollbackPolicyBlock(text) && !PROHIBITED_MESSAGES.some((shape) => shape.test(text))) return null;
+  const reason = text.length > MAX_REASON ? shortenImageLists(text) : text;
+  return reason.length > MAX_REASON ? null : reason;
+}
+
+/**
+ * The note for a restore that did not complete. `changedNothing` is set when it
+ * was refused before it touched the stack.
+ */
+export function rollbackNote(failure: { code?: unknown; error?: string } | null, changedNothing: boolean): string {
+  if (UNCONFIRMED_CODES.has(failure?.code)) return UNCONFIRMED_ROLLBACK_NOTE;
+  const reason = reasonFor(failure?.code, failure?.error ?? '');
+  return `${NOTE_START}${reason ? `: ${reason}` : ''}. ${changedNothing
+    ? 'It did not restore the previous version.'
+    : 'It may not have started the previous version.'}`;
+}
+
+/** The note for the error a rollback on this node ended with. */
+export function rollbackErrorNote(error: unknown): string {
+  const { code, failureClass } = (error ?? {}) as { code?: unknown; failureClass?: unknown };
+  return rollbackNote(
+    { code, error: error instanceof Error ? error.message : '' },
+    failureClass === 'pre_mutation',
+  );
+}
+
+/** The note `text` ends with. */
+export function rollbackNoteIn(text: string | null | undefined): string | null {
+  return text?.match(NOTE_LINE)?.[0].trim() ?? null;
+}
+
+export function withoutRollbackNote(text: string | null): string | null {
+  return text?.replace(NOTE_LINE, '') || null;
+}
+
+export function withRollbackNote(text: string | null, note: string): string {
+  const rest = withoutRollbackNote(text);
+  return rest ? `${rest}\n${note}` : note;
+}
+
+/**
+ * `text` with the note `previous` ends with, unless `text` has one of its own.
+ * Under a newer text it says that it is the earlier one, or it would read as
+ * part of a failure whose own rollback may have worked.
+ */
+export function keepRollbackNote(text: string | null, previous: string | null | undefined): string | null {
+  if (rollbackNoteIn(text)) return text;
+  const note = rollbackNoteIn(previous)?.replace(EARLIER, '');
+  if (!note) return text;
+  return withRollbackNote(text, text ? `${EARLIER}${note}` : note);
+}

@@ -31,6 +31,7 @@ import type {
   GitOpsRolloutCandidateRow,
   GitOpsTargetCurrentRow,
 } from '../services/gitops/types';
+import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
 
 let tmpDir: string;
 let GitOpsStore: typeof import('../services/gitops/store').GitOpsStore;
@@ -1946,6 +1947,134 @@ describe('retry, stop, and rollback', () => {
     expect(outcome.action).toBe('rollback_partial_failed');
   });
 
+  describe('a rollback the deploy policy refuses', () => {
+    const REFUSAL = 'Policy "no-criticals" blocked rollback: 1 image(s) matched severity threshold images=[web:1]';
+    const NOTE = `The automatic rollback failed: ${REFUSAL}. It did not restore the previous version.`;
+    const UNCONFIRMED = 'Sencho could not confirm the automatic rollback.';
+
+    /** An acknowledged rollout with a rollback point, and readers for what the console shows of it. */
+    async function deployed() {
+      const fixture = await gatedAttempt('rollback');
+      seedOwnedGeneration(fixture, genId(fixture, 'pre-rollout'));
+      markRecoveryPoint(fixture, 'rec-pre-rollout', genId(fixture, 'pre-rollout'));
+      const db = DatabaseService.getInstance();
+      const blueprintId = GitOpsStore.getInstance().getApplication(fixture.applicationId)!.blueprint_id!;
+      db.upsertDeployment({ blueprint_id: blueprintId, node_id: fixture.nodeId!, status: 'active', last_error: null });
+      return {
+        fixture,
+        row: () => db.getDeployment(blueprintId, fixture.nodeId!),
+        notice: async () => {
+          // History is published after the transaction, on the next turn.
+          await new Promise((resolve) => setImmediate(resolve));
+          return db.getDb().prepare(
+            `SELECT message FROM notification_history WHERE node_id = ? AND category = 'gitops_rollback_partial_failed'`,
+          ).all(fixture.nodeId!) as Array<{ message: string }>;
+        },
+      };
+    }
+
+    it('is explained on the node and in the notification, on this node', async () => {
+      const { fixture, row, notice } = await deployed();
+      await mockRestore({ ok: false, code: 'ROLLBACK_PROHIBITED', error: REFUSAL, failureClass: 'pre_mutation' });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()).toMatchObject({ status: 'active', last_error: NOTE });
+      expect(await notice()).toEqual([{ message: expect.stringContaining(`: ${NOTE}`) }]);
+    });
+
+    /** Make the target a proxy node whose own rollback route gives this answer. */
+    async function proxyAnswers(fixture: Seeded, status: number, data: unknown) {
+      const { default: axios } = await import('axios');
+      DatabaseService.getInstance().getDb().prepare(
+        `UPDATE nodes SET type = 'remote', api_url = 'https://remote.example.com:1852', api_token = 'remote-tok' WHERE id = ?`,
+      ).run(fixture.nodeId!);
+      vi.spyOn(axios, 'post').mockResolvedValue({ status, data });
+    }
+
+    it('is explained the same way for a proxy node, from its own answer', async () => {
+      const { fixture, row, notice } = await deployed();
+      await proxyAnswers(fixture, 409, { error: REFUSAL, code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()).toMatchObject({ status: 'active', last_error: NOTE });
+      expect(await notice()).toEqual([{ message: expect.stringContaining(`: ${NOTE}`) }]);
+    });
+
+    describe.each(['this node', 'a proxy node'] as const)('for a reason that quotes the project, on %s', (where) => {
+      it.each([...Object.entries(QUOTED_ROLLBACK_CODES), ['EACCES', '']])('%s is told in words of its own', async (code, reason) => {
+        const { fixture, row, notice } = await deployed();
+        const failure = { error: RAW_ROLLBACK_ERROR, code, failureClass: 'pre_mutation' as const };
+        if (where === 'this node') await mockRestore({ ok: false, ...failure });
+        else await proxyAnswers(fixture, 409, failure);
+        await decide(fixture, 'failed', spyExecutor(), 'rollback');
+        const note = `The automatic rollback failed${reason ? `: ${reason}` : ''}. It did not restore the previous version.`;
+        expect(row()?.last_error).toBe(note);
+        const [{ message }] = await notice();
+        expect(message).toContain(note);
+        expect(message).not.toContain('S3cretPw');
+        const history = DatabaseService.getInstance().getDb().prepare('SELECT * FROM gitops_history').all();
+        expect(JSON.stringify(history)).not.toContain('S3cretPw');
+      });
+    });
+
+    it('keeps the text of a proxy node that refuses without a code to itself', async () => {
+      const { fixture, row } = await deployed();
+      await proxyAnswers(fixture, 403, { error: RAW_ROLLBACK_ERROR });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe('The automatic rollback failed: the node did not allow it. It did not restore the previous version.');
+    });
+
+    it.each<[string, number, unknown]>([
+      ...[408, 500, 502, 503, 504, 520, 524, 530].map((status): [string, number, unknown] => [
+        `a gateway answers ${status} instead of the node`, status, '<html>upstream hunter2-S3cretPw</html>',
+      ]),
+      ['a gateway answers its timeout as JSON', 524, { status: 524, error: 'timeout hunter2-S3cretPw' }],
+      ['the node confirms another version', 200, { gitopsGenerationId: 'other' }],
+    ])('claims nothing about the rollback when %s', async (_name, status, data) => {
+      const { fixture, row, notice } = await deployed();
+      await proxyAnswers(fixture, status, data);
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(UNCONFIRMED);
+      expect(await notice()).toEqual([{ message: expect.stringContaining(UNCONFIRMED) }]);
+    });
+
+    it.each([
+      ['without a code', 500, { error: RAW_ROLLBACK_ERROR }, 'It may not have started the previous version.'],
+      ['with its own class', 503, { error: RAW_ROLLBACK_ERROR, failureClass: 'pre_mutation' }, 'It did not restore the previous version.'],
+    ])('says that the rollback failed when the node itself reports it %s', async (_name, status, data, outcome) => {
+      const { fixture, row } = await deployed();
+      await proxyAnswers(fixture, status, data);
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(`The automatic rollback failed. ${outcome}`);
+    });
+
+    it('claims nothing about a rollback that worked and could not be recorded', async () => {
+      const { fixture, row, notice } = await deployed();
+      await mockRestore();
+      vi.spyOn(GitOpsTransitions.getInstance(), 'rollbackCompleted').mockImplementationOnce(() => { throw new Error('db write failed'); });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(UNCONFIRMED);
+      const [{ message }] = await notice();
+      expect(message).toContain(UNCONFIRMED);
+      expect(message).not.toMatch(/The automatic rollback failed|not restore|not have started/);
+    });
+
+    it('says that nothing was restored when the rollback could not be asked for', async () => {
+      const { fixture, row } = await deployed();
+      const restore = await mockRestore();
+      vi.spyOn(GitOpsTransitions.getInstance(), 'rolloutPaused').mockImplementationOnce(() => { throw new Error('db write failed'); });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(restore).not.toHaveBeenCalled();
+      expect(row()?.last_error).toBe('The automatic rollback failed. It did not restore the previous version.');
+    });
+
+    it('leaves nothing on the node when the rollback succeeds', async () => {
+      const { fixture, row, notice } = await deployed();
+      await mockRestore();
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()).toMatchObject({ status: 'active', last_error: null });
+      expect(await notice()).toEqual([]);
+    });
+  });
+
   it('a restore refused before it can mutate does not hold the application', async () => {
     const fixture = await gatedAttempt('rollback');
     const store = GitOpsStore.getInstance();
@@ -2750,7 +2879,7 @@ function setLkg(fixture: Seeded, generationId: string): void {
   store.upsertTarget(target);
 }
 
-type RestoreOutcome = { ok: true } | { ok: false; code: string; error: string };
+type RestoreOutcome = { ok: true } | { ok: false; code: string; error: string; failureClass?: 'pre_mutation' | 'post_mutation' };
 
 /** A per-application id, because the suite shares one database. */
 function genId(fixture: Seeded, label: string): string {

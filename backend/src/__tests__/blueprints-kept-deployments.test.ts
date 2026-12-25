@@ -321,6 +321,20 @@ describe('what the surfaces say about a kept deployment', () => {
     expect(list.body.find((b: { id: number }) => b.id === blueprint.id).deploymentsAwaitingApply).toBe(1);
   });
 
+  it.each([
+    ['a newer failure', 'port in use', 'Earlier: '],
+    ['nothing else', null, ''],
+  ])('sends the text of a failed automatic rollback apart from %s', async (_name, error, prefix) => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'suggest');
+    const note = `${prefix}The automatic rollback failed. It did not restore the previous version.`;
+    DatabaseService.getInstance().upsertDeployment({
+      blueprint_id: blueprint.id, node_id: node.id, status: 'failed', last_error: [error, note].filter(Boolean).join('\n'),
+    });
+    const detail = await request(app).get(`/api/blueprints/${blueprint.id}`).set('Cookie', cookie);
+    expect(detail.body.deployments[0]).toMatchObject({ last_error: error, rollbackNote: note });
+  });
+
   it('previews the redeploy, with the moving tag warning, and keeps the plan approved', async () => {
     const node = seedNode();
     const blueprint = seedKept(node, 'observe');
