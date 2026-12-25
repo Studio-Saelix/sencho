@@ -333,6 +333,23 @@ describe('health gate begin call sites', () => {
     expect(beginSpy).not.toHaveBeenCalled();
   });
 
+  it('takes the note about an automatic rollback off the node when the file backup is restored', async () => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const db = DatabaseService.getInstance();
+    const blueprint = db.createBlueprint({
+      name: 'myapp', description: null, compose_content: 'services: {}\n', selector: { type: 'nodes', ids: [1] },
+      drift_mode: 'suggest', classification: 'stateless', classification_reasons: [], enabled: true, created_by: 'admin',
+    });
+    db.upsertDeployment({
+      blueprint_id: blueprint.id, node_id: 1, status: 'active',
+      last_error: 'The automatic rollback failed. It may not have started the previous version.',
+    });
+    mockDeployStack.mockResolvedValue({ recoveryId: null, deployedGenerationId: null, gitopsOperationId: null });
+    await request(app).post('/api/stacks/myapp/rollback').set('Cookie', authCookie).expect(200);
+    expect(db.getDeployment(blueprint.id, 1)?.last_error).toBeNull();
+    db.deleteBlueprint(blueprint.id);
+  });
+
   it('never begins a gate for the rollback recovery path', async () => {
     mockDeployStack.mockResolvedValue({ recoveryId: null, deployedGenerationId: null, gitopsOperationId: null });
     const res = await request(app)

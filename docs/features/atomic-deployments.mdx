@@ -17,6 +17,8 @@ The same recovery generation powers the **Rollback** action in the stack editor,
 
 If the rollback itself fails (for example, a held image is missing, or the file restore is blocked by filesystem permissions), Sencho streams `=== Rollback failed. Manual intervention may be required ===`. The recovery generation remains available so you can retry or recover manually.
 
+An automatic rollback follows your [deploy enforcement policy](/features/deploy-enforcement), evaluated on the captured images it would run. An image without a current scan result is scanned first, for up to five minutes, and the stack stays as the failed run left it meanwhile. If the policy blocks an image, or blocks because a scan failed (the default), the previous version is not started, and the error shows why the deploy or update failed followed by why the rollback did not run. An admin bypass used for the deploy or update does not carry over to the automatic rollback.
+
 ## Which operations are protected
 
 Atomic deployments wrap:
@@ -28,7 +30,7 @@ Atomic deployments wrap:
 
 A scheduled image-update task uses the same atomic wrapper as a manual update, so a recurring update still takes a backup and rolls back automatically when a container crashes. Scheduled lifecycle actions (start, stop, restart) change no stack configuration and run `docker compose` directly without a backup. On-demand **Backup** and scheduled stack backup capture a current recovery generation of the managed authored project. Backup refuses while a health gate is still observing after a deploy or update, so the pre-operation generation stays available for rollback.
 
-[Blueprint](/features/blueprint-model) deploys are a separate, fleet-wide desired-state path and do not use this atomic wrapper: a failed Blueprint apply is not backed up or rolled back automatically.
+[Blueprint](/features/blueprint-model) deploys are a separate, fleet-wide desired-state path and do not use this atomic wrapper: a failed Inline Blueprint apply is not backed up or rolled back automatically. A Git-managed rollout has its own capture and rollback; see [Roll back a rollout](/features/git-managed-blueprints#roll-back-a-rollout).
 
 ## Manual rollback
 
@@ -50,7 +52,7 @@ Each capture stores the managed authored inventory for the stack: ordered compos
 
 A restore reverts the managed inventory recorded in the generation, not an overlay of unmanaged files. Sencho restores the captured authored set (and, for Git-linked stacks, the matching managed-project manifesto and revision identity) and, where held, retargets exact prior image IDs. Files Sencho does not manage are left untouched. Named volumes and bind-mounted application data are never part of the restore.
 
-Before a restore overwrites anything, Sencho verifies generation integrity. If content no longer matches (for example, a truncated write), Sencho aborts the restore with a clear error and leaves the stack exactly as it was, rather than copying corrupt content back over a working configuration.
+Before a restore overwrites anything, Sencho verifies generation integrity. If content no longer matches (for example, a truncated write), Sencho aborts the restore with a clear error and leaves the stack exactly as it was, rather than copying corrupt content back over a working configuration. Sencho also aborts the restore when a held image is no longer the one the generation captured. Both checks apply with or without a deploy policy, and an admin cannot bypass them.
 
 ### Linked files
 

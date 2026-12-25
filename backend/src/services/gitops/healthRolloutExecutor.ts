@@ -3,6 +3,8 @@ import { GitOpsTransitions, type TransitionResult } from './transitions';
 import { restoreFailureMutated, restoreTargetToGeneration } from './rolloutRecovery';
 import { healthHoldReason } from './healthPolicy';
 import { targetRestoreInFlight } from './recoveryClaim';
+import { noteRollbackOnDeployment } from './blueprintDeploymentProducers';
+import { UNCONFIRMED_ROLLBACK_NOTE, rollbackNote } from '../../helpers/rollbackNote';
 import { ROLE_PERMISSIONS, type PermissionAction } from '../../middleware/permissions';
 import { sanitizeForLog } from '../../utils/safeLog';
 
@@ -189,6 +191,7 @@ export async function executeHealthRolloutDecision(args: {
         // refused until it is cleared. That includes the hold and the two reads
         // below, which ran outside this block before.
         let recordAttempted = false;
+        let restoreRequested = false;
         let recordFailureClass: 'pre_mutation' | 'partial' = 'partial';
         try {
           // Held BEFORE the restore goes out, not after it finishes. A restore
@@ -208,6 +211,7 @@ export async function executeHealthRolloutDecision(args: {
             args.applicationId, restoreGenerationId,
           );
 
+          restoreRequested = true;
           const outcome = await restoreTargetToGeneration({
             app: application,
             stackName,
@@ -232,6 +236,7 @@ export async function executeHealthRolloutDecision(args: {
               capturedSourceAcceptanceRef,
               envelope,
             });
+            noteRollbackOnDeployment(application.blueprint_id, args.nodeId, null);
             return { action: 'rollback', reason: decision.reason };
           }
           // Partial failure is reported as partial. Reporting a single target's
@@ -242,11 +247,14 @@ export async function executeHealthRolloutDecision(args: {
           // and no restore that can ever complete.
           recordFailureClass = restoreFailureMutated(outcome) ? 'partial' : 'pre_mutation';
           recordAttempted = true;
+          const note = rollbackNote(outcome, recordFailureClass === 'pre_mutation');
+          noteRollbackOnDeployment(application.blueprint_id, args.nodeId, note);
           transitions.rollbackPartialFailed({
             applicationId: args.applicationId,
             nodeId: args.nodeId,
             recoveryRef,
             failureClass: recordFailureClass,
+            reason: note,
             envelope,
           });
           return { action: 'rollback_partial_failed', reason: outcome.error };
@@ -283,12 +291,16 @@ export async function executeHealthRolloutDecision(args: {
           // come from the record call itself, after an outcome this branch no
           // longer has, and only the classified path above knows what the node
           // proved.
+          // The note says no more than that: a restore that worked can end here.
+          const note = restoreRequested ? UNCONFIRMED_ROLLBACK_NOTE : rollbackNote(null, true);
+          noteRollbackOnDeployment(application.blueprint_id, args.nodeId, note);
           try {
             transitions.rollbackPartialFailed({
               applicationId: args.applicationId,
               nodeId: args.nodeId,
               recoveryRef,
               failureClass: 'partial',
+              reason: note,
               envelope,
             });
           } catch (recordError) {

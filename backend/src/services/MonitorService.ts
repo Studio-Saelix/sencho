@@ -571,7 +571,9 @@ export class MonitorService {
      * Image refs are compared after normalizeImageRef so equivalent forms match
      * (untagged `alpine` vs Docker's `alpine:latest`, `docker.io/library/`
      * prefixes), and both RepoTags and RepoDigests feed the live set so a
-     * digest-pinned scan ref still matches a present image. Erring toward
+     * digest-pinned scan ref still matches a present image. A ref that names an
+     * image by content (an ID or a digest) is matched by content alone, because
+     * Docker lists a held image under its hold name only. Erring toward
      * "matches, keep" is the safe direction: the cost of a miss is a stale scan,
      * not a wrongly deleted one.
      */
@@ -586,14 +588,18 @@ export class MonitorService {
         const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
 
         let liveImageRefs: Set<string>;
+        const liveContent = new Set<string>();
         try {
             const images = (await withTimeout(
                 DockerController.getInstance(nodeId).getImages(),
                 JANITOR_TIMEOUT_MS,
                 'docker images (scan reconcile)',
-            )) as Array<{ RepoTags?: string[]; RepoDigests?: string[] }>;
+            )) as Array<{ Id?: string; RepoTags?: string[]; RepoDigests?: string[] }>;
             liveImageRefs = new Set<string>();
             for (const img of images) {
+                for (const digest of [img.Id, ...(img.RepoDigests ?? []).map((ref) => ref.split('@')[1])]) {
+                    if (digest) liveContent.add(digest);
+                }
                 for (const ref of [...(img.RepoTags ?? []), ...(img.RepoDigests ?? [])]) {
                     if (ref && !ref.startsWith('<none>')) liveImageRefs.add(normalizeImageRef(ref));
                 }
@@ -615,6 +621,8 @@ export class MonitorService {
         let purgedImageScans = 0;
         let purgedStackScans = 0;
         for (const ref of db.getDistinctScanImageRefs(nodeId)) {
+            const content = ref.startsWith('sha256:') ? ref : ref.split('@')[1];
+            if (content && liveContent.has(content)) continue;
             if (ref.startsWith('stack:')) {
                 if (!reconcileStacks) continue;
                 if (!liveStackSet.has(ref.slice('stack:'.length))) {

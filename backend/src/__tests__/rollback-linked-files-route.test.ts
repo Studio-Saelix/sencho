@@ -983,6 +983,73 @@ describe('putting the files back after a refused rollback', () => {
   });
 });
 
+describe('a rollback that the policy and the links both decide', () => {
+  afterEach(() => policySpy.mockRestore());
+  let policySpy: import('vitest').MockInstance;
+
+  /** Answer for the policy on the images a recovery generation captured, and what the folder tree was then. */
+  async function policyAnswers(ok: boolean) {
+    const asked: Array<Record<string, string>> = [];
+    const policy = await import('../services/PolicyEnforcement');
+    policySpy = vi.spyOn(policy, 'enforcePolicyForCapturedImages').mockImplementation(async () => {
+      asked.push(listing());
+      return { ok, bypassed: false, violations: [], policy: { name: 'no-criticals' } as never };
+    });
+    return asked;
+  }
+
+  it('asks the policy about a recovery generation first, and the links still stop one it allows', async () => {
+    const id = await captureGeneration();
+    link('a/compose.yaml', '../b/compose.yaml');
+    const before = listing();
+    const asked = await policyAnswers(true);
+    expectRefused(await rollback(), before, /^"compose\.yaml" is reached through a link into another stack/);
+    expect(asked).toEqual([before]);
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    expect(StackUpdateRecoveryService.getInstance().getCurrent(NODE, 'a')).toMatchObject({ id, status: 'active' });
+  });
+
+  it('answers with the policy, and changes nothing, when both would stop a recovery generation', async () => {
+    const id = await captureGeneration();
+    link('a/compose.yaml', '../b/compose.yaml');
+    const before = listing();
+    await policyAnswers(false);
+    const res = await rollback();
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect(res.body.error).toContain('no-criticals');
+    expect(listing()).toEqual(before);
+    expect(mockComposeUp).not.toHaveBeenCalled();
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    expect(StackUpdateRecoveryService.getInstance().getCurrent(NODE, 'a')).toMatchObject({ id, status: 'active' });
+  });
+
+  it.each([
+    ['the backup slot', async () => rollback()],
+    ['a delivered source', async () => { await deliver({ 'compose.yaml': OLD }); return deliveredRollback(); }],
+  ])('checks the links of %s first, and asks the policy about the restored files only when they are clear', async (_name, send) => {
+    await captureSlot();
+    const policy = await import('../services/PolicyEnforcement');
+    const judged: string[] = [];
+    policySpy = vi.spyOn(policy, 'enforcePolicyPreDeploy').mockImplementation(async () => {
+      judged.push(read('a/compose.yaml'));
+      return { ok: false, bypassed: false, violations: [] };
+    });
+    link('a/compose.yaml', '../b/compose.yaml');
+    const linked = listing();
+    expectRefused(await send(), linked, /^"compose\.yaml" is reached through a link into another stack/);
+    expect(judged).toEqual([]);
+
+    fs.rmSync(at('a/compose.yaml'));
+    put('a/compose.yaml', LIVE);
+    const before = listing();
+    expect((await send()).status).toBe(409);
+    expect(judged).toEqual([OLD]);
+    expect(listing()).toEqual(before);
+    expect(mockDeployStack).not.toHaveBeenCalled();
+  });
+});
+
 describe('rollback from a recovery generation', () => {
   it('leaves both stacks alone when a captured file now links into another stack, and stays usable', async () => {
     const id = await captureGeneration();

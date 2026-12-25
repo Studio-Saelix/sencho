@@ -273,15 +273,15 @@ export const GITOPS_NOTIFICATION_META: Record<NotifiableGitOpsStage, GitOpsNotif
 };
 
 /**
- * The pause reason a transition delta recorded, when it recorded one.
+ * The reason a transition delta recorded, when it recorded one.
  *
- * Only the pause stages carry operator free text today. A later notifiable
- * stage that records its reason under another key adds that key here rather
- * than being guessed at, and an absent or empty value stays null instead of
- * becoming an empty suffix in the message.
+ * The pause stages carry operator free text, and a failed automatic rollback
+ * carries why the previous version is not back. A later notifiable stage that
+ * records its reason under another key adds that key here rather than being
+ * guessed at, and an absent or empty value stays null instead of becoming an
+ * empty suffix in the message.
  */
-export function gitOpsPauseReason(after: Record<string, unknown>): string | null {
-  return typeof after.pauseReason === 'string' && after.pauseReason.length > 0
-    ? after.pauseReason
-    : null;
+export function gitOpsEventReason(after: Record<string, unknown>): string | null {
+  const reason = after.pauseReason ?? after.recoveryFailureReason;
+  return typeof reason === 'string' && reason.length > 0 ? reason : null;
 }
