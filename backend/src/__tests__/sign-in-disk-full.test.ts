@@ -58,6 +58,16 @@ function freeSpace(): void {
   db.getDb().exec('DROP TRIGGER IF EXISTS refuse_session_insert; DROP TRIGGER IF EXISTS refuse_session_extend;');
 }
 
+/** Let every write of the next transaction through, then fail it as a full disk does at commit. */
+function failNextCommit(): void {
+  const transaction = DatabaseService.prototype.transaction;
+  vi.spyOn(db, 'transaction').mockImplementationOnce(<T>(work: () => T): T =>
+    transaction.call(db, () => {
+      work();
+      throw new Database.SqliteError('database or disk is full', 'SQLITE_FULL');
+    }) as T);
+}
+
 type Reply = { status: number; body: unknown; headers: Record<string, unknown> };
 
 /** Cookies the response sets to a value. Clearing one sets it to nothing. */
@@ -164,16 +174,34 @@ describe('two-factor step', () => {
     const cookie = await startChallenge('full-commit', 'full-commit-pass');
     const code = await authenticator.generate({ secret });
 
-    const transaction = DatabaseService.prototype.transaction;
-    const spy = vi.spyOn(db, 'transaction').mockImplementationOnce(<T>(work: () => T): T =>
-      transaction.call(db, () => {
-        work();
-        throw new Database.SqliteError('database or disk is full', 'SQLITE_FULL');
-      }) as T);
+    failNextCommit();
     expectDiskFull(await submitCode(cookie, code));
-    spy.mockRestore();
 
     expect((await submitCode(cookie, code)).status).toBe(200);
+  });
+});
+
+describe('sessions a refused sign-in would have ended', () => {
+  it('keep their live connections until a sign-in really replaces them', async () => {
+    const { userId, secret } = await seedMfaUser('full-cap', 'full-cap-pass');
+    const { startUserSession } = await import('../helpers/userSession');
+    const { MAX_ACTIVE_SESSIONS_PER_USER } = await import('../helpers/constants');
+    const { SessionConnectionRegistry } = await import('../services/SessionConnectionRegistry');
+    const oldest = startUserSession(userId, 'session', false, Date.now() + 60_000);
+    db.getDb().prepare('UPDATE user_sessions SET last_refreshed_at = 1 WHERE id = ?').run(oldest);
+    for (let i = 1; i < MAX_ACTIVE_SESSIONS_PER_USER; i += 1) startUserSession(userId, 'session', false, Date.now() + 60_000);
+    const close = vi.fn();
+    SessionConnectionRegistry.getInstance().register(oldest, close);
+    const cookie = await startChallenge('full-cap', 'full-cap-pass');
+    const code = await authenticator.generate({ secret });
+
+    failNextCommit();
+    expectDiskFull(await submitCode(cookie, code));
+    expect(close).not.toHaveBeenCalled();
+    expect(db.getUserSession(oldest)!.revoked_at).toBeNull();
+
+    expect((await submitCode(cookie, code)).status).toBe(200);
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });
 
