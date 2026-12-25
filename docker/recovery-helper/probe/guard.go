@@ -144,7 +144,9 @@ func nestedMounts(root string, mountinfo io.Reader) ([]string, bool, error) {
 	scanner := bufio.NewScanner(mountinfo)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
+		// Split on the one separator the kernel writes. It does not escape other
+		// kinds of space, so a full-width or no-break space is part of a name.
+		fields := strings.Split(scanner.Text(), " ")
 		if len(fields) < 5 {
 			return nil, false, fmt.Errorf("unreadable mountinfo line")
 		}
