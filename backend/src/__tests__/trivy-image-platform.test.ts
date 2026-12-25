@@ -210,6 +210,13 @@ describe('trivy image platform selection', () => {
     expect(state.cacheLookups).toBe(0);
   });
 
+  it('scans two platforms of one reference at the same time, but not one platform twice', async () => {
+    const svc = TrivyService.getInstance();
+    const scan = (platform: string) => svc.scanImage('registry.example.com/web:1.2', 1, { platform });
+    const both = await Promise.allSettled([scan('linux/amd64'), scan('linux/arm64'), scan('linux/amd64')]);
+    expect(both.map((outcome) => outcome.status)).toEqual(['fulfilled', 'fulfilled', 'rejected']);
+  });
+
   it('uses the repo digest that belongs to this reference, not one left from a retag', async () => {
     state.local = {
       RepoDigests: [

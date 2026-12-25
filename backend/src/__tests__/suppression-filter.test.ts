@@ -247,6 +247,29 @@ describe('countsTowardResidualCriticalHigh', () => {
   });
 });
 
+describe('an image known by several references', () => {
+  const finding = { vulnerability_id: 'CVE-2024-1234', pkg_name: 'openssl' };
+  const NAMES = ['nginx:1.14', 'nginx@sha256:abc'];
+
+  it('matches a rule for any of them, and none for another image', () => {
+    const match = (image_pattern: string) => [
+      applySuppressions([finding], NAMES, [makeSuppression({ image_pattern })], NOW)[0].suppressed,
+      mayDismissOnImage(makeSuppression({ image_pattern }), NAMES, NOW),
+    ];
+    expect(match('nginx:1.14')).toEqual([true, true]);
+    expect(match('nginx@*')).toEqual([true, true]);
+    expect(match('nginx:1.15')).toEqual([false, false]);
+  });
+
+  it('lets the most specific rule decide, whichever reference it matched', () => {
+    const [decision] = applySuppressions([finding], NAMES, [
+      makeSuppression({ id: 1, image_pattern: 'nginx:1.14' }),
+      makeSuppression({ id: 2, image_pattern: 'nginx@*', pkg_name: 'openssl', status: 'affected' }),
+    ], NOW);
+    expect(decision).toMatchObject({ suppressed: false, suppression_id: 2 });
+  });
+});
+
 describe('mayDismissOnImage', () => {
   const IMAGE = 'nginx:1.14';
 

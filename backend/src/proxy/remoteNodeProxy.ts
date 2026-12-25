@@ -24,6 +24,7 @@ import {
   stripConditionalRequestHeaders,
 } from './gitopsIdentityProxy';
 import { satisfiesGitOpsRead } from '../services/gitops/readAuth';
+import { clearRollbackNoteForStack } from '../services/gitops/blueprintDeploymentProducers';
 import { handleImageUpdateResponse } from './imageUpdateVerificationProxy';
 import { handleRemoteReplyResponse } from './remoteReplyProxy';
 import { NodeRegistry, type ProxyTarget } from '../services/NodeRegistry';
@@ -601,6 +602,14 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         && (isFullStackUpdatePath(req.path) || isUpdatePreviewPath(req.path))
       ) {
         invalidateFleetUpdateCache();
+      }
+      // The node cannot reach what this instance says about its last automatic
+      // rollback. `originalUrl`, because pathRewrite has changed `req.path`.
+      if (
+        req.method === 'POST' && status >= 200 && status < 300
+        && req.proxyNamedStackRoute && /^\/api\/stacks\/[^/?]+\/rollback\/?(?:\?|$)/.test(req.originalUrl)
+      ) {
+        clearRollbackNoteForStack(req.nodeId, req.proxyNamedStackRoute.stackName);
       }
       // Successful remote stack DELETE: clear hub grants for this (node, stack)
       // only. Failed / non-2xx responses must preserve assignments. Use the

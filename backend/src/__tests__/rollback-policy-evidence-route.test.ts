@@ -65,6 +65,7 @@ vi.mock('../services/ComposeService', async () => {
 
 const GEN_ID = '11111111-1111-4111-8111-111111111111';
 const HOLD_TAG = 'sencho-rb/aaaaaaaaaaaa/web:hold';
+const HELD_ID = `sha256:${'a'.repeat(64)}`;
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -98,7 +99,7 @@ async function insertGeneration(servicesJson?: string): Promise<void> {
       hasBuild: false,
       declaredImageRef: 'nginx:latest',
       referenceKind: 'moving_tag',
-      replicas: [{ containerId: 'c1', imageId: 'sha256:held', repoDigest: null, state: 'running', rollbackTag: HOLD_TAG }],
+      replicas: [{ containerId: 'c1', imageId: HELD_ID, repoDigest: null, state: 'running', rollbackTag: HOLD_TAG }],
     }]),
     health_gate_id: null, gate_retain_until: null,
     artifact_expires_at: null, operation_lease_expires_at: null, created_at: Date.now(),
@@ -119,7 +120,7 @@ beforeAll(async () => {
 
   const DockerController = (await import('../services/DockerController')).default;
   vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
-    getImage: () => ({ inspect: vi.fn().mockResolvedValue({ Id: 'present' }) }),
+    getImage: () => ({ inspect: vi.fn().mockResolvedValue({ Id: HELD_ID }) }),
   } as never);
 
   const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
@@ -187,6 +188,22 @@ describe('rollback with the scanner unavailable and the policy set to block', ()
     expect(mockComposeUp).not.toHaveBeenCalled();
   });
 
+  it('takes what the last automatic rollback said off the node once it restored the stack', async () => {
+    const database = await db();
+    const blueprint = database.createBlueprint({
+      name: 'web', description: null, compose_content: 'services: {}\n', selector: { type: 'nodes', ids: [1] },
+      drift_mode: 'suggest', classification: 'stateless', classification_reasons: [], enabled: true, created_by: 'admin',
+    });
+    const note = 'The automatic rollback failed: blocked. It did not restore the previous version.';
+    database.upsertDeployment({ blueprint_id: blueprint.id, node_id: 1, status: 'failed', last_error: `CONTAINER_CRASHED\n${note}` });
+    const shown = () => database.getDeployment(blueprint.id, 1);
+
+    await request(app).post('/api/stacks/web/rollback').set('Cookie', authCookie).expect(409);
+    expect(shown()?.last_error).toContain(note);
+    await request(app).post('/api/stacks/web/rollback?ignorePolicy=true').set('Cookie', authCookie).expect(200);
+    expect(shown()).toMatchObject({ status: 'failed', last_error: 'CONTAINER_CRASHED' });
+  });
+
   it('lets an admin bypass it, and records the bypass once with the evidence clause', async () => {
     const res = await request(app).post('/api/stacks/web/rollback?ignorePolicy=true').set('Cookie', authCookie);
 
@@ -244,7 +261,7 @@ describe('rollback when the scan of the held image fails (the shipped default is
       policy: { name: 'rollback-gate' },
       evidence: {
         outcome: 'block',
-        applications: [expect.objectContaining({ rule: 'security_scan_failure=block', target: HOLD_TAG })],
+        applications: [expect.objectContaining({ rule: 'security_scan_failure=block', target: HELD_ID })],
       },
     });
     expect(restoreFromContext).not.toHaveBeenCalled();

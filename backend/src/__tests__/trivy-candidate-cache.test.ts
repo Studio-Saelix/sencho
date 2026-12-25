@@ -552,3 +552,49 @@ describe('the post-deploy scan cache is node-scoped', () => {
     expect(scan).not.toHaveBeenCalled();
   });
 });
+
+describe('two gates asking about the same image at once', () => {
+  /** Hold every scan open until released, and count the ones that really started. */
+  function holdScans() {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const run = vi.spyOn(svc(), 'runScanAndPersist').mockImplementation(async () => {
+      await held;
+      return { id: 7 } as never;
+    });
+    return { run, release };
+  }
+
+  it.each([DIGEST, `registry.example.com/web@${DIGEST}`])('share one scan of %s, then scan afresh', async (ref) => {
+    const { run, release } = holdScans();
+    const both = Promise.all([svc().scanImagePreflight(ref, 1, 'web'), svc().scanImagePreflight(ref, 1, 'web')]);
+    release();
+    expect(await both).toEqual([{ id: 7 }, { id: 7 }]);
+    expect(run).toHaveBeenCalledTimes(1);
+    await svc().scanImagePreflight(ref, 1, 'web');
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it('never share a scan of a tag, which can move while the scan runs', async () => {
+    const { run, release } = holdScans();
+    const both = Promise.all([1, 2].map(() => svc().scanImagePreflight('registry.example.com/web:latest', 1, 'web')));
+    release();
+    await both;
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it('never share a scan across nodes or platforms, and forget a scan that failed', async () => {
+    const { run, release } = holdScans();
+    const all = Promise.all([
+      svc().scanImagePreflight(DIGEST, 1, 'web'),
+      svc().scanImagePreflight(DIGEST, 2, 'web'),
+      svc().scanImagePreflight(DIGEST, 1, 'web', { platform: 'linux/arm64' }),
+    ]);
+    release();
+    await all;
+    expect(run).toHaveBeenCalledTimes(3);
+    run.mockRejectedValueOnce(new Error('scan engine crashed'));
+    await expect(svc().scanImagePreflight(DIGEST, 1, 'web')).rejects.toThrow('scan engine crashed');
+    await expect(svc().scanImagePreflight(DIGEST, 1, 'web')).resolves.toEqual({ id: 7 });
+  });
+});
