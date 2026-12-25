@@ -309,6 +309,8 @@ export interface HeldImage {
   platform: string | null;
   /** The registry digests of the image. */
   digests: string[];
+  /** The store can hold other variants of the image too. The containerd store, which alone reports a descriptor, does. */
+  severalVariants: boolean;
 }
 
 /**
@@ -323,9 +325,10 @@ export async function heldImage(nodeId: number, ref: string): Promise<HeldImage 
       id: info.Id ?? null,
       platform: imagePlatformLabel(info),
       digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
+      severalVariants: Boolean((info as { Descriptor?: unknown }).Descriptor),
     };
   } catch (error) {
-    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [] };
+    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [], severalVariants: true };
   }
 }
 
@@ -365,6 +368,15 @@ export async function heldVariants(nodeId: number, imageId: string): Promise<str
     // An older daemon has no such list; the caller then proves the variant another way.
     return null;
   }
+}
+
+/** Whether the node holds the variant `platform` of an image; null when the daemon does not say. */
+export async function holdsVariant(nodeId: number, held: HeldImage | null, platform: string | null): Promise<boolean | null> {
+  if (!held) return false;
+  const listed = held.id ? await heldVariants(nodeId, held.id) : null;
+  if (listed) return platform !== null && listed.includes(platform);
+  if (held.platform !== null && held.platform === platform) return true;
+  return held.severalVariants || held.platform === null ? null : false;
 }
 
 /**

@@ -51,7 +51,7 @@ import {
     localImageExists,
     localImageLastTagTime,
     heldImage,
-    heldVariants,
+    holdsVariant,
     localImagePlatform,
     nodePlatformFor,
     normalizedPullPolicy,
@@ -705,12 +705,10 @@ async function planCandidates(
      * the node holds now (`held`), or one it pulls (`pulls`).
      */
     const jobs = await Promise.all((platforms.jobs ?? []).map(async (job) => {
-        const held = heldHookImages.get(job.image);
-        const variants = held?.id ? await heldVariants(nodeId, held.id) ?? [held.platform] : [];
-        const holds = variants.includes(keyOf(job.platform));
+        const holds = await holdsVariant(nodeId, heldHookImages.get(job.image) ?? null, keyOf(job.platform));
         const policy = normalizedPullPolicy(job.pullPolicy);
         const ifMissing = ['', 'missing', 'if_not_present', 'build'].includes(policy);
-        return { ...job, held: holds && policy !== 'always', never: policy === 'never', pulls: policy !== 'never' && !(ifMissing && holds) };
+        return { ...job, policy, held: holds !== false, pulls: policy !== 'never' && !(ifMissing && holds) };
     }));
     // An update of one service pulls and starts nothing of the others, but it
     // does register the jobs.
@@ -1085,7 +1083,7 @@ async function planCandidates(
     for (const [ref, held] of heldHookImages) {
         const users = [
             ...starting.filter((service) => service.image === ref),
-            ...jobs.filter((job) => job.image === ref && job.held && !job.never),
+            ...jobs.filter((job) => job.image === ref && job.held && job.policy !== 'never' && job.policy !== 'always'),
         ];
         const variantsOf = (runners: Array<{ platform: string | null }>) => runners.flatMap(({ platform }): Array<string | null> => {
             const effective = effectiveServicePlatform(platform, nodePlatform);
@@ -1095,7 +1093,7 @@ async function planCandidates(
         hookImages.push({
             ref,
             variants: [...new Set([...variantsOf(users), null])],
-            ifHeld: variantsOf(jobs.filter((job) => job.image === ref && job.never)).filter((variant) => variant !== null),
+            ifHeld: variantsOf(jobs.filter((job) => job.image === ref && job.policy === 'never')).filter((variant) => variant !== null),
             decided: (plan.get(ref) ?? []).flatMap((entry) => {
                 if (entry.kind === 'unresolved' || (entry.kind === 'installed' && entry.unproven)) return [];
                 const digests = entry.kind === 'candidate'

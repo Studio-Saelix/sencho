@@ -56,8 +56,10 @@ vi.mock('../services/candidateImage', async () => ({
   ...await vi.importActual<typeof import('../services/candidateImage')>('../services/candidateImage'),
   nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
   heldImage: (_nodeId: number, ref: string) => stubs.held(ref),
-  heldVariants: async (_nodeId: number, id: string) =>
-    (keepsVariants ? [...node.values()].find(({ index }) => index === id)?.variants ?? null : null),
+  holdsVariant: async (_nodeId: number, held: { id: string; platform: string } | null, platform: string) => {
+    if (!held || !keepsVariants) return held?.platform === platform;
+    return listsVariants ? [...node.values()].find(({ index }) => index === held.id)?.variants.includes(platform) === true : null;
+  },
   localImageExists: (_nodeId: number, ref: string, platform?: unknown) => stubs.exists(ref, platform),
   localImagePlatform: (_nodeId: number, ref: string) => stubs.localPlatform(ref),
   localImageLastTagTime: () => stubs.tagTime(),
@@ -95,6 +97,8 @@ let refused: Set<string>;
 let started: string[];
 let keepsVariants: boolean;
 let intervalDue: boolean;
+/** Whether the daemon lists the variants it holds. */
+let listsVariants: boolean;
 
 const hooksOf = ({ hook, moreHooks }: Service) => [...(hook ? [hook] : []), ...moreHooks ?? []];
 const picked = (image: Image | undefined) => (image?.variants.includes(NODE) ? NODE : image?.variants[0]);
@@ -301,6 +305,7 @@ beforeEach(() => {
   started = [];
   keepsVariants = true;
   intervalDue = false;
+  listsVariants = true;
 
   stubs.held.mockImplementation(async (ref: string) => {
     const image = node.get(ref);
@@ -308,7 +313,7 @@ beforeEach(() => {
     const pulled = image.index !== BUILT && (keepsVariants || registry.get(ref)?.index === image.index || image.index === OLD);
     return {
       id: keepsVariants ? image.index : contentOf(image, picked(image) ?? ''), platform: picked(image) ?? null,
-      digests: pulled ? [image.index] : [],
+      digests: pulled ? [image.index] : [], severalVariants: keepsVariants,
     };
   });
   // Docker describes one variant of an image, so another one it holds is not seen.
@@ -591,6 +596,26 @@ describe('single cases', () => {
     node = before;
     refused.add(`${OLD} ${NODE}`);
     expect((await run(operation)).outcome).toBe(outcome);
+  });
+
+  it.each(['never', ''])('judges the variant of a job with pull policy "%s" when the node does not list what it holds', async (policy) => {
+    services = [{ name: 'web', image: WEB, policy: 'never', hook: X }, BESIDE];
+    jobs = [{ image: X, policy, platform: OTHER }];
+    registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+    node.set(X, { index: OLD, variants: [NODE, OTHER] }).set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
+    listsVariants = false;
+    expect((await run('deploy')).outcome).toBe('started');
+    refused.add(`${OLD} ${OTHER}`);
+    expect((await run('deploy')).outcome).toMatch(/^refused/);
+  });
+
+  it('judges what a job starts when the operation pulls nothing', async () => {
+    services = [{ name: 'web', image: WEB, policy: '', hook: X }];
+    jobs = [{ image: X, policy: 'always', platform: OTHER }];
+    node.set(X, { index: OLD, variants: [NODE, OTHER] });
+    refused.add(`${OLD} ${OTHER}`);
+    describeProject();
+    expect((await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'installed' })).ok).toBe(false);
   });
 
   it('still judges a hook image named by its local ID when the platforms cannot be read', async () => {
