@@ -2724,6 +2724,13 @@ export class FileSystemService {
     }
   }
 
+  /** Whether the backup slot holds `file` with exactly `content`. */
+  private async backupSlotHolds(stackName: string, file: string, content: Buffer): Promise<boolean> {
+    const backupRoot = path.resolve(getBackupBaseDir());
+    const saved = path.resolve(backupRoot, String(this.nodeId), stackName, file);
+    return saved.startsWith(backupRoot + path.sep) && this.fileHolds(saved, content);
+  }
+
   /**
    * Register a stack file transaction (a rollback's restore and the revert it
    * may need, a backup restore and its undo, a files-only Git revert) with a
@@ -2918,7 +2925,7 @@ export class FileSystemService {
    *
    * The undo decides file by file. A file that still holds what was captured is
    * left alone, wherever a link takes it. A write that would change another stack
-   * is refused, and so is one that fails, but every other file is put back first.
+   * is refused, and so is one that fails, but every other file is put back.
    * It then throws RestoreUndoIncompleteError naming the files that are not back.
    *
    * Used by the rollback route to undo a restored backup when the policy gate
@@ -2963,7 +2970,10 @@ export class FileSystemService {
     }
     return async () => {
       const failures = new Map<string, unknown>();
-      for (const file of files) {
+      // What the restore added goes first: a compose file it created in a shared
+      // folder makes that folder count as a stack until it is gone.
+      const added = [...files].filter((file) => !snapshot.has(file));
+      for (const file of [...added, ...snapshot.keys()]) {
         const target = path.resolve(baseResolved, path.join(stackDir, file));
         if (!target.startsWith(baseResolved + path.sep)) continue;
         const saved = snapshot.get(file);
@@ -2981,10 +2991,15 @@ export class FileSystemService {
             await fsPromises.writeFile(target, saved);
           } else if (await this.leafExists(target)) {
             if (linkedTo !== undefined) {
-              // A link to nothing when captured. Still one: it is as it was. If a
-              // file is there now, the restore made it, or someone else did, so
-              // neither it nor the link is removed on a guess.
-              if (await fsPromises.stat(target).then(() => true, () => false)) {
+              // A link to nothing when captured. The link stays; a file it leads
+              // to now goes only when it is the one the restore made through it.
+              if (!(await fsPromises.stat(target).then(() => true, () => false))) continue;
+              const created = await fsPromises.realpath(target);
+              const realBase = await fsPromises.realpath(this.baseDir);
+              if (created.startsWith(realBase + path.sep)
+                && await this.backupSlotHolds(stackName, file, await fsPromises.readFile(created))) {
+                await fsPromises.unlink(created);
+              } else {
                 failures.set(file, 'linked to a missing file before, and that file exists now');
               }
               continue;

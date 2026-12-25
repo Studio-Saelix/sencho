@@ -452,14 +452,36 @@ describe('putting the files back after a refused rollback', () => {
     expect(read('b/conf/new.env')).toBe('B=1\n');
   });
 
-  it('keeps a link whose missing file the restore created, and says so', async () => {
+  it('removes a file the restore created through a link, and only then judges the others', async () => {
+    // Creating shared/compose.yaml makes the shared folder a stack until it is gone again.
+    put('shared/compose.yaml', OLD);
+    put('shared/app.env', 'TAG=old\n');
+    put('a/docker-compose.yml', OLD);
+    link('a/compose.yaml', '../shared/compose.yaml');
+    link('a/.env', '../shared/app.env');
+    await captureSlot();
+    fs.rmSync(at('shared/compose.yaml'));
+    put('shared/app.env', 'TAG=live\n');
+    const before = listing();
+    let written = '';
+    await refuseWith('data restore', () => { written = read('shared/compose.yaml') + read('shared/app.env'); });
+    expect((await rollback()).body.failureClass).toBe('pre_mutation');
+    expect(written).toBe(`${OLD}TAG=old\n`);
+    expect(listing()).toEqual(before);
+  });
+
+  it.each([
+    ['changed since', '../shared/app.env', 'TAG=mine\n'],
+    ['outside the compose folder', '../../app.env', 'TAG=old\n'],
+  ])('keeps a file %s that a link now leads to, and says so', async (_name, target, content) => {
     put('a/.env', 'TAG=old\n');
     await captureSlot();
     fs.mkdirSync(at('shared'));
-    link('a/.env', '../shared/app.env');
-    await refuseWith('data restore');
+    link('a/.env', target);
+    await refuseWith('data restore', () => fs.writeFileSync(at('a/.env'), content));
     expect((await rollback()).body.failureClass).toBe('post_mutation');
-    expect(fs.readlinkSync(at('a/.env'))).toBe('../shared/app.env');
+    expect(fs.readlinkSync(at('a/.env'))).toBe(target);
+    expect(read('a/.env')).toBe(content);
     expect(alerts.mock.calls[0][2]).toContain('".env" linked to a missing file before, and that file exists now');
   });
 
