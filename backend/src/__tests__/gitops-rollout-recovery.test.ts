@@ -350,7 +350,7 @@ describe('resolveRollbackTargets', () => {
   it('keeps no history of a target past the window once its application is retired', () => {
     const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
     finishedOn(app, 1, {}, { stage: 'blueprint_ack_recorded', proven: true, at: Date.now() - 40 * DAY_MS });
-    DatabaseService.getInstance().getDb().prepare("UPDATE gitops_applications SET lifecycle_status = 'tombstoned' WHERE id = ?").run(app.id);
+    DatabaseService.getInstance().getDb().prepare("UPDATE gitops_applications SET lifecycle_status = 'deleted' WHERE id = ?").run(app.id);
     DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
     expect(historyOf(app, 1)).toEqual([]);
   });
