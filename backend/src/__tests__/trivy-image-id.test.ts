@@ -36,9 +36,9 @@ function reads(imageId: string | null, architecture = 'amd64') {
 }
 
 /** What Docker says the reference is. */
-function holds(id: string | null) {
+function holds(id: string | null, statusCode?: number) {
   const inspect = async () => {
-    if (!id) throw new Error('the daemon does not answer');
+    if (!id) throw Object.assign(new Error('the daemon gives no image'), { statusCode });
     return { Id: id, RepoDigests: [`registry.example.com/web@${ID}`], Os: 'linux', Architecture: 'amd64' };
   };
   vi.spyOn(DockerController, 'getInstance').mockReturnValue({
@@ -102,8 +102,14 @@ describe('a scan of an image named by its ID', () => {
     await expect(scan(ID)).rejects.toThrow('did not read the image this ID names');
   });
 
-  it('fails when Docker does not say which image it is', async () => {
+  it.each(FORMS)('fails when Docker does not say which image it is (%s)', async (_name, ref) => {
     holds(null);
+    await expect(scan(ref)).rejects.toThrow('did not read the image this ID names');
+  });
+
+  it('is not what a name of hex digits is, when the node holds no such image', async () => {
+    holds(null, 404);
+    await expect(scan('cafe')).resolves.toMatchObject({ status: 'completed' });
     await expect(scan(ID)).rejects.toThrow('did not read the image this ID names');
   });
 

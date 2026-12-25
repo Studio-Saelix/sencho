@@ -846,18 +846,20 @@ class TrivyService {
 
     /**
      * The whole ID Docker gives for a reference that is an image ID: undefined
-     * when the reference is not one, null when Docker gives none.
+     * when the reference is not one, null when that cannot be told. Hex alone can
+     * also be a name, so it is not an ID when Docker holds no such image.
      */
     private async getIdAsked(imageRef: string, nodeId: number): Promise<string | null | undefined> {
         if (!isImageId(imageRef) && !BARE_HEX.test(imageRef)) return undefined;
-        let id: string | null = null;
         try {
             const docker = DockerController.getInstance(nodeId).getDocker();
-            id = (await docker.getImage(imageRef).inspect()).Id || null;
+            const id = (await docker.getImage(imageRef).inspect()).Id || null;
+            return id === null || namesImageById(imageRef, id) ? id : undefined;
         } catch (err) {
             diag(`getIdAsked: read failed: ${getErrorMessage(err, 'unknown')}`);
+            const absent = (err as { statusCode?: number }).statusCode === 404;
+            return absent && !isImageId(imageRef) ? undefined : null;
         }
-        return namesImageById(imageRef, id) ? id : undefined;
     }
 
     private scanKey(nodeId: number, imageRef: string): string {
