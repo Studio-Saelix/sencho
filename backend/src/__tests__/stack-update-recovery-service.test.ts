@@ -13,6 +13,7 @@ const mockAdmitStackFileWork = vi.fn(async (..._args: unknown[]) => {
 });
 const mockRemove = vi.fn().mockResolvedValue(undefined);
 const mockListContainers = vi.fn().mockResolvedValue([]);
+const mockListProjectMembers = vi.fn().mockResolvedValue([]);
 const mockInspectContainer = vi.fn();
 const mockGetContainer = vi.fn((..._args: unknown[]) => ({ inspect: mockInspectContainer }));
 const mockGetImage = vi.fn((ref: string) => ({
@@ -30,6 +31,7 @@ const mockGetImage = vi.fn((ref: string) => ({
 vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
+      listProjectMembers: mockListProjectMembers,
       getDocker: () => ({
         listContainers: mockListContainers,
         getContainer: mockGetContainer,
@@ -220,6 +222,19 @@ describe('StackUpdateRecoveryService', () => {
       gitops_source_acceptance_ref: null,
     });
     spyInsert.mockRestore();
+  });
+
+  it('fails, and records nothing, when nothing is in the project and other project names cannot be listed', async () => {
+    mockListContainers.mockResolvedValue([]);
+    mockListProjectMembers.mockRejectedValueOnce(new Error('daemon timeout'));
+    const insert = vi.spyOn(DatabaseService.prototype, 'insertStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
+    vi.spyOn(DatabaseService.prototype, 'getGlobalSettings').mockReturnValue({});
+
+    await expect(StackUpdateRecoveryService.getInstance().captureCandidate({ nodeId: 1, stackName: 'my-stack', createdBy: 'test' }))
+      .rejects.toThrow('daemon timeout');
+
+    expect(insert).not.toHaveBeenCalled();
+    insert.mockRestore();
   });
 
   it('retires opaque tags and override on abandon', async () => {

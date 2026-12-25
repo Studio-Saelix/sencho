@@ -32,9 +32,10 @@ function dockerAvailable(): boolean {
 
 const hasDocker = dockerAvailable();
 const RUN = `rbn${process.pid.toString(36)}`;
-// Public tags for the Git stacks: applying a commit checks the registry first.
-const BASE_IMAGE = 'busybox:1.36.1';
-const NEXT_IMAGE = 'busybox:1.36.0';
+// Public tags for the Git stacks: applying a commit checks the registry first. From a mirror, because
+// Docker Hub allows an address 100 requests an hour.
+const BASE_IMAGE = 'mirror.gcr.io/library/busybox:1.36.1';
+const NEXT_IMAGE = 'mirror.gcr.io/library/busybox:1.36.0';
 const STAY_UP = '    command: ["sleep", "3600"]';
 const GOOD_V1 = `${RUN}-good:1`;
 const GOOD_V2 = `${RUN}-good:2`;

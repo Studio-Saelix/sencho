@@ -395,6 +395,18 @@ describe('services that share one image ID on different platforms', () => {
     expect(scanned).toEqual([`registry.example.com/api@${SHARED} linux/386`]);
   });
 
+  it.each([
+    ['leaves out the name Compose gave the image of another service built from the same content', true, 'demo-web', SHARED],
+    ['keeps the registry name of an image that no service builds', false, 'demo-api', `demo-api@${SHARED}`],
+  ])('%s', async (_name, hasBuild, repository, asked) => {
+    const api = { ...service('api', [replica(SHARED, HOLD_API, `${repository}@${SHARED}`)]), hasBuild };
+    local.set(HOLD_WEB, PASSING);
+    local.set(HOLD_API, SHARED);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)]), api], { content_path: '11111111-1111-4111-8111-111111111111' });
+    await rollback();
+    expect(scanned).toContain(`${asked} linux/386`);
+  });
+
   it('needs no project files when the node holds a single variant', async () => {
     variants.set(SHARED, { 'linux/amd64': 'clean' });
     project.fails = true;
