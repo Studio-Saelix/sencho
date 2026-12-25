@@ -23,7 +23,7 @@ import { parseImageRef, resolveRegistryImageDigestForPlatform, type RegistryCred
 import { mapRegistryFailure } from './gitops/registryFailure';
 import { evidenceStateForFailureClass } from './securityEvidence';
 import { readNodePlatform, type NodePlatform } from './gitops/effectiveArtifactContext';
-import { canonicalNodePlatform, DEFAULT_ARCHITECTURE_VARIANT, imagePlatformLabel } from './gitops/platformNames';
+import { canonicalNodePlatform, DEFAULT_ARCHITECTURE_VARIANT, imagePlatformLabel, toOciArchitecture } from './gitops/platformNames';
 import type { ArtifactServiceFailureClass } from './gitops/json';
 import type { CapturedProject } from '../helpers/capturedProject';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
@@ -170,6 +170,23 @@ export async function nodePlatformFor(nodeId: number): Promise<NodePlatform | nu
 }
 
 const PLATFORM_OS_NAMES: ReadonlySet<string> = new Set(['linux', 'windows', 'darwin', 'freebsd']);
+
+const PLATFORM_ARCHITECTURES: ReadonlySet<string> = new Set([
+  'amd64', '386', 'arm', 'arm64', 'loong64', 'mips', 'mipsle', 'mips64', 'mips64le', 'ppc64', 'ppc64le', 'riscv64', 's390x',
+]);
+
+/**
+ * Whether every part of a platform is a name Sencho knows, so that showing it
+ * says nothing else. A decrypted value can stand where a platform belongs.
+ */
+export function isKnownPlatform(value: string): boolean {
+  const parts = value.trim().toLowerCase().split('/');
+  if (PLATFORM_OS_NAMES.has(parts[0])) parts.shift();
+  const [architecture, variant, ...rest] = parts;
+  return rest.length === 0
+    && (architecture === undefined || PLATFORM_ARCHITECTURES.has(toOciArchitecture(architecture)))
+    && (variant === undefined || /^v\d$/.test(variant));
+}
 
 /**
  * The platform Compose will run a service as.

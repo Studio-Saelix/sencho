@@ -43,4 +43,25 @@ describe('BlueprintService.deployLocal gate', () => {
         expect(options.recordAllowedEvidence).toBe(false);
         expect(apply).toHaveBeenCalled();
     });
+
+    it('checks the platforms of the Blueprint content, which is not in the stack folder yet', async () => {
+        enforcePolicyForImageRefs.mockReset().mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+        const { BlueprintService } = await import('../services/BlueprintService');
+        const { ComposeService } = await import('../services/ComposeService');
+        const svc = BlueprintService.getInstance();
+        vi.spyOn(svc as unknown as { applyLocalUnderLock: () => Promise<{ ran: boolean }> }, 'applyLocalUnderLock')
+            .mockResolvedValue({ ran: true });
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const platforms = { services: [{ name: 'web', image: 'nginx:1.27', platform: 'linux/arm64' }], fallback: 'linux/arm64' };
+        const read = vi.spyOn(ComposeService.prototype, 'projectPlatformsForContent').mockResolvedValue(platforms);
+
+        const blueprint = { id: 5, name: 'bp-web', compose_content: 'services:\n  web:\n    image: nginx:1.27\n' };
+        await (svc as unknown as {
+            deployLocal: (b: unknown, n: unknown, m: unknown) => Promise<void>;
+        }).deployLocal(blueprint, { id: 1 }, {}).catch(() => undefined);
+
+        const options = enforcePolicyForImageRefs.mock.calls[0][3] as { projectPlatforms?: () => Promise<unknown> };
+        await expect(options.projectPlatforms?.()).resolves.toEqual(platforms);
+        expect(read).toHaveBeenCalledWith('bp-web', blueprint.compose_content);
+    });
 });

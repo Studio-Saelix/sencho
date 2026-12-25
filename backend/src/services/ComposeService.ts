@@ -85,7 +85,7 @@ import {
   type FsWorkLeaseLike,
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import type { ProjectPlatforms, ProjectPlatformSource } from './candidateImage';
+import { isKnownPlatform, type ProjectPlatforms, type ProjectPlatformSource } from './candidateImage';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -3631,7 +3631,8 @@ export class ComposeService {
    * content, and callers record and show the message. For a captured project
    * from Git it names none, because Compose reads the copy without the rules a
    * stack from Git has, and a file outside the repository can name them. For a
-   * decrypted copy or a prepared invocation it names none either.
+   * decrypted copy or a prepared invocation it names none either, and a platform
+   * that is not a known name is a failure that does not repeat it.
    */
   public async projectPlatforms(stackName: string, source?: ProjectPlatformSource): Promise<ProjectPlatforms> {
     const captured = source && 'project' in source ? source.project : undefined;
@@ -3687,8 +3688,13 @@ export class ComposeService {
     await captured?.assertInputs(inputs);
     const fallback = model[PLATFORM_LAYER_KEY];
     if (typeof fallback !== 'string') throw new Error('the default platform of the project could not be read');
+    const services = Object.entries(model.services ?? {});
+    if ((overlayDir || prepared)
+      && [fallback, ...services.map(([, service]) => service?.platform)].some((value) => value && !isKnownPlatform(value))) {
+      throw new Error('the project names a platform Sencho does not know');
+    }
     return {
-      services: Object.entries(model.services ?? {}).map(([name, service]) => ({
+      services: services.map(([name, service]) => ({
         name,
         // The name Compose gives an image it builds for a service that names none.
         image: service?.image || `${model.name ?? stackName}-${name}`,

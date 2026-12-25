@@ -5997,6 +5997,7 @@ describe('GitSourceService.apply', () => {
             const trivy = TrivyService.getInstance();
             const trivyAvailableSpy = vi.spyOn(trivy, 'isTrivyAvailable').mockReturnValue(true);
             const listImagesSpy = vi.spyOn(ComposeService.prototype, 'listStackImages').mockResolvedValue(['nginx:bad']);
+            const platformsSpy = vi.spyOn(ComposeService.prototype, 'projectPlatforms').mockResolvedValue({ services: [], fallback: null });
             const scanSpy = vi.spyOn(trivy, 'scanImagePreflight').mockResolvedValue({
                 id: 81,
                 node_id: 1,
@@ -6087,6 +6088,7 @@ describe('GitSourceService.apply', () => {
                 deploySpy.mockRestore();
                 trivyAvailableSpy.mockRestore();
                 listImagesSpy.mockRestore();
+                platformsSpy.mockRestore();
                 scanSpy.mockRestore();
             }
         });
@@ -6106,6 +6108,7 @@ describe('GitSourceService.apply', () => {
             const trivy = TrivyService.getInstance();
             const trivyAvailableSpy = vi.spyOn(trivy, 'isTrivyAvailable').mockReturnValue(true);
             const listImagesSpy = vi.spyOn(ComposeService.prototype, 'listStackImages').mockResolvedValue(['nginx:bad']);
+            const platformsSpy = vi.spyOn(ComposeService.prototype, 'projectPlatforms').mockResolvedValue({ services: [], fallback: null });
             const scanSpy = vi.spyOn(trivy, 'scanImagePreflight').mockResolvedValue({
                 id: 82,
                 node_id: 1,
@@ -6205,6 +6208,7 @@ describe('GitSourceService.apply', () => {
                 deploySpy.mockRestore();
                 trivyAvailableSpy.mockRestore();
                 listImagesSpy.mockRestore();
+                platformsSpy.mockRestore();
                 scanSpy.mockRestore();
                 settleSpy.mockRestore();
                 activitySpy.mockRestore();
@@ -10023,6 +10027,7 @@ describe('GitSourceService.apply', () => {
         const TrivyService = (await import('../services/TrivyService')).default;
         const saveSpy = vi.spyOn(FileSystemService.prototype, 'saveStackContent').mockResolvedValue();
         const listImagesSpy = vi.spyOn(ComposeService.prototype, 'listStackImages').mockResolvedValue(['nginx:bad']);
+        const platformsSpy = vi.spyOn(ComposeService.prototype, 'projectPlatforms').mockResolvedValue({ services: [], fallback: null });
         const deploySpy = vi.spyOn(ComposeService.prototype, 'deployStack').mockResolvedValue({ recoveryId: null, deployedGenerationId: null, gitopsOperationId: null });
         const trivy = TrivyService.getInstance();
         const trivyAvailableSpy = vi.spyOn(trivy, 'isTrivyAvailable').mockReturnValue(true);
@@ -10076,6 +10081,7 @@ describe('GitSourceService.apply', () => {
             validateSpy.mockRestore();
             saveSpy.mockRestore();
             listImagesSpy.mockRestore();
+            platformsSpy.mockRestore();
             deploySpy.mockRestore();
             trivyAvailableSpy.mockRestore();
             scanSpy.mockRestore();
@@ -11845,6 +11851,60 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             );
             snapshotSpy.mockRestore();
             createSpy.mockRestore();
+            restore();
+            await cleanupStackDir(stackName);
+        }
+    });
+
+    it.each([
+        ['a Git apply', 'apply', 'abcd9c0cabcd9c0cabcd9c0cabcd9c0cabcd9c0c'],
+        ['a retried deploy', 'retry', 'abcd9d0dabcd9d0dabcd9d0dabcd9d0dabcd9d0d'],
+    ])('checks the image variant the decrypted env names before %s', async (_label, kind, sha) => {
+        const stackName = `sync-env-sops-variant-${kind}`;
+        const { ComposeService } = await import('../services/ComposeService');
+        const trivy = (await import('../services/TrivyService')).default.getInstance();
+        const { executed, restore } = await stubDeployExecution(true);
+        const availableSpy = vi.spyOn(trivy, 'isTrivyAvailable').mockReturnValue(true);
+        const scanSpy = vi.spyOn(trivy, 'scanImagePreflight').mockRejectedValue(new Error('the scan failed'));
+        const platformsSpy = vi.spyOn(ComposeService.prototype, 'projectPlatforms');
+        const addPolicy = () => DatabaseService.getInstance().createScanPolicy({
+            name: 'block-variant', node_id: null, node_identity: '', stack_pattern: stackName, max_severity: 'HIGH',
+            block_on_deploy: 1, block_on_severity: 1, block_on_kev: 0, block_on_fixable: 0, enabled: 1, replicated_from_control: 0,
+        });
+        try {
+            const { svc } = await stageSopsSyncEnv(
+                stackName,
+                sha,
+                'services:\n  web:\n    image: nginx:1.27-alpine\n',
+                { DOCKER_DEFAULT_PLATFORM: 'linux/arm64' },
+            );
+            expect((await svc.pull(stackName)).validation.ok).toBe(true);
+            const apply = () => svc.apply(stackName, sha, { deploy: true, ...SKIP_PLAN_FINGERPRINT });
+            let reason: string | undefined;
+            if (kind === 'apply') {
+                addPolicy();
+                reason = (await apply()).deployError;
+            } else {
+                // Without a policy the deploy fails on its own: the state a retry starts from.
+                expect(await apply()).toMatchObject({ applied: true, deployed: false });
+                addPolicy();
+                executed.length = 0;
+                platformsSpy.mockClear();
+                reason = (await svc.retry(stackName, { actor: 'tester' })).reason;
+            }
+            expect(reason).toContain('Policy "block-variant" blocked deploy');
+
+            expect(await Promise.all(platformsSpy.mock.results.map((result) => result.value))).toEqual([{
+                services: [{ name: 'web', image: 'nginx:1.27-alpine', platform: 'linux/arm64' }],
+                fallback: 'linux/arm64',
+            }]);
+            expect(executed).toEqual([]);
+            expect(await overlayEntries(stackName)).toEqual([]);
+        } finally {
+            DatabaseService.getInstance().getDb().prepare("DELETE FROM scan_policies WHERE name = 'block-variant'").run();
+            platformsSpy.mockRestore();
+            scanSpy.mockRestore();
+            availableSpy.mockRestore();
             restore();
             await cleanupStackDir(stackName);
         }
