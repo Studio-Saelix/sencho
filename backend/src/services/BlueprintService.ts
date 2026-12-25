@@ -29,6 +29,7 @@ import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { runAsGitProject } from '../helpers/gitComposeOutput';
+import { rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -1832,9 +1833,10 @@ export class BlueprintService {
                     // recovery point captured, so the node is not left running
                     // a half-applied generation. One that stops earlier changed
                     // no container, so only the files go back. A restore that
-                    // cannot complete is logged and the original failure still
-                    // surfaces.
+                    // cannot complete is logged, and the original failure still
+                    // surfaces with the reason the previous version is not back.
                     let filesBack = !composeWritten;
+                    let notRestored: string | null = null;
                     if (recoveryId !== null && !handedOff) {
                         if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);
                     } else if (recoveryId !== null) {
@@ -1856,12 +1858,14 @@ export class BlueprintService {
                             // one a taken-up point has just put back.
                             if (recovered && tookUpUnstarted) previousComposeContent = null;
                             if (!recovered) {
+                                notRestored = rollbackNote(null, false);
                                 console.warn(
                                     '[BlueprintService] Recovery compensation did not complete for "%s"',
                                     sanitizeForLog(stackName),
                                 );
                             }
                         } catch (compError) {
+                            notRestored = rollbackErrorNote(compError);
                             // A data restore's fence or the project claim
                             // guard refusing the restore is a refusal, not a
                             // failed compensation: nothing was started.
@@ -1906,6 +1910,9 @@ export class BlueprintService {
                     if (recoveryId !== null && !handedOff) {
                         await this.settleUnusedRecovery(recoveryId, nodeId, stackName, filesBack);
                     }
+                    // Added to the message, so the error keeps the type and code
+                    // its callers read.
+                    if (notRestored && err instanceof Error) err.message = withRollbackNote(err.message, notRestored);
                     throw err;
                 }
             },

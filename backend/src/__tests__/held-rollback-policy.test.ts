@@ -13,7 +13,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJson';
@@ -434,6 +434,14 @@ describe('services that share one image ID on different platforms', () => {
     expect(said).not.toContain('hunter2');
   });
 
+  it('names no variable for a project from Git, where a file outside the repository can hold the name', async () => {
+    Object.assign(project, { fails: true, stderr: 'required variable DB_PASS is missing a value: hunter2-value' });
+    point({ gitops_generation_id: 'gen-1' });
+    const outcome = await rollback();
+    expect(outcome).toMatchObject({ policy: true, why: expect.stringContaining('could not render') });
+    expect(JSON.stringify(outcome)).not.toContain('DB_PASS');
+  });
+
   it('reads the captured files when the daemon cannot list the variants it holds', async () => {
     listsVariants = false;
     point();
@@ -602,5 +610,90 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     expect(error?.message).toContain('Deploy the version you want again.');
     expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
     expect(started).not.toHaveBeenCalled();
+  });
+});
+
+describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashes on %s', (where) => {
+  const markerFile = () => path.join(process.env.COMPOSE_DIR as string, STACK, '.blueprint.json');
+  const CRASHED = `${CRASH}\nExit Code: 1\nContainer exited after deployment. Check container logs for details.`;
+
+  /** Roll the crashing version out over `imageId`, and return the answer and the row the console lists. */
+  async function crashOver(imageId: string, up: () => Promise<unknown> = async () => ({ mutatedByCompose: true })) {
+    const { BlueprintService } = await import('../services/BlueprintService');
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const blueprint = m.db.createBlueprint({
+      name: STACK, description: null, compose_content: 'services: {}\n', selector: { type: 'nodes', ids: [nodeId] },
+      drift_mode: 'suggest', classification: 'stateless', classification_reasons: [], enabled: true, created_by: 'admin',
+    });
+    const marker = { blueprintId: blueprint.id, revision: 1, lastApplied: 1, applicationId: 'app-1', bindingRevision: 'intent-1' };
+    writeFileSync(markerFile(), JSON.stringify(marker));
+    vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockResolvedValue(undefined);
+    vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockResolvedValue(undefined);
+    local.set(HOLD_WEB, imageId);
+    local.set('web:next', PASSING);
+    vi.spyOn(m.recovery, 'getUnstartedCurrent').mockResolvedValue(null as never);
+    vi.spyOn(m.recovery, 'markFilesReplaced').mockResolvedValue(undefined);
+    vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
+      [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0 },
+    ) as never);
+    const proto = Object.getPrototypeOf(m.compose) as typeof m.compose;
+    vi.spyOn(proto, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, context) => {
+      context?.beforeUp?.();
+      throw new Error(CRASHED);
+    });
+    const upPrevious = vi.spyOn(proto, 'composeUpWithRecoveryOverride').mockImplementation(up as never);
+    const target = where === 'this node' ? nodeId : await proxyNode();
+    const outcome = await BlueprintService.getInstance().deployAuthorizedMaterialization({
+      blueprint, node: m.db.getNode(target)!, composeContent: 'services:\n  web:\n    image: web:next\n',
+      marker, auditPath: '/api/blueprints/1/rollout/app-1', captureRecovery: true,
+    });
+    return { outcome, row: m.db.getDeployment(blueprint.id, target), upPrevious };
+  }
+
+  /** A node behind the proxy, whose own apply route answers the rollout. */
+  async function proxyNode(): Promise<number> {
+    const [{ default: axios }, { default: request }, { default: jwt }, { app }, { TEST_JWT_SECRET }] = await Promise.all([
+      import('axios'), import('supertest'), import('jsonwebtoken'), import('../index'), import('./helpers/setupTestDb'),
+    ]);
+    vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: [] });
+    vi.spyOn(axios, 'post').mockImplementation(async (url, body) => {
+      const answer = await request(app).post(new URL(url).pathname)
+        .set('Authorization', `Bearer ${jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`)
+        .send(body as object);
+      return { status: answer.status, data: answer.body };
+    });
+    return m.db.addNode({
+      name: `proxy-${Date.now()}`, type: 'remote', mode: 'proxy', compose_dir: '/tmp/compose', is_default: false,
+      api_url: 'https://remote.example.com:1852', api_token: 'remote-tok',
+    });
+  }
+
+  afterEach(() => {
+    rmSync(markerFile(), { force: true });
+    m.db.getDb().prepare('DELETE FROM blueprint_deployments').run();
+    m.db.getDb().prepare('DELETE FROM blueprints').run();
+  });
+
+  it('says that the previous version was not restored, and names the policy, image and finding', async () => {
+    const { outcome, row, upPrevious } = await crashOver(BLOCKED);
+    expect(outcome.status).toBe('failed');
+    expect(outcome.error).toContain(CRASHED);
+    expect(outcome.error).toMatch(new RegExp(
+      `\\nThe automatic rollback failed: Policy "no-criticals" blocked rollback: .*matched severity threshold.*${BLOCKED}.*\\. The previous version was not restored\\.$`,
+    ));
+    expect(row).toMatchObject({ status: 'failed', last_error: outcome.error });
+    expect(upPrevious).not.toHaveBeenCalled();
+  });
+
+  it('says only why the new version failed when the previous one is back', async () => {
+    const { outcome, row, upPrevious } = await crashOver(PASSING);
+    expect(outcome.error).toMatch(/Check container logs for details\.$/);
+    expect(row?.last_error).toBe(outcome.error);
+    expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  it('quotes nothing of a rollback that Compose failed, and does not claim to know what runs', async () => {
+    const { outcome } = await crashOver(PASSING, async () => { throw new Error('/srv/private.env: line 3: TOKEN=abc'); });
+    expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed\. The previous version may not be running\.$/);
   });
 });

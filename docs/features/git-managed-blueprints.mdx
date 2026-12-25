@@ -141,6 +141,8 @@ The rollout can also react to health outcomes on its own; see [Health rollout po
 
 Every Git-managed rollout deploy captures the node's previous project as a recovery generation before it applies anything. **Roll back rollout** lists the application's earlier generations, newest first, and asks for a scope: one target, the targets recorded as failed, unreachable, or stale, or every changed target. A target already running the selected generation is skipped.
 
+Sencho also restores that recovery generation itself when the deployed version crashes on a node, and when a failed health check meets the **Roll back** [health rollout policy](/features/health-rollout-policy). An automatic rollback follows your [deploy enforcement policy](/features/deploy-enforcement). If it does not complete, the node's row in the deployment table says so and gives the reason, such as the policy, the image, and what it matched. After a failed health check, the **rollback partially failed** notification carries the same reason.
+
 Each node in the scope must hold a recovery generation that names the selected application generation. A node keeps the generation captured immediately before its latest rollout, so an older selection has nothing to restore from and is reported as a failed target; the rollout then reads as a partially failed rollback, not a completion.
 
 - A target refused before the restore changes anything stays failed on its own row but does not hold the application. The next successful deploy to that target retires the stale failure.

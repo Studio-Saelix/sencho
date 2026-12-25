@@ -59,6 +59,7 @@ import { formatOperatorSentences, runBoundedGitManagedPostAccept } from '../serv
 import { GitOpsTransitions, GitOpsTransitionError } from '../services/gitops/transitions';
 import { SourceController } from '../services/gitops/SourceController';
 import { targetRestoreInFlight } from '../services/gitops/recoveryClaim';
+import { noteRollbackOnDeployment } from '../services/gitops/blueprintDeploymentProducers';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import { HEALTH_ROLLOUT_POLICIES, isHealthRolloutPolicy } from '../services/gitops/healthPolicy';
 import {
@@ -1897,6 +1898,7 @@ async function runRollbackTarget(
         capturedSourceAcceptanceRef: store.newestSourceAcceptanceId(ctx.app.id, ctx.generationId),
         envelope: ctx.envelope,
       });
+      noteRollbackOnDeployment(ctx.app.blueprint_id, nodeId, null);
       return {
         nodeId,
         status: 'restored',

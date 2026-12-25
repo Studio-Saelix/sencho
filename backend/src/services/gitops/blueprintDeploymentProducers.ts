@@ -23,6 +23,7 @@ import { newGitOpsId } from './directApplication';
 import type { Blueprint } from '../DatabaseService';
 import type { GitOpsGenerationRow, GitOpsIntentRevisionRow } from './types';
 import { sanitizeForLog } from '../../utils/safeLog';
+import { withRollbackNote, withoutRollbackNote } from '../../helpers/rollbackNote';
 
 /** Why a deployment row moved. */
 export type BlueprintDeploymentCause =
@@ -110,6 +111,30 @@ export function commitBlueprintDeploymentCause(
     }
     return deployment;
   })();
+}
+
+/**
+ * Show on a node's deployment row why its automatic rollback did not bring the
+ * previous version back, or take that off (`null`) once a rollback did.
+ *
+ * The status stays as it is and nothing is recorded: the recovery transition
+ * already holds the event, and this is only its text where the node is listed.
+ */
+export function noteRollbackOnDeployment(blueprintId: number | null, nodeId: number, note: string | null): void {
+  if (blueprintId === null) return;
+  try {
+    const db = DatabaseService.getInstance();
+    const row = db.getDeployment(blueprintId, nodeId);
+    if (!row) return;
+    const text = note ? withRollbackNote(row.last_error, note) : withoutRollbackNote(row.last_error);
+    if (text === row.last_error) return;
+    db.upsertDeployment({ blueprint_id: blueprintId, node_id: nodeId, status: row.status, last_error: text });
+  } catch (error) {
+    console.error(
+      '[GitOps] Could not update the rollback note of blueprint %d on node %d: %s',
+      blueprintId, nodeId, sanitizeForLog(error instanceof Error ? error.message : String(error)),
+    );
+  }
 }
 
 function record(

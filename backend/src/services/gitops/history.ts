@@ -4,7 +4,7 @@ import { decodeGitOpsJson, encodeGitOpsJson, isRecord, GitOpsJsonError } from '.
 import { enqueueHistoryPublication } from './publish';
 import { insertSettledOutbox, insertGitOpsEventOutbox } from './outbox';
 import { GITOPS_EVENT_PAYLOAD_VERSION, SETTLED_ATTEMPT_PAYLOAD_VERSION } from './attemptPayload';
-import { gitOpsCandidateState, gitOpsOutboxPlan, gitOpsPauseReason } from './notifications';
+import { gitOpsCandidateState, gitOpsOutboxPlan, gitOpsEventReason } from './notifications';
 import { sanitizeForLog } from '../../utils/safeLog';
 import type {
   GitOpsApplicationRow,
@@ -277,7 +277,7 @@ export function insertHistory(db: Database.Database, row: HistoryInsert): string
       stackName: row.application.stack_name,
       nodeId: row.nodeId,
       actor: row.actor,
-      reason: gitOpsPauseReason(row.after),
+      reason: gitOpsEventReason(row.after),
       at: row.at,
     });
   }
