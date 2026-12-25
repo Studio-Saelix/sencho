@@ -92,7 +92,7 @@ An image tag can hold a separate variant for each platform, and the variants can
 
 Sencho reads the platforms from the model Compose renders, with the same files and environment the deploy uses. For a deploy from Git with encrypted files, that is the decrypted project.
 
-Compose names no platform for the container of a `pre_start` hook, so Docker picks its variant from those the node holds, and Sencho evaluates that variant too, after the pull when there is one.
+Compose names no platform for the container of a `pre_start` hook, so Docker picks its variant from those the node holds. On a deploy or an update, Sencho evaluates that variant too, after the pull when there is one.
 
 A platform that cannot be established counts as a failed scan, so [Evidence availability](#evidence-availability) decides the deploy.
 
