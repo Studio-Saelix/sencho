@@ -2380,7 +2380,12 @@ export class FileSystemService {
    * on it, the restore creates that.
    */
   private async linksIntoMissingFolder(stackName: string, relPath: string): Promise<boolean> {
-    const lexical = path.resolve(this.resolveStackDir(stackName), relPath);
+    // Inline containment check, repeated here so it guards the lookups below.
+    const base = path.resolve(this.baseDir);
+    const lexical = path.resolve(base, stackName, relPath);
+    if (!lexical.startsWith(base + path.sep)) {
+      throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
+    }
     const isLink = (abs: string) => fsPromises.lstat(abs).then((stat) => stat.isSymbolicLink(), () => false);
     if (!(await isLink(lexical)) && !(await isLink(path.dirname(lexical)))) return false;
     const target = (await linkSpellings(lexical)).at(-1) ?? lexical;
