@@ -29,9 +29,9 @@ export interface StackVersion {
   next?: VersionFile;
   /**
    * The recovery point that holds what ran before the first apply that has not
-   * finished, or what runs when every one has. That can be seen only while
-   * nothing is under way, so it is noted then. The name of a point does not say
-   * it: one of the same version can hold an older image or a stopped service.
+   * finished. That can be seen only before the apply changes anything, so it is
+   * noted then. The name of a point does not say it: one of the same version
+   * can hold an older image or a stopped service.
    */
   held?: HeldPoint;
 }
@@ -84,12 +84,6 @@ export function heldBy(point: string, containers: StackContainer[]): HeldPoint {
   return { point, containers: Object.fromEntries(containers.map(({ id, isRunning }) => [id, isRunning])) };
 }
 
-/** Whether the stack has exactly these containers, each running or not as then. */
-export function isAsHeld(held: HeldPoint, containers: StackContainer[]): boolean {
-  return containers.length === Object.keys(held.containers).length
-    && containers.every(({ id, isRunning }) => held.containers[id] === isRunning);
-}
-
 /** Whether the stack has no container but these. Some of them can be gone. */
 export async function hasOnlyContainers(nodeId: number, stackName: string, ids: string[]): Promise<boolean> {
   return (await listStackContainers(nodeId, stackName)).every(({ id }) => ids.includes(id));
@@ -127,14 +121,12 @@ export async function containersOrNone(nodeId: number, stackName: string): Promi
 export async function stackWentThrough(nodeId: number, stackName: string, given: string | null): Promise<void> {
   const record = readStackVersion(nodeId, stackName);
   if (!record) return;
-  const { version, next, held } = record;
+  const { version, next } = record;
   const brought = [next, version].find((file) => file && given !== null && file.composeSha256 === given);
   writeStackVersion(nodeId, stackName, brought
     ? {
       version: brought,
       containers: (await containersOrNone(nodeId, stackName)).map(({ id }) => id),
-      // Whether it still holds is seen when the next apply begins.
-      ...(held && brought.generationId === version.generationId ? { held } : {}),
     }
     // The file can be an edited one of the apply that is forgotten here.
     : { version: { ...version, fromGit: version.fromGit || next?.fromGit === true }, containers: [] });

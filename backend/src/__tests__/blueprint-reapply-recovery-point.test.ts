@@ -2884,6 +2884,53 @@ describe.each<[string, Apply]>([
     await expectRollbackReturnsA();
   });
 
+  it('keeps the point of A when two repairs in a row did not finish and B is then rolled out', async () => {
+    await applies(apply, 'B', 'A');
+    expect((await rollBack()).status).toBe(200);
+    const point = current()!.id;
+    for (let i = 0; i < 2; i += 1) await stopDuringUp(async () => ({ ok: await enforce('B') === 200 }), 'B', 'B', () => composeUp([]));
+    expect(whatRuns()).toBe('B running');
+    await applies(apply, 'B', 'B');
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+  });
+
+  it('keeps the point of A when the cut-short up had started a service that was stopped at the capture, and B is sent again', async () => {
+    const task = { image: 'sha256:db', config: 'db', service: 'db' } as const;
+    world.containers.push({ ...task, id: 'db', state: 'exited' });
+    provenToRun('A');
+    await stopDuringUp(apply, 'B', 'A', () => { composeUp([]); world.containers.push({ ...task, id: 'db', state: 'running' }); });
+    const point = current()!.id;
+    await applies(apply, 'B', 'A');
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+  });
+
+  it('keeps the point of A when an edit was made before Compose started, and the next version overwrites the compose file', async () => {
+    await stopsBeforeUp(() => apply('B', 'A'));
+    await editFile('compose.yaml', edited);
+    await editFile('.env', 'MODE=two\n');
+    const point = current()!.id;
+    await applies(apply, 'C', 'A');
+    expect(current()?.id).toBe(point);
+    expect(fileText('compose.yaml')).toBe(compose('C'));
+    await expectRollbackReturnsA();
+  });
+
+  it.each<[string, string, string]>([
+    ['the compose file was edited since', edited, 'B'],
+    ['another version is sent', compose('A'), 'C'],
+  ])('takes a new point after a version and its automatic restore both crashed when %s', async (_what, content, version) => {
+    world.up = crashesTwice;
+    expect((await apply('B', 'A')).ok).toBe(false);
+    const point = current()!.id;
+    await editFile('compose.yaml', content);
+    await applies(apply, version, 'A');
+    expect(current()?.id).not.toBe(point);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(content);
+  });
+
   it.each([['', 'MODE=one\n'], [' and an env file was edited to fix the cause', 'MODE=two\n']])(
     'keeps the good point when a version and its automatic restore both crash%s, and it is sent again', async (_what, env) => {
       world.up = crashesTwice;
@@ -3023,15 +3070,29 @@ describe.each<[string, Apply]>([
       expect(whatRuns()).toBe(ran);
     });
 
-    it.each(unfinished)('and holds what runs, keeps it after %s', async (_what, stop) => {
+    const goBack = async () => {
       await applies(apply, 'B', 'A');
       expect((await rollBack()).status).toBe(200);
-      const point = current()!.id;
-      await stop();
-      await applies(apply, 'C', 'A');
-      expect(current()?.id).toBe(point);
-      expect(await ask('A')).toBe('200 A running');
-    });
+    };
+    const upToDate: [string, () => Promise<unknown>][] = [
+      ['the own Rollback', goBack],
+      ['the own Rollback and a deploy that changed nothing', async () => { await goBack(); await byLabel(); }],
+      ['the own Rollback and an authorization that was undone', async () => {
+        await goBack();
+        const [{ id }] = world.containers;
+        world.up = failingUp;
+        expect((await apply('A', 'A')).ok).toBe(false);
+        expect(world.containers[0].id).not.toBe(id);
+      }],
+      ['a backup', backup],
+    ];
+    it.each(upToDate.flatMap(([how, prepare]) => unfinished.map(([what, stop]) => [how, what, prepare, stop] as const)))(
+      'and holds what runs since %s, goes back to it after %s', async (_how, _what, prepare, stop) => {
+        await prepare();
+        await stop();
+        await applies(apply, 'C', 'A');
+        expect(await ask('A')).toBe('200 A running');
+      });
 
     it.each([['A', 'C'], ['B', 'C'], ['B', 'B']])('leaves a service running that was started after %s was cut short before Compose, when %s fails', async (cut, next) => {
       setAll('exited');
