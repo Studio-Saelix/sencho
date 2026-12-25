@@ -1868,6 +1868,8 @@ const byLabel = async (): Promise<void> => {
   const label = await request(app).post('/api/labels').set('Cookie', cookie).send({ name: `bulk ${applied += 1}`, color: 'teal' });
   await request(app).put(`/api/stacks/${STACK}/labels`).set('Cookie', cookie).send({ labelIds: [label.body.id] });
   const res = await request(app).post(`/api/labels/${label.body.id}/action`).set('Cookie', cookie).send({ action: 'deploy' });
+  // A node holds a limited number of labels.
+  await request(app).delete(`/api/labels/${label.body.id}`).set('Cookie', cookie);
   expect(res.body.results).toMatchObject([{ stackName: STACK, success: true }]);
 };
 const onSchedule = async () => {
