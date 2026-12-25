@@ -300,6 +300,21 @@ describe('SourceController automatic acceptance', () => {
         );
     });
 
+    it('gives the policy the images its files name in plain text, those of hooks included', async () => {
+        stageCandidate('app-names', 'names-web', 'gen-names', 'automatic', {
+            compose: 'services:\n  web:\n    image: nginx:1.27\n    pre_start:\n      - image: hook:${HOOK_TAG:-2}\n      - command: ["true"]\n',
+        });
+        mockDue([armDuePoll('app-names')]);
+        evaluateCandidatePolicy.mockResolvedValue({ status: 'allowed' });
+        spyOnReconcile().mockResolvedValue({ outcome: 'candidate_already_fetched', reason: 'ok', nextAction: 'none' });
+        spyOnDispatch();
+
+        controller.start();
+        await advanceOneTick();
+
+        expect(evaluateCandidatePolicy.mock.calls[0][2]).toEqual(['nginx:1.27', 'hook:2']);
+    });
+
     it('logs the refusal when the dispatch boundary blocks an accepted generation', async () => {
         stageCandidate('app-dispatch-blocked', 'dispatch-blocked-web', 'gen-dispatch-blocked');
         mockDue([armDuePoll('app-dispatch-blocked')]);

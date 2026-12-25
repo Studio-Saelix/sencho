@@ -15,7 +15,7 @@ import { evaluateCandidatePolicy } from '../PolicyEnforcement';
 import { buildSystemPolicyGateOptions } from '../../helpers/policyGate';
 import { newGitOpsId } from './directApplication';
 import { NodeRegistry } from '../NodeRegistry';
-import { extractImagesFromCompose } from '../ImageUpdateService';
+import { extractHookImagesFromCompose, extractImagesFromCompose } from '../ImageUpdateService';
 import type { ReconcileOutcome, ReconcileResult } from './outcomes';
 import type { ReconcileTrigger } from './triggers';
 import { redactSensitiveText, sanitizeForLog } from '../../utils/safeLog';
@@ -890,6 +890,7 @@ export class SourceController {
         const refs = new Set<string>();
         for (const content of staged.contents) {
             for (const img of extractImagesFromCompose(content, staged.mergedEnv)) refs.add(img);
+            for (const img of extractHookImagesFromCompose(content, staged.mergedEnv)) refs.add(img);
         }
         return [...refs];
     }
