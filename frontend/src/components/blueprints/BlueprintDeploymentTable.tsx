@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Lock, AlertTriangle, Pin } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -9,7 +10,7 @@ import {
 } from '@/lib/blueprintsApi';
 import { useNodes } from '@/context/NodeContext';
 import { formatTimeAgo } from '@/lib/relativeTime';
-import { summarizeFailure, type FailureSummary } from '@/lib/blueprintStatus';
+import { summarizeFailure, summarizeRollbackNote, type FailureSummary } from '@/lib/blueprintStatus';
 
 /** What an operator can do about a stack that already owns the Blueprint's name. */
 export interface NameConflictActions {
@@ -51,20 +52,63 @@ function statusDotClass(status: BlueprintDeploymentStatus): string {
 }
 
 /** One line of why a deploy failed; the full output stays one click away. */
-function FailureNote({ failure }: { failure: FailureSummary }) {
+function FailureNote({ failure, tone = 'text-destructive', fullLabel = 'Full output' }: { failure: FailureSummary; tone?: string; fullLabel?: string }) {
     return (
         <div className="space-y-1">
-            <p className="break-words font-mono text-[10px] leading-relaxed text-destructive">{failure.summary}</p>
+            <p className={`break-words font-mono text-[10px] leading-relaxed ${tone}`}>{failure.summary}</p>
             {failure.full && (
                 <details>
                     <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle hover:text-stat-value">
-                        Full output
+                        {fullLabel}
                     </summary>
                     <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[10px] text-stat-subtitle">{failure.full}</pre>
                 </details>
             )}
         </div>
     );
+}
+
+/** In these states Sencho waits, and the drift summary says for what. The error is of the last attempt before that. */
+const WAITING: ReadonlySet<BlueprintDeploymentStatus> = new Set(['repair_held', 'evict_blocked', 'pending_state_review']);
+
+/** Why the row reads as it does now, most current first. Empty when there is nothing to say. */
+function currentReasons(dep: BlueprintDeployment, canRecheck: boolean): ReactNode[] {
+    if (dep.status === 'name_conflict') {
+        return [
+            <span className="break-words">
+                Rename or remove the existing stack{canRecheck ? ', then check again' : ''}.
+            </span>,
+        ];
+    }
+    const failure = summarizeFailure(dep.last_error);
+    const summary = dep.drift_summary
+        ? <span className="break-words font-mono text-[10px] leading-relaxed">{dep.drift_summary}</span>
+        : null;
+    // Never the wait alone: a confirmed deploy or eviction that failed goes back
+    // to waiting, and this row can be the only place that says it failed.
+    if (summary && failure && WAITING.has(dep.status)) {
+        return [summary, <FailureNote failure={{ ...failure, summary: `Last error: ${failure.summary}` }} />];
+    }
+    if (failure) return [<FailureNote failure={failure} />];
+    if (summary) return [summary];
+    if (dep.status === 'active' && dep.awaitingApply === true) {
+        return [<span className="break-words">Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.</span>];
+    }
+    if (dep.status === 'failed') return [<span className="text-muted-foreground">No error output recorded</span>];
+    return [];
+}
+
+/** The current reasons, then what is left to say about a failed automatic rollback. */
+function DeploymentNotes({ dep, canRecheck }: { dep: BlueprintDeployment; canRecheck: boolean }) {
+    const lines = currentReasons(dep, canRecheck);
+    const rollback = summarizeRollbackNote(dep.rollbackNote);
+    if (rollback) {
+        lines.push(<FailureNote failure={rollback} tone={lines.length > 0 ? 'text-stat-subtitle' : undefined} fullLabel="Full message" />);
+    }
+    if (lines.length === 0) return <span className="text-muted-foreground">-</span>;
+    return lines.map((line, i) => (
+        <div key={i} className={i > 0 ? 'mt-1.5 border-t border-hairline pt-1.5' : undefined}>{line}</div>
+    ));
 }
 
 export function BlueprintDeploymentTable({
@@ -98,7 +142,6 @@ export function BlueprintDeploymentTable({
                         const node = nodesById.get(dep.node_id);
                         const lastSeen = dep.last_drift_at ?? dep.last_deployed_at ?? dep.last_checked_at;
                         const isStateful = classification === 'stateful' || classification === 'unknown';
-                        const failure = summarizeFailure(dep.last_error);
                         const applyNeeded = dep.status === 'active' && dep.awaitingApply === true;
                         return (
                             <TableRow key={dep.id}>
@@ -131,21 +174,7 @@ export function BlueprintDeploymentTable({
                                     {lastSeen ? formatTimeAgo(lastSeen) : '-'}
                                 </TableCell>
                                 <TableCell className="text-xs text-stat-subtitle align-top max-w-[220px]">
-                                    {dep.status === 'name_conflict' ? (
-                                        <span className="break-words">
-                                            Rename or remove the existing stack{nameConflict?.canRecheck(dep.node_id) ? ', then check again' : ''}.
-                                        </span>
-                                    ) : failure ? (
-                                        <FailureNote failure={failure} />
-                                    ) : dep.drift_summary ? (
-                                        <span className="break-words font-mono text-[10px] leading-relaxed">{dep.drift_summary}</span>
-                                    ) : applyNeeded ? (
-                                        <span className="break-words">Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.</span>
-                                    ) : dep.status === 'failed' ? (
-                                        <span className="text-muted-foreground">No error output recorded</span>
-                                    ) : (
-                                        <span className="text-muted-foreground">-</span>
-                                    )}
+                                    <DeploymentNotes dep={dep} canRecheck={nameConflict?.canRecheck(dep.node_id) === true} />
                                 </TableCell>
                                 <TableCell className="align-top">
                                     <div className="flex items-center justify-end gap-1">
