@@ -22,6 +22,7 @@ Contains:
 - `encryption.key` - Key used to encrypt sensitive values stored in the database, including registry credentials, node tokens for remote nodes, deploy webhook secrets, Git provider webhook secrets, cloud backup S3 access keys, the cloud backup archive passphrase, notification channel URLs (Discord, Slack, ntfy, generic webhook and Apprise), Git source credentials, the private keys of [SOPS age identities](/features/git-secrets), [Fleet Secrets](/features/fleet-secrets) bundles, SSO and MFA secrets, Snapshot Vault credentials (including S3 access keys), the [recovery repository](/operations/volume-recovery-points#the-recovery-repository) password, the Cloudflare API token of a connected public exposure account, the instance signing secret, the license key, and the contents of every [Fleet Snapshot](/features/fleet-backups)
 - `operator/hub-key.json` - The hub's operator-signing key store. Its private keys are encrypted with `encryption.key`, so the store and the key must be restored together
 - `operator/keyring.json` - On a node, the hub operator keys that node has pinned. It is the node's trust store for delegated operator administration, and it is separate from the hub's key store
+- `trivy-cache/` - The databases Trivy downloads for [vulnerability scanning](/operations/trivy-setup). It can take several gigabytes and does not need a backup, because Trivy downloads them again
 
 <Warning>
   Both files are required for a full restore. If you restore `sencho.db` without the matching `encryption.key`, every encrypted value in the database becomes permanently unreadable, and Sencho stops at startup with an error that names `encryption.key`: registry credentials, remote node tokens, deploy webhook secrets, Git provider webhook secrets, cloud backup S3 access keys and archive passphrase, notification channel URLs, Git source credentials, SOPS age identities, Fleet Secrets bundles, SSO/MFA configuration, the recovery repository password, the Cloudflare API token of a connected public exposure account, and the compose file contents inside any existing fleet snapshot. There is no way to recover this data without the original key; you would need to re-enter each credential, re-enroll remote nodes, and re-capture any snapshots you rely on. The startup error comes from the instance signing secret, which is encrypted with the same key. A license key that cannot be opened with the current key does not stop startup: Sencho logs a warning and treats the key as absent. The Settings page then shows no key, [license validation](/features/licensing) has nothing to send, and the instance falls back to the Community tier once the 30-day offline grace period runs out. The instance does not drop to Community at once: it keeps its Admiral tier until 30 days have passed since the last successful validation. Meanwhile, provisioning Snapshot Vault, reading its usage, and switching to the Hardened Build or updating it stop working immediately, because each sends the license key and finds none. Restoring the matching `encryption.key` brings the key back. The same applies to `operator/hub-key.json`, whose private keys are encrypted with `encryption.key`: restore the two together. `operator/keyring.json` on a node is not encrypted by the hub's key, but restoring it brings back the pins that node trusted at the time of the backup.
@@ -40,11 +41,11 @@ This is your actual application data. It lives entirely outside Sencho and you a
 ### Simple file copy
 
 ```bash
-# Stop Sencho to ensure no active transactions (recommended but not strictly required)
+# Stop Sencho so that the database is not copied during a write
 docker stop sencho
 
-# Copy the data directory (includes both sencho.db and encryption.key)
-cp -r /path/to/sencho-data /path/to/backup/sencho-data-$(date +%Y%m%d)
+# Archive the data directory (includes both sencho.db and encryption.key) without the Trivy cache
+tar -C /path/to/sencho-data --exclude=./trivy-cache -czf /path/to/backup/sencho-data-$(date +%Y%m%d).tar.gz .
 
 # Copy compose stacks
 cp -r /opt/compose /path/to/backup/compose-$(date +%Y%m%d)
@@ -52,6 +53,8 @@ cp -r /opt/compose /path/to/backup/compose-$(date +%Y%m%d)
 # Restart
 docker start sencho
 ```
+
+Without the `--exclude`, the backup also copies the Trivy cache, which can fill the disk. On a host without internet access, keep your own copy of the Trivy databases, because Trivy cannot download them again.
 
 <Note>
   Sencho uses SQLite's default journal mode (not WAL), so you will not see `-wal` or `-shm` sidecar files alongside `sencho.db`. If a `-journal` file exists when you copy, it indicates an interrupted write. SQLite will automatically resolve it the next time the database is opened.
@@ -96,12 +99,23 @@ This copies the encryption key, backs up the database at 3 AM daily, and deletes
    docker stop sencho
    ```
 
-2. Replace the data directory with your backup:
+2. Put the backup in place. Use the commands that match what you backed up.
+
+   An archive of the whole data directory:
    ```bash
-   rm -rf /path/to/sencho-data/*
+   mv /path/to/sencho-data /path/to/sencho-data-old
+   mkdir /path/to/sencho-data
+   tar -C /path/to/sencho-data -xzf /path/to/backup/sencho-data-20260101.tar.gz
+   ```
+
+   Only `sencho.db` and `encryption.key`:
+   ```bash
+   rm -f /path/to/sencho-data/sencho.db-journal
    cp /path/to/backup/sencho.db /path/to/sencho-data/sencho.db
    cp /path/to/backup/encryption.key /path/to/sencho-data/encryption.key
    ```
+
+   Do not empty the data directory when you restore only these two files. It also holds the hub operator key store, files of stacks from Git, stack rollback copies, and any backup that the built-in command wrote to `DATA_DIR/backups`. Without the key store, Sencho creates a new hub operator key, and nodes must be pinned again.
 
 3. Restore your compose directory if needed:
    ```bash
@@ -114,6 +128,8 @@ This copies the encryption key, backs up the database at 3 AM daily, and deletes
    ```
 
 Sencho will read the restored database and resume with all your previous settings, nodes, and alert rules intact.
+
+A restore also undoes node changes made after the backup. Add a node again if you added it since then. If you re-enrolled a Pilot since then, its credential is refused: [regenerate its enrollment token](/features/pilot-agent#re-enrollment).
 
 A data-directory backup taken before you upgrade to 0.99.0 or later, restored with the matching `encryption.key`, brings back the database as it was before at-rest encryption of deploy webhook secrets, cloud backup S3 access keys, notification channel URLs, the instance signing secret and the license key; that is the supported rollback path if you must run an older release.
 

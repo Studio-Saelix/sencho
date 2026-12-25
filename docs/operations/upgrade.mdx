@@ -80,6 +80,8 @@ After the upgrade, deploy each stack from Git whose compose files name, or have 
 
 A release before 0.100.0 does not read the session records. After a rollback, sessions issued by 0.100.0 keep working, signing out clears only the browser's cookie again, and a session that was signed out on 0.100.0 is accepted again by anyone who still holds a copy of its cookie. If you signed a session out because you suspected it was stolen, end it after the rollback by changing that user's password, which ends every other session of the account. Upgrading again asks everyone to sign in once more.
 
+Pilots reconnect after a rollback to 0.99.0 without a new enrollment, and you can roll back the control instance and its Pilots in either order. A release before 0.99.0 that runs on the upgraded data refuses them; see [Signing secret and license key encrypted at rest](#signing-secret-and-license-key-encrypted-at-rest).
+
 ---
 
 ## Upgrading to 0.99.0
@@ -92,7 +94,7 @@ On first boot after this release, Sencho encrypts deploy webhook HMAC secrets an
 
 The migration is forward-only, idempotent, and safe to interrupt. Each plaintext row is rewritten once at startup; legacy plaintext values stay readable until they are migrated; deploy webhooks that verified signatures before the upgrade keep verifying after their row is encrypted.
 
-If you roll back to a previous release after the migration has run, the older binary does not decrypt these fields. Deploy webhook triggers on migrated rows fail signature verification, and cloud backup cannot authenticate with migrated S3 access keys, until you restore the data directory from a backup taken before the upgrade together with the matching `encryption.key`. A connection test on the older binary may still report success against a server that does not check credentials; only real upload or download traffic proves the key. Do not downgrade past this release without a data-directory backup, for the same reason as for encrypted remote node API tokens. See [Backup before upgrading](#backup-before-upgrading) and [Backup & Restore](/operations/backup).
+If you roll back to a previous release after the migration has run, the older binary does not decrypt these fields. Deploy webhook triggers on migrated rows fail signature verification, and cloud backup cannot authenticate with migrated S3 access keys, until you restore the data directory from a backup taken before the upgrade together with the matching `encryption.key`. On the older binary, **Access Key ID** in the Cloud Backup settings shows the encrypted value, which starts with `enc:`. If the storage server checks credentials, the connection test and uploads fail. If it does not, both report success, so neither one proves that the key is right. Do not downgrade past this release without a data-directory backup, for the same reason as for encrypted remote node API tokens. See [Backup before upgrading](#backup-before-upgrading) and [Backup & Restore](/operations/backup).
 
 ### Notification channel URLs encrypted at rest
 
@@ -111,6 +113,8 @@ The migration is forward-only, idempotent, and safe to interrupt. It does not re
 A database restored without the `encryption.key` that sealed it can no longer be read. Sencho stops at startup with an error that names `encryption.key` instead of starting with no usable signing secret. Restore the matching key and start again.
 
 If you roll back to a previous release after the migration has run, the older binary uses the encrypted value as the signing key. It does not accept any session or token signed with the real secret, so every user is signed out and node tokens and Pilot credentials fail verification, and it never reveals the plaintext. The older release reads the stored encrypted value as the license key, so the license still shows as paid and active until its next validation. That validation sends the encrypted string to the license service, where it is an invalid key and fails, and the response then marks the instance unlicensed. Nothing is exposed by the send, because the value is ciphertext. A fresh sign-in works on the older release, and an administrator could rotate the signing secret there, but restoring the data directory from a backup taken before the upgrade, together with its `encryption.key`, is the cleaner way back.
+
+Until you restore that backup, every Pilot stays disconnected and keeps retrying. The node switcher and **Settings → Nodes** can still show such a Pilot as online, because they show the last saved status. The Fleet overview shows it as offline, and **Test Connection** in **Settings → Nodes** corrects the saved status. After the restore, Pilots reconnect without a new enrollment, except those [added or re-enrolled after the backup](/operations/backup#restore-from-backup).
 
 ---
 
@@ -288,10 +292,17 @@ Sencho trusts forwarded client addresses and schemes only from the peers listed 
 Always back up your data directory before upgrading. If something goes wrong, restoring from backup is the only recovery path. Sencho does not support downgrading or rolling back database migrations.
 
 ```bash
+# Stop Sencho so that the database is not copied during a write
+docker stop sencho
+
 # Copy both the database and the encryption key
 cp /path/to/sencho-data/sencho.db /path/to/backup/sencho-pre-upgrade.db
 cp /path/to/sencho-data/encryption.key /path/to/backup/encryption-pre-upgrade.key
 ```
+
+The [upgrade steps](#upgrade-steps) start Sencho again.
+
+To copy the whole data directory instead, leave out the Trivy cache, which can take several gigabytes. See [Simple file copy](/operations/backup#simple-file-copy).
 
 See the [Backup & Restore guide](/operations/backup) for full backup procedures.
 
