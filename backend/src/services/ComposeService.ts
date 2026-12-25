@@ -3064,7 +3064,8 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
-            const hidesRefs = verification.pullRefs.length > 0 && await hidesPulls(stackName, this.nodeId);
+            const hidesRefs = verification.pullRefs.length > 0
+              && (decryptedComposeOutputWithheld() || await hidesPulls(stackName, this.nodeId));
             for (const { ref, platform } of verification.pullRefs) {
               sendOutput(hidesRefs ? '=== Pulling an image ===\n' : `=== Pulling ${ref} ===\n`);
               await this.execute(
