@@ -570,19 +570,15 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Whether this version is the one the stack was last proven to run and its
-   * compose file is on disk, so that applying it again has no file to write. A
-   * run that was cut short since does not matter: this apply repairs that. The
-   * Blueprint marker alone does not tell: no restore writes it.
+   * Whether this version is the one the stack was last proven to run. A run that
+   * was cut short since does not matter: applying the version again repairs
+   * that. The Blueprint marker alone does not tell: no restore writes it.
    */
   public async isLastProven(nodeId: number, stackName: string, onDisk: BlueprintMarker, applied: BlueprintMarker): Promise<boolean> {
     if (applied.generationId === undefined || applied.applicationId !== onDisk.applicationId) return false;
     const last = this.lastPoint(nodeId, stackName);
     const recorded = recordedVersion(last, onDisk);
-    if (recorded) {
-      return recorded.generationId === applied.generationId
-        && await RollbackGenerationStore.composeFileSha256(nodeId, stackName) === recorded.composeSha256;
-    }
+    if (recorded) return recorded.generationId === applied.generationId;
     return (await this.versionOnNode(onDisk, { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, last))?.generationId === applied.generationId;
   }
 

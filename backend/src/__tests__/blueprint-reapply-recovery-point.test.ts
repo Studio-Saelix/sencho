@@ -2246,12 +2246,14 @@ describe('a version is only named when Compose was given its file', () => {
     });
 
     it('still count as from Git when an Inline apply was stopped before it replaced them', async () => {
-      await stopsBeforeUp(() => enforce('B'));
-      await stopsAtTheWrite(async () => request(app).post('/api/blueprints/apply-local').set('Authorization', machineCredential()).send({
-        stackName: STACK, composeContent: compose('I'), allowGitManagedContent: true,
+      const inline = (version: string) => request(app).post('/api/blueprints/apply-local').set('Authorization', machineCredential()).send({
+        stackName: STACK, composeContent: compose(version), allowGitManagedContent: true,
         markerContent: JSON.stringify({ blueprintId, revision: 2, lastApplied: applied += 1 }),
-      }).then(() => undefined));
-      db.closeComposeRun(nodeId, STACK);
+      }).then((res) => res.status);
+      expect(await inline('I')).toBe(200);
+      expect(await backup()).toMatchObject({ from_git: 0 });
+      await stopsBeforeUp(() => enforce('B'));
+      await stopsAtTheWrite(() => inline('J'));
       expect(await backup()).toMatchObject({ from_git: 1 });
     });
 
@@ -2341,6 +2343,10 @@ describe('a version is only named when Compose was given its file', () => {
       const { ComposeService } = await import('../services/ComposeService');
       await ComposeService.getInstance(nodeId).updateService(STACK, 'web', false);
     }],
+    ['one service from local images', async () => {
+      const { ComposeService } = await import('../services/ComposeService');
+      await ComposeService.getInstance(nodeId).recreateServiceFromLocal(STACK, 'web');
+    }],
   ])('names B again only once its own file was deployed after another one was, for %s', async (_what, deploy) => {
     await applies(apply, 'B', 'A');
     await editFile('compose.yaml', compose('Z'));
@@ -2351,6 +2357,55 @@ describe('a version is only named when Compose was given its file', () => {
     expect(await ask('B')).toBe('409 C running');
     expect((await rollBack()).status).toBe(200);
     await byLabel();
+  });
+
+  it('still names B when the stack was only restarted while another file was there', async () => {
+    await applies(apply, 'B', 'A');
+    await editFile('compose.yaml', compose('Z'));
+    const { ComposeService } = await import('../services/ComposeService');
+    await ComposeService.getInstance(nodeId).runCommand(STACK, 'restart');
+    await editFile('compose.yaml', compose('B'));
+    await applies(apply, 'C', 'B');
+    expect(await ask('B')).toBe('200 B running');
+  });
+
+  it('goes by the current point when the clock was set back before it was taken', async () => {
+    await applies(apply, 'B', 'A');
+    await applies(apply, 'C', 'B');
+    db.getDb().prepare('UPDATE stack_update_recovery_generations SET created_at = 1 WHERE id = ?').run(current()!.id);
+    await applies(apply, 'D', 'C');
+    expect(await ask('C')).toBe('200 C running');
+  });
+
+  it('does not take the point of A for one of B after a repeated apply of B failed and was undone', async () => {
+    await applies(apply, 'B', 'A');
+    world.up = async () => { throw new Error('up failed'); };
+    expect((await apply('B', 'A')).ok).toBe(false);
+    await stopsBeforeUp(() => enforce('C'));
+    await applies(apply, 'D', 'C');
+    expect((await rollBack()).status).toBe(200);
+    expect(whatRuns()).toBe('B running');
+  });
+
+  describe('a rollout of B, completed in a shell, and one of C that stopped too', () => {
+    beforeEach(async () => {
+      await stopsBeforeUp(() => apply('B', 'A'));
+      composeUp([]);
+      await stopsBeforeUp(() => apply('C', 'A'));
+    });
+
+    it("does not name A when only its file was put back", async () => {
+      await editFile('compose.yaml', compose('A'));
+      await applies(apply, 'D', 'A');
+      expect(await ask('A')).toBe('409 D running');
+    });
+
+    it('keeps the project of B to go back to', async () => {
+      await applies(apply, 'D', 'A');
+      expect((await rollBack()).status).toBe(200);
+      expect(whatRuns()).toBe('B running');
+      expect(fileText('compose.yaml')).toBe(compose('B'));
+    });
   });
 
   it('names B again after its own file was deployed', async () => {
