@@ -81,6 +81,7 @@ import {
   type FsWorkLeaseLike,
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { DIGEST_PIN_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -243,12 +244,14 @@ async function compensateOrSwallow(
   } catch (compError) {
     // The Docker endpoint guard, the project claim guard, or a data restore's
     // fence on a compose file the recovery up names, refused that up before
-    // Compose ran: the failed operation's own error is what the caller must
-    // see, with the reason the rollback did not happen.
+    // Compose ran, or a link out of the stack refused the file restore: the
+    // failed operation's own error is what the caller must see, with the reason
+    // the rollback did not happen.
     if (
       compError instanceof DockerEndpointProtectedError
       || compError instanceof ComposeProjectClaimError
       || isDataRestoreFenceError(compError)
+      || isRestoreLinkRefusedError(compError)
     ) {
       onRefused?.(compError.message);
       return false;

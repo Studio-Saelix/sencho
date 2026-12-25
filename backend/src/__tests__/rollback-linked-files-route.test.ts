@@ -1,0 +1,388 @@
+/**
+ * Rolling a stack back when its files are reached through links.
+ *
+ * Driven through the real rollback route and the real file service, on a compose
+ * folder on disk. Only the Compose run is stubbed. Every refusal is checked
+ * against a listing of the whole compose folder taken before the request, so a
+ * partly written stack cannot pass.
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import { randomUUID } from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+
+const { mockDeployStack, mockComposeUp } = vi.hoisted(() => ({
+  mockDeployStack: vi.fn(),
+  mockComposeUp: vi.fn(),
+}));
+
+vi.mock('../services/ComposeService', async () => {
+  const actual = await vi.importActual<typeof import('../services/ComposeService')>('../services/ComposeService');
+  return {
+    ...actual,
+    ComposeService: {
+      ...actual.ComposeService,
+      getInstance: () => ({
+        evaluateDockerEndpoint: async () => null,
+        deployStack: mockDeployStack,
+        composeUpWithRecoveryOverride: mockComposeUp,
+      }),
+    },
+  };
+});
+
+const NODE = 1;
+const OLD = 'services:\n  web:\n    image: nginx:1.26\n';
+const LIVE = 'services:\n  web:\n    image: nginx:1.27\n';
+const OTHER = 'services:\n  db:\n    image: postgres:17\n';
+const DELIVERY = { attestation: jwt.sign({ jti_t: 'op' }, 'test'), auths: [], prepId: 'prep', notAfter: Date.now() + 600_000, deliverySourceId: 'test' };
+
+let tmpDir: string;
+let root: string;
+let app: import('express').Express;
+let cookie: string;
+
+const at = (...parts: string[]) => path.join(root, ...parts);
+const read = (...parts: string[]) => fs.readFileSync(at(...parts), 'utf8');
+function put(rel: string, content: string): void {
+  fs.mkdirSync(path.dirname(at(rel)), { recursive: true });
+  fs.writeFileSync(at(rel), content);
+}
+function link(rel: string, target: string): void {
+  fs.rmSync(at(rel), { recursive: true, force: true });
+  fs.symlinkSync(target, at(rel));
+}
+
+/** Every entry under the compose folder and beside it, with content or link target. */
+function listing(dir = path.dirname(root)): Record<string, string> {
+  const seen: Record<string, string> = {};
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) seen[abs] = `-> ${fs.readlinkSync(abs)}`;
+    else if (entry.isDirectory()) Object.assign(seen, { [abs]: 'dir' }, listing(abs));
+    else seen[abs] = fs.readFileSync(abs, 'utf8');
+  }
+  return seen;
+}
+
+const rollback = (body: object = {}) => request(app).post('/api/stacks/a/rollback').set('Cookie', cookie).send(body);
+
+async function files() {
+  const { FileSystemService } = await import('../services/FileSystemService');
+  return FileSystemService.getInstance(NODE);
+}
+
+async function database() {
+  const { DatabaseService } = await import('../services/DatabaseService');
+  return DatabaseService.getInstance();
+}
+
+/** The backup slot of stack a, holding its files as they are now. */
+async function captureSlot(): Promise<void> {
+  await (await files()).backupStackFiles('a');
+}
+
+/** A current recovery generation of stack a, holding its files as they are now. */
+async function captureGeneration(): Promise<string> {
+  const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+  const { resolveRollbackInventory } = await import('../services/rollbackInventory');
+  const id = randomUUID();
+  await RollbackGenerationStore.captureGeneration({
+    nodeId: NODE, stackName: 'a', generationId: id, inventory: await resolveRollbackInventory(NODE, 'a'),
+  });
+  (await database()).insertStackUpdateRecoveryGeneration({
+    id, node_id: NODE, stack_name: 'a', status: 'active', phase: 'immediate_verified',
+    is_current: 1, backup_slot_id: id, content_path: id, operation_kind: 'update',
+    override_path: 'rollback-override-path', services_json: '[]',
+    health_gate_id: null, gate_retain_until: null,
+    artifact_expires_at: null, operation_lease_expires_at: null, created_at: Date.now(),
+    updated_at: Date.now(), created_by: 'tester', artifacts_retired: 0,
+    released_at: null, released_by: null,
+  });
+  return id;
+}
+
+/** Deliver `payload` as the prepared source the rollback request names. */
+async function deliver(payload: Record<string, string>): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(tmpDir, 'payload-'));
+  for (const [rel, content] of Object.entries(payload)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), content);
+  }
+  const { PreparedSourceStore } = await import('../services/preparedSourceStore');
+  vi.spyOn(PreparedSourceStore.getInstance(), 'peekPayloadPath').mockReturnValue(dir);
+}
+
+async function deliveredRollback() {
+  const { REGISTRY_DELIVERY_BODY_FIELD } = await import('../helpers/registryDeliveryBodyLimits');
+  return rollback({ [REGISTRY_DELIVERY_BODY_FIELD]: DELIVERY });
+}
+
+function expectRefused(res: request.Response, before: Record<string, string>, reason: RegExp): void {
+  expect(listing()).toEqual(before);
+  expect(res.status).toBe(409);
+  expect(res.body).toMatchObject({ code: 'restore_link_refused', failureClass: 'pre_mutation' });
+  expect(res.body.error).toMatch(reason);
+  expect(res.body.error).toContain('no files were written');
+  expect(res.body.error).toContain('Replace the link with a regular file or folder');
+  expect(mockDeployStack).not.toHaveBeenCalled();
+  expect(mockComposeUp).not.toHaveBeenCalled();
+}
+
+beforeAll(async () => {
+  tmpDir = await setupTestDb();
+  root = path.join(tmpDir, 'work', 'compose');
+  fs.mkdirSync(root, { recursive: true });
+  process.env.COMPOSE_DIR = root;
+  (await database()).getDb().prepare('UPDATE nodes SET compose_dir = ? WHERE is_default = 1').run(root);
+  ({ app } = await import('../index'));
+  cookie = await loginAsTestAdmin(app);
+  const { RegistryDeliveryService } = await import('../services/RegistryDeliveryService');
+  vi.spyOn(RegistryDeliveryService.getInstance(), 'parseAttestation').mockReturnValue({} as never);
+  const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+  vi.spyOn(StackUpdateRecoveryService.prototype, 'probeRecoveredStack').mockResolvedValue(true);
+});
+
+afterAll(() => {
+  vi.restoreAllMocks();
+  cleanupTestDb(tmpDir);
+});
+
+beforeEach(async () => {
+  mockDeployStack.mockReset().mockResolvedValue({ recoveryId: null, deployedGenerationId: null, gitopsOperationId: null });
+  mockComposeUp.mockReset().mockResolvedValue(undefined);
+  fs.rmSync(path.dirname(root), { recursive: true, force: true });
+  fs.mkdirSync(root, { recursive: true });
+  fs.rmSync(path.join(tmpDir, 'backups'), { recursive: true, force: true });
+  (await database()).getDb().prepare('DELETE FROM stack_update_recovery_generations').run();
+  put('a/compose.yaml', OLD);
+  put('a/.env', 'TAG=old\n');
+  put('b/compose.yaml', OTHER);
+  put('b/.env', 'TAG=b\n');
+});
+
+afterEach(async () => {
+  const { StackOpLockService } = await import('../services/StackOpLockService');
+  StackOpLockService.resetForTests();
+});
+
+describe('rollback from the backup slot', () => {
+  it('leaves both stacks alone when a compose file added since the backup links into another stack', async () => {
+    await captureSlot();
+    // Restored first, so a check made file by file would already have written it.
+    put('a/.env', 'TAG=live\n');
+    link('a/compose.yaml', '../b/compose.yaml');
+    const before = listing();
+    expectRefused(await rollback(), before, /^"compose\.yaml" is reached through a link into another stack/);
+  });
+
+  it('leaves both stacks alone when only the last restored file links into another stack', async () => {
+    await captureSlot();
+    put('a/compose.yaml', LIVE);
+    link('a/.env', '../b/.env');
+    const before = listing();
+    expectRefused(await rollback(), before, /^"\.env" is reached through a link into another stack/);
+  });
+
+  it('leaves the other stack alone when the stack folder is a link to it', async () => {
+    await captureSlot();
+    link('a', 'b');
+    const before = listing();
+    expectRefused(await rollback(), before, /^The stack folder is reached through a link into another stack/);
+  });
+
+  it('follows a chain of links to its end', async () => {
+    await captureSlot();
+    fs.mkdirSync(at('shared'));
+    link('shared/base.yaml', '../b/compose.yaml');
+    link('a/compose.yaml', '../shared/base.yaml');
+    const before = listing();
+    expectRefused(await rollback(), before, /into another stack/);
+  });
+
+  it('refuses a link to a file the other stack does not have yet', async () => {
+    await captureSlot();
+    put('a/compose.yaml', LIVE);
+    // `hop/..` is the parent of where hop leads, which is stack b.
+    fs.mkdirSync(at('b/sub'));
+    link('hop', 'b/sub');
+    link('a/.env', '../hop/../new.env');
+    const before = listing();
+    expectRefused(await rollback(), before, /into another stack/);
+  });
+
+  it('writes through a link into a shared folder that is not a stack', async () => {
+    put('shared/base.yaml', OLD);
+    link('a/compose.yaml', '../shared/base.yaml');
+    await captureSlot();
+    put('shared/base.yaml', LIVE);
+    const res = await rollback();
+    expect(res.status).toBe(200);
+    expect(read('shared/base.yaml')).toBe(OLD);
+    expect(fs.readlinkSync(at('a/compose.yaml'))).toBe('../shared/base.yaml');
+    expect(mockDeployStack).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses the same shared folder once it has become a stack, and works again when the link is replaced', async () => {
+    put('shared/base.yaml', OLD);
+    link('a/compose.yaml', '../shared/base.yaml');
+    await captureSlot();
+    put('shared/base.yaml', LIVE);
+    put('shared/compose.yaml', OTHER);
+    const before = listing();
+    expectRefused(await rollback(), before, /^"compose\.yaml" is reached through a link into another stack/);
+
+    fs.rmSync(at('a/compose.yaml'));
+    put('a/compose.yaml', LIVE);
+    expect((await rollback()).status).toBe(200);
+    expect(read('a/compose.yaml')).toBe(OLD);
+    expect(read('shared/base.yaml')).toBe(LIVE);
+  });
+
+  it('follows a link inside the stack and a link to a file beside the stacks', async () => {
+    put('a/conf/real.yaml', OLD);
+    link('a/compose.yaml', 'conf/real.yaml');
+    put('common.env', 'TAG=old\n');
+    link('a/.env', '../common.env');
+    await captureSlot();
+    put('a/conf/real.yaml', LIVE);
+    put('common.env', 'TAG=live\n');
+    expect((await rollback()).status).toBe(200);
+    expect(read('a/conf/real.yaml')).toBe(OLD);
+    expect(read('common.env')).toBe('TAG=old\n');
+  });
+
+  it('removes a link the backup does not hold and never touches its target', async () => {
+    await captureSlot();
+    link('a/docker-compose.yml', '../b/compose.yaml');
+    expect((await rollback()).status).toBe(200);
+    expect(fs.existsSync(at('a/docker-compose.yml'))).toBe(false);
+    expect(read('b/compose.yaml')).toBe(OTHER);
+  });
+});
+
+describe('putting the files back after a refused rollback', () => {
+  it('does not write into another stack through a link that appeared while the rollback ran', async () => {
+    await captureSlot();
+    put('a/compose.yaml', LIVE);
+    const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+    mockDeployStack.mockImplementation(async () => {
+      link('a/compose.yaml', '../b/compose.yaml');
+      throw new DataRestoreFenceError('/srv/data', 'stack', 'directory');
+    });
+    const res = await rollback();
+    expect(read('b/compose.yaml')).toBe(OTHER);
+    expect(res.status).toBe(409);
+    // The live files are not back, and the answer says so.
+    expect(res.body.failureClass).toBe('post_mutation');
+  });
+});
+
+describe('rollback from a recovery generation', () => {
+  it('leaves both stacks alone when a captured file now links into another stack, and stays usable', async () => {
+    const id = await captureGeneration();
+    put('a/.env', 'TAG=live\n');
+    link('a/compose.yaml', '../b/compose.yaml');
+    const before = listing();
+    expectRefused(await rollback(), before, /^"compose\.yaml" is reached through a link into another stack/);
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    expect(StackUpdateRecoveryService.getInstance().getCurrent(NODE, 'a')).toMatchObject({ id, status: 'active' });
+
+    fs.rmSync(at('a/compose.yaml'));
+    put('a/compose.yaml', LIVE);
+    expect((await rollback()).status).toBe(200);
+    expect(read('a/compose.yaml')).toBe(OLD);
+    expect(read('b/compose.yaml')).toBe(OTHER);
+  });
+
+  it('leaves both stacks alone when a captured folder now links into another stack', async () => {
+    put('a/compose.yaml', `${OLD}    env_file: conf/app.env\n`);
+    put('a/conf/app.env', 'A=old\n');
+    put('b/conf/app.env', 'A=b\n');
+    await captureGeneration();
+    link('a/conf', '../b/conf');
+    const before = listing();
+    expectRefused(await rollback(), before, /^"conf\/app\.env" is reached through a link into another stack/);
+  });
+
+  it('says so when a captured file now links into a shared folder', async () => {
+    await captureGeneration();
+    put('shared/base.yaml', LIVE);
+    link('a/compose.yaml', '../shared/base.yaml');
+    const before = listing();
+    expectRefused(await rollback(), before, /^"compose\.yaml" is reached through a link that leaves the stack folder/);
+  });
+
+  it('restores the rest when a shared file was already linked at capture', async () => {
+    put('shared/base.yaml', OLD);
+    link('a/compose.yaml', '../shared/base.yaml');
+    await captureGeneration();
+    put('shared/base.yaml', LIVE);
+    put('a/.env', 'TAG=live\n');
+    expect((await rollback()).status).toBe(200);
+    expect(read('a/.env')).toBe('TAG=old\n');
+    expect(read('shared/base.yaml')).toBe(LIVE);
+  });
+});
+
+describe('rollback from a delivered source', () => {
+  beforeEach(captureSlot);
+
+  it('leaves both stacks alone when a file links into another stack', async () => {
+    await deliver({ '.env': 'TAG=old\n', 'compose.yaml': OLD });
+    put('a/.env', 'TAG=live\n');
+    link('a/compose.yaml', '../b/compose.yaml');
+    const before = listing();
+    expectRefused(await deliveredRollback(), before, /^"compose\.yaml" is reached through a link into another stack/);
+  });
+
+  it('leaves both stacks alone when a folder links into another stack', async () => {
+    await deliver({ 'compose.yaml': OLD, 'conf/x.yml': 'x: old\n' });
+    put('a/compose.yaml', LIVE);
+    put('b/conf/x.yml', 'x: b\n');
+    link('a/conf', '../b/conf');
+    const before = listing();
+    expectRefused(await deliveredRollback(), before, /^"conf" is reached through a link into another stack/);
+  });
+
+  it.each([
+    ['a folder', 'conf', '../../outside'],
+    ['a file that does not exist yet', 'compose.yaml', '../../outside/new.yaml'],
+  ])('writes nothing outside the compose folder through a link to %s', async (_name, rel, target) => {
+    await deliver({ '.env': 'TAG=old\n', 'compose.yaml': OLD, 'conf/x.yml': 'x: old\n' });
+    put('../outside/x.yml', 'x: outside\n');
+    link(`a/${rel}`, target);
+    // The rollback route only answers for a stack that has a compose file.
+    if (rel === 'compose.yaml') put('a/docker-compose.yml', LIVE);
+    const before = listing();
+    expectRefused(await deliveredRollback(), before, /leaves the compose folder/);
+  });
+
+  it('writes through links into the stack and into a shared folder that is not a stack', async () => {
+    await deliver({ 'compose.yaml': OLD, 'conf/x.yml': 'x: old\n' });
+    put('a/real.yaml', LIVE);
+    link('a/compose.yaml', 'real.yaml');
+    put('shared/x.yml', 'x: live\n');
+    link('a/conf', '../shared');
+    expect((await deliveredRollback()).status).toBe(200);
+    expect(read('a/real.yaml')).toBe(OLD);
+    expect(read('shared/x.yml')).toBe('x: old\n');
+  });
+});
+
+describe('template deploy from a delivered source', () => {
+  it('writes the delivered files into the new stack', async () => {
+    await deliver({ 'compose.yaml': OLD, 'conf/x.yml': 'x: new\n' });
+    const { REGISTRY_DELIVERY_BODY_FIELD } = await import('../helpers/registryDeliveryBodyLimits');
+    const res = await request(app).post('/api/templates/deploy').set('Cookie', cookie).send({
+      stackName: 'fresh', template: { title: 'fresh', image: 'nginx:1.26' }, skip_scan: true,
+      [REGISTRY_DELIVERY_BODY_FIELD]: DELIVERY,
+    });
+    expect(res.status).toBe(200);
+    expect(read('fresh/compose.yaml')).toBe(OLD);
+    expect(read('fresh/conf/x.yml')).toBe('x: new\n');
+  });
+});

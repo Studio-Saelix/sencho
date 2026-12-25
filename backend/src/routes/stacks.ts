@@ -125,6 +125,7 @@ import { assertComposeSourceWithinExpansionLimits, ComposeExpansionRefusal, MAX_
 import { ComposeServiceListRefusal, listComposeServiceNames, MAX_COMPOSE_ALIAS_COUNT } from '../helpers/composeInputParse';
 import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '../helpers/dockerEndpointGuard';
 import { isDataRestoreFenceError, DATA_RESTORE_FENCE_CODE } from '../helpers/dataRestoreFenceError';
+import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import type { FsWorkLease } from '../services/recovery/restoreFence';
 import { RECOVERY_VOLUME_PROTECTED_CODE, sendIfRecoveryVolumeProtected } from '../helpers/recoveryVolumeGuard';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
@@ -3958,6 +3959,13 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
         }
       }
       if (!res.headersSent) res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE, failureClass });
+      return;
+    }
+    if (isRestoreLinkRefusedError(error)) {
+      // Refused before the first write, so there is nothing to put back.
+      if (!res.headersSent) {
+        res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      }
       return;
     }
     if (isDockerEndpointProtectedError(error)) {

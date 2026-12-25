@@ -51,7 +51,8 @@ function getBackupBaseDir(): string {
 
 import { isDebugEnabled } from '../utils/debug';
 import { isDataRestoreFenceError, DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { linkSpellings } from '../helpers/linkSpellings';
+import { linkSpellings, UNPLACEABLE_LINK_CHAIN } from '../helpers/linkSpellings';
+import { RestoreLinkRefusedError, type RestoreLinkDestination } from '../helpers/restoreLinkRefusal';
 
 /**
  * Identity of a file as it was published: the inode and mtime a staged file
@@ -2339,6 +2340,75 @@ export class FileSystemService {
   }
 
   /**
+   * Where a restore's write to `relPath` in the stack folder really lands, links
+   * followed the way the kernel follows them. A link whose target does not exist
+   * is followed too, because a copy through it creates the target.
+   *
+   * Another stack is what the stack list says it is: a folder directly under the
+   * compose folder that holds a compose file. `shared` is any other place inside
+   * the compose folder.
+   */
+  private async restoreDestination(
+    stackName: string,
+    relPath: string,
+  ): Promise<'own' | 'shared' | 'other_stack' | 'unreadable' | 'outside_compose' | 'unresolved'> {
+    const stackDir = this.resolveStackDir(stackName);
+    const lexical = path.resolve(stackDir, relPath);
+    if (lexical !== path.resolve(stackDir) && !lexical.startsWith(path.resolve(stackDir) + path.sep)) {
+      throw Object.assign(new Error('Path escapes stack directory'), { code: 'INVALID_PATH' });
+    }
+    // The last spelling is the path with every link on the way replaced.
+    const target = (await linkSpellings(lexical)).at(-1) ?? lexical;
+    if (target === UNPLACEABLE_LINK_CHAIN) return 'unresolved';
+    const realBase = (await linkSpellings(this.baseDir)).at(-1) ?? this.baseDir;
+    if (!target.startsWith(realBase + path.sep)) return 'outside_compose';
+    const folder = path.relative(realBase, target).split(path.sep)[0];
+    if (folder === stackName) return 'own';
+    try {
+      return await this.hasComposeFile(path.join(this.baseDir, folder)) ? 'other_stack' : 'shared';
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'STACK_UNREADABLE') return 'unreadable';
+      throw err;
+    }
+  }
+
+  /**
+   * Refuse a restore before its first write when a link would carry any of
+   * `relPaths` (files it writes, or folders it creates) into another stack.
+   * Links inside the stack, and into a folder that is not a stack, are followed.
+   *
+   * Asked when the restore runs, never remembered from the capture, so a link
+   * added since then, or a shared folder that has become a stack, is judged by
+   * what it is now. `refuseOutsideCompose` also refuses a write that leaves the
+   * compose folder.
+   */
+  async assertRestoreStaysOutOfOtherStacks(
+    stackName: string,
+    relPaths: Iterable<string>,
+    options: { refuseOutsideCompose?: boolean } = {},
+  ): Promise<void> {
+    // The stack folder first: one that is itself a link carries every write.
+    for (const relPath of new Set(['', ...relPaths])) {
+      const destination = await this.restoreDestination(stackName, relPath);
+      if (destination === 'own' || destination === 'shared') continue;
+      if (destination === 'outside_compose' && !options.refuseOutsideCompose) continue;
+      throw new RestoreLinkRefusedError(relPath, destination);
+    }
+  }
+
+  /**
+   * The refusal for a path a recovery generation cannot restore because a link
+   * takes it out of the stack folder, saying where the link leads.
+   */
+  async restoreLinkRefusal(stackName: string, relPath: string): Promise<RestoreLinkRefusedError> {
+    const destination = await this.restoreDestination(stackName, relPath);
+    const named: RestoreLinkDestination = destination === 'shared'
+      ? 'outside_stack'
+      : destination === 'own' ? 'missing' : destination;
+    return new RestoreLinkRefusedError(relPath, named);
+  }
+
+  /**
    * Reject when `targetPath` (an absolute managed stack dir, or a managed file
    * inside it) would let an operation escape the real compose root via a
    * symlink/junction. Complements the lexical inline barrier at each sink, which
@@ -2770,6 +2840,12 @@ export class FileSystemService {
       }
     }
 
+    // Before the first removal or copy, so a refusal leaves the stack as it was.
+    await this.assertRestoreStaysOutOfOtherStacks(
+      stackName,
+      items.filter((item) => !BACKUP_MARKER_FILES.has(item)),
+    );
+
     // Remove managed files the backup does not contain before copying, so a
     // rollback is a faithful revert rather than an additive overlay. If the
     // failed deploy switched compose variants (e.g. compose.yaml ->
@@ -2853,6 +2929,8 @@ export class FileSystemService {
       }
     }
     return async () => {
+      // A link can have changed since the capture, so the way back is checked too.
+      await this.assertRestoreStaysOutOfOtherStacks(stackName, snapshot.keys());
       for (const file of files) {
         const target = path.resolve(baseResolved, path.join(stackDir, file));
         if (!target.startsWith(baseResolved + path.sep)) continue;

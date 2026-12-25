@@ -63,6 +63,7 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { namesMissingImage } from './updateGuard/failureClassifier';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
@@ -1524,14 +1525,16 @@ export class StackUpdateRecoveryService {
       }
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, or a data restore's fence on a compose file the recovery up
-      // names, refused that up before Compose ran, and the files are back where
+      // names, refused that up before Compose ran, or a link out of the stack
+      // refused the file restore itself, and the files are back where
       // they were: no container changed, and the recovery point is still intact
       // for a later restore, so it is neither marked recovery_required nor
       // flattened into a failed restore.
       const refusedBeforeAnyMovement = (isDockerEndpointProtectedError(error)
         || isSecretVolumeProtectedError(error)
         || error instanceof ComposeProjectClaimError
-        || isDataRestoreFenceError(error))
+        || isDataRestoreFenceError(error)
+        || isRestoreLinkRefusedError(error))
         && !revertFailed && filesRevertedClean;
       if (refusedBeforeAnyMovement) failureClass = 'pre_mutation';
       gitopsRecovery?.failed(failureClass);

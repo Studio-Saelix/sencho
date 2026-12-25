@@ -4536,6 +4536,21 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: No backup available for this stack.
+        "409":
+          description: The rollback was refused. With the code `restore_link_refused`, a link would have carried a restored file out of the stack, and no files were written.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+              example:
+                error: '"compose.yaml" is reached through a link into another stack, so no files were written. Replace the link with a regular file or folder, then try again. To share a file between stacks, use include: instead of a link.'
+                code: restore_link_refused
         "500":
           $ref: "#/components/responses/InternalError"
 
