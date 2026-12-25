@@ -2534,9 +2534,11 @@ describe('MonitorService - janitor cycle and circuit breaker', () => {
 });
 
 describe('MonitorService - reconcileOrphanedScans', () => {
-  function makeDb(refs: string[]) {
+  function makeDb(refs: string[], digests: Record<string, string[]> = {}, scanning: string[] = []) {
     return {
       getDistinctScanImageRefs: vi.fn().mockReturnValue(refs),
+      getScanDigests: vi.fn((_nodeId: number, ref: string) => digests[ref] ?? []),
+      isImageBeingScanned: vi.fn((_nodeId: number, ref: string) => scanning.includes(ref)),
       deleteScansByImageRef: vi.fn().mockReturnValue(1),
     };
   }
@@ -2596,6 +2598,20 @@ describe('MonitorService - reconcileOrphanedScans', () => {
     mockGetStacks.mockResolvedValue(['web']);
     const db = makeDb(['sha256:abcdef123456', 'sha256:abcdef654321']);
     expect(await run(db, { prune_orphaned_scans: '1' })).toEqual(['sha256:abcdef654321']);
+  });
+
+  it('keeps a scan named by its service while the image it scanned is on the node, or while it runs', async () => {
+    mockGetImages.mockResolvedValue([
+      { Id: 'sha256:config', RepoTags: ['app:1'], RepoDigests: ['app@sha256:index'] },
+    ]);
+    mockGetStacks.mockResolvedValue(['web']);
+    const named = (service: string) => `(image of service ${service} in stack web)`;
+    const db = makeDb(['byid', 'bydigest', 'old', 'running'].map(named), {
+      [named('byid')]: ['sha256:earlier', 'sha256:config'],
+      [named('bydigest')]: ['sha256:index'],
+      [named('old')]: ['sha256:earlier'],
+    }, [named('running')]);
+    expect(await run(db, { prune_orphaned_scans: '1' })).toEqual([named('old')]);
   });
 
   it('skips stack reconciliation when getStacks returns empty (ambiguous), still purges image orphans', async () => {

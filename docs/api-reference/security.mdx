@@ -220,7 +220,7 @@ curl -X POST https://your-sencho-instance:1852/api/security/scan \
 
 **Response:** `202 Accepted` `{ "scanId": 142 }`. The scan continues in the background.
 
-**Errors:** `400 imageRef is required`, `400 Invalid imageRef format`, `409 Already scanning this image`, `503 Trivy is not available on this host`.
+**Errors:** `400 imageRef is required`, `400 Invalid imageRef format`, `409 Already scanning this image`, `503 Trivy is not available on this host`. A stored scan can carry the name of a service, such as `(image of service web in stack app)`. That name is not an image reference, so it answers `400` too: scan the image under its own name.
 
 ### List scans
 

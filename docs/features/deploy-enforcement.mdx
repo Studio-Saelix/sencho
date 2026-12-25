@@ -77,7 +77,7 @@ Every path that pulls is evaluated on the image it will pull:
 - **Single-service update** evaluates that service's registry image, unless the update builds the service's image or its `pull_policy: never` keeps the pull from fetching it.
 - **Auto-Update**, a **scheduled auto-update**, and a **webhook pull** evaluate the registry image, and hold it under [Candidate not evaluated](#evidence-availability) when it cannot be proven.
 - A plain **deploy**, **scheduled auto-start**, **webhook deploy**, **Git source apply**, **Blueprint apply**, and **mesh redeploy** run `docker compose up`, which would pull only what the service's own `pull_policy` makes it pull when due (`always`, `daily`, `weekly`, `every_*`) or what is missing from the node. When any service is such a candidate, Sencho performs that pull first, checks the digest, and then runs `up` with pulls disabled, so Compose cannot fetch a different image behind the check. Those services are evaluated as registry images; every other service, including one whose `pull_policy: never` makes Compose skip it, is evaluated as the image already installed. A service that declares both `image:` and `build:` is in the first group when its pull policy makes Compose fetch the image, because a successful pull runs that image instead of the build; a registry update builds every build-backed service first, so there it stays on the built image. If the effective model cannot be rendered, no reference can be attributed to a service, so Sencho runs that `up` with pulls disabled too and counts every image as a failed scan, because the platform each service runs is not established either.
-- **Rollback** and **service restore** run the images the node already holds, so they evaluate those. A stack rollback evaluates every image its rollback point captured, whether you start it or Sencho starts it after a failed deploy or update. When the node holds several platform variants of an image, a rollback and a service restore judge the one each service will run.
+- **Rollback** and **service restore** run the images the node already holds, so they evaluate those. A stack rollback evaluates every image its rollback point captured, and for a stack with encrypted files [the image of each further service it starts](#which-project-the-policy-reads), whether you start it or Sencho starts it after a failed deploy or update. When the node holds several platform variants of an image, a rollback and a service restore judge the one each service will run.
 
 Nothing is pulled, tagged, or retagged to evaluate an image. The tag on the node is untouched until the operation's own pull, so a refused update leaves the node exactly as it was.
 
@@ -85,13 +85,14 @@ After that pull and before the containers are replaced, Sencho compares the dige
 
 ### Which project the policy reads
 
-The policy judges the project the operation runs:
+Which files name the images depends on the operation:
 
-- For most operations that is the stack folder, with its Compose files, env files and active profiles.
+- Most deploys and updates run the stack folder. The policy reads its Compose files, env files and active profiles.
 - A deploy from Git with [encrypted files](/features/git-secrets) runs a decrypted copy. The policy reads the images, the active profiles (`COMPOSE_PROFILES`), the `pre_start` hooks, the pull policies and the platforms from that copy, and Sencho removes the copy when the run ends.
+- A rollback runs the images its rollback point captured, and the policy judges those. For a stack with encrypted files, Sencho also reads the decrypted copy the rollback runs and judges the image of each further service that copy starts, such as one that an encrypted `COMPOSE_PROFILES` activates. A further service with zero replicas (`scale: 0` or `deploy.replicas: 0`) does not start, so its image does not count. That check runs after the files are restored and before any container changes. If it blocks, Sencho puts the files back.
 - A version from Git that is accepted automatically is judged before its files reach the stack folder, from the staged version. For a Git-managed Blueprint that covers the services of every profile, because each node activates its own.
 
-An image can take its name from an encrypted value. Sencho names such an image by the service that runs it, for example `(image of service web)` or `(hook image of service web)`, in the block message, the alert, the Audit Log and the scan the policy stores. When Sencho cannot scan or resolve one, the reason leaves the details out. An image whose full reference is in plain text in the repository keeps its name.
+An image can take its name from an encrypted value. Sencho names such an image by the service that runs it, for example `(image of service web)` or `(hook image of service web)`, in the block message, the alert, the Audit Log and the scan the policy stores. The Security summaries leave that scan out, because they count an image by the scans under its own name. When Sencho cannot scan or resolve one, the reason leaves the details out. An image whose full reference is in plain text in the repository keeps its name.
 
 ### Image references that cannot be read
 
@@ -99,7 +100,7 @@ Sometimes the text left after Compose fills in the variables is not an image ref
 
 ### Images given by their ID
 
-A service or a `pre_start` hook can name an image by its ID, for example `image: sha256:3f7c1b9d0a2e`, whole or shortened. An ID always means an image the node already holds, because no registry can serve one. Sencho scans that image under its ID and applies the policy to it like any other: the image of a service on every gated operation, and the image of a hook on a deploy, an update and a single-service restore. A stack rollback evaluates the service images its rollback point captured.
+A service or a `pre_start` hook can name an image by its ID, for example `image: sha256:3f7c1b9d0a2e`, whole or shortened. An ID always means an image the node already holds, because no registry can serve one. Sencho scans that image under its ID and applies the policy to it like any other: the image of a service on every gated operation, and the image of a hook on a deploy, an update and a single-service restore. A stack rollback evaluates the service images that [Which project the policy reads](#which-project-the-policy-reads) describes.
 
 Sencho counts the image as a failed scan, so [Evidence availability](#evidence-availability) decides, when:
 
@@ -119,7 +120,9 @@ An image tag can hold a separate variant for each platform, and the variants can
 
 Sencho reads the platforms from the model Compose renders, with the same files and environment the deploy uses. For a deploy from Git with encrypted files, that is the decrypted project.
 
-Compose names no platform for the container of a `pre_start` hook, so Docker picks its variant from those the node holds. On a deploy or an update, Sencho evaluates that variant too, after the pull when there is one.
+Compose names no platform for the container of a `pre_start` hook, so Docker picks its variant from those the node holds. On a deploy or an update, Sencho evaluates that variant too, after the pull when there is one. Compose pulls the image of a hook with the `pull_policy` of the service that has the hook. When another service runs the same image, that service starts what the pull leaves on the node, so Sencho evaluates the image for both. An image that nothing pulls is evaluated as the node holds it.
+
+An update of a single service evaluates the images that service and its hooks run, not those of the other services.
 
 A platform that cannot be established counts as a failed scan, so [Evidence availability](#evidence-availability) decides the deploy.
 

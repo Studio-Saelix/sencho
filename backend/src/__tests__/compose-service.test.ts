@@ -3037,6 +3037,27 @@ describe('ComposeService - deployStack', () => {
     expect(streamed).toContain(leakingDiagnostic);
   });
 
+  it.each([
+    ['names an image it pulls by reference', false, '=== Pulling web:decrypted-tag ==='],
+    ['does not name it when the deploy runs against a decrypt overlay', true, '=== Pulling an image ==='],
+  ])('%s', async (_name, withOverlay, heading) => {
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(READABLE_RENDER);
+    setupAutoCloseSpawn(0);
+    mockListContainers.mockResolvedValue([]);
+    const ws = createMockWs();
+    const ctx = withOverlay
+      ? { source: 'git_apply' as const, overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1') }
+      : undefined;
+
+    await ComposeService.getInstance(1)
+      .deployStack('my-stack', ws, false, ctx, { pullServices: [], pullRefs: [{ ref: 'web:decrypted-tag' }] });
+
+    const streamed = ws.send.mock.calls.map((call) => String(call[0])).join('');
+    render.mockRestore();
+    expect(streamed).toContain(heading);
+    expect(streamed.includes('decrypted-tag')).toBe(!withOverlay);
+  });
+
   // The external-network gate renders the Compose model before `up`. On a Git
   // deploy the model the deploy will use is the decrypt overlay's, so the gate
   // has to read that one: a live render resolves typed values (a published

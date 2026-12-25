@@ -7,7 +7,7 @@
  *     apply to a node (fleet-wide or this node), built on getScanPoliciesForUi
  *     so a replica never counts a sibling-identity policy.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach, beforeEach } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { ScanPolicy } from '../services/DatabaseService';
 
@@ -24,6 +24,12 @@ afterAll(() => cleanupTestDb(tmpDir));
 function db() {
   return DatabaseService.getInstance();
 }
+
+/** Stored scan names that are not an image an operator scans: its scan is stored under the name of the image. */
+const NOT_IMAGES = [
+  ['a rollback-hold tag', 'sencho-rb/aaaaaaaaaaaa/web:hold'],
+  ['a scan named by its service', '(image of service web in stack app)'],
+];
 
 function reset(): void {
   const raw = (db() as unknown as { db: { prepare: (s: string) => { run: () => void } } }).db;
@@ -221,9 +227,9 @@ describe('getImageScanSummaries', () => {
     expect(summary.scan_id).toBe(secretScan);
   });
 
-  it('excludes Sencho rollback-hold image refs from Security summaries', () => {
+  it.each(NOT_IMAGES)('excludes %s from Security summaries', (_name, imageRef) => {
     seedScan({
-      imageRef: 'sencho-rb/aaaaaaaaaaaa/web:hold',
+      imageRef,
       scannersUsed: 'vuln',
       scannedAt: 1000,
       critical: 9,
@@ -231,12 +237,52 @@ describe('getImageScanSummaries', () => {
     });
     seedScan({ imageRef: 'app:1', scannersUsed: 'vuln', scannedAt: 1000, critical: 1 });
     const summaries = db().getImageScanSummaries(1);
-    expect(summaries['sencho-rb/aaaaaaaaaaaa/web:hold']).toBeUndefined();
+    expect(Object.keys(summaries)).toEqual(['app:1']);
     expect(summaries['app:1']?.critical).toBe(1);
   });
 });
 
-describe('rollback-hold exclusion from posture helpers', () => {
+describe('scans of an image given by its ID and scans named by a service', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('are cleaned up with their image, and only the ones named by the image are listed', async () => {
+    const held = `sha256:abcdef123456${'0'.repeat(52)}`;
+    const gone = `sha256:abcdef654321${'0'.repeat(52)}`;
+    const named = (service: string) => `(image of service ${service} in stack app)`;
+    const rows: Array<[string, string]> = [
+      ['app:1', held], [held, held], [held.slice(0, 19), held], [named('web'), held],
+      [gone, gone], [gone.slice(0, 19), gone], [named('old'), gone],
+    ];
+    for (const [image_ref, image_digest] of rows) {
+      db().createVulnerabilityScan({
+        node_id: 1, image_ref, image_digest, scanned_at: 1, total_vulnerabilities: 1, critical_count: 1, high_count: 0, medium_count: 0,
+        low_count: 0, unknown_count: 0, fixable_count: 0, secret_count: 0, misconfig_count: 0, scanners_used: 'vuln',
+        highest_severity: 'CRITICAL', os_info: null, trivy_version: null, scan_duration_ms: null, triggered_by: 'deploy-preflight',
+        status: 'completed', error: null, stack_context: 'app', scanned_image_id: image_ref.startsWith('sha256:') ? image_digest : null,
+      });
+    }
+    const listed = () => Object.keys(db().getImageScanSummaries(1)).sort();
+    expect(listed()).toEqual([held, held.slice(0, 19), gone, gone.slice(0, 19), 'app:1'].sort());
+
+    const { default: DockerController } = await import('../services/DockerController');
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const { MonitorService } = await import('../services/MonitorService');
+    vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+      getImages: async () => [{ Id: held, RepoTags: ['app:1'] }],
+    } as unknown as ReturnType<typeof DockerController.getInstance>);
+    vi.spyOn(FileSystemService, 'getInstance').mockReturnValue({
+      getStacks: async () => ['app'],
+    } as unknown as ReturnType<typeof FileSystemService.getInstance>);
+    await (MonitorService.getInstance() as unknown as {
+      reconcileOrphanedScans(database: unknown, settings: Record<string, string>): Promise<void>;
+    }).reconcileOrphanedScans(db(), { prune_orphaned_scans: '1' });
+
+    expect(db().getDistinctScanImageRefs(1).sort()).toEqual(['app:1', held, held.slice(0, 19), named('web')].sort());
+    expect(listed()).toEqual(['app:1', held, held.slice(0, 19)].sort());
+  });
+});
+
+describe('exclusion of names that are not images from posture helpers', () => {
   function rawDbHold() {
     return (db() as unknown as { db: { prepare: (s: string) => { run: () => void } } }).db;
   }
@@ -246,11 +292,11 @@ describe('rollback-hold exclusion from posture helpers', () => {
     rawDbHold().prepare('DELETE FROM vulnerability_scans').run();
   });
 
-  it('omits hold Crit/High, KEV, and risk-trend contributions while keeping registry-tag findings', () => {
+  it.each(NOT_IMAGES)('omits Crit/High, KEV, and risk-trend contributions of %s while keeping registry-tag findings', (_name, imageRef) => {
     const now = Date.now();
     const holdScan = db().createVulnerabilityScan({
       node_id: 1,
-      image_ref: 'sencho-rb/aaaaaaaaaaaa/web:hold',
+      image_ref: imageRef,
       image_digest: 'sha256:hold',
       scanned_at: now,
       total_vulnerabilities: 2,

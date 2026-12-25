@@ -85,7 +85,7 @@ vi.mock('../services/candidateImage', async () => {
   };
 });
 
-import { enforcePolicyForImageRefs, enforcePolicyPreDeploy, evaluateCandidatePolicy } from '../services/PolicyEnforcement';
+import { enforcePolicyForImageRefs, enforcePolicyForUncapturedServices, enforcePolicyPreDeploy, evaluateCandidatePolicy } from '../services/PolicyEnforcement';
 import { evaluatedDeployCandidateVerification, PulledCandidateBlockedError } from '../helpers/policyGate';
 
 function mkPolicy(overrides: Partial<ScanPolicy> = {}): ScanPolicy {
@@ -602,7 +602,7 @@ describe('compose mode (a plain up)', () => {
       { os: 'linux', architecture: 'amd64' },
       { os: 'linux', architecture: 'arm64' },
     ]);
-    expect(result.evaluatedCandidates?.map((candidate) => candidate.platformDigest).sort()).toEqual([
+    expect(result.evaluatedCandidates?.map((candidate) => ('platformDigest' in candidate ? candidate.platformDigest : null)).sort()).toEqual([
       OTHER_DIGEST,
       PLATFORM_DIGEST,
     ].sort());
@@ -1856,8 +1856,9 @@ describe('the image of a hook', () => {
   };
   const scan = async (ref: string, _nodeId: number, _stack: string, options?: { platform?: string }) =>
     mkScan((options?.platform ?? started(ref)) === refused ? { highest_severity: 'CRITICAL', critical_count: 1 } : {});
-  const spec = (name: string, image: string, more: Record<string, unknown> = {}) => ({
-    name, declaredImage: image, hasBuild: false, pullPolicy: null, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false, ...more,
+  const spec = (name: string, image: string, more: { hooks?: string[]; platform?: string } = {}) => ({
+    name, declaredImage: image, hasBuild: false, pullPolicy: null, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false,
+    hookImages: more.hooks?.filter((hook) => hook !== image), ...more,
   });
   const project = (services: Array<ReturnType<typeof spec>>, fallback: string | null, refs: string[]) => {
     modelWith(services);
@@ -1891,7 +1892,7 @@ describe('the image of a hook', () => {
       const held = node.get(ref);
       if (!held) throw Object.assign(new Error('no such image'), { statusCode: 404 });
       const [Os, Architecture] = started(ref).split('/');
-      return { Os, Architecture, ...(keepsVariants ? { Descriptor: { digest: held.index } } : {}), RepoDigests: [`${ref.replace(/[:@].*$/, '')}@${held.index}`] };
+      return { Id: held.index, Os, Architecture, ...(keepsVariants ? { Descriptor: { digest: held.index } } : {}), RepoDigests: [`${ref.replace(/[:@].*$/, '')}@${held.index}`] };
     });
     candidates.localImageExists.mockImplementation(async (_nodeId: number, ref: string, platform?: { os: string; architecture: string } | null) =>
       (platform ? node.get(ref)?.variants.includes(`${platform.os}/${platform.architecture}`) ?? false : node.has(ref)));
@@ -1949,10 +1950,12 @@ describe('the image of a hook', () => {
       node.set(pinned, holds(NODE));
       expect(await operation('registry')).toBe('refused before the pull');
       expect(await operation('compose')).toBe('refused before the pull');
-      // An update pulls the default variant, which the older store puts in the place of the held one.
+      // An update pulls the default variant, and only a store that keeps the held one still starts that.
       refused = ARM;
-      expect(await operation('registry')).toBe('refused before the pull');
+      expect(await operation('registry')).toBe('started');
       expect(await operation('compose')).toBe('started');
+      keepsVariants = false;
+      expect(await operation('registry')).toBe('refused before the pull');
     });
 
     it('is still judged after the pull when a scan that failed before it is accepted', async () => {
@@ -2109,6 +2112,48 @@ describe('an image given by its ID', () => {
     expect(scanned()).toEqual([[ID, null]]);
   });
 
+  it.each(['compose', 'registry'] as const)('is judged and never pulled for a hook, whatever its service pulls (%s)', async (imageSource) => {
+    const WEB = 'registry.example.com/web:1';
+    project([spec({ declaredImage: WEB, pullPolicy: 'always', hooks: [ID], hookImages: [ID] })], [WEB, ID]);
+    candidates.resolve.mockResolvedValue({ ...CANDIDATE_RESOLUTION, ref: WEB });
+    trivyStub.scanImagePreflight.mockImplementation(async (ref: string) =>
+      mkScan(ref === ID ? { highest_severity: 'CRITICAL', critical_count: 1 } : {}));
+    expect((await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource })).violations).toEqual([
+      expect.objectContaining({ imageRef: ID, reasons: ['severity'] }),
+    ]);
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan());
+    const clean = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource });
+    expect(clean.ok).toBe(true);
+    expect(JSON.stringify([clean.evaluatedCandidates, clean.pullServices])).not.toContain(ID);
+    expect(candidates.resolve.mock.calls.map(([, ref]) => ref)).not.toContain(ID);
+  });
+
+  it.each([
+    ['names no platform', null, [[ID, null]]],
+    ['names the platform of the image', 'linux/amd64', [[ID, 'linux/amd64']]],
+    ['names another platform', 'linux/arm64', [[ID, null]]],
+  ])('is judged as what the hook starts when its service runs it too and %s', async (_case, platform, scans) => {
+    dbStub.getGlobalSettings.mockReturnValue({ security_scan_failure: 'allow', security_candidate_unproven: 'allow' });
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'CRITICAL', critical_count: 1 }));
+    project([spec({ platform, hooks: [ID] })], [ID]);
+    const result = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' });
+    expect(result.ok).toBe(false);
+    expect(result.violations).toContainEqual(expect.objectContaining({ imageRef: ID, reasons: ['severity'] }));
+    expect(scanned()).toEqual(scans);
+  });
+
+  it('is judged for a further service that a rollback starts', async () => {
+    const read = async () => ({
+      services: [{ name: 'web', image: 'web:1', platform: null, hooks: [] }, { name: 'worker', image: ID, platform: null, hooks: [] }],
+      fallback: null,
+    });
+    const rollback = () => enforcePolicyForUncapturedServices('web', 1, new Set(['web']), read, { ...OPTIONS, imageSource: 'installed' });
+    expect(await rollback()).toMatchObject({ ok: true });
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'CRITICAL', critical_count: 1 }));
+    expect(await rollback()).toMatchObject({ ok: false, violations: [{ reasons: ['severity'] }] });
+    expect(trivyStub.scanImagePreflight.mock.calls.map(([ref]) => ref)).toEqual([ID, ID]);
+  });
+
   it('honors an accepted finding limited to the ID, and not one limited to a name the image also has', async () => {
     const finding = { vulnerability_id: 'CVE-2099-0001', pkg_name: 'openssl', severity: 'CRITICAL', fixed_version: null };
     const accepted = (image_pattern: string) => dbStub.getCveSuppressions.mockReturnValue([
@@ -2153,6 +2198,6 @@ describe('installed mode is unchanged', () => {
     // carried so the pull can prove it installed that one.
     trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ image_digest: OTHER_DIGEST }));
     const result = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'registry' });
-    expect(result.evaluatedCandidates?.[0].indexDigest).toBe(INDEX);
+    expect(result.evaluatedCandidates?.[0]).toMatchObject({ indexDigest: INDEX });
   });
 });

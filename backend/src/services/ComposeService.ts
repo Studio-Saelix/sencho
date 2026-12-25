@@ -3064,7 +3064,8 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
-            const hidesRefs = verification.pullRefs.length > 0 && await hidesPulls(stackName, this.nodeId);
+            const hidesRefs = verification.pullRefs.length > 0
+              && (decryptedComposeOutputWithheld() || await hidesPulls(stackName, this.nodeId));
             for (const { ref, platform } of verification.pullRefs) {
               sendOutput(hidesRefs ? '=== Pulling an image ===\n' : `=== Pulling ${ref} ===\n`);
               await this.execute(
@@ -3660,7 +3661,9 @@ export class ComposeService {
     const fromGit = await isGitProject(stackName, this.nodeId);
     let model: {
       name?: string;
-      services?: Record<string, { platform?: string; image?: string; pre_start?: unknown } | null>;
+      services?: Record<string, {
+        platform?: string; image?: string; pre_start?: unknown; scale?: number; deploy?: { replicas?: number };
+      } | null>;
       [PLATFORM_LAYER_KEY]?: unknown;
     };
     let inputs: string[] = [];
@@ -3715,6 +3718,7 @@ export class ComposeService {
           image,
           platform: shown(service?.platform || fallback),
           ...(service?.image ? {} : { generated: true as const }),
+          ...((service?.scale ?? service?.deploy?.replicas) === 0 ? { zeroReplicas: true as const } : {}),
           hooks: hookImages(service?.pre_start, image),
         };
       }),
@@ -3728,8 +3732,11 @@ export class ComposeService {
     source?: ProjectPlatformSource,
   ): Promise<Map<string, { platform: string | null; hook: boolean }>> {
     const { services } = await this.projectPlatforms(stackName, source);
-    const hookRefs = new Set(services.flatMap(({ hooks }) => hooks));
-    return new Map(services.map(({ name, image, platform }) => [name, { platform, hook: hookRefs.has(image) }]));
+    // A rollback starts every service of a captured project, a restore from the live files only one.
+    return new Map(services.map(({ name, image, platform }) => [name, {
+      platform,
+      hook: services.some((other) => (source || other.name === name) && other.hooks.includes(image)),
+    }]));
   }
 
   /**

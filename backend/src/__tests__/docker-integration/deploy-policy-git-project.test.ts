@@ -35,7 +35,7 @@ vi.mock('../../services/candidateImage', async (importOriginal) => {
     nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
     localImageExists: async () => outside.present,
     localImagePlatform: async () => 'linux/amd64',
-    heldImage: async () => (outside.present ? { platform: 'linux/amd64', digests: [DIGEST], keepsVariant: true } : null),
+    heldImage: async () => (outside.present ? { id: DIGEST, platform: 'linux/amd64', digests: [DIGEST], keepsVariant: true } : null),
     resolveCandidateImage: async (...args: Parameters<typeof actual.resolveCandidateImage>) => {
       const [, ref] = args;
       outside.resolved.push(ref);
@@ -161,6 +161,23 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     if (images.includes('web:1')) expect(blocked.violations.map(({ imageRef }) => imageRef)).toContain('web:1');
   });
 
+  it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`))('keeps the service name of a hook image for the check after the pull', async () => {
+    const { verifyPulledCandidates } = await import('../../helpers/policyGate');
+    project(HOOK);
+    outside.present = false;
+    const { evaluatedCandidates } = await gate();
+    expect(evaluatedCandidates).toContainEqual(expect.objectContaining({
+      ref: `hook:${VALUE}`, shownAs: '(hook image of service web)', variants: [null],
+    }));
+    scanResult = 'critical';
+    const blocked = await verifyPulledCandidates(stack, nodeId, evaluatedCandidates, { bypass: false, actor: 'u' })
+      .then(() => null, (error: Error & { gate?: unknown }) => error);
+    expect(blocked?.message).toContain('(hook image of service web)');
+    expect(JSON.stringify([blocked?.message, blocked?.gate])).not.toContain(VALUE);
+    expect(await stored()).not.toContain(VALUE);
+    expect(logged.join('\n')).not.toContain(VALUE);
+  });
+
   it('pulls what the decrypted pull policy pulls', async () => {
     project(service('web', 'image: web:1', 'pull_policy: ${SECRET}'), 'always');
     const result = await gate();
@@ -251,6 +268,9 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     const rows = store.getDb().prepare('SELECT image_ref FROM vulnerability_scans WHERE stack_context = ?').all(stack);
     expect(rows).toEqual([{ image_ref: `(image of service web in stack ${stack})` }]);
     expect(store.getLatestScanByDigestForNode(DIGEST, nodeId, 'vuln', 'linux/amd64')?.image_ref ?? '').not.toContain('(');
+    expect(Object.keys(store.getImageScanSummaries(nodeId)).join()).not.toContain('(');
+    // The cleanup finds the image by the digest the row keeps.
+    expect(store.getScanDigests(nodeId, `(image of service web in stack ${stack})`)).toEqual([DIGEST]);
   });
 
   it('honors a suppression made from the scan stored under a service name', async () => {
