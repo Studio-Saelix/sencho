@@ -74,7 +74,7 @@ After the upgrade, deploy each stack from Git whose compose files name, or have 
 - Use **Deploy** or **Update** on the whole stack. An update of one service is not enough.
 - If a message says that Sencho could not read the compose files, correct them in the repository, pull and apply the change, then deploy.
 - On a remote node, upgrade the node first, then deploy its stacks.
-- For the stack that runs Sencho, run `docker compose up -d` in its folder on the host.
+- For the stack that runs Sencho, run `docker compose up -d` in its folder on the host. This replaces the containers whose settings changed. If Sencho has recorded that it could not read the compose files of this stack, it keeps leaving out [these details](/features/git-sources#what-a-pull-materializes) until you detach the stack.
 
 ### Rolling back
 
