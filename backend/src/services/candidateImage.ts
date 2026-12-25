@@ -300,28 +300,37 @@ export async function localImageExists(
   }
 }
 
+/** What a node holds under a reference. */
+export interface HeldImage {
+  id: string | null;
+  /** The variant Docker starts when no platform is named. */
+  platform: string | null;
+  /** The registry digests of the image. */
+  digests: string[];
+  /**
+   * A pull of another variant of the same image leaves this one there. The
+   * containerd image store, which alone reports a descriptor, does that; the
+   * older store replaces it.
+   */
+  keepsVariant: boolean;
+}
+
 /**
- * What the node holds under `ref`: the variant Docker starts when no platform
- * is named, and the registry digests of the image. `keepsVariant` says that a
- * pull of another variant of the same image leaves this one there: the
- * containerd image store, which alone reports a descriptor, does, and the older
- * store replaces it. Null when the node holds none. A daemon that does not
- * answer leaves all of it empty, which proves nothing.
+ * What the node holds under `ref`; null when it holds none. A daemon that does
+ * not answer leaves all of it empty, which proves nothing.
  */
-export async function heldImage(
-  nodeId: number,
-  ref: string,
-): Promise<{ platform: string | null; digests: string[]; keepsVariant: boolean } | null> {
+export async function heldImage(nodeId: number, ref: string): Promise<HeldImage | null> {
   try {
     const info = await DockerController.getInstance(nodeId).getDocker().getImage(ref).inspect();
     const parsed = parseImageRef(ref);
     return {
+      id: info.Id ?? null,
       platform: imagePlatformLabel(info),
       digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
       keepsVariant: Boolean((info as { Descriptor?: unknown }).Descriptor),
     };
   } catch (error) {
-    return (error as { statusCode?: number }).statusCode === 404 ? null : { platform: null, digests: [], keepsVariant: false };
+    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [], keepsVariant: false };
   }
 }
 

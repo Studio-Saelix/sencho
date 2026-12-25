@@ -51,6 +51,7 @@ import {
     localImageExists,
     localImageLastTagTime,
     heldImage,
+    type HeldImage,
     localImagePlatform,
     nodePlatformFor,
     normalizedPullPolicy,
@@ -203,8 +204,27 @@ export interface PolicyEnforcementResult {
     noPullOnUp?: boolean;
 }
 
+/** What a gate decision covered of the images a pull can change, for the check after that pull. */
+export type EvaluatedCandidate = RegistryCandidate | PulledHookImage;
+
+/**
+ * An image a `pre_start` hook runs and the operation pulls. The hook, and each
+ * service that runs the same image, can start something else than what was
+ * evaluated: the tag can move, the pull can belong to another service, and
+ * Docker picks the variant of a hook from what the node holds.
+ */
+export interface PulledHookImage {
+    ref: string;
+    /** The variants that start from this image. Null, always there for the hook, is the one Docker picks. */
+    variants: Array<string | null>;
+    /** The images the decision covers: a digest that names the image, and the variant of it. */
+    decided: Array<{ digests: string[]; platform: string | null }>;
+    /** Set when no pull of a service fetches the image: a plain `up` would, for the hook, as this variant. */
+    pull?: { platform?: string };
+}
+
 /** One registry candidate a gate decision covered. */
-export interface EvaluatedCandidate {
+export interface RegistryCandidate {
     ref: string;
     /** The digest the tag resolved to when the gate ran. */
     indexDigest: string;
@@ -215,11 +235,6 @@ export interface EvaluatedCandidate {
      * one and the node decides.
      */
     platform?: string;
-    /**
-     * Set when a `pre_start` hook runs this image: the variant that was scanned.
-     * Docker picks what the hook starts, so that is checked after the pull.
-     */
-    hookVariant?: string;
     /**
      * Compose services this operation will fetch the ref through. A plain-up
      * deploy pulls exactly these services before it runs `up` with pulls
@@ -486,8 +501,6 @@ type CandidatePlanEntry =
         services: string[];
         /** The variant the pull asks for, when it names one. */
         platform?: string;
-        /** A `pre_start` hook runs this image. */
-        hook?: true;
     }
     | {
         kind: 'unresolved';
@@ -578,19 +591,23 @@ async function readProjectPlatforms(
  * The plan is per service, from the fully rendered model, because a Compose
  * `pull_policy` decides whether an update's `pull` or a plain `up` fetches, and
  * a service-level `platform`, or the project's default platform, decides which
- * child of a multi-arch index Compose resolves (`platforms`). When the caller supplied references without a model, as the
- * Blueprint preflight and GitOps acceptance do, every reference is treated as a
- * candidate: the stricter reading, because nothing then proves the operation
- * will not pull it. When the model was requested but could not be rendered, no
- * reference can be attributed to a service: a plain `up` keeps `up --pull never`
- * and evaluates the installed image, so a build-generated name is never fetched
+ * child of a multi-arch index Compose resolves (`platforms`). Only the services
+ * of the model start, so an update of one service passes that one. When the
+ * caller supplied references without a model, as the Blueprint preflight and
+ * GitOps acceptance do, every reference is treated as a candidate: the stricter
+ * reading, because nothing then proves the operation will not pull it. When the
+ * model was requested but could not be rendered, no reference can be attributed
+ * to a service: a plain `up` keeps `up --pull never` and evaluates the installed image, so a build-generated name is never fetched
  * by bare reference, while a registry update still resolves every reference
  * because its own pull is what could fetch one. An operation that pulls nothing
  * (`installed`) evaluates the installed child each service runs.
  *
  * Compose names no platform for the container of a `pre_start` hook, so Docker
- * starts the variant it picks from those the node holds. For a hook's image the
- * plan evaluates that one too; after a pull `verifyPulledCandidates` does.
+ * starts the variant it picks from those the node holds. Compose also pulls a
+ * hook's image with the pull policy of the service that owns the hook, whatever
+ * the services that run the same image declare. The plan evaluates what the pull
+ * would fetch, or what the node holds when nothing pulls it, and returns each
+ * pulled one in `hookPulls` for `verifyPulledCandidates`.
  *
  * A service that declares both `image:` and `build:` is not build-only: Compose
  * still tries its image under `always`, a due interval, or a missing local copy,
@@ -604,26 +621,36 @@ async function planCandidates(
     mode: ImageSource,
     modelServices: Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null,
     platforms: ProjectPlatforms | { failure: string },
-): Promise<{ plan: Map<string, CandidatePlanEntry[]>; pullServices: Set<string>; noPullOnUp: boolean }> {
+): Promise<{
+    plan: Map<string, CandidatePlanEntry[]>;
+    pullServices: Set<string>;
+    noPullOnUp: boolean;
+    hookPulls: PulledHookImage[];
+}> {
+    const hookPulls: PulledHookImage[] = [];
     const plan = new Map<string, CandidatePlanEntry[]>();
     // Every service the operation will fetch, including a digest pin Compose
     // fetches by its pinned digest. The deploy executor pulls exactly these
     // before it runs `up` with pulls disabled.
     const pullServices = new Set<string>();
+    const unresolvedServices = new Set<string>();
     let noPullOnUp = false;
-    if (imageRefs.length === 0) return { plan, pullServices, noPullOnUp };
+    if (imageRefs.length === 0) return { plan, pullServices, noPullOnUp, hookPulls };
     if ('failure' in platforms) {
         // Nothing says which variant would run, so there is no image to resolve
         // or scan. `up` must not fetch one on its own either.
         for (const ref of imageRefs) {
             plan.set(ref, [{ kind: 'installed', why: 'not_pulled', unproven: platforms.failure }]);
         }
-        return { plan, pullServices, noPullOnUp: mode === 'compose' };
+        return { plan, pullServices, noPullOnUp: mode === 'compose', hookPulls };
     }
     const platformByService = new Map(platforms.services.map((service) => [service.name, service.platform]));
     const services = modelServices && modelServices.renderable
         ? modelServices.services.map((spec) => ({ ...spec, platform: platformByService.get(spec.name) ?? null }))
         : null;
+    const starting = services
+        ? platforms.services.filter(({ name }) => services.some((spec) => spec.name === name))
+        : platforms.services;
     const projectName = modelServices && modelServices.renderable ? modelServices.projectName ?? null : null;
     const nodePlatform = await nodePlatformFor(nodeId);
     const registryMode = mode === 'registry';
@@ -651,7 +678,7 @@ async function planCandidates(
     /** The platforms a reference runs as, for one the plan reads without its service. */
     const platformsFor = (ref: string, spec?: EffectiveServiceSpec): Array<string | null> => {
         if (spec) return [spec.platform ?? null];
-        const users = platforms.services.filter((service) => service.image === ref);
+        const users = starting.filter((service) => service.image === ref);
         return users.length > 0
             ? [...new Set(users.map((service) => service.platform))]
             : [platforms.fallback];
@@ -674,30 +701,10 @@ async function planCandidates(
         }),
     );
 
-    const hookRefs = new Set(platforms.services.flatMap((service) => service.hooks));
-    const onlyHooksRun = (ref: string): boolean =>
-        hookRefs.has(ref) && !platforms.services.some((service) => service.image === ref);
-    /**
-     * The registry image of a reference only hooks run. When the node holds
-     * another variant than the project names, Docker keeps starting that one: a
-     * plain `up` then refreshes it. An update pulls the named one, which leaves
-     * the held one in place only when the tag has not moved and the store keeps it.
-     */
-    const hookEntries = async (ref: string): Promise<CandidatePlanEntry[]> => {
-        const named = effectiveServicePlatform(platforms.fallback, nodePlatform);
-        const held = platforms.fallback && named.ok ? await heldImage(nodeId, ref) : null;
-        if (held?.platform && named.ok && named.platform && held.platform !== platformCacheKey(platformKey(named.platform))) {
-            const current = effectiveServicePlatform(held.platform, nodePlatform);
-            if (current.ok) {
-                const entry = await resolveEntry(ref, [], current.platform);
-                if (!registryMode || (held.keepsVariant && entry.kind === 'candidate' && held.digests.includes(entry.resolution.indexDigest))) {
-                    return [{ ...entry, platform: held.platform }];
-                }
-            }
-        }
-        return resolvedEntries(ref);
-    };
-    const undeclaredEntries = (ref: string) => (onlyHooksRun(ref) ? hookEntries(ref) : resolvedEntries(ref));
+    const hookRefs = new Set(starting.flatMap((service) => service.hooks));
+    // The plan of an image only hooks run is made below, with the hooks.
+    const undeclaredEntries = async (ref: string): Promise<CandidatePlanEntry[]> =>
+        (hookRefs.has(ref) && !starting.some((service) => service.image === ref) ? [] : resolvedEntries(ref));
 
     for (const ref of imageRefs) {
         if (mode === 'installed') {
@@ -975,6 +982,7 @@ async function planCandidates(
                 // The pull will not happen, so nothing replaces the tag: the
                 // non-pulling siblings still run their old local child.
                 await addInstalledEntries(group, notPulling);
+                for (const spec of pulling) unresolvedServices.add(spec.name);
             }
             entries.push(withPlatform.kind === 'unresolved'
                 ? {
@@ -1003,25 +1011,105 @@ async function planCandidates(
             plan.set(ref, entries);
         }
     }
-    for (const [ref, entries] of plan) {
+    // The check after a pull needs every pull to come before `up`. With a hook
+    // that includes the images a setting accepts unresolved.
+    if (hookRefs.size > 0) for (const name of unresolvedServices) pullServices.add(name);
+    /**
+     * How this operation pulls a hook's image for the hook: the policy of the
+     * service that owns it decides. `pull` reads a policy as an update does, and
+     * a deploy that pulls the owner first uses it too (`with-service`). Any other
+     * hook image is left to `up` (`alone`).
+     */
+    const hookPulled = async (ref: string, held: HeldImage | null): Promise<'with-service' | 'alone' | null> => {
+        if (mode === 'installed') return null;
+        if (!services) return registryMode || modelServices === null ? 'alone' : null;
+        const owners = services
+            .filter((spec) => spec.hookImages?.includes(ref) && normalizedPullPolicy(spec.pullPolicy) !== 'never')
+            .map((spec) => ({ policy: normalizedPullPolicy(spec.pullPolicy), pulled: registryMode || pullServices.has(spec.name) }));
+        if (owners.length === 0) return null;
+        // Compose takes a copy that lacks the platform a service names for none.
+        let present = held?.id != null;
+        for (const spec of modelServices?.renderable && present ? modelServices.services : []) {
+            const effective = spec.declaredImage === ref && spec.platform ? effectiveServicePlatform(spec.platform, nodePlatform) : null;
+            if (effective?.ok && effective.platform && !await localImageExists(nodeId, ref, effective.platform)) present = false;
+        }
+        const ifMissing = (policy: string) => policy === 'missing' || policy === 'if_not_present' || policy === 'build';
+        if (owners.some(({ policy, pulled }) => pulled && (!ifMissing(policy) || !present || isLatestImageTag(ref)))) return 'with-service';
+        if (!present) return 'alone';
+        for (const { policy } of owners.filter(({ pulled }) => !pulled)) {
+            if (policy === '' || ifMissing(policy)) continue;
+            if (pullPolicyRefreshAfterMs(policy) === null && !policy.startsWith('every_')) return 'alone';
+            if (pullPolicyRefreshDue(policy, await localImageLastTagTime(nodeId, ref))) return 'alone';
+            // It can become due before `up` runs.
+            noPullOnUp = true;
+        }
+        return null;
+    };
+    /**
+     * What a pull for a hook fetches. When the node holds another variant than
+     * the project names, that one stays, and Docker keeps starting it, if the
+     * tag has not moved and the store keeps it.
+     */
+    const pulledForHook = async (ref: string, held: HeldImage | null): Promise<CandidatePlanEntry> => {
+        const named = effectiveServicePlatform(platforms.fallback, nodePlatform);
+        if (!named.ok) return invalidPlatformEntry(ref, named.reason);
+        const label = platforms.fallback && named.platform ? platformKey(named.platform) : null;
+        if (label && held?.keepsVariant && held.platform && held.platform !== platformCacheKey(label)) {
+            const current = effectiveServicePlatform(held.platform, nodePlatform);
+            const entry = current.ok ? await resolveEntry(ref, [], current.platform) : null;
+            if (entry?.kind === 'installed' || (entry?.kind === 'candidate' && held.digests.includes(entry.resolution.indexDigest))) {
+                return { ...entry, platform: held.platform };
+            }
+        }
+        const entry = await resolveEntry(ref, [], named.platform);
+        return label ? { ...entry, platform: label } : entry;
+    };
+    for (const [ref, planned] of plan) {
         if (!hookRefs.has(ref)) continue;
-        if (entries.some((entry) => entry.kind === 'candidate')) {
-            plan.set(ref, entries.map((entry) => (entry.kind === 'candidate' ? { ...entry, hook: true } : entry)));
+        const held = await heldImage(nodeId, ref);
+        const users = starting.filter((service) => service.image === ref);
+        const variantOf = (entry: CandidatePlanEntry): string | null => {
+            const label = entry.kind === 'candidate' ? entry.resolution.platform : entry.platform;
+            return label ? platformCacheKey(label) : held?.platform ?? null;
+        };
+        let entries = planned;
+        const servicePulls = entries.some((entry) => entry.kind !== 'installed' || entry.why === 'digest_pinned');
+        const pull = servicePulls ? null : await hookPulled(ref, held);
+        if (pull) {
+            // A service that does not pull this image starts what the hook's
+            // pull puts in the place of the held one, or brings.
+            const pulled = await pulledForHook(ref, held);
+            entries = [pulled, ...entries.filter((entry) => (entry.kind === 'installed' && entry.unproven)
+                || (held && (pulled.kind !== 'candidate' || (entry.platform && variantOf(entry) !== variantOf(pulled)))))];
+        } else if (!servicePulls) {
+            // Nothing is pulled over what the node holds, so a hook starts the
+            // variant Docker picks there.
+            const kept = users.length > 0 ? entries : [];
+            const covered = kept.some((entry) => entry.kind === 'installed' && !entry.unproven
+                && (!entry.platform || variantOf(entry) === held?.platform));
+            plan.set(ref, covered ? kept : [...kept, { kind: 'installed', why: 'not_pulled' }]);
             continue;
         }
-        // Nothing is pulled over what the node holds, so a hook starts the
-        // variant Docker picks there. Without a copy, only the pull decides. An
-        // update still pulls an image named by digest, so both variants count.
-        const held = await heldImage(nodeId, ref);
-        if (!held) continue;
-        const kept = onlyHooksRun(ref) && !registryMode
-            ? entries.filter((entry) => entry.kind !== 'installed' || entry.unproven)
-            : entries;
-        const covered = kept.some((entry) => entry.kind === 'installed' && !entry.unproven
-            && (!entry.platform || (held.platform !== null && platformCacheKey(entry.platform) === held.platform)));
-        plan.set(ref, covered ? kept : [...kept, { kind: 'installed', why: 'not_pulled' }]);
+        plan.set(ref, entries);
+        const variants = users.flatMap((service): Array<string | null> => {
+            const effective = effectiveServicePlatform(service.platform, nodePlatform);
+            if (!effective.ok) return [];
+            return [service.platform && effective.platform ? platformKey(effective.platform) : null];
+        });
+        hookPulls.push({
+            ref,
+            variants: [...new Set([...variants, null])],
+            decided: entries.flatMap((entry) => {
+                if (entry.kind === 'unresolved' || (entry.kind === 'installed' && entry.unproven)) return [];
+                const digests = entry.kind === 'candidate'
+                    ? [entry.resolution.indexDigest, entry.resolution.platformDigest]
+                    : [held?.id, ref.split('@')[1]].filter((digest) => typeof digest === 'string');
+                return [{ digests, platform: variantOf(entry) }];
+            }),
+            ...(pull === 'alone' ? { pull: platforms.fallback ? { platform: platforms.fallback } : {} } : {}),
+        });
     }
-    return { plan, pullServices, noPullOnUp };
+    return { plan, pullServices, noPullOnUp, hookPulls };
 }
 
 interface ImageRiskEvaluation {
@@ -1597,7 +1685,7 @@ async function evaluateImageRefs(
         ? [...planned.pullServices]
         : undefined;
     const noPullOnUp = planned?.noPullOnUp === true;
-    const evaluatedCandidates: EvaluatedCandidate[] = [];
+    const evaluatedCandidates: EvaluatedCandidate[] = [...planned?.hookPulls ?? []];
     // A ref shared by services with different platform overrides has one plan
     // entry per pulling platform, plus an installed entry for each child that
     // a successful pull will not replace: the named platform for a service
@@ -1688,13 +1776,12 @@ async function evaluateImageRefs(
         }
         const candidateEntry = planned?.kind === 'candidate' ? planned : null;
         const candidate = candidateEntry?.resolution ?? null;
-        const evaluatedCandidate: EvaluatedCandidate | null = candidateEntry && candidate
+        const evaluatedCandidate: RegistryCandidate | null = candidateEntry && candidate
             ? {
                 ref: imageRef,
                 indexDigest: candidate.indexDigest,
                 platformDigest: candidate.platformDigest,
                 ...(candidateEntry.platform ? { platform: candidateEntry.platform } : {}),
-                ...(candidateEntry.hook ? { hookVariant: candidate.platform } : {}),
                 ...(candidateEntry.services.length > 0 ? { services: candidateEntry.services } : {}),
             }
             : null;
@@ -1786,9 +1873,6 @@ async function evaluateImageRefs(
                 );
             }
             if (rule.outcome !== 'block') {
-                // The setting accepts this image unproven. What its hook starts
-                // can be another variant, which is still checked after the pull.
-                if (evaluatedCandidate?.hookVariant) evaluatedCandidates.push(evaluatedCandidate);
                 continue;
             }
             violations.push(unavailableViolation(

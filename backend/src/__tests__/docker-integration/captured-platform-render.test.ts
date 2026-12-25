@@ -143,6 +143,9 @@ describe.skipIf(!composeAvailable())('the platform a captured project runs on', 
       write('compose.yaml', web());
       await judged(await capture());
       expect(variants).toEqual(['linux/386', null]);
+      // A restore of one service starts no hook of another one.
+      const live = await ComposeService.getInstance(nodeId).servicePlatforms(stack);
+      expect(live.get('web')?.hook).toBe('web' in hooks);
       read.mockResolvedValue({ services: [{ name: 'web', image: 'web:1', platform: 'linux/amd64', hooks: ['web:1'] }], fallback: null });
       await judged(await capture());
       expect(variants).toEqual([null]);

@@ -602,7 +602,7 @@ describe('compose mode (a plain up)', () => {
       { os: 'linux', architecture: 'amd64' },
       { os: 'linux', architecture: 'arm64' },
     ]);
-    expect(result.evaluatedCandidates?.map((candidate) => candidate.platformDigest).sort()).toEqual([
+    expect(result.evaluatedCandidates?.map((candidate) => ('platformDigest' in candidate ? candidate.platformDigest : null)).sort()).toEqual([
       OTHER_DIGEST,
       PLATFORM_DIGEST,
     ].sort());
@@ -1856,8 +1856,9 @@ describe('the image of a hook', () => {
   };
   const scan = async (ref: string, _nodeId: number, _stack: string, options?: { platform?: string }) =>
     mkScan((options?.platform ?? started(ref)) === refused ? { highest_severity: 'CRITICAL', critical_count: 1 } : {});
-  const spec = (name: string, image: string, more: Record<string, unknown> = {}) => ({
-    name, declaredImage: image, hasBuild: false, pullPolicy: null, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false, ...more,
+  const spec = (name: string, image: string, more: { hooks?: string[]; platform?: string } = {}) => ({
+    name, declaredImage: image, hasBuild: false, pullPolicy: null, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false,
+    hookImages: more.hooks?.filter((hook) => hook !== image), ...more,
   });
   const project = (services: Array<ReturnType<typeof spec>>, fallback: string | null, refs: string[]) => {
     modelWith(services);
@@ -1891,7 +1892,7 @@ describe('the image of a hook', () => {
       const held = node.get(ref);
       if (!held) throw Object.assign(new Error('no such image'), { statusCode: 404 });
       const [Os, Architecture] = started(ref).split('/');
-      return { Os, Architecture, ...(keepsVariants ? { Descriptor: { digest: held.index } } : {}), RepoDigests: [`${ref.replace(/[:@].*$/, '')}@${held.index}`] };
+      return { Id: held.index, Os, Architecture, ...(keepsVariants ? { Descriptor: { digest: held.index } } : {}), RepoDigests: [`${ref.replace(/[:@].*$/, '')}@${held.index}`] };
     });
     candidates.localImageExists.mockImplementation(async (_nodeId: number, ref: string, platform?: { os: string; architecture: string } | null) =>
       (platform ? node.get(ref)?.variants.includes(`${platform.os}/${platform.architecture}`) ?? false : node.has(ref)));
@@ -1949,10 +1950,12 @@ describe('the image of a hook', () => {
       node.set(pinned, holds(NODE));
       expect(await operation('registry')).toBe('refused before the pull');
       expect(await operation('compose')).toBe('refused before the pull');
-      // An update pulls the default variant, which the older store puts in the place of the held one.
+      // An update pulls the default variant, and only a store that keeps the held one still starts that.
       refused = ARM;
-      expect(await operation('registry')).toBe('refused before the pull');
+      expect(await operation('registry')).toBe('started');
       expect(await operation('compose')).toBe('started');
+      keepsVariants = false;
+      expect(await operation('registry')).toBe('refused before the pull');
     });
 
     it('is still judged after the pull when a scan that failed before it is accepted', async () => {
@@ -2041,6 +2044,6 @@ describe('installed mode is unchanged', () => {
     // carried so the pull can prove it installed that one.
     trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ image_digest: OTHER_DIGEST }));
     const result = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'registry' });
-    expect(result.evaluatedCandidates?.[0].indexDigest).toBe(INDEX);
+    expect(result.evaluatedCandidates?.[0]).toMatchObject({ indexDigest: INDEX });
   });
 });

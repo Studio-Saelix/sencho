@@ -139,20 +139,23 @@ describe('verifyPulledCandidates', () => {
   });
 
   it.each([
-    ['nothing when the node starts the variant that was evaluated', INDEX, 'arm64', ['web'], undefined],
-    ['the variant the node starts when it is another', INDEX, 'amd64', ['web'], [null]],
-    ['the variant of the service and the one the node starts when the tag moved', MOVED, 'amd64', ['web'], ['linux/arm64', null]],
-    ['a moved image once when both are the same variant', MOVED, 'arm64', ['web'], ['linux/arm64']],
-    ['only the variant the node starts when no service runs the image', MOVED, 'amd64', undefined, [null]],
-  ])('evaluates for a hook %s', async (_name, digest, architecture, services, platforms) => {
+    ['nothing when the node starts the variant that was evaluated', INDEX, 'arm64', ['linux/arm64', null], []],
+    ['the variant the node starts when it is another', INDEX, 'amd64', ['linux/arm64', null], [null]],
+    ['the variant of the service and the one the node starts when the tag moved', MOVED, 'amd64', ['linux/arm64', null], ['linux/arm64', null]],
+    ['a moved image once when both are the same variant', MOVED, 'arm64', ['linux/arm64', null], ['linux/arm64']],
+    ['only the variant the node starts when no service runs the image', MOVED, 'amd64', [null], [null]],
+  ])('evaluates for a hook %s', async (_name, digest, architecture, variants, platforms) => {
     docker.repoDigests = [`registry.example.com/web@${digest}`];
     docker.architecture = architecture;
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
 
-    await verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform: 'linux/arm64', hookVariant: 'linux/arm64', services }], OPTIONS);
+    await verifyPulledCandidates('web', 1, [
+      { ref: CANDIDATES[0].ref, variants, decided: [{ digests: [INDEX], platform: 'linux/arm64' }] },
+      { ...CANDIDATES[0], platform: 'linux/arm64' },
+    ], OPTIONS);
 
     const read = enforcement.enforcePolicyForImageRefs.mock.calls[0]?.[3].projectPlatforms;
-    expect((await read?.())?.services.map((service: { platform: string | null }) => service.platform)).toEqual(platforms);
+    expect(((await read?.())?.services ?? []).map((service: { platform: string | null }) => service.platform)).toEqual(platforms);
   });
 
   it('does nothing when the gate evaluated no candidate', async () => {
@@ -180,6 +183,13 @@ describe('evaluatedDeployCandidateVerification', () => {
     expect(verification?.pullServices).toEqual([]);
     expect(verification?.pullRefs).toEqual([{ ref: 'registry.example.com/web:latest' }]);
     expect(verification?.verifyPulled).toBeTypeOf('function');
+  });
+
+  it('pulls a hook image by its reference only when no service pulls it', () => {
+    const image = { ref: 'registry.example.com/tool:1', variants: [null], decided: [] };
+    expect(evaluatedDeployCandidateVerification('web', 1, [image], OPTIONS, ['web'])).toMatchObject({ pullServices: ['web'], pullRefs: [] });
+    expect(evaluatedDeployCandidateVerification('web', 1, [{ ...image, pull: { platform: 'linux/arm64' } }], OPTIONS))
+      .toMatchObject({ pullServices: [], pullRefs: [{ ref: image.ref, platform: 'linux/arm64' }] });
   });
 
   it('does not open a pull boundary when nothing was evaluated', () => {
