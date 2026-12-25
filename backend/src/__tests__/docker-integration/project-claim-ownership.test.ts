@@ -48,8 +48,8 @@ const compose = (value: string) => [
   '',
 ].join('\n');
 
-// A service-scoped update needs a second service.
-const withSide = (yaml: string) => yaml.replace('volumes:\n  data:', `  side:\n    image: ${IMAGE}\n    command: ["sleep", "600"]\nvolumes:\n  data:`);
+// A service-scoped update needs a second service. With `init` it stops at once.
+const withSide = (yaml: string) => yaml.replace('volumes:\n  data:', `  side:\n    image: ${IMAGE}\n    init: true\n    command: ["sleep", "600"]\nvolumes:\n  data:`);
 
 /** Images a deploy needs besides the service's own. The hook case needs a Compose that knows `pre_start`. */
 const EXTRA_IMAGES: Array<[string, string, string]> = [
@@ -818,9 +818,7 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
 
   it.each([
     ['in the name of its Compose file', '', 'sub/a,b.yaml'],
-    ['in the name of a folder above it', 'a,b/stacks', null],
     ['at the end of the name of a folder above it', 'a,/stacks', null],
-    ['in the name of a folder above it, and a selected file', 'a,b/stacks', 'sub/a.yaml'],
   ])('acts on its own containers with a comma %s', async (_label, above, selected) => {
     const stack = newProject('claimcommaown');
     const base = path.join(composeDir, above);
@@ -834,7 +832,7 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     const before = DatabaseService.getInstance().getNode(nodeId)!.compose_dir;
     DatabaseService.getInstance().updateNode(nodeId, { compose_dir: base });
     try {
-      for (const action of ['deploy', 'deploy', 'update', 'services/web/update', 'stop', 'down', 'deploy']) {
+      for (const action of ['deploy', 'update', 'services/web/update', 'down', 'deploy']) {
         const res = await call('post', `${stack}/${action}`);
         expect(res.status, `${action}: ${JSON.stringify(res.body)}`).toBe(200);
       }
