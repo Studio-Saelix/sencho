@@ -23,6 +23,20 @@ function composeAvailable(): boolean {
   }
 }
 
+const HOOK = ['pre_start:', '  - image: hook:1', '    command: ["true"]'];
+
+/** The hook case needs a Compose that knows `pre_start`. */
+function composeKnowsHooks(): boolean {
+  try {
+    execFileSync('docker', ['compose', '-f', '-', 'config', '--quiet'], {
+      input: `name: probe\n${web(...HOOK)}`, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30_000, windowsHide: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const DIGEST = `sha256:${'d'.repeat(64)}`;
 /** The variant of each image the gate asked the registry for, as `ref platform`. */
 const resolved = vi.hoisted(() => [] as string[]);
@@ -166,11 +180,18 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
     });
   });
 
-  it('is the one of the project for an image it builds and for a hook', async () => {
-    write('compose.yaml', 'services:\n  web:\n    build: .\n    pre_start:\n      - image: hook:1\n        command: ["true"]\n');
+  it('is the one of the project for an image it builds', async () => {
+    write('compose.yaml', 'services:\n  web:\n    build: .\n');
     write('.env', SETTING);
     await gate('registry');
-    expect({ resolved: [...resolved], scanned }).toEqual({ resolved: ['hook:1 linux/arm64'], scanned: ['linux/arm64'] });
+    expect({ resolved: [...resolved], scanned }).toEqual({ resolved: [], scanned: ['linux/arm64'] });
+  });
+
+  it.skipIf(!composeKnowsHooks())('is the one of the project for the image of a hook', async () => {
+    write('compose.yaml', web(...HOOK));
+    write('.env', SETTING);
+    await gate('registry');
+    expect([...resolved].sort()).toEqual(['hook:1 linux/arm64', 'web:1 linux/arm64']);
   });
 
   it('counts as a failed scan when Compose cannot render the project', async () => {
