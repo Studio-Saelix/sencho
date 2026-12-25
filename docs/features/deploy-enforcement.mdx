@@ -99,12 +99,13 @@ Sometimes the text left after Compose fills in the variables is not an image ref
 
 ### Images given by their ID
 
-A service or a `pre_start` hook can name an image by its ID, for example `image: sha256:3f7c1b9d0a2e`, whole or shortened. An ID always means an image the node already holds, because no registry can serve one. Sencho scans that image under its ID and applies the policy to it like any other, on a deploy, an update and every other gated operation.
+A service or a `pre_start` hook can name an image by its ID, for example `image: sha256:3f7c1b9d0a2e`, whole or shortened. An ID always means an image the node already holds, because no registry can serve one. Sencho scans that image under its ID and applies the policy to it like any other: the image of a service on every gated operation, and the image of a hook on a deploy, an update and a single-service restore. A stack rollback evaluates the service images its rollback point captured.
 
 Sencho counts the image as a failed scan, so [Evidence availability](#evidence-availability) decides, when:
 
 - The node holds no image with that ID. Load the image on the node, or name it by tag or digest.
 - The service's `platform:` or the project's `DOCKER_DEFAULT_PLATFORM` names another platform than the variant the node starts for that ID. Name the image by tag or digest.
+- The scanner read another image than the one Docker runs for that ID, because a tag on the node has the same text as the ID. Remove that tag, or name the image by another tag or by digest.
 
 With **Honor suppressions in deploy blocks** on, a suppression whose image pattern is a name such as `nginx*` does not cover an image given by its ID. Set the pattern to the ID as the Compose file writes it, or leave it blank.
 
