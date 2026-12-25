@@ -910,6 +910,28 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
   });
 });
 
+it('leaves out what Compose quotes in a Rollback to a point taken while the stack had a Git source without a version', async () => {
+  await fsPromises.rm(path.join(world.stackDir, '.blueprint.json'), { force: true });
+  await editFile('compose.yaml', outside('A'));
+  db.upsertGitSource({
+    stack_name: STACK, repo_url: 'https://git.example.com/team/app.git', branch: 'main', compose_path: 'compose.yaml',
+    compose_paths: ['compose.yaml'], context_dir: null, sync_env: false, env_path: null, auth_type: 'none',
+    encrypted_token: null, encrypted_deploy_key: null, ssh_known_hosts_entry: null, ssh_host_key_fingerprint: null,
+    encrypted_ca_bundle: null, auto_apply_on_webhook: false, auto_deploy_on_apply: false,
+  } as Parameters<typeof db.upsertGitSource>[0]);
+  await backup();
+  db.deleteGitSource(STACK);
+  expect(current()).toMatchObject({ gitops_generation_id: null });
+
+  world.up = quotesTheFile;
+  const errors = vi.spyOn(console, 'error');
+  const res = await rollBack();
+  expect(res.status).toBe(500);
+  const written = JSON.stringify([res.body, errors.mock.calls]);
+  expect(written).toContain(LEFT_OUT);
+  expect(written).not.toContain(QUOTED);
+});
+
 /** What the operator is answered when they name a version, and what the node then has. */
 async function rollBackTo(version: string) {
   const res = await rollBack(version);

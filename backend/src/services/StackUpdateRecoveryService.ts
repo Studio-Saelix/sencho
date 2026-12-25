@@ -884,6 +884,7 @@ export class StackUpdateRecoveryService {
       const last = this.lastPoint(nodeId, stackName);
       const marker = await this.readBlueprintMarker(nodeId, stackName);
       const fromGit = marker?.applicationId !== undefined || Boolean(known.gitops_generation_id)
+        || DatabaseService.getInstance().getGitSource(stackName) !== undefined
         || this.followsGitProject(nodeId, stackName);
       if (!marker || (!named && GitOpsStore.getInstance().getLiveDirectApplication(stackName))) {
         // No apply of a Blueprint to go by. What the last point named is still
