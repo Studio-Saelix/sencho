@@ -57,11 +57,7 @@ export async function materializePreparedSourceToStack(
   if (!stackDir.startsWith(baseResolved + path.sep)) {
     throw new Error('Invalid stack path');
   }
-  await fsSvc.assertRestoreStaysOutOfOtherStacks(
-    stackName,
-    await listPayloadPaths(payloadPath),
-    { refuseOutsideCompose: true },
-  );
+  await fsSvc.assertRestoreLinksAllowed(stackName, await listPayloadPaths(payloadPath));
   await fsPromises.mkdir(stackDir, { recursive: true, mode: 0o700 });
 
   await copyPreparedPayloadDirectory(payloadPath, stackDir);

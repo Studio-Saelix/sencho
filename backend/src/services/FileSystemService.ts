@@ -2389,26 +2389,19 @@ export class FileSystemService {
 
   /**
    * Refuse a restore before its first write when a link would carry any of
-   * `relPaths` (files it writes, or folders it creates) into another stack or
-   * into a folder that does not exist. Links inside the stack, and into a folder
-   * that is not a stack, are followed.
+   * `relPaths` (files it writes, or folders it creates) into another stack, out
+   * of the compose folder, or into a folder that does not exist. Links inside the
+   * stack, and into a folder beside it that is not a stack, are followed.
    *
    * Asked when the restore runs, never remembered from the capture, so a link
    * added since then, or a shared folder that has become a stack, is judged by
-   * what it is now. `refuseOutsideCompose` also refuses a write that leaves the
-   * compose folder.
+   * what it is now.
    */
-  async assertRestoreStaysOutOfOtherStacks(
-    stackName: string,
-    relPaths: Iterable<string>,
-    options: { refuseOutsideCompose?: boolean } = {},
-  ): Promise<void> {
+  async assertRestoreLinksAllowed(stackName: string, relPaths: Iterable<string>): Promise<void> {
     // The stack folder first: one that is itself a link carries every write.
     for (const relPath of new Set(['', ...relPaths])) {
       const destination = await this.restoreDestination(stackName, relPath);
-      const followed = destination === 'own' || destination === 'shared'
-        || (destination === 'outside_compose' && !options.refuseOutsideCompose);
-      if (!followed) throw new RestoreLinkRefusedError(relPath, destination);
+      if (destination !== 'own' && destination !== 'shared') throw new RestoreLinkRefusedError(relPath, destination);
       if (await this.linksIntoMissingFolder(stackName, relPath)) throw new RestoreLinkRefusedError(relPath, 'missing');
     }
   }
@@ -2869,7 +2862,7 @@ export class FileSystemService {
     }
 
     // Before the first removal or copy, so a refusal leaves the stack as it was.
-    await this.assertRestoreStaysOutOfOtherStacks(
+    await this.assertRestoreLinksAllowed(
       stackName,
       items.filter((item) => !BACKUP_MARKER_FILES.has(item)),
     );
@@ -2925,7 +2918,8 @@ export class FileSystemService {
    *
    * The undo decides file by file. A file that still holds what was captured is
    * left alone, wherever a link takes it. A write that would change another stack
-   * is refused, and so is one that fails, but every other file is put back.
+   * or leave the compose folder is refused, and one can fail, but every other
+   * file is put back.
    * It then throws RestoreUndoIncompleteError naming the files that are not back.
    *
    * Used by the rollback route to undo a restored backup when the policy gate
@@ -2986,13 +2980,13 @@ export class FileSystemService {
         try {
           // The restore removes a link the backup does not hold: put the link back, not a copy.
           if (linkedTo !== undefined && !(await this.leafExists(target))) {
-            await this.assertRestoreStaysOutOfOtherStacks(stackName, [path.dirname(file)]);
+            await this.assertRestoreLinksAllowed(stackName, [path.dirname(file)]);
             await fsPromises.symlink(linkedTo, target);
           }
           if (saved !== undefined) {
             if (await this.fileHolds(target, saved)) continue;
             // A link can have changed since the capture, so the way back is checked too.
-            await this.assertRestoreStaysOutOfOtherStacks(stackName, [file]);
+            await this.assertRestoreLinksAllowed(stackName, [file]);
             await fsPromises.writeFile(target, saved);
           } else if (await this.leafExists(target)) {
             if (linkedTo !== undefined) {
@@ -3011,7 +3005,7 @@ export class FileSystemService {
               continue;
             }
             // Removing a link never touches its target, so only the folder matters.
-            await this.assertRestoreStaysOutOfOtherStacks(stackName, [path.dirname(file)]);
+            await this.assertRestoreLinksAllowed(stackName, [path.dirname(file)]);
             await fsPromises.unlink(target);
           }
         } catch (e: unknown) {
