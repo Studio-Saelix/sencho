@@ -266,7 +266,7 @@ describe('Git source compose file shape', () => {
         const refusal = async (root = dir, envFiles: string[] = []) => {
             const discovery = ComposeInputDiscoveryService.getInstance();
             return await discovery.composeFileVariableRefusal(root, ['compose.yaml'], null, envFiles)
-                ?? (await discovery.checkStagedProject(root, ['compose.yaml'], null)).refusal;
+                ?? (await discovery.checkStagedProject(root, ['compose.yaml'], null, new Set(['.env']))).refusal;
         };
 
         beforeEach(async () => {
@@ -285,6 +285,113 @@ describe('Git source compose file shape', () => {
         it('refuses a folder named like an override file', async () => {
             await fsp.mkdir(path.join(dir, 'compose.override.yml'));
             expect(await refusal()).toBe('Compose path compose.override.yml is a folder, not a file');
+        });
+
+        describe('with links in its folder', () => {
+            const check = (own = ['.env']) => ComposeInputDiscoveryService.getInstance().checkStagedProject(dir, ['compose.yaml'], null, new Set(own));
+            const service = (line: string) => `${WEB}    ${line}\n`;
+
+            beforeEach(async () => {
+                const beside = `${dir}-beside`;
+                await fsp.mkdir(beside);
+                await fsp.writeFile(path.join(beside, 'part.yaml'), 'services:\n  part:\n    image: beside\n');
+                await fsp.writeFile(path.join(beside, 'app.env'), 'A=1\n');
+                await fsp.symlink(beside, path.join(dir, 'beside'));
+                await fsp.mkdir(path.join(dir, 'own'));
+                await fsp.writeFile(path.join(dir, 'own/part.yaml'), 'services:\n  part:\n    image: own\n');
+                await fsp.writeFile(path.join(dir, 'own/app.env'), 'A=1\n');
+                await fsp.symlink('own', path.join(dir, 'alias'));
+            });
+
+            it('follows one that stays in the folder', async () => {
+                await fsp.writeFile(path.join(dir, 'compose.yaml'), `include:\n  - path: alias/part.yaml\n    env_file: alias/app.env\n${service('env_file: alias/app.env')}`);
+                expect(await check()).toEqual({ refusal: null, fileKeys: ['env_file'], hostFileKeys: [], runInputs: [] });
+            });
+
+            it.each([
+                ['an include', `include: [ beside/part.yaml ]\n${WEB}`, 'Included compose file beside/part.yaml is unreadable'],
+                ['an extends file', extendsFile('beside/part.yaml'), 'extends.file target beside/part.yaml is unreadable'],
+                ['an include env_file', `include:\n  - path: own/part.yaml\n    env_file: beside/app.env\n${WEB}`, 'include env_file in compose.yaml is not a file of the repository'],
+            ])('does not read %s through one that leads out of it', async (_name, compose, message) => {
+                await fsp.writeFile(path.join(dir, 'compose.yaml'), compose);
+                expect((await check()).refusal).toBe(message);
+            });
+
+            describe('and the .env that Compose reads by itself', () => {
+                const beside = () => path.join(`${dir}-beside`, 'app.env');
+                const included = `include: [ own/part.yaml ]\n${WEB}`;
+
+                it('takes one of an included project that stays in the folder', async () => {
+                    await fsp.symlink('app.env', path.join(dir, 'own/.env'));
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), included);
+                    expect((await check()).refusal).toBeNull();
+                });
+
+                it('does not take one of an included project that leads out of it', async () => {
+                    const refusal = 'project .env of an include in compose.yaml is not a file of the repository';
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), `include:\n  - path: own/part.yaml\n    project_directory: beside\n${WEB}`);
+                    expect((await check()).refusal).toBe(refusal);
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), included);
+                    expect((await check()).refusal).toBeNull();
+                    await fsp.symlink(beside(), path.join(dir, 'own/.env'));
+                    expect((await check()).refusal).toBe(refusal);
+                });
+
+                it('does not take one of the project directory that leads out of it', async () => {
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), WEB);
+                    await fsp.symlink(beside(), path.join(dir, 'own/.env'));
+                    expect((await ComposeInputDiscoveryService.getInstance().checkStagedProject(dir, ['compose.yaml'], 'own', new Set(['.env']))).refusal)
+                        .toBe('project .env is not a file of the repository');
+                });
+
+                it('takes the one of the stack itself, wherever it leads', async () => {
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), included);
+                    await fsp.symlink(beside(), path.join(dir, '.env'));
+                    expect((await check()).refusal).toBeNull();
+                });
+            });
+
+            it('does not read an override file that leads out of it', async () => {
+                await fsp.symlink(`${dir}-beside/part.yaml`, path.join(dir, 'compose.override.yaml'));
+                expect((await check()).refusal).toBe('Compose path compose.override.yaml goes through a symbolic link that leaves the repository');
+            });
+
+            it.each(['env_file', 'label_file'])('counts the %s that leads out of it as one of the host', async (key) => {
+                await fsp.writeFile(path.join(dir, 'compose.yaml'), service(`${key}: beside/app.env`));
+                expect(await check()).toEqual({ refusal: null, fileKeys: [key], hostFileKeys: [key], runInputs: [] });
+            });
+
+            describe.each(['.env', 'stack.env'])('and an env file of the stack itself that leads out of it: %s', (file) => {
+                beforeEach(() => fsp.symlink(path.join(`${dir}-beside`, 'app.env'), path.join(dir, file)));
+
+                it('does not count it as one of the host when a service names it', async () => {
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), service(`env_file: [ ./${file}, own/app.env ]`));
+                    expect(await check([file])).toEqual({ refusal: null, fileKeys: ['env_file'], hostFileKeys: [], runInputs: [] });
+                    expect(await check([])).toMatchObject(file === '.env' ? { refusal: 'project .env is not a file of the repository' } : { hostFileKeys: ['env_file'] });
+                });
+
+                it('takes it as the env_file of an include', async () => {
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), `include:\n  - path: own/part.yaml\n    env_file: ${file}\n${WEB}`);
+                    expect((await check([file])).refusal).toBeNull();
+                    expect((await check(['other.env'])).refusal).toBe('include env_file in compose.yaml is not a file of the repository');
+                });
+
+                it('counts it as one of the host when it is named as a label_file', async () => {
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), service(`label_file: ${file}`));
+                    expect((await check([file])).hostFileKeys).toEqual(['label_file']);
+                });
+            });
+
+            it.each([
+                ['build', 'build: beside/app', ['build']],
+                ['build', 'build: { context: own, dockerfile: ../beside/Dockerfile }', ['build']],
+                ['profile', 'security_opt: [ "seccomp:beside/profile.json" ]', ['seccomp']],
+                ['build', 'build: { context: alias, dockerfile: ../alias/Dockerfile }', []],
+                ['profile', 'security_opt: [ "seccomp:alias/profile.json" ]', []],
+            ])('places a %s by where its links lead: %s', async (_name, line, runInputs) => {
+                await fsp.writeFile(path.join(dir, 'compose.yaml'), service(line));
+                expect(await check()).toEqual({ refusal: null, fileKeys: [], hostFileKeys: [], runInputs });
+            });
         });
 
         it('names the file and path of an include outside the project', async () => {
