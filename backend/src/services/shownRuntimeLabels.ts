@@ -192,8 +192,12 @@ export async function shownStartError(
         && !isMadeByCompose(labels, await labelsOfImage(nodeId, Image)))) message = CONTAINER_START_FAILURE;
   } catch {
     // Nothing says which stack this is, so any on the node can be the one.
-    if (anyOutsideInput(nodeId, 'unread')) message = UNREAD_START_FAILURE;
-    else if (anyOutsideInput(nodeId, 'build') || anyOutsideInput(nodeId, 'seccomp')) message = CONTAINER_START_FAILURE;
+    const canHold = (input: OutsideInput) => anyStackHolds(nodeId, input).catch((error: unknown) => {
+      console.warn('[RuntimeLabels] Could not read the stacks of the node: %s', sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return true;
+    });
+    if (await canHold('unread')) message = UNREAD_START_FAILURE;
+    else if (await canHold('build') || await canHold('seccomp')) message = CONTAINER_START_FAILURE;
   }
   return message === null ? error : Object.assign(new Error(message), { statusCode });
 }
@@ -212,14 +216,19 @@ interface ImageLayer {
   Comment: string;
 }
 
-/** Whether any stack from Git on the node, a deleted one too, can have built an image from outside its folder. */
-async function anyOutsideBuild(nodeId: number): Promise<boolean> {
-  if (anyOutsideInput(nodeId, 'build') || deletedStackBuiltFromOutside(nodeId)) return true;
+/** Whether the containers of any stack from Git on the node can hold such an input. */
+async function anyStackHolds(nodeId: number, input: OutsideInput): Promise<boolean> {
+  if (anyOutsideInput(nodeId, input)) return true;
   // A stack that nothing has read yet has no record.
   for (const stackName of await FileSystemService.getInstance(nodeId).getStacks()) {
-    if ((await deployedOutsideInputs(stackName, nodeId)).has('build')) return true;
+    if ((await deployedOutsideInputs(stackName, nodeId)).has(input)) return true;
   }
   return false;
+}
+
+/** Whether any stack from Git on the node, a deleted one too, can have built an image from outside its folder. */
+async function anyOutsideBuild(nodeId: number): Promise<boolean> {
+  return deletedStackBuiltFromOutside(nodeId) || anyStackHolds(nodeId, 'build');
 }
 
 /**

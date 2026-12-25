@@ -479,11 +479,21 @@ describe('the views of a stack that names files outside the repository', () => {
     it('gives the same reason for a start error when Docker does not say which stack the container is from', async () => {
         const { UNREAD_START_FAILURE } = await import('../helpers/gitComposeOutput');
         await forgetEveryInput();
-        const stackName = await unreadStack();
-        await correct(stackName);
-        inspectFails = true;
+        const { FileSystemService } = await import('../services/FileSystemService');
         const DockerController = (await import('../services/DockerController')).default;
-        await expect(DockerController.getInstance(nodeId).startContainer(containers[0].Id)).rejects.toMatchObject({ message: UNREAD_START_FAILURE, statusCode: 500 });
+        const expectReason = async () => {
+            inspectFails = true;
+            await expect(DockerController.getInstance(nodeId).startContainer(containers[0].Id)).rejects.toMatchObject({ message: UNREAD_START_FAILURE, statusCode: 500 });
+            inspectFails = false;
+        };
+        const stackName = await unreadStack();
+        // Nothing has read the stack yet.
+        await expectReason();
+        await correct(stackName);
+        await expectReason();
+        vi.spyOn(FileSystemService.prototype, 'getStacks').mockRejectedValue(new Error('no answer'));
+        await forgetEveryInput();
+        await expectReason();
     });
 
     /** The answer of every GET route for images, containers and what the node holds, for the listed container and its image. */
