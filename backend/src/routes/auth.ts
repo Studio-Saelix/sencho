@@ -10,6 +10,7 @@ import {
   issueMfaPendingCookie,
   clearMfaPendingCookie,
   reissueSessionAfterTokenBump,
+  signInTransaction,
 } from '../middleware/auth';
 import { authRateLimiter } from '../middleware/rateLimiters';
 import { requireLocalUserSession, requireAdmin } from '../middleware/tierGates';
@@ -23,6 +24,7 @@ import {
   MIN_PASSWORD_LENGTH,
 } from '../helpers/constants';
 import { isSecureRequest } from '../helpers/cookies';
+import { sendSignInError } from '../helpers/diskFull';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { getAuthenticationMode, isLocalLoginEnabled } from '../helpers/authenticationMode';
@@ -92,20 +94,26 @@ authRouter.post('/setup', authRateLimiter, async (req: Request, res: Response): 
 
     const passwordHash = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
     const jwtSecret = crypto.randomBytes(64).toString('hex');
-    dbSvc.updateGlobalSetting('auth_username', username);
-    dbSvc.updateGlobalSetting('auth_password_hash', passwordHash);
-    dbSvc.updateGlobalSetting('auth_jwt_secret', jwtSecret);
+    // One unit: a setup that could not finish must leave the instance ready to
+    // be set up again, not half configured with no account to sign in with.
+    signInTransaction(res, () => {
+      dbSvc.updateGlobalSettings({
+        auth_username: username,
+        auth_password_hash: passwordHash,
+        auth_jwt_secret: jwtSecret,
+      });
 
-    // Create admin user in users table
-    const adminId = dbSvc.addUser({ username, password_hash: passwordHash, role: 'admin' });
-    const admin = dbSvc.getUserById(adminId);
-    if (!admin) throw new Error('Admin user missing after setup');
+      // Create admin user in users table
+      const adminId = dbSvc.addUser({ username, password_hash: passwordHash, role: 'admin' });
+      const admin = dbSvc.getUserById(adminId);
+      if (!admin) throw new Error('Admin user missing after setup');
 
-    issueSessionCookie(res, req, admin, jwtSecret);
+      issueSessionCookie(res, req, admin, jwtSecret);
+    });
     res.json({ success: true, message: 'Setup completed successfully' });
   } catch (error) {
     console.error('Setup error:', error);
-    res.status(500).json({ error: 'Failed to complete setup' });
+    sendSignInError(res, error, 'Failed to complete setup');
   }
 });
 
@@ -162,7 +170,7 @@ authRouter.post('/login', authRateLimiter, async (req: Request, res: Response): 
     res.status(401).json({ error: 'Invalid credentials' });
   } catch (error) {
     console.error('Login error:', error);
-    res.status(500).json({ error: 'Login failed' });
+    sendSignInError(res, error, 'Login failed');
   }
 });
 
@@ -195,18 +203,20 @@ authRouter.put('/password', authMiddleware, async (req: Request, res: Response):
     }
 
     const newHash = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
-    dbSvc.updateUser(user.id, { password_hash: newHash });
-    // Keep global_settings in sync for backward compat.
-    dbSvc.updateGlobalSetting('auth_password_hash', newHash);
-    // Invalidate all other sessions for this user, then re-issue the caller's
-    // cookie so the current session survives the token-version bump.
-    dbSvc.bumpTokenVersion(user.id);
-    reissueSessionAfterTokenBump(req, res, user.id);
+    signInTransaction(res, () => {
+      dbSvc.updateUser(user.id, { password_hash: newHash });
+      // Keep global_settings in sync for backward compat.
+      dbSvc.updateGlobalSetting('auth_password_hash', newHash);
+      // Invalidate all other sessions for this user, then re-issue the caller's
+      // cookie so the current session survives the token-version bump.
+      dbSvc.bumpTokenVersion(user.id);
+      reissueSessionAfterTokenBump(req, res, user.id);
+    });
     console.log('[Auth] Password changed by:', req.user!.username);
     res.json({ success: true, message: 'Password updated successfully' });
   } catch (error) {
     console.error('[Auth] Password update error:', error);
-    res.status(500).json({ error: 'Failed to update password' });
+    sendSignInError(res, error, 'Failed to update password');
   }
 });
 

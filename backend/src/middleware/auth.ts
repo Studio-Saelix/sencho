@@ -426,6 +426,24 @@ function dropQueuedCookie(res: Response, name: string): void {
 }
 
 /**
+ * Run the writes of one sign-in or account change, including the session or
+ * challenge it issues, as one unit. When any write or the commit itself fails
+ * (a full disk can fail either), nothing is stored and the response carries
+ * only the cookies it had before, so a refused request leaves no half-made
+ * account, no used-up code and no cookie for a session that does not exist.
+ */
+export function signInTransaction<T>(res: Response, work: () => T): T {
+  const queuedCookies = res.getHeader('Set-Cookie');
+  try {
+    return DatabaseService.getInstance().transaction(work);
+  } catch (error) {
+    if (queuedCookies === undefined) res.removeHeader('Set-Cookie');
+    else res.setHeader('Set-Cookie', queuedCookies);
+    throw error;
+  }
+}
+
+/**
  * Sign a session JWT and set it as an httpOnly cookie. `remember` extends the
  * session to `REMEMBER_SESSION_MAX_AGE_MS` (30 days, "stay signed in") instead
  * of the default `SESSION_COOKIE_MAX_AGE_MS` (24h).

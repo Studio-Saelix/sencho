@@ -6024,10 +6024,16 @@ stmt.run('gitops_schema_version', '1');
      *
      * Used by FleetSync receive to keep the row replacement and the
      * received_pushed_at watermark write atomic. If either step fails, both
-     * roll back.
+     * roll back. A rollback also drops the settings cache, which may have been
+     * filled from rows that no longer exist.
      */
     public transaction<T>(fn: () => T): T {
-        return this.db.transaction(fn)();
+        try {
+            return this.db.transaction(fn)();
+        } catch (error) {
+            this.cachedGlobalSettings = null;
+            throw error;
+        }
     }
 
     // --- Stack Alerts ---
