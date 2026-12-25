@@ -19,6 +19,28 @@ describe('validateImageRef', () => {
         }
     });
 
+    it.each([
+        'web:1-', 'web:1..2', 'web:1.', 'web:1_', 'web:_x', 'web:_', 'web:a.-_b',
+        `web:${'a'.repeat(128)}`,
+        'registry.example.com:5000/team/web:1-',
+        'web:1..2@sha256:abcdef1234567890',
+        `${'a'.repeat(255)}:1`,
+    ])('accepts a tag Docker accepts: %s', (ref) => {
+        expect(validateImageRef(ref)).toBe(true);
+    });
+
+    it.each([
+        'web:', 'web:-1', 'web:--version', 'web:.1', 'web:..', 'web:1+2', 'web:1 2', 'web:$(id)', 'web:1;id',
+        `web:${'a'.repeat(129)}`,
+        'registry.example.com:5000/team/web:-1',
+        'web:@sha256:abcdef1234567890',
+        '-web:1', '--version', '--config=x:1', '-:1', ':1', '_web:1', '.web:1',
+        'web-:1', 'we..b:1', '../web:1', 'team/../web:1', 'web:1/../x', 'web:1@..',
+        `${'a'.repeat(256)}:1`,
+    ])('rejects a tag or a name that is not one: %s', (ref) => {
+        expect(validateImageRef(ref)).toBe(false);
+    });
+
     it('rejects shell-injection payloads', () => {
         const invalid = [
             '; rm -rf /',

@@ -221,6 +221,14 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     expect(logged.join('\n')).not.toContain('two words');
   });
 
+  it('scans the tags Docker accepts beyond the usual ones, in a plain stack', async () => {
+    project(service('web', 'image: web:1-') + service('job', 'image: job:1..2'));
+    expect(await gate({ overlayDir: undefined })).toMatchObject({ ok: true, violations: [] });
+    expect(scanned).toHaveLength(2);
+    const rows = (await db()).getDb().prepare('SELECT image_ref FROM vulnerability_scans WHERE stack_context = ? ORDER BY image_ref').all(stack);
+    expect(rows).toEqual([{ image_ref: 'job:1..2' }, { image_ref: 'web:1-' }]);
+  });
+
   it('sends an operation on the stack folder to Git when it is the encrypted form that cannot be read', async () => {
     const { DatabaseService } = await import('../../services/DatabaseService');
     vi.spyOn(DatabaseService.getInstance(), 'getGitSource').mockReturnValue({} as never);

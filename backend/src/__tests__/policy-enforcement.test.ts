@@ -491,6 +491,17 @@ describe('enforcePolicyPreDeploy', () => {
     expect(composeStub.listStackImages).not.toHaveBeenCalled();
   });
 
+  it.each(['web:1-', 'web:1..2'])('scans an image with the tag Docker accepts in %s', async (ref) => {
+    dbStub.getMatchingPolicy.mockReturnValue(mkPolicy());
+    trivyStub.isTrivyAvailable.mockReturnValue(true);
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: null }));
+
+    const result = await enforcePolicyForImageRefs('web', 1, [ref], { bypass: false, actor: 'u' });
+
+    expect(result).toMatchObject({ ok: true, violations: [] });
+    expect(trivyStub.scanImagePreflight.mock.calls.map(([scanned]) => scanned)).toEqual([ref]);
+  });
+
   it('fails closed on invalid supplied image refs when requested', async () => {
     dbStub.getMatchingPolicy.mockReturnValue(mkPolicy());
     trivyStub.isTrivyAvailable.mockReturnValue(true);
