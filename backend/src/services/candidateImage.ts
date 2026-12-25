@@ -73,6 +73,8 @@ export interface ProjectPlatforms {
     platform: string | null;
     /** Set when the service names no image: `image` is then the name Compose gives the one it builds. */
     generated?: true;
+    /** Set when `scale` or `deploy.replicas` is 0: an up starts no container of the service. */
+    zeroReplicas?: true;
     /** The images its `pre_start` hooks run, its own `image` included when a hook names none. */
     hooks: string[];
   }>;

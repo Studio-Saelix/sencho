@@ -1718,8 +1718,9 @@ function storedImageName(shownAs: string, stackName: string): string {
  * hold: a profile an encrypted value activates is not in the files as they are
  * stored, so the point has no captured image for it. `readProject` reads the
  * decrypted copy the rollback runs. Such a service runs the image its files
- * name, as the node holds it. A copy that cannot be read counts as a failed
- * scan, because the services it starts are then not known.
+ * name, as the node holds it. One with zero replicas does not start, so its image
+ * decides nothing. A copy that cannot be read counts as a failed scan, because
+ * the services it starts are then not known.
  */
 export async function enforcePolicyForUncapturedServices(
     stackName: string,
@@ -1735,7 +1736,7 @@ export async function enforcePolicyForUncapturedServices(
         console.warn('[Policy] The services a rollback of %s starts could not be read', sanitizeForLog(stackName));
         return null;
     });
-    const services = (project?.services ?? []).filter(({ name }) => !captured.has(name))
+    const services = (project?.services ?? []).filter(({ name, zeroReplicas }) => !zeroReplicas && !captured.has(name))
         // This call covers the image of each service, also as the variant its own hook starts.
         .map((service) => ({ ...service, hooks: service.hooks.filter((ref) => ref === service.image) }));
     if (project && services.length === 0) return pass;

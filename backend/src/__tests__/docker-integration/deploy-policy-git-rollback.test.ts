@@ -51,6 +51,8 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
   let scanned: string[];
   let critical: string[];
   let scansFail: boolean;
+  /** The images the node does not hold, which Trivy cannot read. */
+  let absent: string[];
   let logged: string[];
   /** The decrypted copies the rollback ran from. */
   let ups: string[];
@@ -143,6 +145,7 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
     stackDir = path.join(process.env.COMPOSE_DIR as string, stack);
     critical = [];
     scansFail = false;
+    absent = [];
     scanned = [];
     const image = { Id: WEB_ID, RepoDigests: [], Os: 'linux', Architecture: 'amd64' };
     const DockerController = (await import('../../services/DockerController')).default;
@@ -158,6 +161,7 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
     vi.spyOn(trivy, 'getVulnerabilityDbInfo').mockResolvedValue(null);
     vi.spyOn(trivy, 'scanImage').mockImplementation(async (ref) => {
       scanned.push(ref);
+      if (absent.includes(ref)) throw new Error('unable to find the image');
       if (scansFail) throw new Error('the scan did not finish');
       const found = critical.includes(ref) ? 1 : 0;
       return {
@@ -197,6 +201,31 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
     // The point still works once the finding is gone, and an administrator can go ahead before that.
     expect(await rollback(point, { bypass: true })).toEqual({ rolledBack: true });
     expect(ups).toHaveLength(1);
+  });
+
+  it.each([
+    ['scale', '    scale: 0\n'],
+    ['deploy.replicas', '    deploy:\n      replicas: 0\n'],
+  ])('is not decided by a further service with zero replicas, set by %s', async (_name, zero) => {
+    const point = await rollbackPoint(WEB + JOB + zero, { COMPOSE_PROFILES: 'extra' });
+    critical = ['job:1'];
+    expect(await rollback(point)).toEqual({ rolledBack: true });
+    expect(scanned).toEqual([WEB_ID]);
+    expect(ups).toHaveLength(1);
+  });
+
+  it('is not decided by an image that is missing for a service with zero replicas', async () => {
+    const point = await rollbackPoint(`${WEB}${JOB}    scale: 0\n`, { COMPOSE_PROFILES: 'extra' });
+    absent = ['job:1'];
+    expect(await rollback(point)).toEqual({ rolledBack: true });
+    expect(scanned).toEqual([WEB_ID]);
+  });
+
+  it('is refused when the image is missing for a service that starts', async () => {
+    const point = await rollbackPoint(WEB + JOB, { COMPOSE_PROFILES: 'extra' });
+    absent = ['job:1'];
+    expect(await rollback(point)).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    await expectNothingMoved(point);
   });
 
   it('judges only what its point holds when the decrypted copy starts nothing else', async () => {

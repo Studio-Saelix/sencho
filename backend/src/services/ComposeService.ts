@@ -3660,7 +3660,9 @@ export class ComposeService {
     const fromGit = await isGitProject(stackName, this.nodeId);
     let model: {
       name?: string;
-      services?: Record<string, { platform?: string; image?: string; pre_start?: unknown } | null>;
+      services?: Record<string, {
+        platform?: string; image?: string; pre_start?: unknown; scale?: number; deploy?: { replicas?: number };
+      } | null>;
       [PLATFORM_LAYER_KEY]?: unknown;
     };
     let inputs: string[] = [];
@@ -3715,6 +3717,7 @@ export class ComposeService {
           image,
           platform: shown(service?.platform || fallback),
           ...(service?.image ? {} : { generated: true as const }),
+          ...((service?.scale ?? service?.deploy?.replicas) === 0 ? { zeroReplicas: true as const } : {}),
           hooks: hookImages(service?.pre_start, image),
         };
       }),
