@@ -17,7 +17,7 @@ const enforcement = vi.hoisted(() => ({
   enforcePolicyPreDeploy: vi.fn(),
   evaluateRemoteCandidateSupport: vi.fn(),
 }));
-const docker = vi.hoisted(() => ({ repoDigests: [] as string[] }));
+const docker = vi.hoisted(() => ({ repoDigests: [] as string[], architecture: 'amd64' }));
 
 vi.mock('../services/PolicyEnforcement', async () => {
   const actual = await vi.importActual<typeof import('../services/PolicyEnforcement')>('../services/PolicyEnforcement');
@@ -27,7 +27,7 @@ vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
       getDocker: () => ({
-        getImage: () => ({ inspect: async () => ({ RepoDigests: docker.repoDigests }) }),
+        getImage: () => ({ inspect: async () => ({ RepoDigests: docker.repoDigests, Os: 'linux', Architecture: docker.architecture }) }),
       }),
     }),
   },
@@ -54,6 +54,7 @@ const OPTIONS = { bypass: false, actor: 'u' };
 beforeEach(() => {
   vi.clearAllMocks();
   docker.repoDigests = [`registry.example.com/web@${INDEX}`];
+  docker.architecture = 'amd64';
 });
 
 describe('verifyPulledCandidates', () => {
@@ -135,6 +136,23 @@ describe('verifyPulledCandidates', () => {
     });
     await verifyPulledCandidates('web', 1, CANDIDATES, OPTIONS);
     expect(enforcement.enforcePolicyForImageRefs).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['nothing when the node starts the variant that was evaluated', INDEX, 'arm64', ['web'], undefined],
+    ['the variant the node starts when it is another', INDEX, 'amd64', ['web'], [null]],
+    ['the variant of the service and the one the node starts when the tag moved', MOVED, 'amd64', ['web'], ['linux/arm64', null]],
+    ['a moved image once when both are the same variant', MOVED, 'arm64', ['web'], ['linux/arm64']],
+    ['only the variant the node starts when no service runs the image', MOVED, 'amd64', undefined, [null]],
+  ])('evaluates for a hook %s', async (_name, digest, architecture, services, platforms) => {
+    docker.repoDigests = [`registry.example.com/web@${digest}`];
+    docker.architecture = architecture;
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+
+    await verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform: 'linux/arm64', hookVariant: 'linux/arm64', services }], OPTIONS);
+
+    const read = enforcement.enforcePolicyForImageRefs.mock.calls[0]?.[3].projectPlatforms;
+    expect((await read?.())?.services.map((service: { platform: string | null }) => service.platform)).toEqual(platforms);
   });
 
   it('does nothing when the gate evaluated no candidate', async () => {

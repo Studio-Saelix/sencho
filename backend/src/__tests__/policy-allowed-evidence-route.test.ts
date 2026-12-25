@@ -92,7 +92,7 @@ beforeAll(async () => {
     stderr: '', code: 0, timedOut: false,
   });
   vi.spyOn(ComposeService.prototype, 'projectPlatforms').mockResolvedValue({
-    services: [{ name: 'web', image: 'nginx:1', platform: null }], fallback: null,
+    services: [{ name: 'web', image: 'nginx:1', platform: null, hooks: [] }], fallback: null,
   });
   deploySpy = vi.spyOn(ComposeService.prototype, 'deployStack').mockResolvedValue({ recoveryId: null, deployedGenerationId: null, gitopsOperationId: null });
 

@@ -52,7 +52,7 @@ describe('BlueprintService.deployLocal gate', () => {
         vi.spyOn(svc as unknown as { applyLocalUnderLock: () => Promise<{ ran: boolean }> }, 'applyLocalUnderLock')
             .mockResolvedValue({ ran: true });
         vi.spyOn(console, 'error').mockImplementation(() => undefined);
-        const platforms = { services: [{ name: 'web', image: 'nginx:1.27', platform: 'linux/arm64' }], fallback: 'linux/arm64' };
+        const platforms = { services: [{ name: 'web', image: 'nginx:1.27', platform: 'linux/arm64', hooks: [] }], fallback: 'linux/arm64' };
         const read = vi.spyOn(ComposeService.prototype, 'projectPlatformsForContent').mockResolvedValue(platforms);
 
         const blueprint = { id: 5, name: 'bp-web', compose_content: 'services:\n  web:\n    image: nginx:1.27\n' };

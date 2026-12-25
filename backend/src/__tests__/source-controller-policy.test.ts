@@ -288,7 +288,7 @@ describe('SourceController automatic acceptance', () => {
         evaluateCandidatePolicy.mockResolvedValue({ status: 'allowed' });
         spyOnReconcile().mockResolvedValue({ outcome: 'candidate_already_fetched', reason: 'ok', nextAction: 'none' });
         spyOnDispatch();
-        const platforms = { services: [{ name: 'web', image: 'web:1', platform: 'linux/arm64' }], fallback: 'linux/arm64' };
+        const platforms = { services: [{ name: 'web', image: 'web:1', platform: 'linux/arm64', hooks: [] }], fallback: 'linux/arm64' };
         const read = vi.spyOn(GitSourceService.getInstance(), 'stagedCandidatePlatforms').mockResolvedValue(platforms);
 
         controller.start();

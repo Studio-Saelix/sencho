@@ -85,7 +85,7 @@ import {
   type FsWorkLeaseLike,
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { isKnownPlatform, type ProjectPlatforms, type ProjectPlatformSource } from './candidateImage';
+import { HIDDEN_PLATFORM, hookImages, isKnownPlatform, type ProjectPlatforms, type ProjectPlatformSource } from './candidateImage';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -3632,8 +3632,8 @@ export class ComposeService {
    * from Git it names none, because Compose reads the copy without the rules a
    * stack from Git has, and a file outside the repository can name them. For a
    * decrypted copy or a prepared invocation it names none either. For those and
-   * for every project from Git, a platform that is not a known name is a failure
-   * that does not repeat it.
+   * for every project from Git, a platform that is not a known name is replaced
+   * by one that says only that.
    */
   public async projectPlatforms(stackName: string, source?: ProjectPlatformSource): Promise<ProjectPlatforms> {
     const captured = source && 'project' in source ? source.project : undefined;
@@ -3647,7 +3647,7 @@ export class ComposeService {
     const fromGit = await isGitProject(stackName, this.nodeId);
     let model: {
       name?: string;
-      services?: Record<string, { platform?: string; image?: string } | null>;
+      services?: Record<string, { platform?: string; image?: string; pre_start?: unknown } | null>;
       [PLATFORM_LAYER_KEY]?: unknown;
     };
     let inputs: string[] = [];
@@ -3690,29 +3690,27 @@ export class ComposeService {
     await captured?.assertInputs(inputs);
     const fallback = model[PLATFORM_LAYER_KEY];
     if (typeof fallback !== 'string') throw new Error('the default platform of the project could not be read');
-    const services = Object.entries(model.services ?? {});
-    if ((overlayDir || prepared || fromGit)
-      && [fallback, ...services.map(([, service]) => service?.platform)].some((value) => value && !isKnownPlatform(value))) {
-      throw new Error('the project names a platform Sencho does not know');
-    }
+    const hides = Boolean(overlayDir || prepared || fromGit);
+    const shown = (platform: string | undefined) =>
+      (platform && hides && !isKnownPlatform(platform) ? HIDDEN_PLATFORM : platform || null);
     return {
-      services: services.map(([name, service]) => ({
-        name,
+      services: Object.entries(model.services ?? {}).map(([name, service]) => {
         // The name Compose gives an image it builds for a service that names none.
-        image: service?.image || `${model.name ?? stackName}-${name}`,
-        platform: service?.platform || fallback || null,
-      })),
-      fallback: fallback || null,
+        const image = service?.image || `${model.name ?? stackName}-${name}`;
+        return { name, image, platform: shown(service?.platform || fallback), hooks: hookImages(service?.pre_start, image) };
+      }),
+      fallback: shown(fallback),
     };
   }
 
-  /** The platform of each service, by service name, from `projectPlatforms`. */
+  /** The platform of each service, by service name, and whether a hook of the project runs its image too, from `projectPlatforms`. */
   public async servicePlatforms(
     stackName: string,
     source?: ProjectPlatformSource,
-  ): Promise<Map<string, string | null>> {
+  ): Promise<Map<string, { platform: string | null; hook: boolean }>> {
     const { services } = await this.projectPlatforms(stackName, source);
-    return new Map(services.map(({ name, platform }) => [name, platform]));
+    const hookRefs = new Set(services.flatMap(({ hooks }) => hooks));
+    return new Map(services.map(({ name, image, platform }) => [name, { platform, hook: hookRefs.has(image) }]));
   }
 
   /**

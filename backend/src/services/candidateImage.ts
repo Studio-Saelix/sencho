@@ -19,7 +19,9 @@
 import { classifyReferenceKind } from './imageReferenceKind';
 import DockerController from './DockerController';
 import { RegistryService } from './RegistryService';
-import { parseImageRef, resolveRegistryImageDigestForPlatform, type RegistryCredentials } from './registry-api';
+import {
+  configIdForLocalBuild, parseImageRef, resolveRegistryImageDigestForPlatform, selectLocalRepoDigests, type RegistryCredentials,
+} from './registry-api';
 import { mapRegistryFailure } from './gitops/registryFailure';
 import { evidenceStateForFailureClass } from './securityEvidence';
 import { readNodePlatform, type NodePlatform } from './gitops/effectiveArtifactContext';
@@ -65,9 +67,26 @@ export type CandidateResolution =
 
 /** What Compose runs for a project, one entry per service. Null leaves the platform to the daemon. */
 export interface ProjectPlatforms {
-  services: Array<{ name: string; image: string; platform: string | null }>;
-  /** The platform of an image that belongs to no service, a `pre_start` hook's for example. */
+  services: Array<{
+    name: string;
+    image: string;
+    platform: string | null;
+    /** The images its `pre_start` hooks run, its own `image` included when a hook names none. */
+    hooks: string[];
+  }>;
+  /**
+   * The platform an image that belongs to no service is pulled for. A hook's
+   * container does not run as it: Compose names no platform there, so Docker
+   * starts the variant it picks from those the node holds.
+   */
   fallback: string | null;
+}
+
+/** The images the `pre_start` hooks of a rendered service run. A hook without one runs `ownImage`. */
+export function hookImages(preStart: unknown, ownImage: string): string[] {
+  if (!Array.isArray(preStart)) return [];
+  return [...new Set(preStart.map((hook: { image?: unknown } | null) =>
+    (typeof hook?.image === 'string' && hook.image ? hook.image : ownImage)))];
 }
 
 /** A project to read the platforms of, when it is not the one in the stack folder. */
@@ -169,11 +188,14 @@ export async function nodePlatformFor(nodeId: number): Promise<NodePlatform | nu
   return readNodePlatform(nodeId);
 }
 
-const PLATFORM_OS_NAMES: ReadonlySet<string> = new Set(['linux', 'windows', 'darwin', 'freebsd']);
+const PLATFORM_OS_NAMES: ReadonlySet<string> = new Set(['linux', 'windows', 'darwin', 'freebsd', 'wasi']);
 
 const PLATFORM_ARCHITECTURES: ReadonlySet<string> = new Set([
-  'amd64', '386', 'arm', 'arm64', 'loong64', 'mips', 'mipsle', 'mips64', 'mips64le', 'ppc64', 'ppc64le', 'riscv64', 's390x',
+  'amd64', '386', 'arm', 'arm64', 'loong64', 'mips', 'mipsle', 'mips64', 'mips64le', 'ppc64', 'ppc64le', 'riscv64', 's390x', 'wasm',
 ]);
+
+/** Stands for a platform that must not be shown. No platform is written like this. */
+export const HIDDEN_PLATFORM = '(hidden)';
 
 /**
  * Whether every part of a platform is a name Sencho knows, so that showing it
@@ -185,7 +207,7 @@ export function isKnownPlatform(value: string): boolean {
   const [architecture, variant, ...rest] = parts;
   return rest.length === 0
     && (architecture === undefined || PLATFORM_ARCHITECTURES.has(toOciArchitecture(architecture)))
-    && (variant === undefined || /^v\d$/.test(variant));
+    && (variant === undefined || /^v?\d$/.test(variant));
 }
 
 /**
@@ -208,6 +230,7 @@ export function effectiveServicePlatform(
 ): { ok: true; platform: NodePlatform | null } | { ok: false; reason: string } {
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (value === '') return { ok: true, platform: nodePlatform };
+  if (value === HIDDEN_PLATFORM) return { ok: false, reason: 'the project names a platform Sencho does not know' };
   const parts = value.split('/').filter((part) => part !== '');
   if (parts.length === 0 || parts.length > 3) {
     return { ok: false, reason: `the service platform "${value}" is not a valid os/architecture label` };
@@ -223,7 +246,7 @@ export function effectiveServicePlatform(
   if (!os || !architecture) {
     return { ok: false, reason: `the service platform "${value}" has no operating system or architecture` };
   }
-  const platform = canonicalNodePlatform({ os, architecture, ...(variant ? { variant } : {}) });
+  const platform = canonicalNodePlatform({ os, architecture, ...(variant ? { variant: variant.replace(/^(?=\d$)/, 'v') } : {}) });
   if (!platform.os || !platform.architecture) {
     return { ok: false, reason: `the service platform "${value}" has no operating system or architecture` };
   }
@@ -274,6 +297,24 @@ export async function localImageExists(
     return platform.variant === undefined;
   } catch {
     return false;
+  }
+}
+
+/**
+ * What the node holds under `ref`: the variant Docker starts when no platform
+ * is named, and the registry digests of the image. Null when it holds none. A
+ * daemon that does not answer leaves both empty, which proves nothing.
+ */
+export async function heldImage(nodeId: number, ref: string): Promise<{ platform: string | null; digests: string[] } | null> {
+  try {
+    const info = await DockerController.getInstance(nodeId).getDocker().getImage(ref).inspect();
+    const parsed = parseImageRef(ref);
+    return {
+      platform: imagePlatformLabel(info),
+      digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
+    };
+  } catch (error) {
+    return (error as { statusCode?: number }).statusCode === 404 ? null : { platform: null, digests: [] };
   }
 }
 

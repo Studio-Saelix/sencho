@@ -86,7 +86,7 @@ vi.mock('../services/candidateImage', async () => {
 });
 
 import { enforcePolicyForImageRefs, enforcePolicyPreDeploy, evaluateCandidatePolicy } from '../services/PolicyEnforcement';
-import { evaluatedDeployCandidateVerification } from '../helpers/policyGate';
+import { evaluatedDeployCandidateVerification, PulledCandidateBlockedError } from '../helpers/policyGate';
 
 function mkPolicy(overrides: Partial<ScanPolicy> = {}): ScanPolicy {
   return {
@@ -179,12 +179,13 @@ beforeEach(() => {
 /** What Compose answers for the model of this test, with `fallback` as the project's default platform. */
 async function projectPlatforms(fallback: string | null) {
   const model = await models.build();
-  const services = (model?.renderable ? model.services : []) as Array<{ name: string; declaredImage: string | null; platform?: string | null }>;
+  const services = (model?.renderable ? model.services : []) as Array<{ name: string; declaredImage: string | null; platform?: string | null; hooks?: string[] }>;
   return {
     services: services.map((spec) => ({
       name: spec.name,
       image: spec.declaredImage ?? `${model.projectName ?? 'web'}-${spec.name}`,
       platform: spec.platform || fallback,
+      hooks: spec.hooks ?? [],
     })),
     fallback,
   };
@@ -1745,7 +1746,7 @@ describe('the default platform of the project', () => {
     expect(trivyStub.scanImagePreflight.mock.calls).toEqual([[ref, 1, 'web', { platform: 'linux/arm64' }]]);
   });
 
-  it('covers an image no service declares, and the pull asks for that variant', async () => {
+  it('is the variant the pull of an image no service declares asks for', async () => {
     composeStub.listStackImages.mockResolvedValue(['registry.example.com/hook:1']);
 
     const result = await gate('compose');
@@ -1765,7 +1766,7 @@ describe('the default platform of the project', () => {
   });
 
   it('is read from the project the operation names, for references supplied without a model', async () => {
-    const own = vi.fn(async () => ({ services: [{ name: 'web', image: REF, platform: 'linux/386' }], fallback: null }));
+    const own = vi.fn(async () => ({ services: [{ name: 'web', image: REF, platform: 'linux/386', hooks: [] }], fallback: null }));
 
     await enforcePolicyForImageRefs('web', 1, [REF], { bypass: false, actor: 'u', imageSource: 'compose', projectPlatforms: own });
     await evaluateCandidatePolicy('web', 1, [REF], { bypass: false, actor: 'u', projectPlatforms: own });
@@ -1829,6 +1830,182 @@ describe('the default platform of the project', () => {
       expect(result.violations[0].error).toContain('is not a valid os/architecture label');
       expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
     });
+  });
+});
+
+/**
+ * Compose creates the container of a `pre_start` hook without a platform, so
+ * Docker starts the variant it picks among those the node holds. Here the node
+ * is amd64 and its variant is the one the policy refuses.
+ */
+describe('the image of a hook', () => {
+  const REF = 'registry.example.com/web:latest';
+  const HOOK = 'registry.example.com/hook:1';
+  const NODE = 'linux/amd64';
+  const ARM = 'linux/arm64';
+  /** What the node holds under each reference: the variants, and the digest of their index. */
+  let node: Map<string, { variants: string[]; index: string }>;
+  let refused: string;
+
+  /** Docker starts the variant of the node when it holds it, else the one it holds. */
+  const started = (ref: string) => {
+    const variants = node.get(ref)?.variants ?? [];
+    return variants.includes(NODE) ? NODE : variants[0];
+  };
+  const scan = async (ref: string, _nodeId: number, _stack: string, options?: { platform?: string }) =>
+    mkScan((options?.platform ?? started(ref)) === refused ? { highest_severity: 'CRITICAL', critical_count: 1 } : {});
+  const spec = (name: string, image: string, more: Record<string, unknown> = {}) => ({
+    name, declaredImage: image, hasBuild: false, pullPolicy: null, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false, ...more,
+  });
+  const project = (services: Array<ReturnType<typeof spec>>, fallback: string | null, refs: string[]) => {
+    modelWith(services);
+    composeStub.projectPlatforms.mockImplementation(async () => projectPlatforms(fallback));
+    composeStub.listStackImages.mockResolvedValue(refs);
+  };
+  /** The gate, then the pull, then the check of what the pull left. */
+  const operation = async (
+    imageSource: 'registry' | 'compose' | 'installed',
+    pull: () => void = () => undefined,
+  ): Promise<string> => {
+    const options = { bypass: false, actor: 'u' };
+    const result = await enforcePolicyPreDeploy('web', 1, { ...options, imageSource });
+    if (!result.ok) return 'refused before the pull';
+    pull();
+    try {
+      await evaluatedDeployCandidateVerification('web', 1, result.evaluatedCandidates, options)?.verifyPulled?.();
+      return 'started';
+    } catch (error) {
+      if (!(error instanceof PulledCandidateBlockedError)) throw error;
+      return 'refused after the pull';
+    }
+  };
+
+  beforeEach(() => {
+    node = new Map();
+    refused = NODE;
+    dockerStub.inspect.mockImplementation(async () => {
+      const ref: string = dockerStub.getImage.mock.lastCall?.[0];
+      const held = node.get(ref);
+      if (!held) throw Object.assign(new Error('no such image'), { statusCode: 404 });
+      const [Os, Architecture] = started(ref).split('/');
+      return { Os, Architecture, RepoDigests: [`${ref.replace(/[:@].*$/, '')}@${held.index}`] };
+    });
+    candidates.localImageExists.mockImplementation(async (_nodeId: number, ref: string, platform?: { os: string; architecture: string } | null) =>
+      (platform ? node.get(ref)?.variants.includes(`${platform.os}/${platform.architecture}`) ?? false : node.has(ref)));
+    candidates.localImagePlatform.mockImplementation(async (_nodeId: number, ref: string) => started(ref) ?? null);
+    candidates.resolve.mockImplementation(async (_nodeId: number, ref: string, platform: { os: string; architecture: string }) => ({
+      ...CANDIDATE_RESOLUTION, ref, platform: `${platform.os}/${platform.architecture}`,
+    }));
+    trivyStub.scanImagePreflight.mockImplementation(scan);
+  });
+
+  describe('that no service runs, in a project with a default platform', () => {
+    const NEW_INDEX = OTHER_DIGEST;
+    const holds = (...variants: string[]) => ({ variants, index: INDEX });
+
+    beforeEach(() => {
+      project([spec('web', REF, { hooks: [HOOK] })], ARM, [REF, HOOK]);
+      node.set(REF, holds(ARM));
+    });
+
+    it.each([
+      ['compose', 'only the variant of the node', holds(NODE), 'refused before the pull'],
+      ['compose', 'both variants', holds(NODE, ARM), 'refused before the pull'],
+      ['compose', 'only the default variant', holds(ARM), 'started'],
+      ['installed', 'both variants', holds(NODE, ARM), 'refused before the pull'],
+      ['installed', 'only the default variant', holds(ARM), 'started'],
+      ['registry', 'the variant of the node of the image the tag names', holds(NODE), 'refused before the pull'],
+    ] as const)('is judged as the variant the node holds (%s, %s)', async (imageSource, _name, held, outcome) => {
+      node.set(HOOK, { ...held });
+      expect(await operation(imageSource)).toBe(outcome);
+    });
+
+    it.each([
+      ['compose', null, [ARM], 'started'],
+      ['compose', null, [NODE, ARM], 'refused after the pull'],
+      ['registry', null, [ARM], 'started'],
+      ['registry', null, [NODE, ARM], 'refused after the pull'],
+      ['registry', NODE, [ARM], 'started'],
+      ['registry', NODE, [NODE, ARM], 'refused after the pull'],
+    ] as const)('is judged again as the variant the pull leaves (%s, held %s, then %s)', async (imageSource, held, left, outcome) => {
+      if (held) node.set(HOOK, { variants: [held], index: NEW_INDEX });
+      expect(await operation(imageSource, () => node.set(HOOK, holds(...left)))).toBe(outcome);
+    });
+
+    it('is judged the same when it is named by digest', async () => {
+      const pinned = `registry.example.com/hook@${INDEX}`;
+      project([spec('web', REF, { hooks: [pinned] })], ARM, [REF, pinned]);
+      node.set(pinned, holds(NODE));
+      expect(await operation('registry')).toBe('refused before the pull');
+      expect(await operation('compose')).toBe('refused before the pull');
+    });
+
+    it('is still judged after the pull when a scan that failed before it is accepted', async () => {
+      dbStub.getGlobalSettings.mockReturnValue({ security_scan_failure: 'allow' });
+      trivyStub.scanImagePreflight.mockImplementation(async (ref: string, nodeId: number, stack: string, options?: { scanRef?: string; platform?: string }) => {
+        if (options?.scanRef) throw new Error('scanner stopped');
+        return scan(ref, nodeId, stack, options);
+      });
+      expect(await operation('registry', () => node.set(HOOK, holds(NODE, ARM)))).toBe('refused after the pull');
+    });
+
+    it('is judged for references supplied without a model', async () => {
+      node.set(HOOK, holds(NODE));
+      const read = async () => projectPlatforms(ARM);
+      const result = await enforcePolicyForImageRefs('web', 1, [HOOK], {
+        bypass: false, actor: 'u', imageSource: 'compose', projectPlatforms: read,
+      });
+      expect(result.ok).toBe(false);
+      expect(await evaluateCandidatePolicy('web', 1, [HOOK], { bypass: false, actor: 'u', projectPlatforms: read }))
+        .toMatchObject({ status: 'blocked' });
+    });
+  });
+
+  describe.each([
+    ['the platform of the service', ARM, null],
+    ['the default platform of the project', undefined, ARM],
+  ])('that a service runs too, with %s', (_name, platform, fallback) => {
+    const arrangements = {
+      'its own service': () => project([spec('web', REF, { platform, hooks: [REF] })], fallback, [REF]),
+      'another service': () => project([spec('web', REF, { platform }), spec('api', HOOK, { platform, hooks: [REF] })], fallback, [REF, HOOK]),
+    };
+
+    describe.each(Object.entries(arrangements))('(%s)', (_which, arrange) => {
+      beforeEach(() => {
+        arrange();
+        node.set(HOOK, { variants: [ARM], index: INDEX });
+      });
+
+      it.each(['compose', 'installed'] as const)('is judged as the variant the node holds as well (%s)', async (imageSource) => {
+        node.set(REF, { variants: [NODE, ARM], index: INDEX });
+        expect(await operation(imageSource)).toBe('refused before the pull');
+        node.set(REF, { variants: [ARM], index: INDEX });
+        expect(await operation(imageSource)).toBe('started');
+      });
+
+      it.each(['compose', 'registry'] as const)('is judged as the variant the pull leaves as well (%s)', async (imageSource) => {
+        expect(await operation(imageSource, () => node.set(REF, { variants: [NODE, ARM], index: INDEX }))).toBe('refused after the pull');
+        node.delete(REF);
+        expect(await operation(imageSource, () => node.set(REF, { variants: [ARM], index: INDEX }))).toBe('started');
+      });
+
+      it.each(['compose', 'registry', 'installed'] as const)('is refused for the variant of the service too (%s)', async (imageSource) => {
+        refused = ARM;
+        node.set(REF, { variants: [NODE, ARM], index: INDEX });
+        expect(await operation(imageSource)).toBe('refused before the pull');
+      });
+    });
+  });
+
+  it('is evaluated once when the service and the hook run the same variant', async () => {
+    refused = 'none';
+    project([spec('web', REF, { hooks: [REF] })], null, [REF]);
+    node.set(REF, { variants: [NODE], index: INDEX });
+    for (const imageSource of ['compose', 'installed', 'registry'] as const) {
+      trivyStub.scanImagePreflight.mockClear();
+      expect(await operation(imageSource)).toBe('started');
+      expect(trivyStub.scanImagePreflight).toHaveBeenCalledTimes(1);
+    }
   });
 });
 

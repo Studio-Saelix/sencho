@@ -46,8 +46,11 @@ export interface CapturedImageTarget {
   unproven?: string;
 }
 
-/** The platform Compose gives each service; null when the daemon picks. */
-export type ServicePlatforms = Map<string, string | null>;
+/**
+ * The platform Compose gives each service; null when the daemon picks. `hook`
+ * says that a `pre_start` hook runs the image too, where the daemon always picks.
+ */
+export type ServicePlatforms = Map<string, { platform: string | null; hook: boolean }>;
 
 interface LocalImage {
   Id?: string;
@@ -187,13 +190,14 @@ function provenNames(nodeId: number, image: CapturedImageIdentity): string[] {
 /**
  * Name one captured image for the gate. `servicePlatforms` answers for the
  * files the restore will start from; it is asked only when the node holds
- * several variants of this image, because one variant is its own proof.
+ * several variants of this image, because one variant is its own proof. A
+ * second target is the variant a hook of the service runs, when it is another.
  */
 export async function describeCapturedImage(
   nodeId: number,
   image: CapturedImageIdentity,
   servicePlatforms: () => Promise<ServicePlatforms>,
-): Promise<CapturedImageTarget> {
+): Promise<CapturedImageTarget[]> {
   const names = provenNames(nodeId, image);
   const target: CapturedImageTarget = {
     ref: await localScanRef(nodeId, image.imageId, image.repoDigest),
@@ -202,35 +206,34 @@ export async function describeCapturedImage(
   };
   try {
     const local = await inspectLocalImage(nodeId, image.imageId);
-    if (!local || !coversSeveralPlatforms(local)) return target;
+    if (!local || !coversSeveralPlatforms(local)) return [target];
     const held = await heldVariants(nodeId, image.imageId);
-    if (held && held.length <= 1) return target;
+    if (held && held.length <= 1) return [target];
 
     const platforms = await servicePlatforms();
     const requested = platforms.get(image.serviceName);
     if (requested === undefined) throw new Error('the service is not in the project being restored');
     // With no platform named, the daemon starts the variant it also reads by default.
-    if (!requested) return target;
-    const effective = effectiveServicePlatform(requested, await nodePlatformFor(nodeId));
+    if (!requested.platform) return [target];
+    const effective = effectiveServicePlatform(requested.platform, await nodePlatformFor(nodeId));
     if (!effective.ok) throw new Error(effective.reason);
     const { platform } = effective;
     const wanted = platform
       ? platformCacheKey([platform.os, platform.architecture, platform.variant].filter(Boolean).join('/'))
       : null;
     if (!wanted) throw new Error('this node did not report its platform');
-    if (wanted === imagePlatformLabel(local)) return target;
+    if (wanted === imagePlatformLabel(local)) return [target];
     if (held && !held.includes(wanted)) throw new Error(`this node does not hold its ${wanted} variant`);
-    return {
-      ...target,
-      ref: registryRef(local, image.imageId, image.repoDigest, names),
-      platform: wanted,
-    };
+    return [
+      { ...target, ref: registryRef(local, image.imageId, image.repoDigest, names), platform: wanted },
+      ...(requested.hook ? [target] : []),
+    ];
   } catch (error) {
-    return {
+    return [{
       ...target,
       unproven: `The platform variant service "${image.serviceName}" would run could not be established: `
         + getErrorMessage(error, 'unknown'),
-    };
+    }];
   }
 }
 
@@ -362,10 +365,10 @@ export async function resolveHeldImageTargets(
   for (const { serviceName, declaredImageRef, replicas } of services) {
     for (const { imageId, repoDigest, imageRef } of replicas) {
       if (!imageId?.trim()) continue;
-      const image = await describeCapturedImage(
+      const described = await describeCapturedImage(
         row.node_id, { serviceName, imageId, repoDigest, imageRef, declaredImageRef }, servicePlatforms,
       );
-      images.set(JSON.stringify(image), image);
+      for (const image of described) images.set(JSON.stringify(image), image);
     }
   }
   if (images.size === 0 && services.some((s) => s.scale > 0)) {

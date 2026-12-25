@@ -36,6 +36,8 @@ describe.skipIf(!composeAvailable())('the platform a captured project runs on', 
   let nodeId: number;
   let count = 0;
   let stack: string;
+  /** The variant of every image `judged` named last. */
+  let variants: Array<string | null>;
 
   const write = (rel: string, content: string) => {
     const target = path.join(base, stack, rel);
@@ -67,7 +69,8 @@ describe.skipIf(!composeAvailable())('the platform a captured project runs on', 
     expect(fs.readdirSync(path.join(base, stack), { recursive: true })).toEqual(before);
     expect(leftovers()).toEqual(kept);
     if (!result.ok) throw new Error(result.error);
-    const [{ platform, unproven }] = result.images;
+    const [{ platform, unproven }, ...others] = result.images;
+    variants = [platform, ...others.map((image) => image.platform)];
     return { platform, unproven };
   }
 
@@ -128,9 +131,28 @@ describe.skipIf(!composeAvailable())('the platform a captured project runs on', 
       expect(await judged(await capture())).toMatchObject({ unproven: expect.any(String) });
     });
 
+    it.each([
+      ['its own service', { web: ['web:1'] }],
+      ['another service', { api: ['web:1'] }],
+    ])('leaves the image of a hook of %s to the node, next to the variant of the service', async (_name, hooks: Record<string, string[]>) => {
+      const { ComposeService } = await import('../../services/ComposeService');
+      const read = vi.spyOn(ComposeService.prototype, 'projectPlatforms').mockResolvedValue({
+        services: ['web', 'api'].map((name) => ({ name, image: `${name}:1`, platform: 'linux/386', hooks: hooks[name] ?? [] })),
+        fallback: 'linux/386',
+      });
+      write('compose.yaml', web());
+      await judged(await capture());
+      expect(variants).toEqual(['linux/386', null]);
+      read.mockResolvedValue({ services: [{ name: 'web', image: 'web:1', platform: 'linux/amd64', hooks: ['web:1'] }], fallback: null });
+      await judged(await capture());
+      expect(variants).toEqual([null]);
+    });
+
     it('for a service restore follows the files Compose picks for the live project', async () => {
       const { ComposeService } = await import('../../services/ComposeService');
-      const live = async () => Object.fromEntries(await ComposeService.getInstance(nodeId).servicePlatforms(stack));
+      const live = async () => Object.fromEntries(
+        [...await ComposeService.getInstance(nodeId).servicePlatforms(stack)].map(([name, { platform }]) => [name, platform]),
+      );
       write('compose.yaml', web());
       write('.env', FALSE_LINE);
       expect(await live()).toEqual({ web: null });

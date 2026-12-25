@@ -13,7 +13,9 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from '../services/registry-api';
+import { heldImage } from '../services/candidateImage';
+import { platformCacheKey } from '../services/gitops/platformNames';
+import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
 import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry';
 import { getErrorMessage } from '../utils/errors';
@@ -308,6 +310,10 @@ export class PulledCandidateBlockedError extends Error {
  * again as that same variant. That is the only reliable boundary: after a pull the
  * image store can hold several children of one index, and it does not record
  * which one Compose will select.
+ *
+ * A `pre_start` hook is the exception: Compose names no platform for it, so what
+ * Docker picks from the images the node holds now is what the hook starts. That
+ * variant is evaluated here unless the gate already did.
  */
 export async function verifyPulledCandidates(
   stackName: string,
@@ -316,36 +322,34 @@ export async function verifyPulledCandidates(
   options: PolicyEnforcementOptions,
 ): Promise<void> {
   if (!candidates || candidates.length === 0) return;
-  const docker = DockerController.getInstance(nodeId).getDocker();
-  const moved: EvaluatedCandidate[] = [];
-  for (const candidate of candidates) {
-    const parsed = parseImageRef(candidate.ref);
-    if (!parsed) continue;
-    let digests: string[] = [];
-    try {
-      const info = (await docker.getImage(candidate.ref).inspect()) as {
-        RepoDigests?: string[];
-        Id?: string;
-        Identity?: unknown;
-        Descriptor?: unknown;
-        Parent?: unknown;
-      };
-      digests = selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info));
-    } catch {
-      // The image is not on the node after a pull that was supposed to fetch it,
-      // so it certainly is not provably the one that was scanned.
-      digests = [];
-    }
-    const expected = new Set([candidate.indexDigest.toLowerCase(), candidate.platformDigest.toLowerCase()]);
-    if (!digests.some((digest) => expected.has(digest.toLowerCase()))) moved.push(candidate);
+  const checks: Array<{ ref: string; platform: string | null }> = [];
+  for (const ref of new Set(candidates.map((candidate) => candidate.ref))) {
+    if (!parseImageRef(ref)) continue;
+    // An image that is not on the node after a pull that was supposed to fetch
+    // it certainly is not provably the one that was scanned.
+    const held = await heldImage(nodeId, ref);
+    const digests = new Set(held?.digests.map((digest) => digest.toLowerCase()));
+    const evaluated = candidates.filter((candidate) => candidate.ref === ref);
+    const moved = evaluated.filter(({ indexDigest, platformDigest }) =>
+      !digests.has(indexDigest.toLowerCase()) && !digests.has(platformDigest.toLowerCase()));
+    // An image only a hook runs has no service, and no variant of its own to check again.
+    const again = moved
+      .filter(({ hookVariant, services }) => !hookVariant || (services ?? []).length > 0)
+      .map(({ platform }) => platform ?? null);
+    const hookCovered = evaluated.every(({ hookVariant }) => !hookVariant)
+      || again.some((platform) => platform === null || platformCacheKey(platform) === held?.platform)
+      || evaluated.some((candidate) => !moved.includes(candidate)
+        && candidate.hookVariant !== undefined && platformCacheKey(candidate.hookVariant) === held?.platform);
+    if (!hookCovered) again.push(null);
+    checks.push(...again.map((platform) => ({ ref, platform })));
   }
-  if (moved.length === 0) return;
-  const movedRefs = [...new Set(moved.map((candidate) => candidate.ref))];
+  if (checks.length === 0) return;
+  const checkedRefs = [...new Set(checks.map(({ ref }) => ref))];
   console.warn(
-    '[Policy] Pulled image digest differs from the evaluated candidate for %s; re-evaluating the pulled image(s): %s',
-    sanitizeForLog(stackName), sanitizeForLog(movedRefs.join(', ')),
+    '[Policy] The pull for %s left an image the gate did not evaluate; evaluating: %s',
+    sanitizeForLog(stackName), sanitizeForLog(checkedRefs.join(', ')),
   );
-  const gate = await enforcePolicyForImageRefs(stackName, nodeId, movedRefs, {
+  const gate = await enforcePolicyForImageRefs(stackName, nodeId, checkedRefs, {
     ...options,
     // It lives on the node now, so it is scanned as one; `pulledCandidate` keeps
     // the candidate vocabulary, so an unattended update is still held by the
@@ -353,7 +357,7 @@ export async function verifyPulledCandidates(
     imageSource: 'installed',
     pulledCandidate: true,
     projectPlatforms: async () => ({
-      services: moved.map(({ ref, platform }) => ({ name: ref, image: ref, platform: platform ?? null })),
+      services: checks.map(({ ref, platform }) => ({ name: ref, image: ref, platform, hooks: [] })),
       fallback: null,
     }),
   });

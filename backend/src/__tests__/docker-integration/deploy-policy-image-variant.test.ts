@@ -45,6 +45,7 @@ vi.mock('../../services/candidateImage', async (importOriginal) => ({
   nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
   localImageExists: async () => true,
   localImagePlatform: async () => 'linux/amd64',
+  heldImage: async () => ({ platform: 'linux/amd64', digests: [DIGEST] }),
   resolveCandidateImage: async (_nodeId: number, ref: string, platform: { os: string; architecture: string }) => {
     const label = `${platform.os}/${platform.architecture}`;
     resolved.push(`${ref} ${label}`);
@@ -187,11 +188,44 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
     expect({ resolved: [...resolved], scanned }).toEqual({ resolved: [], scanned: ['linux/arm64'] });
   });
 
-  it.skipIf(!composeKnowsHooks())('is the one of the project for the image of a hook', async () => {
-    write('compose.yaml', web(...HOOK));
-    write('.env', SETTING);
-    await gate('registry');
-    expect([...resolved].sort()).toEqual(['hook:1 linux/arm64', 'web:1 linux/arm64']);
+  describe('for a hook', () => {
+    const hook = (...lines: string[]) => ['pre_start:', '  - command: ["true"]', ...lines.map((line) => `    ${line}`)];
+    const own = ['image: hook:1'];
+
+    it.skipIf(!composeKnowsHooks()).each<[string, string[], string, Awaited<ReturnType<typeof checked>>]>([
+      ['its own image', hook(...own), SETTING,
+        { update: ['web:1 linux/arm64', 'hook:1 linux/amd64'], deploy: ['linux/arm64'], installed: ['linux/arm64', null] }],
+      ['its own image and a platform', hook(...own, 'platform: linux/386'), SETTING,
+        { update: ['web:1 linux/arm64', 'hook:1 linux/amd64'], deploy: ['linux/arm64'], installed: ['linux/arm64', null] }],
+      ['the image of its service, on a platform the service names', ['platform: linux/386', ...hook()], '',
+        { update: ['web:1 linux/386'], deploy: ['linux/386', null], installed: ['linux/386', null] }],
+      ['the image of its service', hook(), SETTING,
+        { update: ['web:1 linux/arm64'], deploy: ['linux/arm64', null], installed: ['linux/arm64', null] }],
+    ])('is the one the node starts as well, with %s', async (_name, lines, env, expected) => {
+      write('compose.yaml', web(...lines));
+      write('.env', env);
+      const result = await checked();
+      expect({ ...result, update: result.update.sort() }).toEqual({ ...expected, update: expected.update.sort() });
+    });
+
+    it('is not the platform the rendered project gives the hook', async () => {
+      const { ComposeService } = await import('../../services/ComposeService');
+      vi.spyOn(ComposeService.prototype as unknown as { captureCompose: () => Promise<string> }, 'captureCompose').mockResolvedValue(JSON.stringify({
+        'x-sencho-platform': 'linux/arm64',
+        services: {
+          web: { image: 'web:1', platform: 'linux/386', pre_start: [{ platform: 'linux/386' }, { image: 'hook:1', platform: 'linux/386' }] },
+          api: { pre_start: [{ image: 'web:1' }, {}] },
+        },
+      }));
+      write('compose.yaml', web());
+      expect(await ComposeService.getInstance(nodeId).projectPlatforms(stack)).toEqual({
+        services: [
+          { name: 'web', image: 'web:1', platform: 'linux/386', hooks: ['web:1', 'hook:1'] },
+          { name: 'api', image: `${stack}-api`, platform: 'linux/arm64', hooks: ['web:1', `${stack}-api`] },
+        ],
+        fallback: 'linux/arm64',
+      });
+    });
   });
 
   it('counts as a failed scan when Compose cannot render the project', async () => {
@@ -244,20 +278,35 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       const read = () => compose.projectPlatforms(stack, where === 'a rollback point' ? { project: project as never, invocation: null } : undefined);
       expect((await read()).services[0].platform).toBe('other-text');
       vi.spyOn(DatabaseService.getInstance(), 'getGitSource').mockReturnValue({} as never);
-      await expect(read()).rejects.toThrow(/^the project names a platform Sencho does not know$/);
+      expect((await read()).services[0].platform).toBe('(hidden)');
       write('.env', 'VALUE=linux/arm64\n');
       expect((await read()).services[0].platform).toBe('linux/arm64');
+    });
+
+    it.each([
+      ['wasi/wasm', 'web:1 wasi/wasm'],
+      ['linux/arm/7', 'web:1 linux/arm'],
+      ['windows(10.0.17763)/amd64', null],
+    ])('leaves the other services alone when one in a project from Git names %s', async (platform, web1) => {
+      const { DatabaseService } = await import('../../services/DatabaseService');
+      vi.spyOn(DatabaseService.getInstance(), 'getGitSource').mockReturnValue({} as never);
+      write('compose.yaml', `${web(`platform: ${platform}`)}  api:\n    image: api:1\n`);
+      write('.env', SETTING);
+      const result = await gate('registry');
+      expect([...resolved].sort()).toEqual(['api:1 linux/arm64', ...(web1 ? [web1] : [])]);
+      expect(result.violations.map(({ imageRef }) => imageRef)).toEqual(web1 ? [] : ['web:1']);
+      expect(JSON.stringify(result)).not.toContain('17763');
     });
 
     it('is read for new content with the files the stack folder keeps', async () => {
       const compose = await composeService();
       const read = async () => (await compose.projectPlatformsForContent(stack, web())).services;
-      expect(await read()).toEqual([{ name: 'web', image: 'web:1', platform: null }]);
+      expect(await read()).toEqual([{ name: 'web', image: 'web:1', platform: null, hooks: [] }]);
       write('compose.yaml', 'services:\n  old:\n    image: old:1\n');
       write('.env', SETTING);
-      expect(await read()).toEqual([{ name: 'web', image: 'web:1', platform: 'linux/arm64' }]);
+      expect(await read()).toEqual([{ name: 'web', image: 'web:1', platform: 'linux/arm64', hooks: [] }]);
       write('compose.override.yaml', web('platform: linux/386'));
-      expect(await read()).toEqual([{ name: 'web', image: 'web:1', platform: 'linux/386' }]);
+      expect(await read()).toEqual([{ name: 'web', image: 'web:1', platform: 'linux/386', hooks: [] }]);
       expect(leftovers()).toEqual([]);
       expect(fs.readdirSync(path.join(base, stack)).sort()).toEqual(['.env', 'compose.override.yaml', 'compose.yaml']);
     });

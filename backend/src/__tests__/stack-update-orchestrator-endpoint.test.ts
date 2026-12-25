@@ -22,6 +22,7 @@ const { state } = vi.hoisted(() => ({
     tag: vi.fn(),
     capturedGate: vi.fn(),
     servicePlatforms: vi.fn(),
+    imageGate: vi.fn(),
     /** The variants the node holds of the captured image; the first is the daemon's default. */
     variants: [] as string[],
     model: null as EffectiveServiceModelResult | null,
@@ -60,7 +61,7 @@ vi.mock('../services/AutoHealService', () => ({
 }));
 
 vi.mock('../services/PolicyEnforcement', () => ({
-  enforcePolicyForImageRefs: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
+  enforcePolicyForImageRefs: state.imageGate,
   enforcePolicyForCapturedImages: state.capturedGate,
 }));
 
@@ -144,6 +145,7 @@ beforeEach(() => {
   state.tag.mockResolvedValue(undefined);
   state.variants = [];
   state.capturedGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+  state.imageGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
 });
 
 describe('service-scoped update', () => {
@@ -184,6 +186,40 @@ describe('service-scoped update', () => {
     expect(result).toMatchObject({ kind: 'service_failed', code: 'docker_endpoint_protected' });
     expect(state.prepare).not.toHaveBeenCalled();
     expect(state.updateService).not.toHaveBeenCalled();
+  });
+});
+
+describe('a service with hooks', () => {
+  const refused = { ok: false, bypassed: false, violations: [], policy: { name: 'no-criticals' } };
+
+  beforeEach(() => {
+    state.model = { renderable: true, services: [spec('app'), { ...spec('socket-proxy'), hookImages: ['hook:1'] }] };
+  });
+
+  it('asks the policy about the images of the hooks before an update', async () => {
+    state.imageGate.mockResolvedValue(refused);
+
+    const result = await orch().execute(ctx, { policyOptions });
+
+    expect(state.imageGate.mock.calls[0].slice(0, 3)).toEqual(['web', 0, ['proxy:1', 'hook:1']]);
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'policy_blocked' });
+    expect(state.updateService).not.toHaveBeenCalled();
+  });
+
+  it('asks the policy about what the node starts for them before a restore', async () => {
+    state.variants = ['linux/amd64', 'linux/386'];
+    state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: true }]]));
+    state.capturedGate.mockResolvedValue(refused);
+
+    const result = await orch().restore({ ...ctx, recoveryId: 'rec-1' } as never, { policyOptions } as never);
+
+    expect(state.capturedGate.mock.calls[0][2]).toEqual([
+      { ref: 'registry-1.docker.io/library/proxy@sha256:held', platform: 'linux/386', names: ['proxy:1'] },
+      { ref: 'sha256:held', platform: null, names: ['proxy:1'] },
+      { ref: 'hook:1', platform: null, names: ['hook:1'] },
+    ]);
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'policy_blocked' });
+    expect(state.recreateServiceFromLocal).not.toHaveBeenCalled();
   });
 });
 
@@ -234,9 +270,9 @@ describe('service-scoped restore', () => {
   const restoreOptions = { policyOptions, recoveryId: 'rec-1' };
 
   it.each([
-    ['the variant the live project gives the service', new Map([['socket-proxy', 'linux/386']]),
+    ['the variant the live project gives the service', new Map([['socket-proxy', { platform: 'linux/386', hook: false }]]),
       { ref: 'registry-1.docker.io/library/proxy@sha256:held', platform: 'linux/386', names: ['proxy:1'] }],
-    ['the image as the daemon reads it when that is the variant it starts', new Map([['socket-proxy', null]]),
+    ['the image as the daemon reads it when that is the variant it starts', new Map([['socket-proxy', { platform: null, hook: false }]]),
       { ref: 'sha256:held', platform: null, names: ['proxy:1'] }],
     ['an unproven variant when the project cannot say', new Map(),
       { ref: 'sha256:held', platform: null, names: ['proxy:1'], unproven: expect.stringContaining('could not be established') }],
