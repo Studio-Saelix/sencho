@@ -94,7 +94,8 @@ vi.mock('child_process', async () => {
       });
       setImmediate(async () => {
         let code = 0;
-        if (args.includes('up') || args.includes('stop')) {
+        // The step that only fetches and builds images is an up that starts nothing.
+        if ((args.includes('up') && !args.includes('--no-start')) || args.includes('stop')) {
           const instead = world.up;
           world.up = null;
           try {

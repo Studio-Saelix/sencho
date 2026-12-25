@@ -206,7 +206,7 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
     const { ComposeProjectClaimError } = await import('../services/ComposeService');
     // The up's own guard refuses before it would run the caller's step.
     mockComposeUpWithRecoveryOverride.mockRejectedValue(new ComposeProjectClaimError(
-      'Sencho cannot run this operation on "web" because the Compose project has a container running from another folder (/srv/other).',
+      'Sencho cannot run this operation on "web" because the Compose project has a running container (web-1) from another folder (/srv/other).',
     ));
     const compensate = vi.spyOn(StackUpdateRecoveryService.prototype, 'compensateWithCandidateOutcome')
       .mockImplementation(async (_id, composeUp) => {

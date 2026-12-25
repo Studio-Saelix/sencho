@@ -383,7 +383,7 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     const DockerController = (await import('../services/DockerController')).default;
     const stackName = 'media-absent';
     const prune = vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack')
-      .mockResolvedValue({ removed: 0, remaining: [] });
+      .mockResolvedValue({ removed: 0, remaining: [], kept: [] });
 
     const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
       nodeId: NODE,
@@ -420,9 +420,35 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     expect((result as { error: string }).error).toContain('because');
     expect(fs.existsSync(path.join(dir, 'compose.yaml'))).toBe(true);
     expect(db().hasBlockingDeletionIntent(NODE, stackName)).toBe(false);
-    expect(prune).toHaveBeenCalledWith(stackName);
+    expect(prune).toHaveBeenCalledWith(stackName, expect.any(Set));
     down.mockRestore();
     prune.mockRestore();
+  });
+
+  it('reads the stack\'s own volumes before the take down and names the ones it kept', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const DockerController = (await import('../services/DockerController')).default;
+    const stackName = 'volume-kept-stack';
+    const dir = path.join(process.env.COMPOSE_DIR!, stackName);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    const own = new Set(['volume-kept-stack_data']);
+    db().recordStackComposeFile(NODE, stackName, path.join(dir, 'app', 'compose.yaml'));
+    const read = vi.spyOn(ComposeService.prototype, 'stackVolumeNames').mockResolvedValue(own);
+    const down = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    const prune = vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack')
+      .mockResolvedValue({ removed: 1, remaining: [], kept: ['volume-kept-stack_extdb'] });
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE, stackName, pruneVolumes: true, actor: 'tester',
+    });
+
+    expect(result).toEqual({ ok: true, status: 'deleted', keptVolumes: ['volume-kept-stack_extdb'] });
+    expect(db().getStackComposeFiles(NODE, stackName)).toEqual([]);
+    expect(prune).toHaveBeenCalledWith(stackName, own);
+    expect(read.mock.invocationCallOrder[0]).toBeLessThan(down.mock.invocationCallOrder[0]);
+    expect(fs.existsSync(dir)).toBe(false);
+    for (const spy of [read, down, prune]) spy.mockRestore();
   });
 
   it('names the unreadable folder that blocked volume cleanup and returns the kept volume names', async () => {
@@ -438,6 +464,7 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
       .mockResolvedValue({
         removed: 0,
         remaining: ['volume-blocked-stack_data'],
+        kept: [],
         reason: 'unreadable-stack',
         unreadableStack: 'broken-peer',
       });

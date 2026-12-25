@@ -470,6 +470,31 @@ describe('Single-stack snapshot restore (behavior lock)', () => {
         expect(fs.readFileSync(composePath('refused-web'), 'utf-8')).toContain('proxied');
     });
 
+    it('says why a redeploy over another project\'s containers was refused, and that the files were restored', async () => {
+        const { ComposeProjectClaimError } = await import('../services/ComposeService');
+        const reason = 'Sencho cannot run this operation on "claimed-web" because the Compose project has a running container (other) from another folder (/srv/other).';
+        vi.spyOn(policyGate, 'runPolicyGate').mockResolvedValue(true);
+        vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(new ComposeProjectClaimError(reason));
+        const db = DatabaseService.getInstance();
+        const id = db.createSnapshot('restore-claimed', 'admin', 1, 1, '[]', '[]');
+        db.insertSnapshotFiles(id, [
+            { nodeId: LOCAL_NODE_ID, nodeName: 'local', stackName: 'claimed-web', filename: 'compose.yaml', content: 'services: {}\n# restored\n' },
+        ]);
+        seedStackDir('claimed-web');
+        const answer = { error: `The snapshot files were restored, but the stack was not redeployed. ${reason}`, code: 'project_claim_conflict' };
+
+        const one = await request(app)
+            .post(`/api/fleet/snapshots/${id}/restore`)
+            .set('Cookie', adminCookie)
+            .send({ nodeId: LOCAL_NODE_ID, stackName: 'claimed-web', redeploy: true });
+        expect(one.status).toBe(409);
+        expect(one.body).toEqual(answer);
+        expect(fs.readFileSync(composePath('claimed-web'), 'utf-8')).toContain('restored');
+
+        const all = await request(app).post(`/api/fleet/snapshots/${id}/restore-all`).set('Cookie', adminCookie).send({ redeploy: true });
+        expect(all.body.results).toEqual([expect.objectContaining({ stackName: 'claimed-web', success: false, ...answer })]);
+    });
+
     it('restore-all reports a refused redeploy on that row only', async () => {
         const { DockerEndpointProtectedError } = await import('../helpers/dockerEndpointGuard');
         vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementation(async (stackName: string) => {

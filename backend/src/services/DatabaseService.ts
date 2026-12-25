@@ -1939,6 +1939,7 @@ export class DatabaseService {
         this.migratePublicExposure();
         this.migrateSealedSecrets();
         this.migrateStackDecryptOverlays();
+        this.migrateStackComposeFiles();
         this.migrateCommunitySupportPromptIdentity();
         this.migrateEncryptNotificationChannelUrls();
         applyApiTokenNodeAdministrationColumn(this.db);
@@ -2025,6 +2026,37 @@ export class DatabaseService {
                 PRIMARY KEY (node_id, stack_name, operation_id)
             );
         `);
+    }
+
+    private migrateStackComposeFiles(): void {
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS stack_compose_files (
+                node_id INTEGER NOT NULL,
+                stack_name TEXT NOT NULL,
+                compose_file TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (node_id, stack_name, compose_file)
+            );
+        `);
+    }
+
+    /**
+     * Compose files outside a stack's own folder level that the stack was
+     * deployed from, through `COMPOSE_FILE`. When that setting changes, the
+     * running containers still name the earlier file, and this record is what
+     * tells them from another project's. Kept until the stack is deleted.
+     */
+    public recordStackComposeFile(nodeId: number, stackName: string, composeFile: string): void {
+        this.db.prepare(
+            'INSERT OR IGNORE INTO stack_compose_files (node_id, stack_name, compose_file, created_at) VALUES (?, ?, ?, ?)'
+        ).run(nodeId, stackName, composeFile, Date.now());
+    }
+
+    public getStackComposeFiles(nodeId: number, stackName: string): string[] {
+        const rows = this.db.prepare(
+            'SELECT compose_file FROM stack_compose_files WHERE node_id = ? AND stack_name = ?'
+        ).all(nodeId, stackName) as Array<{ compose_file: string }>;
+        return rows.map((row) => row.compose_file);
     }
 
     /**
@@ -7252,6 +7284,7 @@ stmt.run('gitops_schema_version', '1');
             this.closeComposeRun(nodeId, stackName);
             this.deleteServiceUpdateRecoveries(nodeId, stackName);
             this.deleteStackDecryptOverlays(nodeId, stackName);
+            this.db.prepare('DELETE FROM stack_compose_files WHERE node_id = ? AND stack_name = ?').run(nodeId, stackName);
             return true;
         });
         return run();
@@ -7979,6 +8012,7 @@ stmt.run('gitops_schema_version', '1');
             this.db.prepare('DELETE FROM scheduled_tasks WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_update_status WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_decrypt_overlays WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM stack_compose_files WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_label_assignments WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_labels WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_dossiers WHERE node_id = ?').run(id);

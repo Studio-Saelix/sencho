@@ -68,6 +68,15 @@ name=${OTHER_NAME}
 [ $reads = yes ] && name=${NAME}
 [ $warn = yes ] && [ ! -e "$bin/says" ] && echo "level=warning msg=\\"The \\\\\\"$name\\\\\\" variable is not set. Defaulting to a blank string.\\"" >&2
 case " $* " in *" pull "*|*" ps "*|*" down "*) [ -e "$bin/pulls" ] && exit 0 ;; esac
+# The step of a deploy that only fetches and builds. Compose stops it at the volume that its last file names.
+case " $* " in
+  *" --no-start "*) if [ -e "$bin/stops" ]; then
+    echo "#1 RUN cat ${RUN_TEXT}"; [ -e "$bin/says" ] && cat "$bin/says" >&2
+    grep -qs clean "$bin/stops" && exit 0
+    for arg; do case "$arg" in *image-step.json) volume=$(grep -o 'sencho-image-step-[0-9a-f-]*' "$arg" | head -1) ;; esac; done
+    echo "external volume \\"$volume\\" not found" >&2; exit 1
+  fi ;;
+esac
 # These are opened by the command itself, so a check accepts the project. A start without a build quotes the image.
 if grep -qsE 'build:|seccomp|include:|extends:' compose.yaml || [ -e "$bin/kept" ]; then
   case " $* " in
@@ -281,7 +290,7 @@ describe('the output of Docker Compose for a Git project', () => {
 
     it('leaves warnings out when a failed rollout brings back the project before it', async () => {
         const { stackName } = await earlierRollout();
-        const remote = await applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true });
+        const remote = await withFlag('stops', '', () => applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true }));
         expect(remote.body.error).toContain(REASON);
         expect(logged.join('\n')).toContain('Compensation failed');
         expect(kept()).not.toContain(NAME);
@@ -510,6 +519,21 @@ describe('the output of Docker Compose for a Git project', () => {
         });
     });
 
+    it('leaves out the output of the step that builds before the containers are replaced, and goes on to replace them', async () => {
+        const { stackName } = await applied(HOST_BUILD);
+        const { ws, text } = progress();
+        const argvFile = path.join(tmpDir, 'bin', 'argv');
+        const before = (await fsp.readFile(argvFile, 'utf8')).length;
+        await withFlag('stops', '', () => withFlag('succeeds', '', () => ComposeService.getInstance(nodeId).deployStack(stackName, ws)));
+        const ups = (await fsp.readFile(argvFile, 'utf8')).slice(before).split('\n').filter((line) => / up /.test(line));
+        expect(ups).toHaveLength(2);
+        expect(ups[0]).toContain('--no-start --no-recreate');
+        expect(ups[1]).toContain('--pull never --no-build');
+        expect(text()).toContain(messages.LEFT_OUT_STREAM['run-input']);
+        expect(text() + kept()).not.toContain(RUN_TEXT);
+        expect(text() + kept()).not.toContain('sencho-image-step');
+    });
+
     it('leaves out the output of a build when a stack is created with a deploy, updated, or rolled out', async () => {
         commit(HOST_BUILD);
         const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
@@ -536,7 +560,7 @@ describe('the output of Docker Compose for a Git project', () => {
     it('leaves out the output of a build when a failed rollout brings back the project before it', async () => {
         const { stackName, dir } = await earlierRollout();
         await fsp.writeFile(path.join(dir, 'compose.yaml'), HOST_BUILD);
-        const remote = await applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true });
+        const remote = await withFlag('stops', '', () => applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true }));
         expect(remote.body.error).toContain(messages.RUN_INPUT_FAILURE);
         expect(logged.join('\n')).toContain('Compensation failed');
         expect(kept()).not.toContain(RUN_TEXT);
@@ -802,6 +826,19 @@ describe('the output of Docker Compose for a Git project', () => {
             expect(await ran(before)).toEqual([]);
         });
 
+        it('removes no confirmed container when it refuses a take down', async () => {
+            const { stackName } = await applied(WEB);
+            for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), MODEL);
+            const { default: DockerController } = await import('../services/DockerController');
+            const id = 'a'.repeat(64);
+            vi.spyOn(DockerController.prototype, 'teardownProjectClaim').mockResolvedValue({ safe: true, accepted: [id] });
+            const remove = vi.spyOn(DockerController.prototype, 'removeConfirmedContainers').mockResolvedValue();
+            const before = await argv();
+            await expect(ComposeService.getInstance(nodeId).runDown(stackName, { confirmContainers: [id] })).rejects.toThrow(messages.PROVIDER_REFUSAL);
+            expect(remove).not.toHaveBeenCalled();
+            expect(await ran(before)).toEqual([]);
+        });
+
         it('leaves a stack that is not from Git as it is', async () => {
             const stackName = await localStack(PROVIDER);
             for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), MODEL);
@@ -940,6 +977,14 @@ describe('the output of Docker Compose for a Git project', () => {
         });
         expect(text()).toContain(messages.LEFT_OUT_STREAM['was-unread']);
         for (const out of [...shown, text(), kept()]) expect(out).not.toContain(NAME);
+
+        // Images that are ready replace no container, however that step ends.
+        for (const stops of ['at the volume', 'clean']) {
+            const failed = progress();
+            await saysContainer(() => withFlag('stops', stops, () => expect(compose.deployStack(stackName, failed.ws)).rejects.toThrow(messages.WAS_UNREAD_FAILURE)));
+            expect(failed.text() + kept()).not.toContain(NAME);
+            expect(recorded(stackName)).toBe('unread');
+        }
 
         // One service is not the whole stack.
         await withFlag('kept', '', () => withFlag('succeeds', '', () => withFlag('pulls', '', () => compose.updateService(stackName, 'web', false).catch(() => undefined))));

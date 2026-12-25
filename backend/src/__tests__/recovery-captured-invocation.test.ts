@@ -1314,6 +1314,8 @@ services:
         // so a stale special file there cannot reach this run and must not
         // refuse it.
         await fs.promises.writeFile(path.join(stackDir, 'app.env'), 'A=1\n', 'utf8');
+        // This run renders, so the project it selects can be checked.
+        await fs.promises.writeFile(path.join(stackDir, '.sencho-recovery-unused.yml'), 'services: {}\n', 'utf8');
         await expect(svc.composeUpWithRecoveryOverride(
           stackName,
           path.join(stackDir, '.sencho-recovery-unused.yml'),

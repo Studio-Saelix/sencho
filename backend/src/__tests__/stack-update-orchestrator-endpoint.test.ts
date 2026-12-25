@@ -12,6 +12,7 @@ const { state } = vi.hoisted(() => ({
   state: {
     evaluateDockerEndpoint: vi.fn(),
     updateService: vi.fn(),
+    assertUpProjectClaimSafe: vi.fn(),
     recreateServiceFromLocal: vi.fn(),
     prepare: vi.fn(),
     claim: vi.fn(),
@@ -24,8 +25,10 @@ const { state } = vi.hoisted(() => ({
 }));
 
 vi.mock('../services/ComposeService', () => ({
+  ComposeProjectClaimError: class extends Error { code = 'project_claim_conflict'; },
   ComposeService: {
     getInstance: () => ({
+      assertUpProjectClaimSafe: state.assertUpProjectClaimSafe,
       evaluateDockerEndpoint: state.evaluateDockerEndpoint,
       updateService: state.updateService,
       recreateServiceFromLocal: state.recreateServiceFromLocal,
@@ -91,6 +94,7 @@ vi.mock('../services/ServiceUpdateRecoveryService', () => ({
 
 import { StackUpdateOrchestrator } from '../services/StackUpdateOrchestrator';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
+import { ComposeProjectClaimError } from '../services/ComposeService';
 
 const orch = () => StackUpdateOrchestrator.getInstance();
 const policyOptions = { bypass: false, actor: 'tester' };
@@ -112,6 +116,7 @@ beforeEach(() => {
   state.model = { renderable: true, services: [spec('app'), spec('socket-proxy')] };
   state.evaluateDockerEndpoint.mockResolvedValue(null);
   state.updateService.mockResolvedValue(undefined);
+  state.assertUpProjectClaimSafe.mockResolvedValue(undefined);
   state.recreateServiceFromLocal.mockResolvedValue(undefined);
   state.prepare.mockResolvedValue({ prepareToken: 'tok', snapshotOk: true });
   state.claim.mockReturnValue({ id: 'rec-1' });
@@ -156,6 +161,49 @@ describe('service-scoped update', () => {
 
     expect(result).toMatchObject({ kind: 'service_failed', code: 'docker_endpoint_protected' });
     expect(state.prepare).not.toHaveBeenCalled();
+    expect(state.updateService).not.toHaveBeenCalled();
+  });
+});
+
+describe('a Compose project another stack or folder holds', () => {
+  const restoreOptions = { policyOptions, recoveryId: 'rec-1' };
+  const claim = () => new ComposeProjectClaimError('the project belongs to another folder');
+
+  it('refuses a service update before the recovery row, the gate or Compose', async () => {
+    state.assertUpProjectClaimSafe.mockRejectedValue(claim());
+
+    const result = await orch().execute(ctx, { policyOptions });
+
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict', error: 'the project belongs to another folder' });
+    expect(state.createIfEligible).not.toHaveBeenCalled();
+    expect(state.prepare).not.toHaveBeenCalled();
+    expect(state.updateService).not.toHaveBeenCalled();
+  });
+
+  it('refuses a service restore before the claim, the retag or Compose', async () => {
+    state.assertUpProjectClaimSafe.mockRejectedValue(claim());
+
+    const result = await orch().restore(ctx, restoreOptions);
+
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict', recoveryId: 'rec-1' });
+    expect(state.claim).not.toHaveBeenCalled();
+    expect(state.tag).not.toHaveBeenCalled();
+    expect(state.recreateServiceFromLocal).not.toHaveBeenCalled();
+  });
+
+  it('keeps the code when the project is taken between the first check and Compose', async () => {
+    state.updateService.mockRejectedValue(claim());
+    state.recreateServiceFromLocal.mockRejectedValue(claim());
+
+    expect(await orch().execute(ctx, { policyOptions })).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict' });
+    expect(await orch().restore(ctx, restoreOptions)).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict' });
+    expect(state.reactivate).toHaveBeenCalledWith('rec-1');
+  });
+
+  it('does not take a failed check for a refusal', async () => {
+    state.assertUpProjectClaimSafe.mockRejectedValue(new Error('daemon unreachable'));
+
+    await expect(orch().execute(ctx, { policyOptions })).rejects.toThrow('daemon unreachable');
     expect(state.updateService).not.toHaveBeenCalled();
   });
 });

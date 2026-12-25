@@ -91,6 +91,8 @@ By default, restoring a stack only writes back its files and leaves the stack's 
 
 Sencho writes the snapshot's files back to the target node. Restoring over an existing stack captures a recovery generation of the current authored project before any snapshot file is written. If that capture fails, the restore stops and the live files are left unchanged. On a stack brought by a Git-managed rollout, the capture is [refused with a reason](/features/git-managed-blueprints#roll-back-a-rollout) when a deployment or rollback did not finish or a service is not running normally. A stack that does not yet exist is created from the snapshot files. Local and remote restores run that capture-then-write sequence on the target node. If a later file write fails after capture succeeded, live files may already have changed; the captured generation remains so you can use Rollback to return to the pre-restore project.
 
+With **Redeploy stack after restore**, the files are written first and the deploy follows. When the deploy is refused because [the stack's Compose project holds another project's containers](/operations/troubleshooting#a-stack-action-is-refused-because-another-stack-shares-its-compose-project), the message says that the files were restored, that the stack was not redeployed, and why. No container is changed. Fix the cause and deploy the stack, or use Rollback to return to the earlier files.
+
 <Warning>
   Restoring overwrites the current compose and environment files on the target node. For an existing stack, Sencho captures a recovery generation first so you can use Rollback if the restore stops after that capture.
 </Warning>
