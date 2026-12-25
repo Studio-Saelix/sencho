@@ -24,7 +24,7 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, asks every user to sign in once, and needs one Apply for each deployed Blueprint when you upgrade directly from a release before 0.98.0, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, asks every user to sign in once, needs one deploy of each stack from Git that used files outside its repository, and needs one Apply for each deployed Blueprint when you upgrade directly from a release before 0.98.0, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
@@ -66,6 +66,15 @@ The control instance runs its retention schedule on its own recovery repository,
 ### Mute rules that name a remote default node
 
 A mute rule that names a remote node no longer mutes the control instance's own alerts while that node is the default. To keep muting them, create a rule that names the control instance's own node. See [Mute Rules](/features/alerts-notifications#mute-rules).
+
+### Deploy stacks from Git that used files outside their repository
+
+After the upgrade, deploy each stack from Git whose compose files name, or have named, a file outside the repository. Examples are an `env_file` or a `label_file` with an absolute path, an `include` entry with such an `env_file`, and a build folder or a `seccomp` profile outside the stack folder. Do this also when the compose files are already corrected and there is nothing to apply. From then on, the labels, start errors and Docker Compose output that Sencho shows for the stack follow [the rules for files outside the repository](/features/git-sources#what-a-pull-materializes).
+
+- Use **Deploy** or **Update** on the whole stack. An update of one service is not enough.
+- If a message says that Sencho could not read the compose files, correct them in the repository, pull and apply the change, then deploy.
+- On a remote node, upgrade the node first, then deploy its stacks.
+- For the stack that runs Sencho, run `docker compose up -d` in its folder on the host. This replaces the containers whose settings changed. If Sencho has recorded that it could not read the compose files of this stack, it keeps leaving out [these details](/features/git-sources#what-a-pull-materializes) until you detach the stack.
 
 ### Rolling back
 

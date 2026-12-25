@@ -3,9 +3,10 @@ import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import DockerController from './DockerController';
-import { ComposeService } from './ComposeService';
+import { ComposeProjectClaimError, ComposeService } from './ComposeService';
 import { FileSystemService } from './FileSystemService';
 import { HealthGateService } from './HealthGateService';
+import { describeCapturedImage, type CapturedImageTarget } from './capturedImageTarget';
 import { AutoHealService } from './AutoHealService';
 import { ImageUpdateService } from './ImageUpdateService';
 import {
@@ -18,9 +19,11 @@ import { DriftLedgerService } from './DriftLedgerService';
 import { MeshService } from './MeshService';
 import { DatabaseService } from './DatabaseService';
 import {
+  enforcePolicyForCapturedImages,
   enforcePolicyForImageRefs,
   type EvaluatedCandidate,
   type PolicyEnforcementOptions,
+  type PolicyEnforcementResult,
 } from './PolicyEnforcement';
 import {
   describePolicyBlock,
@@ -304,6 +307,8 @@ export class StackUpdateOrchestrator {
     if (updateRefusal) {
       return serviceFailed(DOCKER_ENDPOINT_PROTECTED_CODE, updateRefusal.message, { serviceName });
     }
+    const updateClaim = await this.projectClaimRefusal(nodeId, stackName);
+    if (updateClaim) return serviceFailed(updateClaim.code, updateClaim.message, { serviceName });
 
     AutoHealService.getInstance().suppress(nodeId, stackName, serviceName);
     let observing = false;
@@ -319,7 +324,6 @@ export class StackUpdateOrchestrator {
         serviceName,
         spec.declaredImage ? [spec.declaredImage] : [],
         { ...options.policyOptions, imageSource: spec.hasBuild ? 'installed' : 'registry' },
-        'update',
         undefined,
         // The service update pulls with its own pull policy, so the gate needs
         // the same per-service model the stack-level paths render.
@@ -388,6 +392,9 @@ export class StackUpdateOrchestrator {
             composeError.message,
             { serviceName, mutationStage: 'policy', recoveryId },
           );
+        }
+        if (composeError instanceof ComposeProjectClaimError) {
+          return serviceFailed(composeError.code, composeError.message, { serviceName, recoveryId });
         }
         if (isDockerEndpointProtectedError(composeError) || isSecretVolumeProtectedError(composeError)) {
           return serviceFailed(
@@ -499,6 +506,8 @@ export class StackUpdateOrchestrator {
     if (restoreRefusal) {
       return serviceFailed(DOCKER_ENDPOINT_PROTECTED_CODE, restoreRefusal.message, { serviceName, recoveryId });
     }
+    const restoreClaim = await this.projectClaimRefusal(nodeId, stackName);
+    if (restoreClaim) return serviceFailed(restoreClaim.code, restoreClaim.message, { serviceName, recoveryId });
 
     AutoHealService.getInstance().suppress(nodeId, stackName, serviceName);
     let observing = false;
@@ -516,9 +525,10 @@ export class StackUpdateOrchestrator {
         );
       }
 
-      const scanTarget = await this.resolveRestoreScanTarget(nodeId, recovery);
-      const restoreGate = await this.checkPolicyOrFail(
-        stackName, nodeId, serviceName, [scanTarget], options.policyOptions, 'rollback', recoveryId,
+      const scanTarget = await this.resolveRestoreScanTarget(nodeId, stackName, serviceName, recovery);
+      const restoreGate = this.policyGateOrFail(
+        await enforcePolicyForCapturedImages(stackName, nodeId, [scanTarget], options.policyOptions),
+        serviceName, 'rollback', recoveryId,
       );
       if (!restoreGate.ok) return restoreGate.failure;
 
@@ -574,6 +584,9 @@ export class StackUpdateOrchestrator {
         }
         // As for a service update: the fence's refusal is not a failed restore.
         if (isDataRestoreFenceError(composeError)) throw composeError;
+        if (composeError instanceof ComposeProjectClaimError) {
+          return serviceFailed(composeError.code, composeError.message, { serviceName, recoveryId });
+        }
         if (isDockerEndpointProtectedError(composeError) || isSecretVolumeProtectedError(composeError)) {
           return serviceFailed(
             composeError.code,
@@ -643,6 +656,20 @@ export class StackUpdateOrchestrator {
     }
   }
 
+  /**
+   * The project claim, asked before the recovery row, the gate or the retag
+   * exist, so a refusal leaves nothing behind. The recreate asks it again.
+   */
+  private async projectClaimRefusal(nodeId: number, stackName: string): Promise<ComposeProjectClaimError | null> {
+    try {
+      await ComposeService.getInstance(nodeId).assertUpProjectClaimSafe(stackName);
+      return null;
+    } catch (error) {
+      if (error instanceof ComposeProjectClaimError) return error;
+      throw error;
+    }
+  }
+
   /** Best-effort mesh alias refresh when this stack is opted into Mesh. */
   private async refreshMeshIfEnabled(nodeId: number, stackName: string): Promise<void> {
     try {
@@ -689,7 +716,6 @@ export class StackUpdateOrchestrator {
     serviceName: string,
     refs: string[],
     policyOptions: PolicyEnforcementOptions,
-    action: 'update' | 'rollback',
     recoveryId?: string | null,
     candidateModel: Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null = null,
   ): Promise<
@@ -700,6 +726,17 @@ export class StackUpdateOrchestrator {
     const gate = await enforcePolicyForImageRefs(
       stackName, nodeId, refs, policyOptions, undefined, false, candidateModel,
     );
+    return this.policyGateOrFail(gate, serviceName, 'update', recoveryId);
+  }
+
+  private policyGateOrFail(
+    gate: PolicyEnforcementResult,
+    serviceName: string,
+    action: 'update' | 'rollback',
+    recoveryId?: string | null,
+  ):
+    | { ok: true; candidates: EvaluatedCandidate[] }
+    | { ok: false; failure: Extract<OrchestratorResult, { kind: 'service_failed' }> } {
     if (gate.ok || gate.bypassed) return { ok: true, candidates: gate.evaluatedCandidates ?? [] };
     return {
       ok: false,
@@ -821,7 +858,7 @@ export class StackUpdateOrchestrator {
   ): Promise<ServiceReplicaSnapshot[]> {
     const docker = DockerController.getInstance(nodeId).getDocker();
     const snapshots: ServiceReplicaSnapshot[] = [];
-    for (const imageId of (await this.inspectServiceContainers(nodeId, stackName, serviceName)).ids) {
+    for (const { imageId, imageRef } of (await this.inspectServiceContainers(nodeId, stackName, serviceName)).images) {
       let repoDigest: string | null = null;
       try {
         const image = await docker.getImage(imageId).inspect();
@@ -830,7 +867,7 @@ export class StackUpdateOrchestrator {
       } catch {
         // The digest is optional context; a missing image inspect leaves it null.
       }
-      snapshots.push({ imageId, repoDigest });
+      snapshots.push({ imageId, repoDigest, imageRef });
     }
     return snapshots;
   }
@@ -839,13 +876,13 @@ export class StackUpdateOrchestrator {
     nodeId: number,
     stackName: string,
     serviceName: string,
-  ): Promise<{ ids: string[]; inspectErrors: number }> {
+  ): Promise<{ ids: string[]; images: Array<{ imageId: string; imageRef: string | null }>; inspectErrors: number }> {
     const docker = DockerController.getInstance(nodeId).getDocker();
     const listed = await docker.listContainers({
       all: true,
       filters: { label: [`com.docker.compose.project=${stackName}`, `com.docker.compose.service=${serviceName}`] },
     });
-    const ids: string[] = [];
+    const images: Array<{ imageId: string; imageRef: string | null }> = [];
     let inspectErrors = 0;
     for (const info of listed) {
       try {
@@ -853,7 +890,7 @@ export class StackUpdateOrchestrator {
         // Convergence requires running replicas; exited/created leftovers must
         // not count toward the expected replica total or the shared image id.
         if (inspect.State?.Status !== 'running') continue;
-        if (inspect.Image) ids.push(inspect.Image);
+        if (inspect.Image) images.push({ imageId: inspect.Image, imageRef: inspect.Config?.Image || null });
       } catch (error) {
         if ((error as { statusCode?: number })?.statusCode === 404) continue;
         inspectErrors += 1;
@@ -861,15 +898,21 @@ export class StackUpdateOrchestrator {
           sanitizeForLog(stackName), sanitizeForLog(serviceName), getErrorMessage(error, 'unknown'));
       }
     }
-    return { ids, inspectErrors };
+    return { ids: images.map((image) => image.imageId), images, inspectErrors };
   }
 
   /**
    * Immutable restore scan target: the captured repo digest when it resolves
    * locally to the majority image id, otherwise the majority image id directly.
-   * Never the moving declared tag (RESTORE-POLICY-TARGET-2).
+   * Never the moving declared tag (RESTORE-POLICY-TARGET-2). The recreate runs
+   * from the live files, so they say which platform variant it starts.
    */
-  private async resolveRestoreScanTarget(nodeId: number, recovery: ServiceUpdateRecoveryRow): Promise<string> {
+  private async resolveRestoreScanTarget(
+    nodeId: number,
+    stackName: string,
+    serviceName: string,
+    recovery: ServiceUpdateRecoveryRow,
+  ): Promise<CapturedImageTarget> {
     let replicas: ServiceReplicaSnapshot[] = [];
     try {
       const parsed: unknown = JSON.parse(recovery.replicas_json);
@@ -877,21 +920,14 @@ export class StackUpdateOrchestrator {
     } catch {
       // Corrupt snapshot: fall back to the majority image id below.
     }
-    const withDigest = replicas.find(r => r.imageId === recovery.majority_image_id && r.repoDigest);
-    if (withDigest?.repoDigest) {
-      const resolvedId = await this.resolveImageId(nodeId, withDigest.repoDigest);
-      if (resolvedId === recovery.majority_image_id) return withDigest.repoDigest;
-    }
-    return recovery.majority_image_id;
-  }
-
-  private async resolveImageId(nodeId: number, ref: string): Promise<string | null> {
-    try {
-      const inspect = await DockerController.getInstance(nodeId).getDocker().getImage(ref).inspect();
-      return inspect.Id ?? null;
-    } catch {
-      return null;
-    }
+    const captured = replicas.filter(r => r.imageId === recovery.majority_image_id);
+    return describeCapturedImage(nodeId, {
+      serviceName,
+      imageId: recovery.majority_image_id,
+      repoDigest: captured.find(r => r.repoDigest)?.repoDigest,
+      imageRef: captured.find(r => r.imageRef)?.imageRef,
+      declaredImageRef: recovery.declared_image_ref,
+    }, () => ComposeService.getInstance(nodeId).servicePlatforms(stackName));
   }
 
   private async imageIsLocal(nodeId: number, imageId: string): Promise<boolean> {

@@ -2657,6 +2657,8 @@ describe('SchedulerService - lifecycle remote proxy', () => {
       'http://remote:1852/api/stacks/my-stack/down',
       expect.objectContaining({ method: 'POST' }),
     );
+    // A schedule cannot confirm whose containers the project holds.
+    expect(JSON.stringify(fetchMock.mock.calls)).not.toContain('confirmContainers');
     expect(mockRunCommand).not.toHaveBeenCalled();
   });
 

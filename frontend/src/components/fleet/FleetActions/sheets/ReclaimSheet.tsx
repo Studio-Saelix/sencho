@@ -73,11 +73,11 @@ export function ReclaimSheet({ open, onOpenChange, nodes, onPruned }: Props) {
         </div>
       </SheetSection>
 
-      <SheetSection title="Which" meta={scope === 'managed' ? 'sencho-owned only' : 'all unused'}>
+      <SheetSection title="Which" meta={scope === 'managed' ? 'by project name' : 'all unused'}>
         <SegmentedControl<PruneScope> value={scope} options={SCOPE_OPTIONS} onChange={flow.changeScope} ariaLabel="Prune scope" disabled={locked} />
         <p className="mt-2 text-[11px] text-stat-subtitle">
           {scope === 'managed'
-            ? 'Restricts candidates to resources owned by stacks Sencho manages.'
+            ? 'Only unused resources with the Compose project name of one of your stacks. An external project with the same name counts too.'
             : 'Includes unused resources from workloads Sencho does not manage.'}
         </p>
       </SheetSection>

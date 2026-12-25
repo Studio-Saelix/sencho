@@ -11,7 +11,7 @@ import multer from 'multer';
 import { FileSystemService, isComposeBasename } from '../services/FileSystemService';
 import { StackFileRootsService, STACK_SOURCE_ROOT_ID, stackSourceFileRoot, type StackFileRoot } from '../services/StackFileRootsService';
 import { FileRootGateway } from '../services/FileRootGateway';
-import { ComposeService, ComposeProjectClaimError, getComposeRollbackInfo } from '../services/ComposeService';
+import { ComposeService, ComposeProjectClaimError, PROJECT_CLAIM_CONFLICT_CODE, getComposeRollbackInfo } from '../services/ComposeService';
 import { StackUpdateOrchestrator, shortImageId, type OrchestratorResult } from '../services/StackUpdateOrchestrator';
 import {
   resolveUpdatePolicy,
@@ -45,6 +45,7 @@ import {
 import { loadEffectiveArtifactContext, readNodePlatform } from '../services/gitops/effectiveArtifactContext';
 import { encodeObservedArtifactIdentity } from '../services/gitops/json';
 import { parseRestoreFailureClass } from '../services/gitops/rolloutRecovery';
+import { clearRollbackNoteForStack } from '../services/gitops/blueprintDeploymentProducers';
 import { REF_MAX_LEN } from '../services/git/nativeGitTransport';
 import { validateCaBundlePem } from '../services/git/caBundle';
 import { enforcePolicyPreDeploy, type PolicyViolation } from '../services/PolicyEnforcement';
@@ -61,6 +62,7 @@ import {
 } from '../services/driftDismissals';
 import { MAX_TARGET_COUNT, readDismissalMode } from '../helpers/dismissalMode';
 import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
+import { isGitGeneration } from '../services/gitops/generationSource';
 import { ComposeDoctorService } from '../services/ComposeDoctorService';
 import { RULE_IDS, isPreflightNoteFinding } from '../services/preflight/rules';
 import { parseServiceImages, isPreflightAckActive } from '../utils/preflight-ack-filter';
@@ -1728,7 +1730,7 @@ stacksRouter.delete('/:stackName', async (req: Request, res: Response) => {
 
   invalidateNodeCaches(req.nodeId);
   dlog(`[Stacks] Stack deleted: ${sanitizeForLog(stackName)}`);
-  res.json({ success: true });
+  res.json({ success: true, ...(result.keptVolumes ? { keptVolumes: result.keptVolumes } : {}) });
 });
 
 stacksRouter.get('/:stackName/containers', async (req: Request, res: Response) => {
@@ -2779,6 +2781,16 @@ stacksRouter.post('/:stackName/pull-images', async (req: Request, res: Response)
   }
 });
 
+const MAX_CONFIRM_CONTAINERS = 500;
+
+/** The container ids a take down confirms: [] when none are sent, null when the value is not usable. */
+function parseConfirmContainers(body: unknown): string[] | null {
+  const value = (body as { confirmContainers?: unknown } | undefined)?.confirmContainers;
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_CONFIRM_CONTAINERS) return null;
+  return value.every((id): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id)) ? value : null;
+}
+
 stacksRouter.post('/:stackName/down', async (req: Request, res: Response) => {
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:deploy', 'stack', stackName)) return;
@@ -2791,12 +2803,17 @@ stacksRouter.post('/:stackName/down', async (req: Request, res: Response) => {
   let ok = false;
   const removeVolumes = req.query.removeVolumes === 'true';
   try {
+    const confirmContainers = parseConfirmContainers(req.body);
+    if (confirmContainers === null) {
+      res.status(400).json({ error: 'confirmContainers must be a list of full container ids', code: 'invalid_confirm_containers' });
+      return;
+    }
     if (removeVolumes && !getActiveCapabilities().includes(STACK_DOWN_REMOVE_VOLUMES_CAPABILITY)) {
       res.status(400).json({ error: 'Volume removal is not supported on this node' });
       return;
     }
     if (isDebugEnabled()) console.debug(`[Stacks:debug] Down starting`, { stackName: sanitizeForLog(stackName), nodeId: req.nodeId, removeVolumes });
-    await ComposeService.getInstance(req.nodeId).runDown(stackName, { removeVolumes }, getTerminalWs(req.get(DEPLOY_SESSION_HEADER)));
+    await ComposeService.getInstance(req.nodeId).runDown(stackName, { removeVolumes, confirmContainers }, getTerminalWs(req.get(DEPLOY_SESSION_HEADER)));
     invalidateNodeCaches(req.nodeId);
     // runDown ends the gates it invalidated, so a gate on a stack the operator
     // just took down cannot report the removal as a failed update.
@@ -2818,8 +2835,16 @@ stacksRouter.post('/:stackName/down', async (req: Request, res: Response) => {
     // the failure feed.
     if (sendIfComposeInputsRefused(res, error)) return;
     // The project is claimed by another stack, so no container was stopped.
+    // `confirmContainers` lists what the operator can confirm as this stack's.
     if (error instanceof ComposeProjectClaimError) {
-      if (!res.headersSent) res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      if (!res.headersSent) {
+        res.status(409).json({
+          error: error.message,
+          code: error.code,
+          failureClass: 'pre_mutation',
+          ...(error.confirmContainers ? { confirmContainers: error.confirmContainers } : {}),
+        });
+      }
       return;
     }
     notifyActionFailure('down', stackName, error, req.user?.username ?? 'system');
@@ -3108,6 +3133,7 @@ function serviceFailureStatus(code: string): number {
     case 'recovery_not_restorable':
     case 'recovery_claim_failed':
     case DOCKER_ENDPOINT_PROTECTED_CODE:
+    case PROJECT_CLAIM_CONFLICT_CODE:
       return 409;
     case SECRET_VOLUME_PROTECTED_CODE:
       return 423;
@@ -3247,7 +3273,9 @@ async function handleServiceScopedMutation(
         action: 'stack-updated',
         ts: Date.now(),
       });
-    } else if (result.kind === 'service_failed') {
+    } else if (result.kind === 'service_failed' && result.code !== PROJECT_CLAIM_CONFLICT_CODE) {
+      // A project claim refusal replaced nothing, so it stays out of the
+      // failure feed, as it does for a stack update.
       notifyActionFailure(
         options.notifyFailureAction,
         stackName,
@@ -3705,7 +3733,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     // `getCurrent` answers undefined, not null, when no generation is current.
     const current = StackUpdateRecoveryService.getInstance().getCurrent(req.nodeId, stackName);
     recoveryUp = Boolean(current);
-    fromRollout = Boolean(current?.gitops_generation_id);
+    fromRollout = isGitGeneration(DatabaseService.getInstance().getDb(), current?.gitops_generation_id);
     await FileSystemService.getInstance(req.nodeId).refuseIfComposeFenced(stackName, { pinsComposeFiles: recoveryUp });
   } catch (error) {
     if (isDataRestoreFenceError(error)) {
@@ -3775,17 +3803,20 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // the restore lands it arms its own recovery observation, so ending
           // the gates after it would end that one too and the rollback could
           // never be verified healthy.
-          (overridePath, invocation, overlay) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
+          (overridePath, invocation, overlay, confirmHeldImages) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
             stackName,
             overridePath,
             getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
             invocation,
             overlay,
-            () => HealthGateService.getInstance().supersedeForContainerOp(
-              req.nodeId,
-              stackName,
-              'the stack was rolled back during the observation',
-            ),
+            async () => {
+              await confirmHeldImages();
+              HealthGateService.getInstance().supersedeForContainerOp(
+                req.nodeId,
+                stackName,
+                'the stack was rolled back during the observation',
+              );
+            },
           ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
         );
@@ -3848,6 +3879,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       const { ServiceUpdateRecoveryService } = await import('../services/ServiceUpdateRecoveryService');
       ServiceUpdateRecoveryService.getInstance().invalidateActiveForStack(req.nodeId, stackName);
       dlog(`[Stacks] Rollback completed: ${sanitizeForLog(stackName)}`);
+      clearRollbackNoteForStack(req.nodeId, stackName);
       // Echo the generation the point was bound to. A hub-driven rollout
       // rollback requires this to equal the generation it asked for, so a
       // node that ignored the request cannot be reported as a restore.
@@ -3909,6 +3941,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     );
     invalidateNodeCaches(req.nodeId);
     dlog(`[Stacks] Rollback completed: ${sanitizeForLog(stackName)}`);
+    clearRollbackNoteForStack(req.nodeId, stackName);
     markCommunitySupportMilestone(res, 'recovery');
     res.json({ message: 'Stack rolled back: compose and env files restored.', ...policyEvidenceFor(res) });
     notifyActionSuccess('deploy_success', `${stackName} rolled back`, stackName, req.user?.username ?? 'system');

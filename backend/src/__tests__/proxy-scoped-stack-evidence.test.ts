@@ -93,7 +93,7 @@ function failDeleteRemote(): http.Server {
       return;
     }
     captureHop(req, failDeleteHops);
-    if (req.method === 'DELETE') {
+    if (req.method === 'DELETE' || req.url?.includes('/rollback')) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'upstream delete failed' }));
       return;
@@ -295,6 +295,29 @@ describe('remote proxy scoped stack evidence and DELETE cleanup', () => {
     ).toHaveLength(1);
 
     db.deleteRoleAssignmentsByStack(failDeleteNodeId, 'keep-me');
+  });
+
+  it('takes the note about an automatic rollback off the node a relayed stack rollback restored, and only then', async () => {
+    const db = (await import('../services/DatabaseService')).DatabaseService.getInstance();
+    const blueprint = db.createBlueprint({
+      name: 'rolled', description: null, compose_content: 'services: {}\n', selector: { type: 'nodes', ids: [evidenceNodeId] },
+      drift_mode: 'suggest', classification: 'stateless', classification_reasons: [], enabled: true, created_by: 'admin',
+    });
+    const note = 'The automatic rollback failed. It did not restore the previous version.';
+    const nodes = [evidenceNodeId, failDeleteNodeId, wrongNodeId];
+    for (const node_id of nodes) {
+      db.upsertDeployment({ blueprint_id: blueprint.id, node_id, status: 'active', last_error: note });
+      db.addRoleAssignment({ user_id: viewerId, role: 'deployer', resource_type: 'stack', resource_id: 'rolled', node_id });
+    }
+    const send = (path: string, node: number) => request(app).post(`/api/stacks/rolled/${path}`)
+      .set('Authorization', `Bearer ${viewerBearer}`).set('x-node-id', String(node)).send({});
+    const shown = () => nodes.map((node) => db.getDeployment(blueprint.id, node)?.last_error);
+
+    expect((await send('restart', evidenceNodeId)).status).toBe(200);
+    expect((await send('rollback', failDeleteNodeId)).status).toBe(500);
+    expect(shown()).toEqual([note, note, note]);
+    expect((await send('rollback?ignorePolicy=true', evidenceNodeId)).status).toBe(200);
+    expect(shown()).toEqual([null, note, note]);
   });
 
   it('removes the hub mute rule for a stack after a successful remote DELETE', async () => {

@@ -29,6 +29,7 @@ import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { runAsGitProject } from '../helpers/gitComposeOutput';
+import { rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -394,6 +395,7 @@ export class BlueprintService {
             },
             auditPath: `/api/blueprints/${blueprint.id}/enforce-reapply`,
             digestPins,
+            driftRepair: true,
         });
     }
 
@@ -415,6 +417,9 @@ export class BlueprintService {
      * generation that state belongs to, because a remote node cannot resolve a
      * hub-owned GitOps application itself. Both travel to the remote in the
      * apply-local request so the capture happens where the files are.
+     *
+     * `driftRepair` deploys again the version the node already has, so a note
+     * about its failed automatic rollback stays true and stays on the row.
      */
     async deployAuthorizedMaterialization(args: {
         blueprint: Blueprint;
@@ -426,6 +431,7 @@ export class BlueprintService {
         digestPins?: DigestPinsMap;
         captureRecovery?: boolean;
         recoveryBinding?: GitOpsRecoveryCapture;
+        driftRepair?: boolean;
     }): Promise<DeployOutcome> {
         const manageLock = !args.lockHeld;
         if (manageLock && !this.acquireLock(args.blueprint.id, args.node.id)) {
@@ -440,6 +446,8 @@ export class BlueprintService {
                 return { status: 'name_conflict', error: 'name_conflict' };
             }
             const markerContent = JSON.stringify(args.marker, null, 2);
+            // Enforce puts an Inline Blueprint back through here too, and its marker names no application.
+            const fromGit = args.marker.applicationId !== undefined;
             if (args.node.type === 'local') {
                 const outcome = await this.applyLocalUnderLock(
                     args.node.id,
@@ -449,7 +457,7 @@ export class BlueprintService {
                     args.auditPath,
                     {
                         allowGitManaged: true,
-                        fromGit: true,
+                        fromGit,
                         digestPins: args.digestPins,
                         captureRecovery: args.captureRecovery,
                         recoveryBinding: args.recoveryBinding,
@@ -464,6 +472,7 @@ export class BlueprintService {
                     args.node,
                     args.composeContent,
                     markerContent,
+                    fromGit,
                     args.digestPins,
                     args.captureRecovery === true,
                     args.recoveryBinding,
@@ -475,7 +484,7 @@ export class BlueprintService {
                 last_drift_at: null,
                 drift_summary: null,
                 last_error: null,
-            });
+            }, args.driftRepair !== true);
             await freezeInlineRevisionAfterDeploy({
                 blueprintId: args.blueprint.id,
                 nodeId: args.node.id,
@@ -491,7 +500,8 @@ export class BlueprintService {
             const message = refusal
                 ? appendRegistryDeliveryCode(BlueprintService.formatError(err), refusal.code)
                 : BlueprintService.formatError(err);
-            this.setStatus(args.blueprint.id, args.node.id, 'failed', 'deploy_fail', { last_error: message });
+            this.setStatus(args.blueprint.id, args.node.id, 'failed', 'deploy_fail', { last_error: message },
+                BlueprintService.restoredPreviousVersion(err));
             return { status: 'failed', error: message, code: refusal?.code };
         } finally {
             if (manageLock) {
@@ -535,6 +545,7 @@ export class BlueprintService {
         node: Node,
         composeContent: string,
         markerContent: string,
+        fromGit: boolean,
         digestPins?: DigestPinsMap,
         captureRecovery = false,
         recoveryBinding?: GitOpsRecoveryCapture,
@@ -547,7 +558,7 @@ export class BlueprintService {
             stackName: blueprint.name,
             composeContent,
             markerContent,
-            allowGitManagedContent: true,
+            ...(fromGit ? { allowGitManagedContent: true } : {}),
         };
         if (digestPins) {
             await this.assertRemoteSupportsDigestPins(node);
@@ -598,7 +609,10 @@ export class BlueprintService {
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {
-            throw new Error(`blueprint apply: HTTP ${res.status} ${BlueprintService.extractApiError(res.data)}`);
+            const error = new Error(`blueprint apply: HTTP ${res.status} ${BlueprintService.extractApiError(res.data)}`);
+            throw BlueprintService.restoredPreviousVersion(res.data)
+                ? Object.assign(error, { previousVersionRestored: true })
+                : error;
         }
     }
 
@@ -621,12 +635,13 @@ export class BlueprintService {
             drift_summary: string | null;
             last_error: string | null;
         }> = {},
+        endsRollbackNote = false,
     ): BlueprintDeployment {
         return commitBlueprintDeploymentCause(cause, blueprintId, nodeId, {
             status,
             last_checked_at: Date.now(),
             ...extras,
-        }, null);
+        }, null, endsRollbackNote);
     }
 
     /**
@@ -939,7 +954,7 @@ export class BlueprintService {
                 last_drift_at: null,
                 drift_summary: null,
                 last_error: null,
-            });
+            }, true);
             await freezeInlineRevisionAfterDeploy({
                 blueprintId: blueprint.id,
                 nodeId: node.id,
@@ -1832,9 +1847,10 @@ export class BlueprintService {
                     // recovery point captured, so the node is not left running
                     // a half-applied generation. One that stops earlier changed
                     // no container, so only the files go back. A restore that
-                    // cannot complete is logged and the original failure still
-                    // surfaces.
+                    // cannot complete is logged, and the original failure still
+                    // surfaces with the reason the previous version is not back.
                     let filesBack = !composeWritten;
+                    let notRestored: string | null = null;
                     if (recoveryId !== null && !handedOff) {
                         if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);
                     } else if (recoveryId !== null) {
@@ -1845,21 +1861,26 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                async (overridePath, invocation, overlay) => {
+                                async (overridePath, invocation, overlay, confirmHeldImages) => {
                                     await ComposeService.getInstance(nodeId)
-                                        .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
+                                        .composeUpWithRecoveryOverride(
+                                            stackName, overridePath, undefined, invocation, overlay, confirmHeldImages,
+                                        );
                                 },
                             );
+                            if (recovered && err instanceof Error) Object.assign(err, { previousVersionRestored: true });
                             // The compose file this apply found is not the
                             // one a taken-up point has just put back.
                             if (recovered && tookUpUnstarted) previousComposeContent = null;
                             if (!recovered) {
+                                notRestored = rollbackNote(null, false);
                                 console.warn(
                                     '[BlueprintService] Recovery compensation did not complete for "%s"',
                                     sanitizeForLog(stackName),
                                 );
                             }
                         } catch (compError) {
+                            notRestored = rollbackErrorNote(compError);
                             // A data restore's fence or the project claim
                             // guard refusing the restore is a refusal, not a
                             // failed compensation: nothing was started.
@@ -1904,6 +1925,9 @@ export class BlueprintService {
                     if (recoveryId !== null && !handedOff) {
                         await this.settleUnusedRecovery(recoveryId, nodeId, stackName, filesBack);
                     }
+                    // Added to the message, so the error keeps the type and code
+                    // its callers read.
+                    if (notRestored && err instanceof Error) err.message = withRollbackNote(err.message, notRestored);
                     throw err;
                 }
             },
@@ -2164,6 +2188,11 @@ export class BlueprintService {
         }
         if (err instanceof Error) return err.message;
         return String(err);
+    }
+
+    /** Whether a failed apply, or a node's answer to one, says its automatic rollback worked. */
+    static restoredPreviousVersion(failure: unknown): boolean {
+        return (failure as { previousVersionRestored?: unknown } | null | undefined)?.previousVersionRestored === true;
     }
 
     static extractApiError(body: unknown): string {

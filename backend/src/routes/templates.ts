@@ -13,7 +13,7 @@ import {
   validateTemplateEnvEntries,
 } from '../services/TemplateService';
 import { FileSystemService } from '../services/FileSystemService';
-import { ComposeService } from '../services/ComposeService';
+import { ComposeProjectClaimError, ComposeService } from '../services/ComposeService';
 import { DatabaseService } from '../services/DatabaseService';
 import { ErrorParser } from '../utils/ErrorParser';
 import { MissingExternalNetworksError } from '../services/network/missingExternalNetworksError';
@@ -334,10 +334,12 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
             await compose.downStack(stackName, { allowUnverifiedRender: true });
           }
         } catch (downErr) {
-          if (downErr instanceof ComposeExpansionRefusal) {
-            // Sencho refused to run Compose for this stack, and the stack is the
-            // one this request just created, so nothing was ever started: there
-            // is nothing to take down, and its files go as for any rollback.
+          if (downErr instanceof ComposeExpansionRefusal
+            || (deployError instanceof ComposeProjectClaimError && downErr instanceof ComposeProjectClaimError)) {
+            // Sencho refused to run Compose for this stack, or its deploy and
+            // take down over another project's containers. The stack is the one
+            // this request just created, so nothing was ever started: there is
+            // nothing to take down, and its files go as for any rollback.
             console.warn('[Templates] Rollback of %s skips Docker down: %s', sanitizeForLog(stackName), sanitizeForLog(downErr.message));
           } else {
             dockerDownCompleted = false;

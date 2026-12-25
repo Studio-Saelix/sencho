@@ -132,6 +132,22 @@ describe('OrchestratorResult to HTTP mapping', () => {
     expect(res.body.code).toBe('policy_blocked');
   });
 
+  it.each(['update', 'restore'] as const)('maps a project another stack holds to 409 for a service %s, outside the failure feed', async (action) => {
+    const { NotificationService } = await import('../services/NotificationService');
+    const alerts = vi.mocked(NotificationService.getInstance().dispatchAlert);
+    const before = alerts.mock.calls.length;
+    const failed = { kind: 'service_failed', code: 'project_claim_conflict', error: 'claimed elsewhere' };
+    mockExecute.mockResolvedValue(failed);
+    mockRestore.mockResolvedValue(failed);
+    const res = await request(app)
+      .post(`/api/stacks/web/services/app/${action}`)
+      .set('Cookie', adminCookie)
+      .send({ recoveryId: 'rec-1' });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'project_claim_conflict', error: 'claimed elsewhere' });
+    expect(alerts.mock.calls.length).toBe(before);
+  });
+
   it('maps a service compose failure to 500', async () => {
     mockExecute.mockResolvedValue({ kind: 'service_failed', code: 'service_update_compose_failed', error: 'compose exploded' });
     const res = await request(app)

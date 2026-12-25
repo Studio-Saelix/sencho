@@ -1590,6 +1590,7 @@ async function assertInputClosure(args: {
   rootEnv: GuardEnvContext;
   projectDir: string;
   files: readonly ResolvedInputFile[];
+  onInput?: (filePath: string) => void;
 }): Promise<void> {
   // Env files and the contexts they build are shared by every include that
   // names them, so a project with many includes reads each once and builds
@@ -1599,6 +1600,7 @@ async function assertInputClosure(args: {
   const readEnvEntry = (filePath: string): Promise<EnvFileText | null> => {
     let entry = envEntries.get(filePath);
     if (entry === undefined) {
+      args.onInput?.(filePath);
       if (envEntries.size >= MAX_COMPOSE_DEPENDENCY_FILES) {
         throw envBoundRefusal(inputLabel(args.cwd, filePath), `${MAX_COMPOSE_DEPENDENCY_FILES} files`);
       }
@@ -1794,6 +1796,7 @@ async function assertInputClosure(args: {
 
   const measure = async (input: PendingInput): Promise<Measured> => {
     const filePath = path.resolve(input.path);
+    args.onInput?.(filePath);
     const label = inputLabel(args.cwd, filePath);
     countReference(label);
     const contextKey = inputContextKey(filePath, input.projectBase, input.env, input.viaExtends);
@@ -2088,6 +2091,8 @@ export async function assertComposeInputsWithinExpansionLimits(opts: {
    * when the child inherits this process's environment unchanged.
    */
   env?: ComposeEnvLookup;
+  /** Told each compose file, and each env file an include names, as the walk reaches it. */
+  onInput?: (filePath: string) => void;
 }): Promise<void> {
   // Compose runs in the physical directory, so a symlinked stack directory
   // resolves `..` (and every relative path) from the real location.
@@ -2186,7 +2191,28 @@ export async function assertComposeInputsWithinExpansionLimits(opts: {
     if (entry !== null) rootEnv = withAdditionalEnvFiles(rootEnv, [entry]);
   }
 
-  await assertInputClosure({ cwd, rootEnv, projectDir, files: inputFiles });
+  await assertInputClosure({ cwd, rootEnv, projectDir, files: inputFiles, onInput: opts.onInput });
+}
+
+/**
+ * What COMPOSE_FILE holds for a run whose argv names no `-f` file, and the
+ * separator of its entries, or null when it is unset or empty. Read from the
+ * sources that run reads (its `--env-file` values, else COMPOSE_ENV_FILES, else
+ * the `.env` in `cwd`, wherever a link leads), with `env` above them.
+ */
+export async function composeFileVariable(opts: {
+  cwd: string;
+  invocation: readonly string[];
+  env: ComposeEnvLookup;
+}): Promise<{ files: string; separator: string } | null> {
+  const cwd = await resolvePhysicalDirectory(path.resolve(opts.cwd));
+  const envFileArgs = flagValues(opts.invocation, '--env-file', '--env-file');
+  const selection = await loadSelectionEnv(cwd, cwd, envFileArgs, opts.env);
+  // Compose refuses this run before it reads any compose file.
+  if (selection === null) return null;
+  const lookup = lookupEnv(selection.context);
+  const files = lookup('COMPOSE_FILE');
+  return files ? { files, separator: lookup('COMPOSE_PATH_SEPARATOR') || DEFAULT_PATH_SEPARATOR } : null;
 }
 
 /**
@@ -2285,4 +2311,38 @@ export async function composeSelectedInputPaths(opts: {
   const projectDir = configuredProjectDir ?? (inputFiles.length > 0 ? path.dirname(inputFiles[0]) : selectionBase);
   if (projectDir !== selectionBase) paths.push(path.resolve(projectDir, '.env'));
   return [...new Set(paths)];
+}
+
+/**
+ * Every file that decides the project a Compose run loads: its own selection
+ * (`composeSelectedInputPaths`) and what those files include or extend. The
+ * files a service reads at start (`env_file`, `label_file`) are not listed.
+ * Throws the expansion refusal for an input set it cannot walk.
+ */
+export async function composeModelInputPaths(opts: { cwd: string; invocation: readonly string[] }): Promise<string[]> {
+  const paths = new Set(await composeSelectedInputPaths(opts));
+  await assertComposeInputsWithinExpansionLimits({ ...opts, onInput: (filePath) => paths.add(filePath) });
+  return [...paths];
+}
+
+/**
+ * The environment that adds one more compose file to a run that names none
+ * with `-f`. A `-f` would switch off Compose's own choice of files, and with it
+ * the project directory and the env files that follow from that choice; a
+ * COMPOSE_FILE that repeats the choice keeps them. Null when the environment
+ * that makes the choice cannot be read.
+ */
+export async function composeFileEnvWithLayer(opts: {
+  cwd: string;
+  invocation: readonly string[];
+  layer: string;
+}): Promise<Record<string, string> | null> {
+  const cwd = await resolvePhysicalDirectory(path.resolve(opts.cwd));
+  const envFileArgs = flagValues(opts.invocation, '--env-file', '--env-file');
+  const selection = await loadSelectionEnv(cwd, cwd, envFileArgs, (name) => process.env[name]);
+  if (selection === null) return null;
+  const lookup = lookupEnv(selection.context);
+  const separator = lookup('COMPOSE_PATH_SEPARATOR') || DEFAULT_PATH_SEPARATOR;
+  const chosen = lookup('COMPOSE_FILE') ?? (await discoverInputFiles(cwd)).map((file) => file.path).join(separator);
+  return { COMPOSE_FILE: `${chosen}${separator}${opts.layer}`, COMPOSE_PATH_SEPARATOR: separator };
 }

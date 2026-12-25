@@ -4,6 +4,7 @@ import type { SenchoOpenLogsDetail } from '@/lib/events';
 import type { PolicyBlockPayload, PolicyBlockableAction } from '../../stack/PolicyBlockDialog';
 import type { PreDeployScanImage } from '@/types/security';
 import type { Node } from '@/context/NodeContext';
+import type { TakeDownContainer } from '@/lib/stackUpdate';
 
 type DiffPreview = {
   mode: 'save' | 'save-and-deploy' | 'save-and-pull-images';
@@ -64,6 +65,13 @@ export type LoadFileOptions = {
   nodeName?: string;
 };
 
+/** The stack the take down dialog is bound to, and the containers it asks about, if any. */
+export interface TakeDownTarget {
+  name: string;
+  nodeId: number | null;
+  confirmContainers?: TakeDownContainer[];
+}
+
 export function useOverlayState() {
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
 
@@ -79,10 +87,16 @@ export function useOverlayState() {
   }, []);
 
   const [takeDownDialogOpen, setTakeDownDialogOpen] = useState(false);
-  const [takeDownTarget, setTakeDownTarget] = useState<{ name: string; nodeId: number | null } | null>(null);
+  const [takeDownTarget, setTakeDownTarget] = useState<TakeDownTarget | null>(null);
   const openTakeDownDialog = useCallback((target: { name: string; nodeId: number | null }) => {
     setTakeDownTarget(target);
     setTakeDownDialogOpen(true);
+  }, []);
+  // Only the dialog that asked gets the answer: another one may be open by now.
+  const askTakeDownConfirmation = useCallback((target: TakeDownTarget, confirmContainers: TakeDownContainer[]) => {
+    setTakeDownTarget((current) => (
+      current?.name === target.name && current.nodeId === target.nodeId ? { ...current, confirmContainers } : current
+    ));
   }, []);
   const closeTakeDownDialog = useCallback(() => {
     setTakeDownDialogOpen(false);
@@ -255,7 +269,7 @@ export function useOverlayState() {
   return {
     createDialogOpen, setCreateDialogOpen,
     deleteDialogOpen, deleteTarget, openDeleteDialog, closeDeleteDialog,
-    takeDownDialogOpen, takeDownTarget, openTakeDownDialog, closeTakeDownDialog,
+    takeDownDialogOpen, takeDownTarget, openTakeDownDialog, askTakeDownConfirmation, closeTakeDownDialog,
     pendingUnsavedLoad, setPendingUnsavedLoad,
     pendingLoadOptions, setPendingLoadOptions,
     pendingUnsavedNode, setPendingUnsavedNode,

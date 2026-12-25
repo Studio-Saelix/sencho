@@ -19,6 +19,7 @@ const mockGetImage = vi.fn((ref: string) => ({
   tag: mockTag,
   remove: mockRemove,
   inspect: vi.fn().mockResolvedValue({
+    Id: 'sha256:abc',
     RepoDigests: ['nginx@sha256:digest'],
     Os: 'linux',
     Architecture: 'amd64',
@@ -99,7 +100,7 @@ vi.mock('../services/GitProjectManifestService', () => ({
 
 
 vi.mock('../services/PolicyEnforcement', () => ({
-  enforcePolicyForImageRefs: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
+  enforcePolicyForCapturedImages: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
   enforcePolicyPreDeploy: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
 }));
 
@@ -384,7 +385,7 @@ describe('StackUpdateRecoveryService', () => {
           if (opts.fence) throw new DataRestoreFenceError('/srv/data', 'browse', 'directory');
           if (opts.claim) {
             const { ComposeProjectClaimError } = await import('../services/ComposeService');
-            throw new ComposeProjectClaimError('Sencho cannot run this operation on "my-stack" because the Compose project has a container running from another folder (/srv/other).');
+            throw new ComposeProjectClaimError('Sencho cannot run this operation on "my-stack" because the Compose project has a running container (web-1) from another folder (/srv/other).');
           }
           throw new DockerEndpointProtectedError({ reason: 'provider', service: 'socket-proxy', message: 'carries the Docker connection' });
         },
@@ -947,11 +948,11 @@ describe('StackUpdateRecoveryService', () => {
   });
 
   it('refuses compensation when held recovery images fail policy (B4)', async () => {
-    const { enforcePolicyForImageRefs } = await import('../services/PolicyEnforcement');
-    vi.mocked(enforcePolicyForImageRefs).mockResolvedValueOnce({
+    const { enforcePolicyForCapturedImages } = await import('../services/PolicyEnforcement');
+    vi.mocked(enforcePolicyForCapturedImages).mockResolvedValueOnce({
       ok: false,
       bypassed: false,
-      violations: [{ imageRef: 'sencho-rb/aaaaaaaaaaaa/web:hold', reasons: ['critical'] }] as never,
+      violations: [{ imageRef: 'sha256:abc', reasons: ['critical'] }] as never,
       policy: { name: 'block-crit' } as never,
       evidence: { outcome: 'block', summary: 'scan failed', records: [], applications: [] } as never,
     });
@@ -1005,7 +1006,7 @@ describe('StackUpdateRecoveryService', () => {
         referenceKind: 'moving_tag',
         replicas: [{
           containerId: 'c1',
-          imageId: 'sha256:held',
+          imageId: 'sha256:abc',
           repoDigest: null,
           state: 'running',
           rollbackTag: 'sencho-rb/aaaaaaaaaaaa/web:hold',
@@ -1040,17 +1041,17 @@ describe('StackUpdateRecoveryService', () => {
       // it carries the decision the block dialog renders.
       failureClass: 'pre_mutation',
       policy: { name: 'block-crit' },
-      violations: [expect.objectContaining({ imageRef: 'sencho-rb/aaaaaaaaaaaa/web:hold' })],
+      violations: [expect.objectContaining({ imageRef: 'sha256:abc' })],
       evidence: { outcome: 'block' },
     });
     expect(restoreSpy).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'restored_current' }));
     // The caller's in-request callback must survive the options being rebuilt
     // here, or a rollback through a recovery generation loses its decision.
-    expect(enforcePolicyForImageRefs).toHaveBeenCalledWith(
+    expect(enforcePolicyForCapturedImages).toHaveBeenCalledWith(
       'my-stack',
       1,
-      ['sencho-rb/aaaaaaaaaaaa/web:hold'],
+      [expect.objectContaining({ ref: 'sha256:abc', platform: null })],
       expect.objectContaining({ actor: 'admin', onAllowed }),
     );
   });

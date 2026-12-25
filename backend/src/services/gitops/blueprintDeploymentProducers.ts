@@ -18,11 +18,13 @@ import { parseApprovedServiceSpecs } from './approvedServiceSpecs';
 import { GitOpsStore, emptyTargetRow } from './store';
 import { GitOpsTransitions, GitOpsTransitionError } from './transitions';
 import { envelopeFor, recordableApplication, sha256 } from './blueprintProducers';
+import { inlineBlueprintSource } from './generationSource';
 import { resolveAndRecordArtifactSet } from './artifactResolve';
 import { newGitOpsId } from './directApplication';
 import type { Blueprint } from '../DatabaseService';
 import type { GitOpsGenerationRow, GitOpsIntentRevisionRow } from './types';
 import { sanitizeForLog } from '../../utils/safeLog';
+import { keepRollbackNote, withRollbackNote, withoutRollbackNote } from '../../helpers/rollbackNote';
 
 /** Why a deployment row moved. */
 export type BlueprintDeploymentCause =
@@ -77,6 +79,11 @@ type DeploymentFields = Omit<Parameters<DatabaseService['upsertDeployment']>[0],
  * The write happens either way. Recording is skipped when the effective status
  * did not move, so a reconciler tick that re-asserts a state it already
  * reported does not append a second event describing the same fact.
+ *
+ * `last_error` is the text of this cause alone. The note about an automatic
+ * rollback that failed stays under it, because a drift that clears or an
+ * attempt that fails puts no version back. `endsRollbackNote` is for the causes
+ * that do: a new version was deployed, or the previous one was restored.
  */
 export function commitBlueprintDeploymentCause(
   cause: BlueprintDeploymentCause,
@@ -84,12 +91,20 @@ export function commitBlueprintDeploymentCause(
   nodeId: number,
   fields: DeploymentFields,
   actor: string | null,
+  endsRollbackNote = false,
 ): BlueprintDeployment {
   const db = DatabaseService.getInstance();
 
   return db.getDb().transaction(() => {
     const previous = db.getDeployment(blueprintId, nodeId);
-    const deployment = db.upsertDeployment({ blueprint_id: blueprintId, node_id: nodeId, ...fields });
+    const deployment = db.upsertDeployment({
+      blueprint_id: blueprintId,
+      node_id: nodeId,
+      ...fields,
+      ...(fields.last_error !== undefined && !endsRollbackNote
+        ? { last_error: keepRollbackNote(fields.last_error, previous?.last_error) }
+        : {}),
+    });
     const statusMoved = previous?.status !== deployment.status;
 
     try {
@@ -110,6 +125,46 @@ export function commitBlueprintDeploymentCause(
     }
     return deployment;
   })();
+}
+
+/**
+ * Show on a node's deployment row why its automatic rollback did not bring the
+ * previous version back, or take that off (`null`) once a rollback did.
+ *
+ * The status stays as it is and nothing is recorded: the recovery transition
+ * already holds the event, and this is only its text where the node is listed.
+ */
+export function noteRollbackOnDeployment(blueprintId: number | null, nodeId: number, note: string | null): void {
+  if (blueprintId === null) return;
+  try {
+    const db = DatabaseService.getInstance();
+    const row = db.getDeployment(blueprintId, nodeId);
+    if (!row) return;
+    const text = note ? withRollbackNote(row.last_error, note) : withoutRollbackNote(row.last_error);
+    if (text === row.last_error) return;
+    db.upsertDeployment({ blueprint_id: blueprintId, node_id: nodeId, status: row.status, last_error: text });
+  } catch (error) {
+    console.error(
+      '[GitOps] Could not update the rollback note of blueprint %s on node %s: %s',
+      sanitizeForLog(blueprintId), sanitizeForLog(nodeId), sanitizeForLog(error instanceof Error ? error.message : String(error)),
+    );
+  }
+}
+
+/**
+ * Take the note off once a rollback of the stack itself put the previous
+ * version back. A Blueprint's stack carries its name.
+ */
+export function clearRollbackNoteForStack(nodeId: number, stackName: string): void {
+  try {
+    const blueprint = DatabaseService.getInstance().getBlueprintByName(stackName);
+    if (blueprint) noteRollbackOnDeployment(blueprint.id, nodeId, null);
+  } catch (error) {
+    console.error(
+      '[GitOps] Could not clear the rollback note of "%s" on node %s: %s',
+      sanitizeForLog(stackName), sanitizeForLog(nodeId), sanitizeForLog(error instanceof Error ? error.message : String(error)),
+    );
+  }
 }
 
 function record(
@@ -544,7 +599,7 @@ export async function freezeInlineRevisionAfterDeploy(args: {
     id: generationId,
     application_id: app.id,
     commit_sha: fingerprint.length >= 40 ? fingerprint.slice(0, 40) : fingerprint.padEnd(40, '0'),
-    repo_url: `inline://blueprint/${args.blueprintId}`,
+    repo_url: inlineBlueprintSource(args.blueprintId),
     configured_ref: intent ? `intent/${intent.id}` : 'inline',
     resolved_ref_kind: null,
     repo_identity_json: JSON.stringify({

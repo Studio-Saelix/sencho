@@ -12,6 +12,7 @@ const { state } = vi.hoisted(() => ({
   state: {
     evaluateDockerEndpoint: vi.fn(),
     updateService: vi.fn(),
+    assertUpProjectClaimSafe: vi.fn(),
     recreateServiceFromLocal: vi.fn(),
     prepare: vi.fn(),
     claim: vi.fn(),
@@ -19,16 +20,23 @@ const { state } = vi.hoisted(() => ({
     invalidate: vi.fn(),
     createIfEligible: vi.fn(),
     tag: vi.fn(),
+    capturedGate: vi.fn(),
+    servicePlatforms: vi.fn(),
+    /** The variants the node holds of the captured image; the first is the daemon's default. */
+    variants: [] as string[],
     model: null as EffectiveServiceModelResult | null,
   },
 }));
 
 vi.mock('../services/ComposeService', () => ({
+  ComposeProjectClaimError: class extends Error { code = 'project_claim_conflict'; },
   ComposeService: {
     getInstance: () => ({
+      assertUpProjectClaimSafe: state.assertUpProjectClaimSafe,
       evaluateDockerEndpoint: state.evaluateDockerEndpoint,
       updateService: state.updateService,
       recreateServiceFromLocal: state.recreateServiceFromLocal,
+      servicePlatforms: state.servicePlatforms,
     }),
   },
 }));
@@ -53,6 +61,7 @@ vi.mock('../services/AutoHealService', () => ({
 
 vi.mock('../services/PolicyEnforcement', () => ({
   enforcePolicyForImageRefs: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
+  enforcePolicyForCapturedImages: state.capturedGate,
 }));
 
 vi.mock('../services/DockerController', () => ({
@@ -60,7 +69,21 @@ vi.mock('../services/DockerController', () => ({
     getInstance: () => ({
       getDocker: () => ({
         listContainers: vi.fn().mockResolvedValue([]),
-        getImage: () => ({ inspect: vi.fn().mockResolvedValue({ Id: 'sha256:held', RepoDigests: [] }), tag: state.tag }),
+        getImage: () => ({
+          inspect: async () => (state.variants.length === 0 ? { Id: 'sha256:held', RepoDigests: [] } : {
+            Id: 'sha256:held', RepoDigests: ['registry.example.com/proxy@sha256:held'],
+            Os: state.variants[0].split('/')[0], Architecture: state.variants[0].split('/')[1],
+          }),
+          tag: state.tag,
+        }),
+        modem: {
+          dial: (_options: unknown, done: (error: unknown, data: unknown) => void) => done(null, {
+            Manifests: state.variants.map((platform) => ({
+              Kind: 'image', Available: true,
+              ImageData: { Platform: { os: platform.split('/')[0], architecture: platform.split('/')[1] } },
+            })),
+          }),
+        },
       }),
     }),
   },
@@ -77,7 +100,7 @@ vi.mock('../services/ServiceUpdateRecoveryService', () => ({
         status: 'active',
         majority_image_id: 'sha256:held',
         declared_image_ref: 'proxy:1',
-        replicas_json: '[]',
+        replicas_json: JSON.stringify([{ imageId: 'sha256:held', repoDigest: null, imageRef: 'proxy:1' }]),
       }),
       claim: state.claim,
       startClaimRenewal: vi.fn(),
@@ -91,6 +114,7 @@ vi.mock('../services/ServiceUpdateRecoveryService', () => ({
 
 import { StackUpdateOrchestrator } from '../services/StackUpdateOrchestrator';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
+import { ComposeProjectClaimError } from '../services/ComposeService';
 
 const orch = () => StackUpdateOrchestrator.getInstance();
 const policyOptions = { bypass: false, actor: 'tester' };
@@ -112,11 +136,14 @@ beforeEach(() => {
   state.model = { renderable: true, services: [spec('app'), spec('socket-proxy')] };
   state.evaluateDockerEndpoint.mockResolvedValue(null);
   state.updateService.mockResolvedValue(undefined);
+  state.assertUpProjectClaimSafe.mockResolvedValue(undefined);
   state.recreateServiceFromLocal.mockResolvedValue(undefined);
   state.prepare.mockResolvedValue({ prepareToken: 'tok', snapshotOk: true });
   state.claim.mockReturnValue({ id: 'rec-1' });
   state.createIfEligible.mockReturnValue({ eligible: false });
   state.tag.mockResolvedValue(undefined);
+  state.variants = [];
+  state.capturedGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
 });
 
 describe('service-scoped update', () => {
@@ -160,8 +187,71 @@ describe('service-scoped update', () => {
   });
 });
 
+describe('a Compose project another stack or folder holds', () => {
+  const restoreOptions = { policyOptions, recoveryId: 'rec-1' };
+  const claim = () => new ComposeProjectClaimError('the project belongs to another folder');
+
+  it('refuses a service update before the recovery row, the gate or Compose', async () => {
+    state.assertUpProjectClaimSafe.mockRejectedValue(claim());
+
+    const result = await orch().execute(ctx, { policyOptions });
+
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict', error: 'the project belongs to another folder' });
+    expect(state.createIfEligible).not.toHaveBeenCalled();
+    expect(state.prepare).not.toHaveBeenCalled();
+    expect(state.updateService).not.toHaveBeenCalled();
+  });
+
+  it('refuses a service restore before the claim, the retag or Compose', async () => {
+    state.assertUpProjectClaimSafe.mockRejectedValue(claim());
+
+    const result = await orch().restore(ctx, restoreOptions);
+
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict', recoveryId: 'rec-1' });
+    expect(state.claim).not.toHaveBeenCalled();
+    expect(state.tag).not.toHaveBeenCalled();
+    expect(state.recreateServiceFromLocal).not.toHaveBeenCalled();
+  });
+
+  it('keeps the code when the project is taken between the first check and Compose', async () => {
+    state.updateService.mockRejectedValue(claim());
+    state.recreateServiceFromLocal.mockRejectedValue(claim());
+
+    expect(await orch().execute(ctx, { policyOptions })).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict' });
+    expect(await orch().restore(ctx, restoreOptions)).toMatchObject({ kind: 'service_failed', code: 'project_claim_conflict' });
+    expect(state.reactivate).toHaveBeenCalledWith('rec-1');
+  });
+
+  it('does not take a failed check for a refusal', async () => {
+    state.assertUpProjectClaimSafe.mockRejectedValue(new Error('daemon unreachable'));
+
+    await expect(orch().execute(ctx, { policyOptions })).rejects.toThrow('daemon unreachable');
+    expect(state.updateService).not.toHaveBeenCalled();
+  });
+});
+
 describe('service-scoped restore', () => {
   const restoreOptions = { policyOptions, recoveryId: 'rec-1' };
+
+  it.each([
+    ['the variant the live project gives the service', new Map([['socket-proxy', 'linux/386']]),
+      { ref: 'registry-1.docker.io/library/proxy@sha256:held', platform: 'linux/386', names: ['proxy:1'] }],
+    ['the image as the daemon reads it when that is the variant it starts', new Map([['socket-proxy', null]]),
+      { ref: 'sha256:held', platform: null, names: ['proxy:1'] }],
+    ['an unproven variant when the project cannot say', new Map(),
+      { ref: 'sha256:held', platform: null, names: ['proxy:1'], unproven: expect.stringContaining('could not be established') }],
+  ])('asks the policy about %s, and a refusal comes before the claim', async (_name, platforms, target) => {
+    state.variants = ['linux/amd64', 'linux/386'];
+    state.servicePlatforms.mockResolvedValue(platforms);
+    state.capturedGate.mockResolvedValue({ ok: false, bypassed: false, violations: [], policy: { name: 'no-criticals' } });
+
+    const result = await orch().restore({ ...ctx, recoveryId: 'rec-1' } as never, { policyOptions } as never);
+
+    expect(state.capturedGate).toHaveBeenCalledWith('web', 0, [target], policyOptions);
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'policy_blocked' });
+    expect(state.claim).not.toHaveBeenCalled();
+    expect(state.tag).not.toHaveBeenCalled();
+  });
 
   it('refuses up front, before the claim, the retag, or the gate', async () => {
     state.evaluateDockerEndpoint.mockResolvedValue(refusal);

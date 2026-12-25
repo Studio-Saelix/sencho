@@ -4,6 +4,7 @@ import os from 'os';
 import { FileSystemService } from '../services/FileSystemService';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { DatabaseService } from '../services/DatabaseService';
+import { compactDatabaseIfRequested } from '../services/databaseCompaction';
 import { LicenseService } from '../services/LicenseService';
 import SelfUpdateService from '../services/SelfUpdateService';
 import { ImageOperationService } from '../services/ImageOperationService';
@@ -45,6 +46,7 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { PORT } from '../helpers/constants';
 import { isNativeTlsEnabled } from '../helpers/nativeTls';
 import { sweepDockerAuthTempDirs, classifyDockerAuthChildName } from '../helpers/dockerAuthTempDir';
+import { sweepOrphanedCapturedProjects } from '../helpers/capturedProject';
 import { sweepStaleDigestPinDirs } from '../helpers/digestPinTempDir';
 import { recordRegistryDeliveryEvent } from '../helpers/registryDeliveryEvidence';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
@@ -283,6 +285,9 @@ export async function startServer(server: Server): Promise<void> {
       'with misleading ENOENT errors under memory pressure.'
     );
   }
+
+  // First, while nothing else uses the database.
+  compactDatabaseIfRequested(DatabaseService.getInstance().getDb());
 
   reconcilePilotComposeDir();
 
@@ -592,6 +597,9 @@ export async function startServer(server: Server): Promise<void> {
   });
   sweepStaleDigestPinDirs().catch((err) => {
     console.warn('[Compose] Digest-pin temp dir sweep failed:', (err as Error).message);
+  });
+  sweepOrphanedCapturedProjects().catch((err) => {
+    console.warn('[Compose] Captured project sweep failed:', (err as Error).message);
   });
 
   const isPilotAgent = isPilotMode();

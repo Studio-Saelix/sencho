@@ -19,6 +19,8 @@ export interface ServiceReplicaSnapshot {
   imageId: string;
   /** Repo digest captured from the running container, when known. */
   repoDigest: string | null;
+  /** The reference the container was created from. Absent on snapshots made before it was recorded. */
+  imageRef?: string | null;
 }
 
 export interface CreateServiceUpdateRecoveryInput {

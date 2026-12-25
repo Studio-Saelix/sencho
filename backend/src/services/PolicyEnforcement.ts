@@ -11,6 +11,7 @@
 import { ComposeService } from './ComposeService';
 import { DatabaseService } from './DatabaseService';
 import type { ScanPolicy, VulnSeverity, VulnerabilityScan, VulnerabilityDetail } from './DatabaseService';
+import type { CapturedImageTarget } from './capturedImageTarget';
 import { FleetSyncService } from './FleetSyncService';
 import { NotificationService } from './NotificationService';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
@@ -1019,7 +1020,8 @@ function aggregateFallback(
  */
 function evaluateImageRisk(
     scan: PreflightScan,
-    imageRef: string,
+    /** Every reference the image is known by; the first one names it in the log. */
+    imageRefs: readonly string[],
     policy: ScanPolicy,
     honorSuppressions: boolean,
 ): ImageRiskEvaluation {
@@ -1043,7 +1045,7 @@ function evaluateImageRisk(
         // that explicitly opted into a KEV/fixable gate must not silently degrade
         // to "allow" on a transient read error. The admin bypass path stays
         // available.
-        console.error('[Policy] Detail read failed for %s; gating severity on aggregate, failing closed on KEV/fixable:', sanitizeForLog(imageRef), sanitizeForLog(getErrorMessage(err, 'db read failed')));
+        console.error('[Policy] Detail read failed for %s; gating severity on aggregate, failing closed on KEV/fixable:', sanitizeForLog(imageRefs[0]), sanitizeForLog(getErrorMessage(err, 'db read failed')));
         return {
             ...aggregateFallback(inputs, rawSeverity, scan, EVIDENCE_READ_FAILED, honorSuppressions),
             partialEvidenceReason: partialFindingsReason('The scan findings could not be read', inputs),
@@ -1073,7 +1075,7 @@ function evaluateImageRisk(
             ...aggregateFallback(
                 inputs, rawSeverity, scan,
                 detailRowsTruncated(findings.length, scan.total_vulnerabilities),
-                honorSuppressions && suppressions.some((s) => mayDismissOnImage(s, imageRef)),
+                honorSuppressions && suppressions.some((s) => mayDismissOnImage(s, imageRefs)),
             ),
             partialEvidenceReason: partialFindingsReason('The stored findings do not cover every vulnerability in this scan', inputs),
         };
@@ -1089,7 +1091,7 @@ function evaluateImageRisk(
     let evalSet: VulnerabilityDetail[];
     if (honorSuppressions) {
         evalSet = [];
-        for (const f of applySuppressions(findings, imageRef, suppressions)) {
+        for (const f of applySuppressions(findings, imageRefs, suppressions)) {
             if (f.suppressed) { suppressedCves.add(f.vulnerability_id); continue; }
             evalSet.push(f);
         }
@@ -1364,7 +1366,24 @@ export async function enforcePolicyForImageRefs(
 }
 
 /**
- * The evaluator both public entry points and the candidate path share. It does
+ * The gate for an operation that restores captured images: a rollback, or one
+ * service put back on its previous image. Each image is judged as the platform
+ * variant its service would run, accepted findings are matched against the
+ * names it is proven to have run under, and one whose variant could not be
+ * established is decided by the same setting as a scan that failed.
+ */
+export async function enforcePolicyForCapturedImages(
+    stackName: string,
+    nodeId: number,
+    images: CapturedImageTarget[],
+    opts: PolicyEnforcementOptions,
+): Promise<PolicyEnforcementResult> {
+    const result = await evaluateImageRefs(stackName, nodeId, [], opts, undefined, true, null, images);
+    return retainAllowedDecision(result, stackName, nodeId, opts);
+}
+
+/**
+ * The evaluator every public entry point and the candidate path share. It does
  * not write the allowed-evidence audit row: a candidate is not an operation, its
  * decision is persisted with the generation it describes, and a deploy-shaped
  * row for it would attribute an acceptance to a deploy that never happened.
@@ -1377,6 +1396,7 @@ async function evaluateImageRefs(
     matchedPolicy?: ScanPolicy,
     failClosedInvalidRefs = false,
     candidateModel: Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null = null,
+    capturedImages: CapturedImageTarget[] = [],
 ): Promise<PolicyEnforcementResult> {
     const db = DatabaseService.getInstance();
     const policy = matchedPolicy ?? db.getMatchingPolicy(nodeId, stackName, FleetSyncService.getSelfIdentity());
@@ -1396,7 +1416,7 @@ async function evaluateImageRefs(
     if (debug) {
         console.log(
             '[Policy:debug] Evaluating "%s" against policy "%s" (inputs=%s, images=%d, honorSuppressions=%s)',
-            sanitizeForLog(stackName), sanitizeForLog(policy.name), describePolicyInputs(policyInputs(policy)), imageRefs.length, honorSuppressions,
+            sanitizeForLog(stackName), sanitizeForLog(policy.name), describePolicyInputs(policyInputs(policy)), imageRefs.length + capturedImages.length, honorSuppressions,
         );
     }
 
@@ -1431,9 +1451,15 @@ async function evaluateImageRefs(
     // record. Invalid references are recorded before the scan loop, as before;
     // every other target pairs a ref with one image (a candidate or the
     // installed child) that service will run.
-    const targets: Array<{ imageRef: string; planned: CandidatePlanEntry | null }> = [];
-    for (const imageRef of imageRefs) {
-        if (!validateImageRef(imageRef)) {
+    // A captured image is shown under the name it ran as and scanned by its
+    // own ID or digest.
+    const targets: Array<{ imageRef: string; planned: CandidatePlanEntry | null; captured?: CapturedImageTarget }> = [];
+    const requested: Array<{ imageRef: string; captured?: CapturedImageTarget }> = [
+        ...imageRefs.map((imageRef) => ({ imageRef })),
+        ...capturedImages.map((captured) => ({ imageRef: captured.names[0] ?? captured.ref, captured })),
+    ];
+    for (const { imageRef, captured } of requested) {
+        if (!validateImageRef(captured?.ref ?? imageRef)) {
             // A reference that cannot be parsed is not an image, so the scanner
             // never gets a chance to produce an answer. Recorded as
             // `not_evaluated` so the decision record shows a gap rather than a
@@ -1451,6 +1477,10 @@ async function evaluateImageRefs(
             }
             continue;
         }
+        if (captured) {
+            targets.push({ imageRef, planned: { kind: 'installed', why: 'not_pulled', platform: captured.platform }, captured });
+            continue;
+        }
         const entries = candidatePlan?.get(imageRef);
         if (entries && entries.length > 0) {
             for (const plannedEntry of entries) targets.push({ imageRef, planned: plannedEntry });
@@ -1458,7 +1488,7 @@ async function evaluateImageRefs(
             targets.push({ imageRef, planned: null });
         }
     }
-    for (const { imageRef, planned } of targets) {
+    for (const { imageRef, planned, captured } of targets) {
         let scan: VulnerabilityScan;
         if (planned?.kind === 'unresolved') {
             // The image this operation would pull could not be resolved, so the
@@ -1511,8 +1541,9 @@ async function evaluateImageRefs(
         const installedPlatform = planned?.kind === 'installed' ? planned.platform ?? null : null;
         const subject: 'installed' | 'candidate' = candidate || opts.pulledCandidate === true ? 'candidate' : 'installed';
         try {
+            if (captured?.unproven) throw new Error(captured.unproven);
             scan = await svc.scanImagePreflight(
-                imageRef,
+                captured?.ref ?? imageRef,
                 nodeId,
                 stackName,
                 candidate
@@ -1633,7 +1664,9 @@ async function evaluateImageRefs(
             ...(scanEvidence.reason ? { reason: scanEvidence.reason } : {}),
         });
         try {
-            const evaluated = evaluateImageRisk(scan, imageRef, policy, honorSuppressions);
+            const evaluated = evaluateImageRisk(
+                scan, captured ? [...captured.names, captured.ref] : [imageRef], policy, honorSuppressions,
+            );
             if (debug) {
                 console.log(
                     '[Policy:debug] %s scanned: severity=%s kev=%d fixable=%d matched=[%s] unverified=[%s]',

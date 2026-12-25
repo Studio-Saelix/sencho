@@ -480,6 +480,19 @@ export function summarizeEvidenceApplications(
 }
 
 /**
+ * What `summarizeEvidenceApplications` can write, as a pattern. A value it
+ * passed through unknown is left out, so a caller that must not repeat foreign
+ * text can tell.
+ */
+export function evidenceSummaryPattern(): string {
+  const anyOf = (values: string[]) => `(?:${values.join('|')})`;
+  const outcomes = Object.keys(OUTCOME_PAST_TENSE);
+  const sentence = `${anyOf(Object.values(EVIDENCE_SOURCE_LABEL))}: ${anyOf(Object.values(EVIDENCE_STATE_PHRASE))}, `
+    + `${anyOf(Object.values(OUTCOME_PAST_TENSE))} by ${anyOf(Object.values(EVIDENCE_RULE_LABEL))}(?:, set to ${anyOf(outcomes)})?`;
+  return `${sentence}(?:; ${sentence})*`;
+}
+
+/**
  * Fold every application into one decision. Pure, so the worst-case-wins rule
  * and the summary sentence are unit-testable without a gate, a database, or a
  * clock.
