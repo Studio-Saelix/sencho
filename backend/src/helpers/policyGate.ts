@@ -203,7 +203,7 @@ export function buildPolicyGateOptions(
 export function buildSystemPolicyGateOptions(
   actor: string,
   overrides: Partial<Pick<PolicyEnforcementOptions,
-    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended'>> = {},
+    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended' | 'projectPlatforms'>> = {},
 ): PolicyEnforcementOptions {
   return {
     bypass: overrides.bypass ?? false,
@@ -213,6 +213,7 @@ export function buildSystemPolicyGateOptions(
     onAllowed: overrides.onAllowed,
     unattended: overrides.unattended ?? true,
     ...(overrides.imageSource ? { imageSource: overrides.imageSource } : {}),
+    ...(overrides.projectPlatforms ? { projectPlatforms: overrides.projectPlatforms } : {}),
   };
 }
 
@@ -302,8 +303,9 @@ export class PulledCandidateBlockedError extends Error {
  * inspect per ref and no scan.
  *
  * The platform child is chosen before the pull, from each service's own
- * `platform:` override rather than the node's, so the variant Compose resolves is
- * the one the gate scanned. That is the only reliable boundary: after a pull the
+ * `platform:` or the project's default platform before the node's, so the variant
+ * Compose resolves is the one the gate scanned, and a moved image is evaluated
+ * again as that same variant. That is the only reliable boundary: after a pull the
  * image store can hold several children of one index, and it does not record
  * which one Compose will select.
  */
@@ -315,7 +317,7 @@ export async function verifyPulledCandidates(
 ): Promise<void> {
   if (!candidates || candidates.length === 0) return;
   const docker = DockerController.getInstance(nodeId).getDocker();
-  const moved: string[] = [];
+  const moved: EvaluatedCandidate[] = [];
   for (const candidate of candidates) {
     const parsed = parseImageRef(candidate.ref);
     if (!parsed) continue;
@@ -335,10 +337,10 @@ export async function verifyPulledCandidates(
       digests = [];
     }
     const expected = new Set([candidate.indexDigest.toLowerCase(), candidate.platformDigest.toLowerCase()]);
-    if (!digests.some((digest) => expected.has(digest.toLowerCase()))) moved.push(candidate.ref);
+    if (!digests.some((digest) => expected.has(digest.toLowerCase()))) moved.push(candidate);
   }
   if (moved.length === 0) return;
-  const movedRefs = [...new Set(moved)];
+  const movedRefs = [...new Set(moved.map((candidate) => candidate.ref))];
   console.warn(
     '[Policy] Pulled image digest differs from the evaluated candidate for %s; re-evaluating the pulled image(s): %s',
     sanitizeForLog(stackName), sanitizeForLog(movedRefs.join(', ')),
@@ -350,6 +352,10 @@ export async function verifyPulledCandidates(
     // rule that governs unattended evidence.
     imageSource: 'installed',
     pulledCandidate: true,
+    projectPlatforms: async () => ({
+      services: moved.map(({ ref, platform }) => ({ name: ref, image: ref, platform: platform ?? null })),
+      fallback: null,
+    }),
   });
   if (!gate.ok) throw new PulledCandidateBlockedError(gate);
 }
@@ -382,9 +388,10 @@ export interface DeployCandidateVerification {
   /**
    * Candidate refs no Compose service declares: references from Compose's own
    * image list that the rendered model does not attribute to a service. They
-   * are pulled by ref so the boundary never refreshes an unrelated service.
+   * are pulled by ref so the boundary never refreshes an unrelated service, as
+   * the variant the project names when it names one.
    */
-  pullRefs: string[];
+  pullRefs: Array<{ ref: string; platform?: string }>;
   /** Absent when the boundary exists only to keep `up` from fetching. */
   verifyPulled?: () => Promise<void>;
 }
@@ -404,11 +411,11 @@ export function evaluatedDeployCandidateVerification(
       ? evaluatedPullServices
       : (candidates ?? []).flatMap((candidate) => candidate.services ?? []),
   )];
-  const pullRefs = [...new Set(
+  const pullRefs = [...new Map(
     (candidates ?? [])
       .filter((candidate) => !candidate.services || candidate.services.length === 0)
-      .map((candidate) => candidate.ref),
-  )];
+      .map(({ ref, platform }) => [ref, { ref, ...(platform ? { platform } : {}) }]),
+  ).values()];
   return { pullServices, pullRefs, ...(verifyPulled ? { verifyPulled } : {}) };
 }
 

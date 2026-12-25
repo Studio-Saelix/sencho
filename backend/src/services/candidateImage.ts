@@ -25,6 +25,8 @@ import { evidenceStateForFailureClass } from './securityEvidence';
 import { readNodePlatform, type NodePlatform } from './gitops/effectiveArtifactContext';
 import { canonicalNodePlatform, DEFAULT_ARCHITECTURE_VARIANT, imagePlatformLabel } from './gitops/platformNames';
 import type { ArtifactServiceFailureClass } from './gitops/json';
+import type { CapturedProject } from '../helpers/capturedProject';
+import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 
 /**
  * Which image an operation will run.
@@ -60,6 +62,22 @@ export type CandidateResolution =
       failureClass: ArtifactServiceFailureClass;
       reason: string;
     };
+
+/** What Compose runs for a project, one entry per service. Null leaves the platform to the daemon. */
+export interface ProjectPlatforms {
+  services: Array<{ name: string; image: string; platform: string | null }>;
+  /** The platform of an image that belongs to no service, a `pre_start` hook's for example. */
+  fallback: string | null;
+}
+
+/** A project to read the platforms of, when it is not the one in the stack folder. */
+export type ProjectPlatformSource =
+  /** A captured project, through the invocation it was captured with. */
+  | { project: CapturedProject; invocation: RollbackInvocationRecord | null }
+  /** The decrypted copy a deploy from Git runs. */
+  | { overlayDir: string }
+  /** A prepared `docker compose` invocation, without its action. */
+  | { cwd: string; args: string[] };
 
 /** Everything the resolver reads from the outside, injected so it stays testable. */
 export interface CandidateDeps {

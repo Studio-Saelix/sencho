@@ -635,7 +635,7 @@ describe('the output of Docker Compose for a Git project', () => {
     const saysImage = <T>(fn: () => Promise<T>) => withFlag('says', `Image nginx:${NAME} Error`, fn);
     const pullByName = async (stackName: string) => {
         const { ws, text } = progress();
-        await expect(saysImage(() => ComposeService.getInstance(nodeId).deployStack(stackName, ws, false, undefined, { pullServices: [], pullRefs: [`nginx:${NAME}`] })))
+        await expect(saysImage(() => ComposeService.getInstance(nodeId).deployStack(stackName, ws, false, undefined, { pullServices: [], pullRefs: [{ ref: `nginx:${NAME}` }] })))
             .rejects.toThrow();
         return text();
     };
@@ -967,7 +967,7 @@ describe('the output of Docker Compose for a Git project', () => {
                 ['stop', () => compose.runCommand(stackName, 'stop', ws)],
                 ['restart', () => compose.runCommand(stackName, 'restart', ws)],
                 ['down', () => compose.runCommand(stackName, 'down', ws)],
-                ['pull', () => compose.deployStack(stackName, ws, false, undefined, { pullServices: [], pullRefs: [`nginx:${NAME}`] })],
+                ['pull', () => compose.deployStack(stackName, ws, false, undefined, { pullServices: [], pullRefs: [{ ref: `nginx:${NAME}` }] })],
             ];
             for (const [name, run] of failing) {
                 const error = await run().then(() => null, (e: Error) => e);

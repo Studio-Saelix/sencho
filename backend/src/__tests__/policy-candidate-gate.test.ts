@@ -29,7 +29,7 @@ interface DbStub {
 }
 
 const trivyStub: TrivyStub = { isTrivyAvailable: vi.fn(), scanImagePreflight: vi.fn() };
-const composeStub = { listStackImages: vi.fn() };
+const composeStub = { listStackImages: vi.fn(), projectPlatforms: vi.fn() };
 const dbStub: DbStub = {
   getMatchingPolicy: vi.fn(),
   insertAuditLog: vi.fn(),
@@ -85,7 +85,8 @@ vi.mock('../services/candidateImage', async () => {
   };
 });
 
-import { enforcePolicyForImageRefs, enforcePolicyPreDeploy } from '../services/PolicyEnforcement';
+import { enforcePolicyForImageRefs, enforcePolicyPreDeploy, evaluateCandidatePolicy } from '../services/PolicyEnforcement';
+import { evaluatedDeployCandidateVerification } from '../helpers/policyGate';
 
 function mkPolicy(overrides: Partial<ScanPolicy> = {}): ScanPolicy {
   return {
@@ -172,7 +173,22 @@ beforeEach(() => {
     ],
   });
   dockerStub.inspect.mockResolvedValue({ RepoDigests: [`registry.example.com/web@${INDEX}`] });
+  composeStub.projectPlatforms.mockImplementation(async () => projectPlatforms(null));
 });
+
+/** What Compose answers for the model of this test, with `fallback` as the project's default platform. */
+async function projectPlatforms(fallback: string | null) {
+  const model = await models.build();
+  const services = (model?.renderable ? model.services : []) as Array<{ name: string; declaredImage: string | null; platform?: string | null }>;
+  return {
+    services: services.map((spec) => ({
+      name: spec.name,
+      image: spec.declaredImage ?? `${model.projectName ?? 'web'}-${spec.name}`,
+      platform: spec.platform || fallback,
+    })),
+    fallback,
+  };
+}
 
 describe('registry mode (an update that pulls)', () => {
   it('scans the registry image by platform digest and keeps the authored tag on the row', async () => {
@@ -630,6 +646,7 @@ describe('compose mode (a plain up)', () => {
       ref: 'registry.example.com/web:latest',
       indexDigest: INDEX,
       platformDigest: OTHER_DIGEST,
+      platform: 'linux/amd64',
       services: ['web'],
     }]);
     // The boundary pulls this service before `up --pull never`, so the child
@@ -696,6 +713,7 @@ describe('compose mode (a plain up)', () => {
       ref: 'registry.example.com/web:latest',
       indexDigest: INDEX,
       platformDigest: OTHER_DIGEST,
+      platform: 'linux/amd64',
       services: ['web'],
     }]);
     expect(result.pullServices).toEqual(['web']);
@@ -782,6 +800,7 @@ describe('compose mode (a plain up)', () => {
         ref,
         indexDigest: INDEX,
         platformDigest: OTHER_DIGEST,
+        platform: 'linux/amd64',
         services: ['web'],
       }]);
       expect(result.pullServices).toEqual(['web']);
@@ -1659,6 +1678,157 @@ describe('unattended vocabulary', () => {
 
     expect(result.ok).toBe(false);
     expect(result.evidence?.applications[0].rule).toBe('security_scan_failure=block');
+  });
+});
+
+describe('the default platform of the project', () => {
+  const REF = 'registry.example.com/web:latest';
+  const ARM = { os: 'linux', architecture: 'arm64' };
+  const service = (name: string, more: Record<string, unknown> = {}) => ({
+    name, declaredImage: REF, hasBuild: false, pullPolicy: null, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false, ...more,
+  });
+  const gate = (imageSource: 'installed' | 'registry' | 'compose', more: Record<string, unknown> = {}) =>
+    enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource, ...more });
+
+  beforeEach(() => {
+    composeStub.projectPlatforms.mockImplementation(async () => projectPlatforms('linux/arm64'));
+    candidates.resolve.mockImplementation(async (_nodeId: number, ref: string, platform: { architecture: string }) => ({
+      ...CANDIDATE_RESOLUTION, ref, platform: `linux/${platform.architecture}`,
+    }));
+  });
+
+  it('is the variant an update resolves, and the variant its pull is checked against', async () => {
+    const result = await gate('registry');
+
+    expect(candidates.resolve.mock.calls).toEqual([[1, REF, ARM]]);
+    expect(result.evaluatedCandidates).toEqual([expect.objectContaining({ platform: 'linux/arm64', services: ['web'] })]);
+  });
+
+  it('is the variant a plain up is checked for, when the node holds another one', async () => {
+    candidates.localImageExists.mockImplementation(async (_nodeId: number, _ref: string, platform: { architecture: string }) =>
+      platform.architecture === 'amd64');
+
+    const result = await gate('compose');
+
+    expect(candidates.resolve.mock.calls).toEqual([[1, REF, ARM]]);
+    expect(result.pullServices).toEqual(['web']);
+  });
+
+  it.each(['compose', 'installed'] as const)('is the installed variant that is scanned (%s)', async (imageSource) => {
+    await gate(imageSource);
+
+    expect(candidates.resolve).not.toHaveBeenCalled();
+    expect(trivyStub.scanImagePreflight.mock.calls).toEqual([[REF, 1, 'web', { platform: 'linux/arm64' }]]);
+  });
+
+  it.each(['registry', 'installed'] as const)('gives way to the platform of a service (%s)', async (imageSource) => {
+    modelWith([service('web', { platform: 'linux/amd64' }), service('worker')]);
+
+    await gate(imageSource);
+
+    const judged = imageSource === 'registry'
+      ? candidates.resolve.mock.calls.map(([, , platform]) => `linux/${platform.architecture}`)
+      : trivyStub.scanImagePreflight.mock.calls.map(([, , , options]) => options.platform);
+    expect(judged.sort()).toEqual(['linux/amd64', 'linux/arm64']);
+  });
+
+  it.each([
+    ['a declared image', { hasBuild: true }, REF, 'registry'],
+    ['the name Compose gives it', { hasBuild: true, declaredImage: null }, 'my-stack-web', 'registry'],
+    ['the name Compose gives it', { hasBuild: true, declaredImage: null }, 'my-stack-web', 'compose'],
+  ] as const)('is the variant scanned for a build with %s', async (_name, spec, ref, imageSource) => {
+    composeStub.listStackImages.mockResolvedValue([ref]);
+    modelWith([service('web', spec)]);
+
+    await gate(imageSource);
+
+    expect(trivyStub.scanImagePreflight.mock.calls).toEqual([[ref, 1, 'web', { platform: 'linux/arm64' }]]);
+  });
+
+  it('covers an image no service declares, and the pull asks for that variant', async () => {
+    composeStub.listStackImages.mockResolvedValue(['registry.example.com/hook:1']);
+
+    const result = await gate('compose');
+
+    expect(candidates.resolve.mock.calls).toEqual([[1, 'registry.example.com/hook:1', ARM]]);
+    expect(evaluatedDeployCandidateVerification('web', 1, result.evaluatedCandidates, { bypass: false, actor: 'u' })?.pullRefs)
+      .toEqual([{ ref: 'registry.example.com/hook:1', platform: 'linux/arm64' }]);
+  });
+
+  it.each(['registry', 'compose'] as const)('covers every image when no service can be told apart (%s)', async (imageSource) => {
+    models.build.mockResolvedValue({ renderable: false, code: 'effective_model_render_failed', error: 'x' });
+
+    await gate(imageSource);
+
+    const judged = imageSource === 'registry' ? candidates.resolve.mock.calls[0][2] : trivyStub.scanImagePreflight.mock.calls[0][3];
+    expect(judged).toEqual(imageSource === 'registry' ? ARM : { platform: 'linux/arm64' });
+  });
+
+  it('is read from the project the operation names, for references supplied without a model', async () => {
+    const own = vi.fn(async () => ({ services: [{ name: 'web', image: REF, platform: 'linux/386' }], fallback: null }));
+
+    await enforcePolicyForImageRefs('web', 1, [REF], { bypass: false, actor: 'u', imageSource: 'compose', projectPlatforms: own });
+    await evaluateCandidatePolicy('web', 1, [REF], { bypass: false, actor: 'u', projectPlatforms: own });
+
+    expect(composeStub.projectPlatforms).not.toHaveBeenCalled();
+    expect(candidates.resolve.mock.calls.map(([, , platform]) => platform.architecture)).toEqual(['386', '386']);
+  });
+
+  it('is not read when no policy can block', async () => {
+    dbStub.getMatchingPolicy.mockReturnValue(null);
+    expect((await gate('compose')).ok).toBe(true);
+    expect(composeStub.projectPlatforms).not.toHaveBeenCalled();
+  });
+
+  describe('that cannot be established', () => {
+    const UNREADABLE = () => Promise.reject(new Error('Sencho could not render the Compose files'));
+
+    it.each(['registry', 'compose', 'installed'] as const)('counts as a failed scan (%s)', async (imageSource) => {
+      composeStub.projectPlatforms.mockImplementation(UNREADABLE);
+
+      const result = await gate(imageSource);
+
+      expect(result.ok).toBe(false);
+      expect(result.violations).toEqual([expect.objectContaining({
+        imageRef: REF, error: expect.stringContaining('could not be established: Sencho could not render the Compose files'),
+      })]);
+      expect(result.evidence?.applications[0].rule).toBe('security_scan_failure=block');
+      expect(candidates.resolve).not.toHaveBeenCalled();
+      expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
+    });
+
+    it('is held by Candidate not evaluated when nobody can be asked', async () => {
+      composeStub.projectPlatforms.mockImplementation(UNREADABLE);
+      const result = await gate('compose', { unattended: true });
+      expect(result.ok).toBe(false);
+      expect(result.evidence?.applications[0].rule).toBe('security_candidate_unproven=block');
+    });
+
+    it('goes ahead under Scan failed set to allow, and up fetches nothing on its own', async () => {
+      composeStub.projectPlatforms.mockImplementation(UNREADABLE);
+      dbStub.getGlobalSettings.mockReturnValue({ security_scan_failure: 'allow' });
+      expect(await gate('compose')).toMatchObject({ ok: true, noPullOnUp: true });
+    });
+
+    it('covers a service the second reading does not have', async () => {
+      composeStub.projectPlatforms.mockResolvedValue({ services: [], fallback: null });
+      const result = await gate('registry');
+      expect(result.violations[0].error).toContain('changed while they were read');
+    });
+
+    it.each([
+      ['registry', null], ['compose', null], ['compose', 'never'], ['installed', null],
+    ] as const)('covers a value Sencho cannot read (%s, pull_policy %s)', async (imageSource, pullPolicy) => {
+      composeStub.projectPlatforms.mockImplementation(async () => projectPlatforms('linux/amd64/v2/extra'));
+      modelWith([service('web', { pullPolicy })]);
+
+      const result = await gate(imageSource);
+
+      expect(result.ok).toBe(false);
+      expect(result.violations).toHaveLength(1);
+      expect(result.violations[0].error).toContain('is not a valid os/architecture label');
+      expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
+    });
   });
 });
 

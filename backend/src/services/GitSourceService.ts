@@ -18,7 +18,7 @@ import { isDebugEnabled } from '../utils/debug';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { isPathWithinBase, isValidRelativeStackPath } from '../utils/validation';
 import { gitSourceLocalComposeFiles, PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
-import { ComposeInputDiscoveryService, type ContextCopyPlan } from './ComposeInputDiscoveryService';
+import { ComposeInputDiscoveryService, type ContextCopyPlan, type ServiceFileKey } from './ComposeInputDiscoveryService';
 import { GitProjectManifestService, PromoteGenerationError } from './GitProjectManifestService';
 import { GitChangePlanService } from './GitChangePlanService';
 import { DriftLedgerService } from './DriftLedgerService';
@@ -71,6 +71,7 @@ import {
     stackManagedRoot,
 } from './gitops/directApplication';
 import type { GitOpsApplicationRow, GitOpsGenerationRow, GitOpsHistoryRow, SourcePolicy } from './gitops/types';
+import type { ProjectPlatforms } from './candidateImage';
 // Re-exported here because the route layer and legacy-boolean compatibility
 // matrix consume it through this module; the definition lives with the row
 // type in gitops/types.ts so the storage and service layers cannot drift.
@@ -114,6 +115,7 @@ import {
     buildGitOpsDecryptOverlay,
     destroyGitOpsOverlay,
     manifestInputsNeedOverlay,
+    sopsInputsFromCapability,
 } from './gitops/sops/prepareOverlay';
 import { newOverlayOperationId } from './gitops/sops/overlay';
 import { SopsDecryptError } from './gitops/sops/decode';
@@ -2084,23 +2086,24 @@ export class GitSourceService {
     }
 
     /**
-     * Validate the staged candidate with the same -f order, -p project name,
-     * and --project-directory deploy will use, run inside the candidate dir.
-     * --env-file comes from candidateValidationEnvFileArgs. Candidate
-     * validation gets a 30s budget. `whenDecrypted` is the error to show when
-     * the candidate holds decrypted inputs, if there is one.
+     * The Compose invocation of a staged candidate: the same -f order, -p
+     * project name, and --project-directory deploy will use, to run inside the
+     * candidate dir. --env-file comes from candidateValidationEnvFileArgs. The
+     * staged files are checked before anything opens a file they name.
+     * `whenDecrypted` is the error to show when the candidate holds decrypted
+     * inputs, if there is one.
      */
-    private async validateCandidate(
+    private async candidateInvocation(
         stackName: string,
-        candidateRelPath: string,
+        candidateAbs: string,
         composePaths: string[],
         contextDir: string | null,
         syncEnv: boolean,
-        validationRoot?: string,
-    ): Promise<{ ok: boolean; error?: string; whenDecrypted?: string }> {
+    ): Promise<
+        | { ok: true; args: string[]; hostFileKeys: ServiceFileKey[] }
+        | { ok: false; error: string; whenDecrypted?: string }
+    > {
         const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
-        const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
-        const candidateAbs = validationRoot ?? path.join(dataDir, 'git-managed', String(nodeId), stackName, candidateRelPath);
         const localFiles = gitSourceLocalComposeFiles(composePaths);
 
         const args = ['compose'];
@@ -2136,13 +2139,30 @@ export class GitSourceService {
             return { ok: false, error: (err as Error).message || 'Invalid project env file configuration.' };
         }
         const envFiles = args.filter((_arg, i) => args[i - 1] === '--env-file');
-        args.push('config', '--quiet');
-        // The staged files are checked before anything opens a file they name.
         const discovery = ComposeInputDiscoveryService.getInstance();
         const settingRefusal = await discovery.composeFileVariableRefusal(candidateAbs, localFiles, contextDir, envFiles);
         if (settingRefusal !== null) return { ok: false, error: settingRefusal, whenDecrypted: settingRefusal };
         const { refusal, hostFileKeys } = await discovery.checkStagedProject(candidateAbs, localFiles, contextDir);
         if (refusal !== null) return { ok: false, error: refusal, whenDecrypted: WITHHELD_STAGED_REFUSAL };
+        return { ok: true, args, hostFileKeys };
+    }
+
+    /** Validate the staged candidate with the invocation deploy will use. Candidate validation gets a 30s budget. */
+    private async validateCandidate(
+        stackName: string,
+        candidateRelPath: string,
+        composePaths: string[],
+        contextDir: string | null,
+        syncEnv: boolean,
+        validationRoot?: string,
+    ): Promise<{ ok: boolean; error?: string; whenDecrypted?: string }> {
+        const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+        const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
+        const candidateAbs = validationRoot ?? path.join(dataDir, 'git-managed', String(nodeId), stackName, candidateRelPath);
+        const invocation = await this.candidateInvocation(stackName, candidateAbs, composePaths, contextDir, syncEnv);
+        if (!invocation.ok) return invocation;
+        const { hostFileKeys } = invocation;
+        const args = [...invocation.args, 'config', '--quiet'];
         try {
             await assertComposeInputsWithinExpansionLimits({
                 cwd: candidateAbs,
@@ -2225,6 +2245,49 @@ export class GitSourceService {
             // overlay held decrypted content for this attempt, and an error
             // wrapped around a Compose diagnostic would leak it.
             throw new Error(WITHHELD_DECRYPTED_DIAGNOSTIC);
+        } finally {
+            await destroyGitOpsOverlay(overlay.binding);
+        }
+    }
+
+    /**
+     * The platform each service of a staged candidate would run as, read the
+     * way its deploy will read it. Encrypted inputs are decrypted in an overlay
+     * for this read only.
+     */
+    async stagedCandidatePlatforms(
+        stackName: string,
+        app: GitOpsApplicationRow,
+        generation: GitOpsGenerationRow,
+    ): Promise<ProjectPlatforms> {
+        const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+        const managedRoot = path.resolve(stackManagedRoot(stackName));
+        const candidateAbs = path.resolve(managedRoot, generation.candidate_dir);
+        if (!candidateAbs.startsWith(managedRoot + path.sep)) throw new Error('the staged candidate is not in its folder');
+        const read = async (root: string) => {
+            const composePaths: string[] = app.compose_paths_json ? JSON.parse(app.compose_paths_json) : [];
+            const invocation = await this.candidateInvocation(stackName, root, composePaths, app.context_dir, app.sync_env === 1);
+            if (!invocation.ok) throw new Error('Sencho could not render the staged Compose files');
+            return ComposeService.getInstance(nodeId)
+                .projectPlatforms(stackName, { cwd: root, args: ['--profile', '*', ...invocation.args.slice(1)] });
+        };
+        const capability = parseSecretCapabilityFromJson(generation.secret_capability_json);
+        const inputs = capability ? sopsInputsFromCapability(capability) : [];
+        if ('error' in inputs) throw new Error('the encrypted files of the staged candidate could not be read');
+        const overlay = manifestInputsNeedOverlay({ inputs })
+            ? await buildGitOpsDecryptOverlay({
+                stackName,
+                nodeId,
+                applicationId: app.id,
+                generationId: generation.id,
+                commitSha: generation.commit_sha,
+                sourceRoot: candidateAbs,
+                manifest: { inputs },
+            })
+            : null;
+        if (!overlay) return read(candidateAbs);
+        try {
+            return await read(overlay.overlayDir);
         } finally {
             await destroyGitOpsOverlay(overlay.binding);
         }
@@ -2391,6 +2454,12 @@ export class GitSourceService {
             },
             destroyOverlay: () => destroyGitOpsOverlay(overlay.binding),
         };
+    }
+
+    /** The platforms of the project `ctx` deploys: the decrypted copy when there is one, or the stack folder. */
+    private deployPlatforms(stackName: string, nodeId: number, ctx: DeployInvocationContext): () => Promise<ProjectPlatforms> {
+        const { overlayDir } = ctx;
+        return () => ComposeService.getInstance(nodeId).projectPlatforms(stackName, overlayDir ? { overlayDir } : undefined);
     }
 
     // ─── Hashing + diff ──────────────────────────────────────────────────────
@@ -4919,18 +4988,7 @@ export class GitSourceService {
                 // evidence the operator must see against the applied
                 // files, not a pre-work refusal, so it settles
                 // recovery_required under the same deploy-failure wording.
-                const deployPolicyOptions = buildSystemPolicyGateOptions(actor, {
-                    bypass: false,
-                    auditPath: `/api/stacks/${stackName}/git-source/apply`,
-                    onAllowed,
-                    imageSource: 'compose',
-                    // A resume or retry is a person's own action; an
-                    // automated trigger has nobody to answer, so unproven
-                    // candidate evidence is held there.
-                    unattended: isAutomatedReconcileTrigger(envelope.trigger as ReconcileTrigger),
-                });
                 await this.assertDeployFilesReadable(stackName, nodeId);
-                const deployGate = await assertPolicyGateAllows(stackName, nodeId, deployPolicyOptions);
                 const autoDeploy = await (async () => {
                     const manifestRead = await (async () => {
                         const onDisk = await GitProjectManifestService.getInstance().readManifest(
@@ -4964,6 +5022,18 @@ export class GitSourceService {
                         gitopsDeployOperationId: deployOpIntent,
                     });
                     try {
+                        const deployPolicyOptions = buildSystemPolicyGateOptions(actor, {
+                            bypass: false,
+                            auditPath: `/api/stacks/${stackName}/git-source/apply`,
+                            onAllowed,
+                            imageSource: 'compose',
+                            // A resume or retry is a person's own action; an
+                            // automated trigger has nobody to answer, so unproven
+                            // candidate evidence is held there.
+                            unattended: isAutomatedReconcileTrigger(envelope.trigger as ReconcileTrigger),
+                            projectPlatforms: this.deployPlatforms(stackName, nodeId, ctx),
+                        });
+                        const deployGate = await assertPolicyGateAllows(stackName, nodeId, deployPolicyOptions);
                         return await ComposeService.getInstance(nodeId).deployStack(
                             stackName,
                             undefined,
@@ -6401,22 +6471,6 @@ export class GitSourceService {
                     return { applied: true, deployed: false, deployIntentUnavailable: true, recoveryId };
                 }
                 await this.assertDeployFilesReadable(stackName, nodeId);
-                const applyPolicyOptions = buildSystemPolicyGateOptions(captureActor, {
-                    bypass: args.bypassPolicy === true,
-                    auditPath: `/api/stacks/${stackName}/git-source/apply`,
-                    onAllowed: args.onAllowed,
-                    // A GitOps deploy is a plain `up`: it pulls only what
-                    // Compose's own pull policy makes it pull.
-                    imageSource: 'compose',
-                    // An operator's own apply is attended; every automated
-                    // trigger has nobody to ask, so unproven candidate
-                    // evidence is held by Candidate not evaluated.
-                    unattended: isAutomatedReconcileTrigger(args.reconcileTrigger),
-                });
-                const applyGate = await assertPolicyGateAllows(stackName, nodeId, applyPolicyOptions);
-                if (recoveryId) {
-                    await finalizeRecoveryCurrent(recoveryId, false);
-                }
                 // Shared stack lock already held as git_apply for capture→deploy.
                 const autoDeploy = await (async () => {
                     const { ctx, destroyOverlay } = await this.deployContextWithOptionalOverlay({
@@ -6431,6 +6485,23 @@ export class GitSourceService {
                         gitopsDeployOperationId: deployOpIntent ?? undefined,
                     });
                     try {
+                        const applyPolicyOptions = buildSystemPolicyGateOptions(captureActor, {
+                            bypass: args.bypassPolicy === true,
+                            auditPath: `/api/stacks/${stackName}/git-source/apply`,
+                            onAllowed: args.onAllowed,
+                            // A GitOps deploy is a plain `up`: it pulls only what
+                            // Compose's own pull policy makes it pull.
+                            imageSource: 'compose',
+                            // An operator's own apply is attended; every automated
+                            // trigger has nobody to ask, so unproven candidate
+                            // evidence is held by Candidate not evaluated.
+                            unattended: isAutomatedReconcileTrigger(args.reconcileTrigger),
+                            projectPlatforms: this.deployPlatforms(stackName, nodeId, ctx),
+                        });
+                        const applyGate = await assertPolicyGateAllows(stackName, nodeId, applyPolicyOptions);
+                        if (recoveryId) {
+                            await finalizeRecoveryCurrent(recoveryId, false);
+                        }
                         return await ComposeService.getInstance(nodeId).deployStack(
                             stackName,
                             undefined,

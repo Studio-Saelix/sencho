@@ -58,6 +58,7 @@ import {
     resolveCandidateImage,
     type CandidateResolution,
     type ImageSource,
+    type ProjectPlatforms,
 } from './candidateImage';
 import { platformCacheKey } from './gitops/platformNames';
 import { buildEffectiveServiceModel, type EffectiveServiceSpec } from './effectiveServiceModel';
@@ -135,6 +136,13 @@ export interface PolicyEnforcementOptions {
      */
     composeInvocation?: RollbackInvocationRecord | null;
     /**
+     * Reads the platform each service will run as. Defaults to the project in the
+     * stack folder. An operation that runs another project (a decrypted copy, or
+     * files that are not in the stack folder yet) reads it from that one, so the
+     * gate and the command that follows see the same setting.
+     */
+    projectPlatforms?: () => Promise<ProjectPlatforms>;
+    /**
      * Whether this call stands for an operation that goes ahead. Defaults to on.
      * A read-only probe that asks "would this be allowed" and runs repeatedly
      * (rollback readiness, a dry-run, a pre-check whose apply evaluates again)
@@ -201,6 +209,11 @@ export interface EvaluatedCandidate {
     indexDigest: string;
     /** The platform child digest that was scanned. */
     platformDigest: string;
+    /**
+     * The variant the service or its project asks for. Absent when neither names
+     * one and the node decides.
+     */
+    platform?: string;
     /**
      * Compose services this operation will fetch the ref through. A plain-up
      * deploy pulls exactly these services before it runs `up` with pulls
@@ -450,6 +463,8 @@ type CandidatePlanEntry =
     | {
         kind: 'installed';
         why: 'digest_pinned' | 'not_pulled' | 'build';
+        /** Set when the variant that will run is not known: the reason it is not. */
+        unproven?: string;
         /**
          * The platform of the installed child this entry must evaluate, when
          * the group named one. On a multi-platform image store the tag can hold
@@ -463,6 +478,8 @@ type CandidatePlanEntry =
         resolution: CandidateResolution & { kind: 'candidate' };
         /** Compose services this operation will fetch this ref through. */
         services: string[];
+        /** The variant the service or its project names, when one does. */
+        platform?: string;
     }
     | {
         kind: 'unresolved';
@@ -499,21 +516,69 @@ function generatedBuildServiceFor(
     ));
 }
 
+const platformKey = (platform: { os: string; architecture: string; variant?: string } | null): string =>
+    platform
+        ? `${platform.os}/${platform.architecture}${platform.variant ? `/${platform.variant}` : ''}`
+        : '';
+
+/** The plan entry of an image whose requested platform is not one Sencho can read. */
+function invalidPlatformEntry(ref: string, reason: string): CandidatePlanEntry {
+    return {
+        kind: 'unresolved',
+        resolution: {
+            kind: 'unresolved',
+            ref,
+            state: 'unknown',
+            failureClass: 'platform_ambiguity',
+            reason: `The image could not be resolved because ${reason}`,
+        },
+    };
+}
+
+/**
+ * The platforms this operation will run its images as, or why they could not be
+ * established. A service of `model` that the reading does not hold means the
+ * project changed in between, which proves nothing about either.
+ */
+async function readProjectPlatforms(
+    stackName: string,
+    nodeId: number,
+    opts: PolicyEnforcementOptions,
+    model: Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null,
+): Promise<ProjectPlatforms | { failure: string }> {
+    const failure = (reason: string) => {
+        console.error('[Policy] platforms of %s not established: %s', sanitizeForLog(stackName), sanitizeForLog(reason));
+        return { failure: `The platform variant this image would run as could not be established: ${reason}` };
+    };
+    try {
+        const platforms = await (opts.projectPlatforms?.()
+            ?? ComposeService.getInstance(nodeId).projectPlatforms(stackName));
+        const known = new Set(platforms.services.map((service) => service.name));
+        if (model?.renderable && model.services.some((spec) => !known.has(spec.name))) {
+            return failure('the Compose files changed while they were read');
+        }
+        return platforms;
+    } catch (error) {
+        return failure(getErrorMessage(error, 'unknown'));
+    }
+}
+
 /**
  * Decide, for each reference, whether this operation will run the registry image
  * or the one already on the node, and resolve the registry image.
  *
  * The plan is per service, from the fully rendered model, because a Compose
  * `pull_policy` decides whether an update's `pull` or a plain `up` fetches, and
- * a service-level `platform` decides which child of a multi-arch index Compose
- * resolves. When the caller supplied references without a model, as the
+ * a service-level `platform`, or the project's default platform, decides which
+ * child of a multi-arch index Compose resolves (`platforms`). When the caller supplied references without a model, as the
  * Blueprint preflight and GitOps acceptance do, every reference is treated as a
  * candidate: the stricter reading, because nothing then proves the operation
  * will not pull it. When the model was requested but could not be rendered, no
  * reference can be attributed to a service: a plain `up` keeps `up --pull never`
  * and evaluates the installed image, so a build-generated name is never fetched
  * by bare reference, while a registry update still resolves every reference
- * because its own pull is what could fetch one.
+ * because its own pull is what could fetch one. An operation that pulls nothing
+ * (`installed`) evaluates the installed child each service runs.
  *
  * A service that declares both `image:` and `build:` is not build-only: Compose
  * still tries its image under `always`, a due interval, or a missing local copy,
@@ -524,8 +589,9 @@ function generatedBuildServiceFor(
 async function planCandidates(
     nodeId: number,
     imageRefs: readonly string[],
-    mode: Exclude<ImageSource, 'installed'>,
+    mode: ImageSource,
     modelServices: Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null,
+    platforms: ProjectPlatforms | { failure: string },
 ): Promise<{ plan: Map<string, CandidatePlanEntry[]>; pullServices: Set<string>; noPullOnUp: boolean }> {
     const plan = new Map<string, CandidatePlanEntry[]>();
     // Every service the operation will fetch, including a digest pin Compose
@@ -534,7 +600,18 @@ async function planCandidates(
     const pullServices = new Set<string>();
     let noPullOnUp = false;
     if (imageRefs.length === 0) return { plan, pullServices, noPullOnUp };
-    const services = modelServices && modelServices.renderable ? modelServices.services : null;
+    if ('failure' in platforms) {
+        // Nothing says which variant would run, so there is no image to resolve
+        // or scan. `up` must not fetch one on its own either.
+        for (const ref of imageRefs) {
+            plan.set(ref, [{ kind: 'installed', why: 'not_pulled', unproven: platforms.failure }]);
+        }
+        return { plan, pullServices, noPullOnUp: mode === 'compose' };
+    }
+    const platformByService = new Map(platforms.services.map((service) => [service.name, service.platform]));
+    const services = modelServices && modelServices.renderable
+        ? modelServices.services.map((spec) => ({ ...spec, platform: platformByService.get(spec.name) ?? null }))
+        : null;
     const projectName = modelServices && modelServices.renderable ? modelServices.projectName ?? null : null;
     const nodePlatform = await nodePlatformFor(nodeId);
     const registryMode = mode === 'registry';
@@ -559,13 +636,43 @@ async function planCandidates(
         return { kind: 'installed', why: resolution.why };
     };
 
+    /** The platforms a reference runs as, for one the plan reads without its service. */
+    const platformsFor = (ref: string, spec?: EffectiveServiceSpec): Array<string | null> => {
+        if (spec) return [spec.platform ?? null];
+        const users = platforms.services.filter((service) => service.image === ref);
+        return users.length > 0
+            ? [...new Set(users.map((service) => service.platform))]
+            : [platforms.fallback];
+    };
+    const installedEntries = (
+        ref: string,
+        why: 'not_pulled' | 'build',
+        spec?: EffectiveServiceSpec,
+    ): CandidatePlanEntry[] => platformsFor(ref, spec).map((named) => {
+        const effective = effectiveServicePlatform(named, nodePlatform);
+        if (!effective.ok) return { kind: 'installed', why, unproven: effective.reason };
+        return { kind: 'installed', why, ...(named && effective.platform ? { platform: platformKey(effective.platform) } : {}) };
+    });
+    const resolvedEntries = (ref: string): Promise<CandidatePlanEntry[]> => Promise.all(
+        platformsFor(ref).map(async (named): Promise<CandidatePlanEntry> => {
+            const effective = effectiveServicePlatform(named, nodePlatform);
+            if (!effective.ok) return invalidPlatformEntry(ref, effective.reason);
+            const entry = await resolveEntry(ref, [], effective.platform);
+            return named && effective.platform ? { ...entry, platform: platformKey(effective.platform) } : entry;
+        }),
+    );
+
     for (const ref of imageRefs) {
+        if (mode === 'installed') {
+            plan.set(ref, installedEntries(ref, 'not_pulled'));
+            continue;
+        }
         if (!services) {
             if (modelServices === null) {
                 // The caller supplied references without a model (Blueprint
                 // preflight, GitOps acceptance): there is no plain `up` boundary
                 // to fetch them, so each is resolved as the caller asked.
-                plan.set(ref, [await resolveEntry(ref)]);
+                plan.set(ref, await resolvedEntries(ref));
                 continue;
             }
             if (mode === 'compose') {
@@ -578,13 +685,13 @@ async function planCandidates(
                 // a build may still fetch its own base images, but Compose cannot
                 // fetch a service image behind the gate.
                 noPullOnUp = true;
-                plan.set(ref, [{ kind: 'installed', why: 'not_pulled' }]);
+                plan.set(ref, installedEntries(ref, 'not_pulled'));
                 continue;
             }
             // Registry mode: the update's own `compose pull` fetches these, and
             // the model cannot say which one it skips. Resolve each as a
             // candidate so nothing the pull fetches runs unevaluated.
-            plan.set(ref, [await resolveEntry(ref)]);
+            plan.set(ref, await resolvedEntries(ref));
             continue;
         }
         const declared = services.filter((spec) => spec.declaredImage === ref);
@@ -595,20 +702,20 @@ async function planCandidates(
             // candidate even though no service declares the reference.
             const generatedBuild = generatedBuildServiceFor(ref, services, projectName);
             if (generatedBuild) {
-                plan.set(ref, [{ kind: 'installed', why: 'build' }]);
+                plan.set(ref, installedEntries(ref, 'build', generatedBuild));
                 continue;
             }
             // Any other reference came from Compose's own image list, so it is an
             // image this operation can install. Resolve it rather than assume
             // otherwise.
-            plan.set(ref, [await resolveEntry(ref)]);
+            plan.set(ref, await resolvedEntries(ref));
             continue;
         }
         if (registryMode && declared.every((spec) => spec.hasBuild)) {
             // A registry update builds every build-backed service before its
             // pull, and `pull --ignore-buildable` skips them, so this image does
             // not come from the registry on that path. Recorded as installed.
-            plan.set(ref, [{ kind: 'installed', why: 'build' }]);
+            plan.set(ref, installedEntries(ref, 'build'));
             continue;
         }
         // Both an update's `docker compose pull` and a plain `up` skip
@@ -651,10 +758,6 @@ async function planCandidates(
         // Grouping uses the scanner's cache-key form: `linux/arm64/v8` and
         // `linux/arm64` are one child, so naming the default variant and naming
         // only the architecture must not plan or resolve it twice.
-        const platformKey = (platform: { os: string; architecture: string; variant?: string } | null): string =>
-            platform
-                ? `${platform.os}/${platform.architecture}${platform.variant ? `/${platform.variant}` : ''}`
-                : '';
         const platformGroupKey = (platform: { os: string; architecture: string; variant?: string }): string => {
             const label = platformKey(platform);
             return platformCacheKey(label) ?? label;
@@ -758,15 +861,19 @@ async function planCandidates(
             typeof spec.platform === 'string' && spec.platform.trim() !== '';
         /**
          * Add the installed entries for services in `group` that will not be
-         * replaced by a pull. A service that declared `platform:` runs that
-         * child; a service that declared none (or whose override cannot be
-         * read) runs whatever child the daemon holds.
+         * replaced by a pull. A service with a platform, its own or the
+         * project's, runs that child; a service with none runs whatever child
+         * the daemon holds. One whose platform cannot be read proves nothing.
          */
         const addInstalledEntries = async (
-            group: { platform: { os: string; architecture: string; variant?: string } | null },
+            group: { platform: { os: string; architecture: string; variant?: string } | null; invalid?: string },
             services: readonly EffectiveServiceSpec[],
         ): Promise<void> => {
             if (services.length === 0) return;
+            if (group.invalid) {
+                entries.push({ kind: 'installed', why: 'not_pulled', unproven: group.invalid });
+                return;
+            }
             if (group.platform && services.some(declaresPlatform)) {
                 addInstalledChild(platformGroupKey(group.platform), platformKey(group.platform));
             }
@@ -811,19 +918,9 @@ async function planCandidates(
             const pullingSet = new Set(pulling);
             const notPulling = group.services.filter((spec) => !pullingSet.has(spec));
             if (group.invalid) {
-                // Nothing can be pulled through an unreadable override; the
-                // non-pulling siblings still run their local child.
-                await addInstalledEntries(group, notPulling);
-                entries.push({
-                    kind: 'unresolved',
-                    resolution: {
-                        kind: 'unresolved',
-                        ref,
-                        state: 'unknown',
-                        failureClass: 'platform_ambiguity',
-                        reason: `The image could not be resolved because ${group.invalid}`,
-                    },
-                });
+                // Nothing can be pulled through an unreadable platform, and
+                // the entry stands for the non-pulling siblings too.
+                entries.push(invalidPlatformEntry(ref, group.invalid));
                 continue;
             }
             const entry = await resolveEntry(ref, pulling.map((spec) => spec.name), group.platform);
@@ -832,7 +929,9 @@ async function planCandidates(
             // An installed result (a digest pin) keeps the group platform too:
             // a pin can name a multi-arch index, and each group runs its own
             // child.
-            const withPlatform: CandidatePlanEntry = entry.kind === 'installed' && group.platform
+            // A candidate keeps it only when it was named, for the pull that follows.
+            const withPlatform: CandidatePlanEntry = group.platform
+                && (entry.kind === 'installed' || (entry.kind === 'candidate' && pulling.some(declaresPlatform)))
                 ? { ...entry, platform: platformKey(group.platform) }
                 : entry;
             if (withPlatform.kind === 'unresolved') {
@@ -1432,9 +1531,12 @@ async function evaluateImageRefs(
     const imageSource = opts.imageSource ?? 'installed';
     // Resolved once, before the loop: one registry probe per candidate and one
     // platform read per gate call, not one per image.
-    const planned = imageSource === 'installed'
+    const planned = imageRefs.length === 0
         ? null
-        : await planCandidates(nodeId, imageRefs, imageSource, candidateModel);
+        : await planCandidates(
+            nodeId, imageRefs, imageSource, candidateModel,
+            await readProjectPlatforms(stackName, nodeId, opts, candidateModel),
+        );
     const candidatePlan = planned?.plan ?? null;
     const plannedPullServices = planned && planned.pullServices.size > 0
         ? [...planned.pullServices]
@@ -1536,12 +1638,17 @@ async function evaluateImageRefs(
         // reads the local child when the daemon exposes the requested platform,
         // and otherwise reads it from the registry by the image's own digest and
         // fails rather than filing another child's findings under this one.
-        // Without a plan (installed mode, an unrenderable model) no child is
+        // When neither the service nor the project names a platform, no child is
         // named and the scanner reads the local image's own platform.
         const installedPlatform = planned?.kind === 'installed' ? planned.platform ?? null : null;
-        const subject: 'installed' | 'candidate' = candidate || opts.pulledCandidate === true ? 'candidate' : 'installed';
+        const unproven = captured?.unproven ?? (planned?.kind === 'installed' ? planned.unproven : undefined);
+        // With an unknown variant an operation that pulls has no installed image to name.
+        const subject: 'installed' | 'candidate' = candidate || opts.pulledCandidate === true
+            || (unproven !== undefined && imageSource !== 'installed')
+            ? 'candidate'
+            : 'installed';
         try {
-            if (captured?.unproven) throw new Error(captured.unproven);
+            if (unproven) throw new Error(unproven);
             scan = await svc.scanImagePreflight(
                 captured?.ref ?? imageRef,
                 nodeId,
@@ -1651,6 +1758,7 @@ async function evaluateImageRefs(
                 ref: imageRef,
                 indexDigest: candidate.indexDigest,
                 platformDigest: candidate.platformDigest,
+                ...(candidateEntry?.platform ? { platform: candidateEntry.platform } : {}),
                 ...(candidateEntry && candidateEntry.services.length > 0 ? { services: candidateEntry.services } : {}),
             });
         }

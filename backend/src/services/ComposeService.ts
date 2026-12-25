@@ -85,7 +85,7 @@ import {
   type FsWorkLeaseLike,
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import type { CapturedProject } from '../helpers/capturedProject';
+import type { ProjectPlatforms, ProjectPlatformSource } from './candidateImage';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -3052,10 +3052,11 @@ export class ComposeService {
               );
             }
             const hidesRefs = verification.pullRefs.length > 0 && await hidesPulls(stackName, this.nodeId);
-            for (const ref of verification.pullRefs) {
+            for (const { ref, platform } of verification.pullRefs) {
               sendOutput(hidesRefs ? '=== Pulling an image ===\n' : `=== Pulling ${ref} ===\n`);
               await this.execute(
-                'docker', ['pull', ref], stackDir, ws, true, env, getComposeStallTimeoutMs(),
+                'docker', ['pull', ...(platform ? ['--platform', platform] : []), ref],
+                stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
             if (verification.verifyPulled) await verification.verifyPulled();
@@ -3618,33 +3619,42 @@ export class ComposeService {
   }
 
   /**
-   * The platform each service of a project runs as: its own `platform`, or the
+   * The image and platform of each service of a project, and the platform of an
+   * image that is not a service's own: the service's `platform`, or the
    * project-wide `DOCKER_DEFAULT_PLATFORM`. `up` applies that default and
    * `config` does not show it, so a layer added to the render asks Compose for
    * the value; the environment `config` can print is not parsed, because a
    * value that spans lines can look like another variable there. Null leaves the
-   * choice to the daemon. `source` reads a captured project, through the
-   * invocation it was captured with, instead of the live one. A failure names
-   * missing variables at most: Compose errors can quote file content, and
-   * callers record and show the message. For a captured project from Git it
-   * names none, because Compose reads the copy without the rules a stack from
-   * Git has, and a file outside the repository can name them.
+   * choice to the daemon. Without `source` this reads the project a deploy of
+   * the stack runs, with the same files, env files and project directory. A
+   * failure names missing variables at most: Compose errors can quote file
+   * content, and callers record and show the message. For a captured project
+   * from Git it names none, because Compose reads the copy without the rules a
+   * stack from Git has, and a file outside the repository can name them. For a
+   * decrypted copy or a prepared invocation it names none either.
    */
-  public async servicePlatforms(
-    stackName: string,
-    source?: { project: CapturedProject; invocation: RollbackInvocationRecord | null },
-  ): Promise<Map<string, string | null>> {
-    const captured = source?.project;
-    const dir = captured?.dir ?? this.resolveValidatedStackDir(stackName);
+  public async projectPlatforms(stackName: string, source?: ProjectPlatformSource): Promise<ProjectPlatforms> {
+    const captured = source && 'project' in source ? source.project : undefined;
+    const overlayDir = source && 'overlayDir' in source ? source.overlayDir : undefined;
+    const prepared = source && 'args' in source ? source : undefined;
+    const dir = captured?.dir ?? overlayDir ?? prepared?.cwd ?? this.resolveValidatedStackDir(stackName);
     // The Mesh layer names no platform, and regenerating it writes live state.
-    const invocation = source?.invocation ? { ...source.invocation, meshEnabled: false } : null;
-    let model: { services?: Record<string, { platform?: string } | null>; [PLATFORM_LAYER_KEY]?: unknown };
+    const invocation = source && 'project' in source && source.invocation
+      ? { ...source.invocation, meshEnabled: false }
+      : null;
+    let model: {
+      name?: string;
+      services?: Record<string, { platform?: string; image?: string } | null>;
+      [PLATFORM_LAYER_KEY]?: unknown;
+    };
     let inputs: string[] = [];
     const layerDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), PLATFORM_LAYER_TEMP_PREFIX));
     try {
       const layer = path.join(layerDir, 'platform.yml');
       await fs.promises.writeFile(layer, `${PLATFORM_LAYER_KEY}: "\${DOCKER_DEFAULT_PLATFORM:-}"\n`, { flag: 'wx', mode: 0o600 });
-      const [, ...args] = await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, invocation, captured?.dir);
+      const args = prepared
+        ? [...prepared.args]
+        : (await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, invocation, captured?.dir ?? overlayDir)).slice(1);
       // A rollback always names its files. A capture that did not record them
       // gets the ones it holds under the names Compose looks for.
       if (captured && !args.includes('-f')) {
@@ -3662,9 +3672,10 @@ export class ComposeService {
       }
       args.push('config', '--format', 'json', '--no-env-resolution');
       if (captured) inputs = await composeModelInputPaths({ cwd: dir, invocation: args });
+      if (prepared) await assertComposeInputsWithinExpansionLimits({ cwd: dir, invocation: args });
       model = JSON.parse(await this.captureCompose(args, dir, 20_000, env ?? undefined));
     } catch (error) {
-      const missing = captured && await isGitProject(stackName, this.nodeId)
+      const missing = overlayDir || prepared || (captured && await isGitProject(stackName, this.nodeId))
         ? []
         : parseMissingRequiredVars(getErrorMessage(error, ''));
       throw new Error(missing.length > 0
@@ -3676,8 +3687,49 @@ export class ComposeService {
     await captured?.assertInputs(inputs);
     const fallback = model[PLATFORM_LAYER_KEY];
     if (typeof fallback !== 'string') throw new Error('the default platform of the project could not be read');
-    return new Map(Object.entries(model.services ?? {})
-      .map(([name, service]) => [name, service?.platform || fallback || null]));
+    return {
+      services: Object.entries(model.services ?? {}).map(([name, service]) => ({
+        name,
+        // The name Compose gives an image it builds for a service that names none.
+        image: service?.image || `${model.name ?? stackName}-${name}`,
+        platform: service?.platform || fallback || null,
+      })),
+      fallback: fallback || null,
+    };
+  }
+
+  /** The platform of each service, by service name, from `projectPlatforms`. */
+  public async servicePlatforms(
+    stackName: string,
+    source?: ProjectPlatformSource,
+  ): Promise<Map<string, string | null>> {
+    const { services } = await this.projectPlatforms(stackName, source);
+    return new Map(services.map(({ name, platform }) => [name, platform]));
+  }
+
+  /**
+   * `projectPlatforms` for a compose file that is not in the stack folder yet.
+   * It is read as if it were there: with the override file, the `.env` and the
+   * project env files the folder has now.
+   */
+  public async projectPlatformsForContent(stackName: string, content: string): Promise<ProjectPlatforms> {
+    const stackDir = this.resolveValidatedStackDir(stackName);
+    const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), PLATFORM_LAYER_TEMP_PREFIX));
+    try {
+      const file = path.join(workDir, 'compose.yaml');
+      await fs.promises.writeFile(file, content, { flag: 'wx', mode: 0o600 });
+      const exists = fs.existsSync(stackDir);
+      const cwd = exists ? stackDir : workDir;
+      const args = ['-f', file, '--project-directory', cwd];
+      if (exists) {
+        const override = await FileSystemService.getInstance(this.nodeId).getOverrideFilename(stackName);
+        if (override) args.push('-f', path.join(stackDir, override));
+        args.push(...await authoredComposeEnvFileArgs(stackName, this.nodeId));
+      }
+      return await this.projectPlatforms(stackName, { cwd, args });
+    } finally {
+      await fs.promises.rm(workDir, { recursive: true, force: true });
+    }
   }
 
   /**

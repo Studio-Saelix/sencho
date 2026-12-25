@@ -114,6 +114,20 @@ describe('verifyPulledCandidates', () => {
     );
   });
 
+  it('re-evaluates a moved image as the variant it was evaluated as', async () => {
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+
+    await verifyPulledCandidates('web', 1, [
+      { ...CANDIDATES[0], platform: 'linux/arm64' }, { ...CANDIDATES[0], platform: 'linux/386' },
+    ], OPTIONS);
+
+    const [, , refs, options] = enforcement.enforcePolicyForImageRefs.mock.calls[0];
+    expect(refs).toEqual(['registry.example.com/web:latest']);
+    expect((await options.projectPlatforms()).services.map((service: { platform: string }) => service.platform))
+      .toEqual(['linux/arm64', 'linux/386']);
+  });
+
   it('treats an image that is not on the node after the pull as moved', async () => {
     docker.repoDigests = [];
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({
@@ -146,7 +160,7 @@ describe('evaluatedDeployCandidateVerification', () => {
     // unverified ordinary `up`.
     const verification = evaluatedDeployCandidateVerification('web', 1, [CANDIDATES[0]], OPTIONS);
     expect(verification?.pullServices).toEqual([]);
-    expect(verification?.pullRefs).toEqual(['registry.example.com/web:latest']);
+    expect(verification?.pullRefs).toEqual([{ ref: 'registry.example.com/web:latest' }]);
     expect(verification?.verifyPulled).toBeTypeOf('function');
   });
 

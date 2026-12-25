@@ -2325,7 +2325,7 @@ describe('ComposeService - deployStack', () => {
     const promise = ComposeService.getInstance(1)
       .deployStack('my-stack', undefined, false, undefined, {
         pullServices: [],
-        pullRefs: ['registry.example.com/hook:1'],
+        pullRefs: [{ ref: 'registry.example.com/hook:1' }, { ref: 'registry.example.com/hook:2', platform: 'linux/arm64' }],
         verifyPulled: vi.fn(async () => undefined),
       });
     await vi.advanceTimersByTimeAsync(3100);
@@ -2334,6 +2334,7 @@ describe('ComposeService - deployStack', () => {
     const commands = mockSpawn.mock.calls.map((call) => call[1] as string[]);
     expect(commands.some((args) => args.includes('compose') && args.includes('pull'))).toBe(false);
     expect(commands).toContainEqual(['pull', 'registry.example.com/hook:1']);
+    expect(commands).toContainEqual(['pull', '--platform', 'linux/arm64', 'registry.example.com/hook:2']);
   });
 
   it('never runs up when the pulled image fails verification', async () => {

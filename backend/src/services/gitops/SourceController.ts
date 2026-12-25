@@ -696,7 +696,10 @@ export class SourceController {
                 stackName,
                 NodeRegistry.getInstance().getDefaultNodeId(),
                 imageRefs,
-                buildSystemPolicyGateOptions('system:source-controller'),
+                buildSystemPolicyGateOptions('system:source-controller', {
+                    projectPlatforms: () => GitSourceService.getInstance()
+                        .stagedCandidatePlatforms(stackName, app, generation),
+                }),
             );
         } catch (e) {
             console.error(
