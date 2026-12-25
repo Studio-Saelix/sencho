@@ -157,6 +157,29 @@ describe('BlueprintService remote deploy', () => {
         expect(dep?.applied_revision).toBe(bpObj.revision);
     });
 
+    it('tells the remote that the content is from Git only when the Blueprint is', async () => {
+        const node = seedRemoteNode();
+        const bp = seedBlueprint([node.id]);
+        const nodeObj = DatabaseService.getInstance().getNode(node.id)!;
+        const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
+        vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: [] });
+        const postSpy = vi.spyOn(axios, 'post').mockResolvedValue({ status: 200, data: { deployed: true } });
+
+        for (const application of [{ applicationId: 'app-1' }, {}]) {
+            const result = await BlueprintService.getInstance().deployAuthorizedMaterialization({
+                blueprint: bpObj,
+                node: nodeObj,
+                composeContent: bpObj.compose_content,
+                marker: { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: Date.now(), ...application },
+                auditPath: `/api/blueprints/${bpObj.id}/repair`,
+            });
+            expect(result.status).toBe('active');
+        }
+
+        const sent = postSpy.mock.calls.map(call => (call[1] as Record<string, unknown>).allowGitManagedContent);
+        expect(sent).toEqual([true, undefined]);
+    });
+
     it('asks the remote to capture a recovery point when the rollout requests one', async () => {
         const node = seedRemoteNode();
         const bp = seedBlueprint([node.id]);

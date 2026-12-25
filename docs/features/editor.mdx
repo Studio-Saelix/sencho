@@ -206,7 +206,9 @@ Below the Command Center the left column reserves the rest of its height for the
 | **Structured** | Parses each line for an ISO 8601 timestamp and severity (info, warn, err) and renders rows with filter chips (`all`, `info`, `warn`, `err`) and a counter on the active level. Strips ANSI control codes and auto-follows new lines while you stay at the bottom; scrolling up reveals a **resume follow** button. The buffer is capped at 10,000 lines and the **Download logs** button writes the current buffer to a `.txt` file. |
 | **Raw terminal** | A full xterm.js terminal that streams the combined container output verbatim with ANSI color preserved. Press `Ctrl+F` to open the inline find bar. The scrollback is 10,000 lines and a download button is available in the toolbar. |
 
-Both modes connect to the same WebSocket and switch instantly without losing the stream. In Structured mode, an **Expand logs** button next to **Download logs** collapses the Command Center card so the log pane fills the left column; click again (now **Collapse logs**) to bring the Command Center back. This control is mutually exclusive with the container-list **Expand containers** toggle above.
+Both modes read the same stack log stream endpoint, but each opens its own connection. Switching modes closes the current stream and starts a new one: the new view begins empty, then loads the last 100 lines of each container and follows new output. Older lines held by the previous view are not carried over, and the Structured severity filter returns to `all`.
+
+In Structured mode, an **Expand logs** button next to **Download logs** collapses the Command Center card so the log pane fills the left column; click again (now **Collapse logs**) to bring the Command Center back. This control is mutually exclusive with the container-list **Expand containers** toggle above.
 
 Switching stacks or closing the tab stops that tab's log stream on the node. Other tabs watching the same stack keep streaming.
 

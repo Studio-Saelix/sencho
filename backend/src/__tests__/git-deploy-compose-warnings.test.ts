@@ -14,6 +14,7 @@ import { inspect } from 'util';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { generationFixture } from './helpers/gitopsFixtures';
 import { signTestSession } from './helpers/sessionToken';
 import { cleanupTestDb, setupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 
@@ -202,7 +203,7 @@ describe('the output of Docker Compose for a Git project', () => {
         return { stackName, result };
     }
 
-    async function blueprintOutcome(compose: string): Promise<unknown> {
+    async function blueprintOutcome(compose: string, application: { applicationId?: string } = { applicationId: 'app' }): Promise<unknown> {
         const service = BlueprintService.getInstance();
         const db = DatabaseService.getInstance();
         const blueprint = db.createBlueprint({
@@ -211,7 +212,7 @@ describe('the output of Docker Compose for a Git project', () => {
         });
         const outcome = await service.deployAuthorizedMaterialization({
             blueprint, node: db.getNode(nodeId)!, composeContent: compose, auditPath: '/api/blueprints/test/rollout',
-            marker: { blueprintId: blueprint.id, revision: 1, lastApplied: 1 },
+            marker: { blueprintId: blueprint.id, revision: 1, lastApplied: 1, ...application },
         });
         expect(db.getDeployment(blueprint.id, nodeId)?.last_error).toBeTruthy();
         return outcome;
@@ -1125,6 +1126,57 @@ describe('the output of Docker Compose for a Git project', () => {
             expect(await deploy()).toContain(NAME);
             await fsp.writeFile(path.join(dir, '.blueprint.json'), JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 1, applicationId: 'app' }));
             expect(await deploy()).toContain(messages.UNREADABLE_ENV_FILE);
+        });
+    });
+
+    // Last: what these keep of the output would show in the checks above.
+    describe('a Blueprint that does not come from Git', () => {
+        /** A recovery point that names a generation of an Inline Blueprint. */
+        async function inlinePoint(compose: string, model?: object) {
+            const stackName = await localStack(compose);
+            if (model) await fsp.writeFile(path.join(process.env.COMPOSE_DIR!, stackName, 'model.json'), JSON.stringify(model));
+            const { inlineBlueprintSource } = await import('../services/gitops/generationSource');
+            const { GitOpsStore } = await import('../services/gitops/store');
+            GitOpsStore.getInstance().insertGeneration({ ...generationFixture(`inline-${counter}`, 'app-inline'), repo_url: inlineBlueprintSource(counter) });
+            const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+            const recovery = StackUpdateRecoveryService.getInstance();
+            const point = await recovery.captureCandidate({
+                nodeId, stackName, createdBy: 'test', operationKind: 'deployment',
+                gitopsBinding: { gitops_generation_id: `inline-${counter}`, gitops_artifact_set_id: null, gitops_source_acceptance_ref: null },
+            });
+            const restore = () => recovery.compensateWithCandidate(point.id, (overridePath, invocation, overlay) =>
+                ComposeService.getInstance(nodeId).composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay));
+            return { stackName, recovery, point, restore };
+        }
+        const remembered = (stackName: string) => DatabaseService.getInstance().getSystemState(`git_outside_inputs:${nodeId}:${stackName}`);
+
+        it('shows the output of a rollback', async () => {
+            const { stackName, restore } = await inlinePoint(HOST_BUILD);
+            expect(await restore()).toBe(false);
+            expect(logged.join('\n')).toContain(RUN_TEXT);
+            expect(logged.join('\n')).not.toContain(messages.RUN_INPUT_FAILURE);
+            expect(remembered(stackName)).toBeNull();
+        });
+
+        it('does not refuse a rollback for a service that uses a provider', async () => {
+            const { restore } = await inlinePoint(WEB, { name: 'p', services: { web: { provider: { type: 'x' } } } });
+            expect(await restore()).toBe(false);
+            expect(logged.join('\n')).toContain(REASON);
+            expect(logged.join('\n')).not.toContain(messages.PROVIDER_REFUSAL);
+        });
+
+        it('answers a refused rollback request with what Compose says', async () => {
+            const { stackName, recovery, point } = await inlinePoint(naming('env_file'));
+            vi.spyOn(recovery, 'getCurrent').mockReturnValue(point);
+            await unreadable(async () => {
+                expect((await call('post', stackName, 'rollback')).text).not.toContain(messages.UNREADABLE_ENV_FILE);
+            });
+        });
+
+        it('shows the output when Enforce puts it back', async () => {
+            const outcome = JSON.stringify(await blueprintOutcome(HOST_BUILD, {}));
+            expect(outcome).toContain(RUN_TEXT);
+            expect(remembered(`warn-bp-${counter}`)).toBeNull();
         });
     });
 });
