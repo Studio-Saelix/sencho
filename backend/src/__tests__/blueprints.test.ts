@@ -607,7 +607,7 @@ describe('BlueprintService per-stack lock', () => {
     it('reports a compensation the project claim guard refuses as a refusal, keeping the failed deploy as the failure', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
         const { ComposeProjectClaimError } = await import('../services/ComposeService');
-        const reason = 'Sencho cannot run this operation on "x" because the Compose project has a container running from another folder (/srv/other).';
+        const reason = 'Sencho cannot run this operation on "x" because the Compose project has a running container (web-1) from another folder (/srv/other).';
         failUp(deploySpy, new Error('compose up failed'));
         compensateSpy.mockRejectedValue(new ComposeProjectClaimError(reason));
         const errors = vi.spyOn(console, 'error');

@@ -307,7 +307,7 @@ describe('BlueprintService remote deploy', () => {
         const bp = seedBlueprint([node.id]);
         const nodeObj = DatabaseService.getInstance().getNode(node.id)!;
         const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
-        const reason = `Sencho cannot run this operation on "${bpObj.name}" because the Compose project has a running container from a folder that no longer exists (gone). Nothing was started or replaced; stop or remove that container, then try again.`;
+        const reason = `Sencho cannot run this operation on "${bpObj.name}" because the Compose project has a running container from a folder Sencho cannot find (gone). Nothing was started or replaced; stop or remove that container, then try again.`;
 
         vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: [] });
         vi.spyOn(axios, 'put').mockResolvedValue({ status: 200, data: {} });

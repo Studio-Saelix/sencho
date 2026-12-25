@@ -12,6 +12,7 @@ import {
   assertComposeInputsWithinExpansionLimits,
   assertComposeSourceWithinExpansionLimits,
   composeFileArgsFromInvocation,
+  composeFileVariable,
   MAX_COMPOSE_DEPENDENCY_REFERENCES,
   MAX_COMPOSE_INPUT_BYTES,
   ComposeExpansionRefusal,
@@ -3608,5 +3609,38 @@ describe('assertComposeInputsWithinExpansionLimits - scalar text, interpolation 
         await expect(run(dir, ['compose', '-f', 'compose.yaml', 'up', '-d'])).rejects.toThrow(TOO_LONG);
       });
     });
+  });
+});
+
+describe('composeFileVariable', () => {
+  const NOTE = 'NOTE="first\nCOMPOSE_FILE=nope.yaml\nCOMPOSE_PATH_SEPARATOR=;\nlast"\n';
+  const read = (cwd = dir, invocation = ['compose'], env: Record<string, string> = {}) =>
+    composeFileVariable({ cwd, invocation, env: (name) => env[name] });
+
+  it.each([
+    ['only in another variable', NOTE, null],
+    ['next to that variable', `COMPOSE_FILE=a.yaml:b.yaml\n${NOTE}`, { files: 'a.yaml:b.yaml', separator: ':' }],
+    ['after that variable', `${NOTE}COMPOSE_FILE=a.yaml:b.yaml\n`, { files: 'a.yaml:b.yaml', separator: ':' }],
+    ['with its own separator', 'COMPOSE_FILE=a.yaml;b.yaml\nCOMPOSE_PATH_SEPARATOR=;\n', { files: 'a.yaml;b.yaml', separator: ';' }],
+    ['empty', 'COMPOSE_FILE=\n', null],
+  ])('reads COMPOSE_FILE as Compose does: %s', async (_label, content, expected) => {
+    await write('.env', content);
+    expect(await read()).toEqual(expected);
+  });
+
+  it('is unset without an env file', async () => {
+    expect(await read()).toBeNull();
+  });
+
+  it('reads the env files the run is given, also through a link, below the environment of the run', async () => {
+    const linked = await write('elsewhere/linked.env', 'COMPOSE_FILE=linked.yaml\n');
+    const other = await write('elsewhere/other.env', 'COMPOSE_FILE=other.yaml\n');
+    const cwd = path.join(dir, 'stack');
+    await fsPromises.mkdir(cwd);
+    await fsPromises.symlink(linked, path.join(cwd, '.env'));
+    expect(await read(cwd)).toEqual({ files: 'linked.yaml', separator: ':' });
+    expect(await read(cwd, ['compose', '--env-file', other])).toEqual({ files: 'other.yaml', separator: ':' });
+    expect(await read(cwd, ['compose'], { COMPOSE_ENV_FILES: other })).toEqual({ files: 'other.yaml', separator: ':' });
+    expect(await read(cwd, ['compose'], { COMPOSE_FILE: 'process.yaml' })).toEqual({ files: 'process.yaml', separator: ':' });
   });
 });
