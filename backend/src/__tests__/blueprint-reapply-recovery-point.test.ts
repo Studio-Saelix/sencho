@@ -684,7 +684,7 @@ describe.each<[string, Apply]>([
     ['added', () => editFile('compose.override.yaml', 'services: {}\n'), () => expect(fileText('compose.override.yaml')).toBe('services: {}\n')],
   ])('leaves a file that was %s after a cut-short new version alone, and keeps the point', async (_what, change, expectKept) => {
     await applies(apply, 'B', 'A');
-    await stopDuringUp(apply, 'C', 'B', () => composeUp([]));
+    await stopDuringUp(apply, 'C', 'B', () => { world.containers = []; });
     const point = current()!.id;
     await change();
     for (let i = 0; i < 2; i += 1) {
@@ -699,10 +699,29 @@ describe.each<[string, Apply]>([
     expect(world.containers).toMatchObject([{ state: 'running' }]);
   });
 
-  it('still puts the earlier version back when no file was changed', async () => {
+  it('puts back a cut-short new version that runs, with a file edited since, and still goes back to the version before it', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'C', 'B', () => composeUp([]));
+    const point = current()!.id;
+    await editFile('.env', 'MODE=operator\n');
+    for (let i = 0; i < 2; i += 1) {
+      world.up = failingUp;
+      expect((await apply('C', 'B')).error).not.toMatch(note);
+      expect(fileText('compose.yaml')).toBe(compose('C'));
+      expect(fileText('.env')).toBe('MODE=operator\n');
+      expect(world.containers).toMatchObject([{ image: 'sha256:web:C', state: 'running' }]);
+      await startAgainAndSweep();
+      expect(candidates()).toEqual([]);
+      expect(current()).toMatchObject({ id: point, gitops_generation_id: 'B' });
+    }
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+    expect(world.containers).toMatchObject([{ image: 'sha256:web:B', state: 'running' }]);
+  });
+
+  it('still puts the earlier version back when nothing was changed since', async () => {
     await applies(apply, 'B', 'A');
     const { image } = world.containers[0];
-    await stopDuringUp(apply, 'C', 'B', () => composeUp([]));
+    await stopDuringUp(apply, 'C', 'B');
     world.up = failingUp;
     const outcome = await apply('C', 'B');
     expect(outcome.ok).toBe(false);
@@ -728,7 +747,7 @@ describe.each<[string, Apply]>([
 
   it.each<[string, () => Promise<unknown>]>([
     ['the version it runs', async () => 'B'],
-    ['a new version that was cut short', async () => { await stopDuringUp(apply, 'C', 'B', () => composeUp([])); return 'C'; }],
+    ['a new version that was cut short', async () => { await stopDuringUp(apply, 'C', 'B'); return 'C'; }],
   ])('puts back what ran before when it brings %s', async (_what, prepare) => {
     await applies(apply, 'B', 'A');
     const { image } = world.containers[0];
@@ -2967,6 +2986,147 @@ describe.each<[string, Apply]>([
     expect(whatRuns()).toBe('A running');
   });
 
+  // Whatever changed what runs since an apply that did not finish, the next one
+  // that fails puts that back, and the earlier point stays for a rollback.
+  describe('when something else runs by the time the version is sent again', () => {
+    const imageMoved = () => { const [, version] = /web:(\w+)/.exec(fileText('compose.yaml'))!; world.tags.set(`web:${version}`, `sha256:web:${version}2`); };
+    const fails = async (version: string) => { world.up = failingUp; expect((await apply(version, 'A')).ok).toBe(false); };
+    const unfinished: [string, string, () => Promise<unknown>][] = [
+      ['A', 'A failed', async () => { world.up = async () => { throw new Error('port is already allocated'); }; await apply('A', 'A'); }],
+      ['A', 'A was cut short', () => stopDuringUp(apply, 'A', 'A')],
+      ['A', 'A was cut short before Compose', () => stopsBeforeUp(() => apply('A', 'A'))],
+      ['B', 'B was cut short', () => stopDuringUp(apply, 'B', 'A')],
+      ['B', 'B was cut short before Compose', () => stopsBeforeUp(() => apply('B', 'A'))],
+      ['B', 'B was cut short with its container made', () => stopDuringUp(apply, 'B', 'A', () => composeUp([]))],
+    ];
+    const changes: [string, () => Promise<unknown>][] = [
+      ['one service was updated', async () => {
+        const { ComposeService } = await import('../services/ComposeService');
+        await ComposeService.getInstance(nodeId).updateService(STACK, 'web', false);
+      }],
+      ['Compose pulled and started it in a shell', async () => composeUp([])],
+    ];
+    const cases = unfinished.flatMap(([version, what, stop]) => changes.map(([how, change]) => [what, how, version, stop, change] as const));
+
+    beforeEach(async () => {
+      const { default: DockerController } = await import('../services/DockerController');
+      vi.spyOn(DockerController.prototype, 'classifyLegacyOrphansForUpdate').mockResolvedValue({ status: 'none' } as never);
+      await backup();
+    });
+    afterEach(() => { for (const version of ['A', 'B']) world.tags.delete(`web:${version}`); });
+
+    it.each(cases)('puts the newer image back after %s and %s', async (_what, _how, version, stop, change) => {
+      await stop();
+      // One that was cut short leaves its own capture for the next sweep.
+      const [point, left] = [current()!.id, candidates().length];
+      imageMoved();
+      await change();
+      for (let i = 0; i < 2; i += 1) {
+        await fails(version);
+        expect(whatRuns()).toBe(`${version}2 running`);
+        expect(current()?.id).toBe(point);
+        expect(candidates()).toHaveLength(left);
+      }
+      expect(await ask('A')).toBe('200 A running');
+    });
+
+    it.each(cases)('has the newer image in a new point for the next version after %s, %s and a repeat failed', async (_what, _how, version, stop, change) => {
+      await stop();
+      imageMoved();
+      await change();
+      await fails(version);
+      await fails('C');
+      expect(whatRuns()).toBe(`${version}2 running`);
+      await applies(apply, 'C', 'A');
+      expect((await rollBack()).status).toBe(200);
+      expect(whatRuns()).toBe(`${version}2 running`);
+    });
+
+    it.each(unfinished)('leaves a service running that was started since, when %s is sent again after %s', async (version, _what, stop) => {
+      world.containers.forEach((c) => { c.state = 'exited'; });
+      await backup();
+      await stop();
+      world.containers.forEach((c) => { c.state = 'running'; });
+      const ran = whatRuns();
+      await fails(version);
+      expect(whatRuns()).toBe(ran);
+    });
+
+    it.each(unfinished.filter(([version]) => version === 'B'))('goes back to A when %s goes through in the end after %s', async (version, _what, stop) => {
+      await stop();
+      imageMoved();
+      composeUp([]);
+      await fails(version);
+      await applies(apply, version, 'A');
+      await expectRollbackReturnsA();
+      expect(whatRuns()).toBe('A running');
+    });
+
+    it('puts A back as it was when nothing changed since B was cut short', async () => {
+      const madeFrom = () => world.containers.map((c) => c.config.split('|').slice(1));
+      const before = madeFrom();
+      await stopDuringUp(apply, 'B', 'A');
+      await fails('B');
+      expect(fileText('compose.yaml')).toBe(compose('A'));
+      expect(madeFrom()).toEqual(before);
+      expect(whatRuns()).toBe('A running');
+    });
+
+    it('refuses the repeat and keeps the point when what runs cannot be captured', async () => {
+      await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
+      const [before, point] = [[...world.containers], current()!.id];
+      vi.spyOn(recovery, 'captureCandidate').mockRejectedValueOnce(new Error('disk full'));
+      expect((await apply('B', 'A')).error).toMatch('disk full');
+      expect(world.containers).toEqual(before);
+      expect(current()?.id).toBe(point);
+      await applies(apply, 'B', 'A');
+      await expectRollbackReturnsA();
+    });
+
+    it('puts A back when the cut-short up had only created the container of B and the repeat fails', async () => {
+      await stopDuringUp(apply, 'B', 'A', successorCreated);
+      await fails('B');
+      expect(whatRuns()).toBe('A running');
+      expect(fileText('compose.yaml')).toBe(compose('A'));
+    });
+  });
+
+  it.each(['B', 'C'])('captures a second compose file that was added after B was cut short, before %s removes it', async (version) => {
+    await stopsBeforeUp(() => apply('B', 'A'));
+    await editFile('docker-compose.yml', edited);
+    await applies(apply, version, 'A');
+    expect(existsSync(path.join(world.stackDir, 'docker-compose.yml'))).toBe(false);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('docker-compose.yml')).toBe(edited);
+  });
+
+  it.each(['B', 'C'])('keeps the point of A that holds the second compose file, when Sencho stops before B removes it and %s is sent', async (version) => {
+    const { FileSystemService } = await import('../services/FileSystemService');
+    await editFile('docker-compose.yml', edited);
+    const remove = vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockImplementationOnce(() => new Promise(() => undefined));
+    void apply('B', 'A');
+    await vi.waitFor(() => expect(remove).toHaveBeenCalled());
+    (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
+    (await import('../services/BlueprintService')).BlueprintService.getInstance().releaseAuthorizedDeployLock(blueprintId, nodeId);
+    await startAgainAndSweep();
+    expect(fileText('compose.yaml')).toBe(compose('B'));
+    const point = current()!.id;
+    await applies(apply, version, 'A');
+    expect(existsSync(path.join(world.stackDir, 'docker-compose.yml'))).toBe(false);
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+    expect(fileText('docker-compose.yml')).toBe(edited);
+  });
+
+  it('captures an edited compose file when B was cut short before Compose and a repair has started Compose since', async () => {
+    await stopsBeforeUp(() => apply('B', 'A'));
+    await stopDuringUp(async () => ({ ok: await enforce('B') === 200 }), 'B', 'A');
+    await editFile('compose.yaml', edited);
+    await applies(apply, 'C', 'A');
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(edited);
+  });
+
   it.each(['{"version":', '{}', 'null'])('goes on without a version record that cannot be read: %s', async (unreadable) => {
     await applies(apply, 'B', 'A');
     db.setStackVersion(nodeId, STACK, unreadable);
@@ -3099,8 +3259,10 @@ describe.each<[string, Apply]>([
       await stopsBeforeUp(() => apply(cut, 'A'));
       setAll('running');
       world.up = failingUp;
+      const file = fileText('compose.yaml');
       expect((await apply(next, 'A')).ok).toBe(false);
       expect(whatRuns()).toBe('A running');
+      expect(fileText('compose.yaml')).toBe(file);
     });
   });
 

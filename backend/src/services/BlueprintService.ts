@@ -1732,30 +1732,21 @@ export class BlueprintService {
                 if (options.captureRecovery === true && previousComposeContent !== null) {
                     const compose = { onDisk: previousComposeContent, given: composeContent };
                     const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, compose);
-                    if (unfinished) {
-                        unfinishedId = unfinished.id;
-                        // An earlier apply of this rollout never finished and
-                        // its point is the current one. This apply takes it up
-                        // with the up. Refused before that, it owns no point and
-                        // puts back only the compose file it found.
-                        handOffRecovery = () => {
-                            recoveryId = unfinished.id;
-                            handedOff = true;
-                            tookUpUnfinished = true;
-                            recoverySvc.resumeUnfinished(unfinished.id);
-                        };
-                    } else {
-                        // The version the node had last, with nothing to
-                        // write: the earlier point stays the current one.
-                        reapplies = compose.onDisk === compose.given
-                            && onDisk !== null
-                            && recoverySvc.getCurrent(nodeId, stackName) !== undefined
-                            && recoverySvc.isLastProven(nodeId, stackName, onDisk, expected)
-                            && !await fs.hasAlternateRootComposeFiles(stackName);
+                    unfinishedId = unfinished?.id ?? null;
+                    // With nothing to write, for the version the node had last
+                    // or one that did not finish: the earlier point stays the
+                    // current one.
+                    reapplies = compose.onDisk === compose.given
+                        && onDisk !== null
+                        && recoverySvc.getCurrent(nodeId, stackName) !== undefined
+                        && (unfinished !== null || recoverySvc.isLastProven(nodeId, stackName, onDisk, expected))
+                        && !await fs.hasAlternateRootComposeFiles(stackName);
+                    let candidate: { id: string } | null = null;
+                    if (!unfinished || (reapplies && !await recoverySvc.holdsWhatIsThere(unfinished))) {
                         // The capture reports what Compose says about the
                         // project it finds, so that project is checked first.
                         await gitSources?.assertDeployFilesReadable(stackName, nodeId);
-                        const candidate = await recoverySvc.captureCandidate({
+                        candidate = await recoverySvc.captureCandidate({
                             nodeId,
                             stackName,
                             createdBy: BLUEPRINT_ROLLOUT_CAPTURE,
@@ -1766,40 +1757,64 @@ export class BlueprintService {
                             // two images in one service, which no capture can
                             // hold. Applying the version again repairs that.
                             if (reapplies && (error as { code?: string }).code === 'MIXED_REPLICA_IMAGES'
-                                && DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName)) return null;
+                                && (unfinished || DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName))) return null;
                             throw error;
                         });
-                        if (candidate) {
-                            if (!recoverySvc.markAcquired(candidate.id)) {
-                                await recoverySvc.abandon(candidate.id);
-                                throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
-                            }
-                            recoveryId = candidate.id;
-                            // The handoff supersedes the stack's previous rollback
-                            // point, so the deploy runs it only when nothing can refuse
-                            // it any more. Until then the row is a candidate the catch
-                            // below abandons; after it, the row is the stack's current
-                            // point and the catch compensates it. The candidate of a
-                            // repeat apply is never handed off: it only undoes this
-                            // apply if it fails, and is dropped either way.
-                            handOffRecovery = () => {
-                                if (!reapplies && !recoverySvc.handoff(candidate.id, nodeId, stackName)) {
-                                    throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
-                                }
-                                handedOff = true;
-                                if (!reapplies && !recoverySvc.markReconciling(candidate.id)) {
-                                    throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
-                                }
-                            };
+                    }
+                    if (unfinished && (!candidate || !recoverySvc.holdsRunningContainer(candidate.id))) {
+                        if (candidate) await recoverySvc.dropCandidate(candidate.id);
+                        reapplies = false;
+                        // An earlier apply never finished and its point is the
+                        // current one. This apply takes it up with the up.
+                        // Refused before that, it owns no point and puts back
+                        // only the compose file it found.
+                        handOffRecovery = () => {
+                            recoveryId = unfinished.id;
+                            handedOff = true;
+                            tookUpUnfinished = true;
+                            recoverySvc.resumeUnfinished(unfinished.id);
+                        };
+                    } else if (candidate) {
+                        const { id: candidateId } = candidate;
+                        if (!recoverySvc.markAcquired(candidateId)) {
+                            await recoverySvc.abandon(candidateId);
+                            throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
                         }
+                        recoveryId = candidateId;
+                        // The handoff supersedes the stack's previous rollback
+                        // point, so the deploy runs it only when nothing can refuse
+                        // it any more. Until then the row is a candidate the catch
+                        // below abandons; after it, the row is the stack's current
+                        // point and the catch compensates it. The candidate of a
+                        // repeat apply is never handed off: it only undoes this
+                        // apply if it fails, and is dropped either way.
+                        handOffRecovery = () => {
+                            if (!reapplies && !recoverySvc.handoff(candidateId, nodeId, stackName)) {
+                                throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
+                            }
+                            handedOff = true;
+                            if (!reapplies && !recoverySvc.markReconciling(candidateId)) {
+                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                            }
+                        };
                     }
                 }
-                if (onDisk) handOffRecovery ??= () => { handedOff = true; };
+                if (onDisk) {
+                    const handOff = handOffRecovery;
+                    handOffRecovery = () => {
+                        handOff?.();
+                        handedOff = true;
+                        // The point can be one of an apply that was cut short
+                        // before Compose, which starts now.
+                        const point = recoverySvc.getCurrent(nodeId, stackName);
+                        if (point) recoverySvc.markReconciling(point.id);
+                    };
+                }
                 let forgetApply: () => void = () => undefined;
                 let composeWritten = false;
                 try {
                     forgetApply = await recoverySvc.recordApply(
-                        nodeId, stackName, onDisk, expected, composeContent, reapplies ? null : unfinishedId ?? recoveryId,
+                        nodeId, stackName, onDisk, expected, composeContent, unfinishedId ?? (reapplies ? null : recoveryId),
                     );
                     if (!reapplies) {
                         if (recoveryId !== null) await recoverySvc.markFilesReplaced(recoveryId);
