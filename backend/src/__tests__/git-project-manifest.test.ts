@@ -1768,7 +1768,6 @@ describe('build-context file-level ownership (audit round 2 C-2)', () => {
         ['an env file of the context becomes an input', { 'compose.yaml': 'services:\n  web:\n    build: web\n' }, { 'compose.yaml': 'services:\n  web:\n    build: web\n    env_file: web/app.env\n' }],
         ['a context is dropped but one of its files stays an input', { 'compose.yaml': 'services:\n  web:\n    build: web\n' }, { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    env_file: web/app.env\n' }],
         ['an input becomes a file of the context', { 'compose.yaml': 'services:\n  web:\n    build: web\n    env_file: web/app.env\n' }, { 'compose.yaml': 'services:\n  web:\n    build: web\n' }],
-        ['a list of what a build may use is added', { 'compose.yaml': 'services:\n  web:\n    build: web\n' }, { 'compose.yaml': 'services:\n  web:\n    build: web\n', 'web/.dockerignore': '*\n!app.env\n' }],
     ])('keeps a staged file when %s', async (_name, first, second) => {
         const svc = GitProjectManifestService.getInstance();
         const { ComposeInputDiscoveryService } = await import('../services/ComposeInputDiscoveryService');
@@ -1790,6 +1789,7 @@ describe('build-context file-level ownership (audit round 2 C-2)', () => {
         // The Dockerfile stays for as long as the project has the context.
         expect(fs.existsSync(path.join(stackDir(stackName), 'web/Dockerfile'))).toBe(prior!.buildContexts.length > 0);
         expect(prior!.inputs.filter((i) => i.state === 'tombstoned' && i.materializedPath === 'web/app.env')).toEqual([]);
+        expect(await svc.readManifest(stackName, REPO.repo_url, REPO.branch)).toMatchObject({ manifestVersion: prior!.manifestVersion });
     });
 
     it('preserves an unowned file when a non-root context is removed', async () => {

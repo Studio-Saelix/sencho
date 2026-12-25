@@ -167,8 +167,6 @@ interface ComposeRefs {
     walkStopped: boolean;
     /** What the project opens outside itself only while Compose runs a command. */
     runInputs: Set<RunInput>;
-    /** Services whose `build` says which Dockerfile they have. */
-    dockerfileServices: Set<string>;
     /** `keeps` of the options. */
     keeps: (stackPath: string) => boolean;
     /** The runtime base of the main project, for paths that Compose never resolves from an included file. */
@@ -876,9 +874,6 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
     // (compose spec); resolved by emitProjectRelative.
     const context = stringText(refs, record.context, 'build.context', fromFile) ?? '.';
     emitProjectRelative(refs, context, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
-    if ([record, ...mergeSourceMaps(record['<<'])].some((map) => (map.dockerfile ?? map.dockerfile_inline ?? null) !== null)) {
-        refs.dockerfileServices.add(service);
-    }
     const dockerfile = stringText(refs, record.dockerfile, 'build.dockerfile', fromFile);
     if (dockerfile !== undefined) {
         // A relative Dockerfile is relative to the context; the classifier rebases it.
@@ -1387,7 +1382,7 @@ export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
 ): ParsedDeclaredInputs {
-    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), dockerfileServices: new Set(), keeps: opts.keeps ?? (() => true), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false, readHooks: new WeakSet() };
+    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), keeps: opts.keeps ?? (() => true), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false, readHooks: new WeakSet() };
     const visited = new Set<string>();
     const stack = new Set<string>();
     // Merged (-f) files share the TOP project's bases: the context dir, or
@@ -1420,5 +1415,5 @@ export function parseDeclaredInputs(
     emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', PROJECT_DECLARATION, 'project-root');
 
     if (hasOutsideDockerfile(refs)) refs.runInputs.add('build');
-    return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors, runInputs: [...refs.runInputs], dockerfileServices: refs.dockerfileServices };
+    return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors, runInputs: [...refs.runInputs] };
 }

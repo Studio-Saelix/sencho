@@ -269,8 +269,6 @@ export interface ParsedDeclaredInputs {
   parseErrors: string[];
   /** What the project can open outside the stack folder while Compose runs a command. */
   runInputs: RunInput[];
-  /** Services whose `build` says which Dockerfile they have, by name or inline. */
-  dockerfileServices: ReadonlySet<string>;
 }
 
 /**

@@ -320,6 +320,47 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         expect(storedFiles('linked-pull')).toEqual(before);
     });
 
+    // Only the ignore file that applies to the outer context leaves the inner one out.
+    it.each([
+        ['one ignore file', {}],
+        ['a second ignore file that does not apply', { 'Dockerfile.dockerignore': 'node_modules\n' }],
+    ])('keeps a manifest that later pulls and a recovery capture can read when one build context holds another: %s', async (_name, extra) => {
+        const { GitProjectManifestService } = await import('../services/GitProjectManifestService');
+        const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+        const { resolveRollbackInventory } = await import('../services/rollbackInventory');
+        const stackName = `linked-nested-${++counter}`;
+        const { url, bareDir } = await serveTree({
+            files: {
+                'compose.yaml': 'services:\n  api:\n    build: .\n  web:\n    build: web\n',
+                Dockerfile: 'FROM scratch\n', 'src/main.txt': 'v1\n', '.dockerignore': 'web\n',
+                'web/Dockerfile': 'FROM scratch\n', 'web/index.html': 'w\n', ...extra,
+            },
+        });
+        await createStack(stackName, url);
+        // An apply captures a recovery point first, which asks Docker for the containers.
+        // The part of it that reads the manifest runs below.
+        const recovery = StackUpdateRecoveryService.getInstance();
+        const capture = vi.spyOn(recovery, 'captureCandidate').mockResolvedValue({ id: '' } as Awaited<ReturnType<typeof recovery.captureCandidate>>);
+        const ownedFiles = async () => {
+            const manifest = await GitProjectManifestService.getInstance().readManifest(stackName, url, 'main');
+            if (manifest === null || 'corrupt' in manifest) throw new Error(`expected a manifest, got ${JSON.stringify(manifest)}`);
+            return manifest.buildContexts.flatMap((c) => (c.files ?? []).map((f) => path.posix.join(c.repoPath, f.path))).sort();
+        };
+        const expected = ['.dockerignore', 'Dockerfile', ...Object.keys(extra), 'README.md', 'src/main.txt', 'web/Dockerfile', 'web/index.html'].sort();
+        expect(await ownedFiles()).toEqual(expected);
+        for (const version of ['v2', 'v3']) {
+            commitToBareRepo(bareDir, (dir) => fs.writeFileSync(path.join(dir, 'src', 'main.txt'), `${version}\n`));
+            const { commitSha } = await GitSourceService.getInstance().pull(stackName);
+            await GitSourceService.getInstance().apply(stackName, commitSha, { requirePlanFingerprint: false, deploy: false });
+            expect(await ownedFiles()).toEqual(expected);
+            expect(storedFiles(stackName)[path.join('compose', stackName, 'src/main.txt')]).toBe(`${version}\n`);
+            const inventory = await resolveRollbackInventory(1, stackName);
+            expect(inventory.coverageRefusal).toBeNull();
+            expect(inventory.git?.commitSha).toBe(commitSha);
+        }
+        capture.mockRestore();
+    });
+
     it.each(['env file', 'build context'])('rechecks paths at copy time when a folder has changed type (%s)', async (shape) => {
         const { GitProjectManifestService } = await import('../services/GitProjectManifestService');
         const manifest = GitProjectManifestService.getInstance();
