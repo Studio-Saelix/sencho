@@ -3092,6 +3092,20 @@ describe.each<[string, Apply]>([
       expect(current()?.id).toBe(point);
     });
 
+    it('puts the running version back, not the earlier one with the same image, when it fails twice', async () => {
+      const withCommand = `${compose('A')}    command: serve\n`;
+      await applies(apply, 'B', 'A', withCommand);
+      const point = current()!.id;
+      for (let i = 0; i < 2; i += 1) {
+        world.up = failingUp;
+        expect((await apply('B', 'B', withCommand)).ok).toBe(false);
+        expect(fileText('compose.yaml')).toBe(withCommand);
+        expect(whatRuns()).toBe('A running');
+        expect(current()?.id).toBe(point);
+      }
+      await expectRollbackReturnsA();
+    });
+
     it('refuses the repeat and keeps the point when what runs cannot be captured', async () => {
       await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
       const [before, point] = [[...world.containers], current()!.id];
