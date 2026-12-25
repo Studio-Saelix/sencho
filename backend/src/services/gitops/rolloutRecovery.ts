@@ -42,7 +42,8 @@ import {
 } from '../license-headers';
 import type { PolicyEnforcementOptions } from '../PolicyEnforcement';
 import { parseRemotePolicyEvidence, type AllowedPolicyEvidence } from '../allowedPolicyEvidence';
-import { stoppedServicesOf, unsettledPointReason } from '../recoveryServicesJson';
+import { stoppedServicesOf } from '../recoveryServicesJson';
+import { namedRollbackRefusal } from './recoveryCapture';
 import type { GitOpsApplicationRow, GitOpsTargetCurrentRow } from './types';
 import { GitOpsStore } from './store';
 import { decodeGitOpsRequiredTargetsJson } from './json';
@@ -384,14 +385,8 @@ function restoreLocal(args: {
           error: `The node holds no recovery point for "${args.stackName}".`,
         };
       }
-      if (current.gitops_generation_id !== args.generationId) {
-        return {
-          ok: false as const,
-          code: 'RECOVERY_POINT_MISMATCH',
-          error: (current.gitops_generation_id ? null : unsettledPointReason(current.services_json))
-            ?? 'The recovery point on this node restores a different generation than the one selected.',
-        };
-      }
+      const refusal = namedRollbackRefusal(current, args.generationId);
+      if (refusal) return { ok: false as const, code: 'RECOVERY_POINT_MISMATCH', error: refusal };
       let policyEvidence: AllowedPolicyEvidence | undefined;
       try {
         // A restore pins every service to its recovery tag, which recreates the

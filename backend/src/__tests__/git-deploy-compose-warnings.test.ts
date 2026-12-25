@@ -463,7 +463,7 @@ describe('the output of Docker Compose for a Git project', () => {
             nodeId, stackName, createdBy: 'blueprint-rollout', operationKind: 'deployment',
             gitopsBinding: { gitops_generation_id: 'earlier', gitops_artifact_set_id: null, gitops_source_acceptance_ref: null },
         });
-        vi.spyOn(recovery, 'getCurrent').mockReturnValue(candidate);
+        vi.spyOn(recovery, 'getCurrent').mockReturnValue({ ...candidate, gitops_generation_id: 'earlier' });
         await unreadable(async () => {
             const local = await restoreTargetToGeneration({
                 app: { id: 'app' } as never, stackName, nodeId, generationId: 'earlier', actor: 'test', role: 'admin', scopedActions: [],

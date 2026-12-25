@@ -1670,7 +1670,7 @@ export class BlueprintService {
             digestPins?: DigestPinsMap;
             /** Capture a recovery generation of the pre-deploy state (atomic deploy). */
             captureRecovery?: boolean;
-            /** GitOps binding to record on that recovery generation, when known. */
+            /** What the control instance last saw the node run. The node decides what the recovery generation names. */
             recoveryBinding?: GitOpsRecoveryCapture;
         } = {},
     ): Promise<{ ran: true; policyEvidence?: AllowedPolicyEvidence } | { ran: false; existingAction: StackOpAction }> {
@@ -1730,7 +1730,7 @@ export class BlueprintService {
                 const recoverySvc = StackUpdateRecoveryService.getInstance();
                 if (options.captureRecovery === true && !createdStack) {
                     const sameComposeFile = previousComposeContent === composeContent;
-                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, { onDisk, brings: expected, sameComposeFile });
+                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, sameComposeFile);
                     if (unfinished) {
                         // An earlier apply of this rollout never finished and
                         // its point is the current one. This apply takes it up
@@ -1748,7 +1748,7 @@ export class BlueprintService {
                         reapplies = sameComposeFile
                             && onDisk !== null
                             && recoverySvc.getCurrent(nodeId, stackName) !== undefined
-                            && await recoverySvc.isLastProven(nodeId, stackName, onDisk, expected)
+                            && recoverySvc.isLastProven(nodeId, stackName, onDisk, expected)
                             && !await fs.hasAlternateRootComposeFiles(stackName);
                         // The capture reports what Compose says about the
                         // project it finds, so that project is checked first.
@@ -1793,11 +1793,10 @@ export class BlueprintService {
                     }
                 }
                 if (onDisk) handOffRecovery ??= () => { handedOff = true; };
-                let filesPutBack: (started: boolean) => Promise<void> = async () => undefined;
+                let forgetApply: () => void = () => undefined;
                 let composeWritten = false;
                 try {
-                    // The candidate of a repeat apply never becomes the last point.
-                    if (onDisk) filesPutBack = await recoverySvc.recordApply(nodeId, stackName, reapplies ? null : recoveryId, onDisk, expected, composeContent);
+                    forgetApply = recoverySvc.recordApply(nodeId, stackName, onDisk, expected, composeContent);
                     if (!reapplies) {
                         if (recoveryId !== null) await recoverySvc.markFilesReplaced(recoveryId);
                         await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
@@ -1924,6 +1923,7 @@ export class BlueprintService {
                     if (createdStack) {
                         try {
                             await fs.deleteStack(stackName);
+                            forgetApply();
                         } catch (cleanupErr) {
                             console.warn(
                                 '[BlueprintService] Failed to roll back newly created stack "%s" after apply error: %s',
@@ -1934,7 +1934,7 @@ export class BlueprintService {
                     } else if (previousComposeContent !== null) {
                         try {
                             await fs.writeStackFile(stackName, COMPOSE_FILENAME, previousComposeContent);
-                            await filesPutBack(handedOff);
+                            if (!handedOff) forgetApply();
                         } catch (restoreErr) {
                             console.warn(
                                 '[BlueprintService] Failed to restore prior compose for "%s" after apply error: %s',
@@ -1943,6 +1943,7 @@ export class BlueprintService {
                             );
                         }
                     }
+                    if (reapplies && !handedOff) forgetApply();
                     if (recoveryId !== null && (!handedOff || reapplies)) {
                         await this.settleUnusedRecovery(recoveryId, nodeId, stackName, filesBack);
                     }

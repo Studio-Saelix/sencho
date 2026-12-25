@@ -46,6 +46,8 @@ When you authorize the version a target already runs and the target holds a reco
 
 A target is also not rolled back automatically when one of its services kept restarting, or was down because of an operation that did not finish, at the moment the rollout began. The node cannot say that the captured state is a working version, so it refuses, the target reads **recovery failed**, and the new version keeps running. To go back anyway, use **Rollback** on that stack. It restores the captured project and leaves that service stopped.
 
+The same happens when the captured state [names no application generation](/features/git-managed-blueprints#roll-back-a-rollout) for another reason, for example because the project's Compose file was edited on the node. It also applies to the first rollout after a node was updated from an earlier release that did not record which version runs. To have automatic rollback for the next version, authorize the running version once more after the update.
+
 ## When a policy holds the rollout
 
 Any mode other than **Observe** can stop the rollout and leave it waiting for you. When that happens the application is paused, the same pause as any other rollout pause, so resuming it is the ordinary **Resume rollout** control rather than a separate action.

@@ -294,6 +294,7 @@ function insertRecoveryPoint(seeded: Seeded, nodeId: number, gitopsGenerationId:
     released_at: null,
     released_by: null,
     gitops_generation_id: gitopsGenerationId,
+    from_git: 1,
   });
 }
 

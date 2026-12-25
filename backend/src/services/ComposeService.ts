@@ -88,6 +88,7 @@ import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gito
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
 import { gitSecretsAreaBase } from './gitops/managedPaths';
 import { RollbackGenerationStore } from './RollbackGenerationStore';
+import { partWentThrough, provenVersion, stackWentThrough } from './gitops/stackVersion';
 import {
   PERSISTENT_BIND_REFUSAL,
   PERSISTENT_BIND_UNSAFE,
@@ -2248,8 +2249,8 @@ export class ComposeService {
    */
   private async runPartialCompose(stackName: string, run: () => Promise<void>, isUp = false): Promise<void> {
     const db = DatabaseService.getInstance();
-    const given = isUp ? await RollbackGenerationStore.composeFileSha256(this.nodeId, stackName) : undefined;
-    const wasOpen = db.openComposeRun(this.nodeId, stackName, given);
+    const wasProven = isUp && await provenVersion(this.nodeId, stackName) !== null;
+    const wasOpen = db.openComposeRun(this.nodeId, stackName);
     try {
       await run();
     } catch (error) {
@@ -2259,6 +2260,7 @@ export class ComposeService {
       throw error;
     }
     if (!wasOpen) db.closeComposeRun(this.nodeId, stackName);
+    if (wasProven) await partWentThrough(this.nodeId, stackName);
   }
 
   private createContainerCrashError(exitCode: number): Error {
@@ -3132,7 +3134,7 @@ export class ComposeService {
           // succeeded.
           await this.supersedeGatesForContainerOp(stackName, 'the stack was redeployed during the observation');
           composeSha256 = await RollbackGenerationStore.composeFileSha256(this.nodeId, stackName);
-          DatabaseService.getInstance().openComposeRun(this.nodeId, stackName, composeSha256);
+          DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
           composeHandedOff = true;
           await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, upLease);
         } finally {
@@ -3165,7 +3167,8 @@ export class ComposeService {
         }
       }
 
-      DatabaseService.getInstance().stackWentThrough(this.nodeId, stackName, composeSha256);
+      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName);
+      await stackWentThrough(this.nodeId, stackName, composeSha256);
       if (atomic && recoverySvc && recoveryId) {
         if (!recoverySvc.markImmediateVerified(recoveryId)) {
           console.warn(
@@ -3566,9 +3569,7 @@ export class ComposeService {
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
         beforeUp?.();
-        // The images come from the recovery point, so the file alone does not
-        // tell what this starts. The restore records it once it went through.
-        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName, null);
+        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
         lease.release();
@@ -4278,7 +4279,7 @@ export class ComposeService {
         // reading compose args or resolving registry auth can still fail with
         // the previous workload provably intact.
         composeSha256 = await RollbackGenerationStore.composeFileSha256(this.nodeId, stackName);
-        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName, composeSha256);
+        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
         composeHandedOff = true;
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, upLease ?? undefined);
       }, sendOutput);
@@ -4304,7 +4305,8 @@ export class ComposeService {
         }
       }
 
-      DatabaseService.getInstance().stackWentThrough(this.nodeId, stackName, composeSha256);
+      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName);
+      await stackWentThrough(this.nodeId, stackName, composeSha256);
       if (!recoverySvc.markImmediateVerified(candidate.id)) {
         console.warn(
           '[ComposeService] Could not CAS immediate_verified for recovery %s',

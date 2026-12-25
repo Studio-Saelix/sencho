@@ -106,9 +106,11 @@ describe('DeployedStackDeletionService ready transaction', () => {
     };
     db().insertCleanupPending(intent);
     db().openComposeRun(NODE, stackName);
+    db().setStackVersion(NODE, stackName, '{}');
 
     expect(db().commitStackDeletionReadyTransaction(intentId, NODE, stackName)).toBe(true);
     expect(db().isComposeRunOpen(NODE, stackName)).toBe(false);
+    expect(db().getStackVersion(NODE, stackName)).toBeNull();
     expect(db().listStackUpdateRecoveryForStack(NODE, stackName)).toHaveLength(0);
     expect(db().listActiveServiceUpdateRecoveries(NODE, stackName, 'web')).toHaveLength(0);
     expect(db().getCleanupPending(intentId)?.status).toBe('ready');

@@ -601,6 +601,34 @@ describe('restoreTargetToGeneration on a remote node', () => {
 });
 
 describe('restoreTargetToGeneration on a local node', () => {
+  const service = (extra: object) => JSON.stringify([{
+    serviceName: 'web', scale: 0, hasBuild: false, declaredImageRef: 'web', referenceKind: 'moving_tag', replicas: [], ...extra,
+  }]);
+  const ownRollback = /The stack's own Rollback can still restore it/;
+
+  it.each<[string, object, RegExp[]]>([
+    ['was taken by an earlier release', { gitops_generation_id: 'gen-restore', from_git: null }, [/an earlier version of Sencho/, ownRollback, /roll the Blueprint out/]],
+    ['names no version', { gitops_generation_id: null, from_git: 1 }, [/names no version, because it was not proven/, ownRollback, /roll the Blueprint out/]],
+    ['was taken while a service did not run', { gitops_generation_id: null, from_git: 1, services_json: service({ unsettled: true }) }, [/not running normally \(web\)/, ownRollback, /Rolling the Blueprint out again/]],
+    ['holds another version', { gitops_generation_id: 'gen-other', from_git: 1 }, [/holds another version/, /own Rollback restores the one it holds/, /roll it out again/]],
+  ])('says why and what to do when the point %s, and touches nothing', async (_what, point, says) => {
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const nodeId = DatabaseService.getInstance().getNodes().find(node => node.type === 'local')!.id;
+    const { app } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack' });
+    const recovery = StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-0', services_json: service({}), ...point } as never);
+    const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
+
+    const outcome = await restoreTargetToGeneration({
+      app: GitOpsStore.getInstance().getApplication(app.id)!, stackName: 'bp-stack', nodeId, generationId: 'gen-restore',
+      actor: 'operator', role: 'admin', scopedActions: ['stack:deploy'],
+    });
+
+    expect(outcome).toMatchObject({ ok: false, code: 'RECOVERY_POINT_MISMATCH' });
+    for (const text of says) expect((outcome as { error: string }).error).toMatch(text);
+    expect(compensate).not.toHaveBeenCalled();
+  });
+
   it('refuses a restore that would recreate the container carrying the Docker connection, before touching the stack', async () => {
     const { ComposeService } = await import('../services/ComposeService');
     const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
@@ -608,7 +636,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack' });
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-1', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-1', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     const { FileSystemService } = await import('../services/FileSystemService');
     const fenceCheck = vi.spyOn(FileSystemService.prototype, 'refuseIfComposeFenced').mockResolvedValue(undefined);
@@ -653,7 +681,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack-4' });
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-4', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-4', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue({
       reason: 'unresolved', service: null, message: 'could not render', renderFailed: true,
@@ -678,7 +706,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-5', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-5', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockRejectedValue(new Error('docker is not answering'));
 
@@ -698,7 +726,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack-3' });
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-3', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-3', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     const fence = new DataRestoreFenceError('/srv/data', 'unproven', 'directory');
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockRejectedValue(fence);
@@ -727,7 +755,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-2', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-2', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
     vi.spyOn(recovery, 'compensateWithCandidateOutcome').mockRejectedValue(
       Object.assign(

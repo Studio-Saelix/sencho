@@ -63,7 +63,9 @@ import type {
   RollbackRestoreTransactionMeta,
 } from '../types/rollbackGeneration';
 import { getBackupBaseDir, RollbackGenerationStore } from './RollbackGenerationStore';
-import { stackVersionOf, type StackVersion, type VersionFile } from './gitops/stackVersion';
+import {
+  containersOrNone, hasOnlyContainers, isComposeOneOff, provenVersion, readStackVersion, writeStackVersion, type VersionFile,
+} from './gitops/stackVersion';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
@@ -75,7 +77,6 @@ import { namesMissingImage } from './updateGuard/failureClassifier';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import { unfinishedStackError, unsettledServicesError } from '../helpers/uncertainBackupError';
 import { BLUEPRINT_MARKER_FILENAME, isMarkerFromGit, parseBlueprintMarker, type BlueprintMarker } from '../helpers/blueprintMarker';
-import { PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
 import { COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
 
 export type { StackRecoveryReplicaCapture, StackRecoveryServiceCapture } from './recoveryServicesJson';
@@ -88,11 +89,6 @@ const STAGING_MAX_AGE_MS = 60 * 60 * 1000;
 
 function looksLikeGenerationUuid(value: string): boolean {
   return GENERATION_UUID_RE.test(value);
-}
-
-function isComposeOneOff(labels: Record<string, string> | undefined): boolean {
-  const value = labels?.['com.docker.compose.oneoff'];
-  return typeof value === 'string' && value.toLowerCase() === 'true';
 }
 
 /**
@@ -258,8 +254,6 @@ async function applyRestoredGenerationGitSide(
   await restoreCapturedGitDatabaseState(stackName, restoredManifest);
 }
 
-const isSameSet = (a: string[], b: string[]): boolean => a.length === b.length && a.every((id) => b.includes(id));
-
 /** The containers a point captured. */
 function capturedContainerIds(row: StackUpdateRecoveryGenerationRow): string[] {
   return parseServicesJson(row.services_json).flatMap((service) => service.replicas.map((replica) => replica.containerId))
@@ -277,9 +271,15 @@ function bindingOf(row: StackUpdateRecoveryGenerationRow): GitOpsRecoveryCapture
   };
 }
 
-/** The version a rollout can be rolled back to by name that this marker says the node has. */
-function versionOf(marker: BlueprintMarker): string | null {
-  return isMarkerFromGit(marker) ? marker.generationId ?? null : null;
+/**
+ * The binding of a point that holds this version. The id of an Inline one means
+ * nothing on a node that does not store its generation.
+ */
+function bindingTo(version: VersionFile, known: GitOpsRecoveryCapture): GitOpsRecoveryCapture {
+  if (known.gitops_generation_id === version.generationId) return known;
+  return !version.fromGit
+    ? { ...EMPTY_GITOPS_RECOVERY_CAPTURE }
+    : { gitops_generation_id: version.generationId, gitops_artifact_set_id: version.artifactSetId, gitops_source_acceptance_ref: null };
 }
 
 /** Whether the operation that took this point finished. */
@@ -290,41 +290,6 @@ function isFinished(row: StackUpdateRecoveryGenerationRow): boolean {
 /** Whether a rollout took this point and is not known to have finished, so the project on disk can be the one it brought. */
 function isUnfinishedRollout(row: StackUpdateRecoveryGenerationRow): boolean {
   return row.created_by === BLUEPRINT_ROLLOUT_CAPTURE && !isFinished(row);
-}
-
-type KnownVersion = Pick<StackVersion, 'generationId' | 'artifactSetId' | 'fromGit'>;
-
-const UNKNOWN_VERSION: KnownVersion = { generationId: null, artifactSetId: null, fromGit: true };
-
-const knownVersion = ({ generationId, artifactSetId, fromGit }: StackVersion): KnownVersion => ({ generationId, artifactSetId, fromGit });
-
-const markerKey = (marker: BlueprintMarker | null): string => `${marker?.generationId ?? ''}@${marker?.lastApplied ?? ''}`;
-
-/**
- * The version recorded on this point, unless an earlier release has worked on
- * the stack since. Its applies write a marker of their own, and its restores
- * leave a point restored that is not recorded as holding what runs.
- */
-function recordedVersion(row: StackUpdateRecoveryGenerationRow | undefined, marker: BlueprintMarker | null): StackVersion | null {
-  const version = stackVersionOf(row);
-  if (!version) return null;
-  if (row?.status === 'restored_current' && !version.isHeld && !version.isReplaced) return null;
-  return !marker || version.markers.includes(markerKey(marker)) ? version : null;
-}
-
-/** The binding of a point that holds this version. Only on a stack of a rollout does the node decide it. */
-function nameOf(
-  version: KnownVersion,
-  marker: BlueprintMarker,
-  known: GitOpsRecoveryCapture,
-  last: StackUpdateRecoveryGenerationRow | undefined,
-): GitOpsRecoveryCapture {
-  if (!isMarkerFromGit(marker) || known.gitops_generation_id === version.generationId) return known;
-  if (last?.gitops_generation_id && last.gitops_generation_id === version.generationId) return bindingOf(last);
-  if (!version.fromGit) return { ...EMPTY_GITOPS_RECOVERY_CAPTURE };
-  // A marker of an older release names no version, and the control instance's word is all there is.
-  if (!version.generationId) return marker.generationId ? { ...EMPTY_GITOPS_RECOVERY_CAPTURE } : known;
-  return { gitops_generation_id: version.generationId, gitops_artifact_set_id: version.artifactSetId, gitops_source_acceptance_ref: null };
 }
 
 const SWEEP_INTERVAL_MS = 5 * 60_000;
@@ -341,12 +306,12 @@ export interface CaptureStackUpdateInput {
   /** Capture trigger; defaults to 'update'. */
   operationKind?: RollbackOperationKind;
   /**
-   * GitOps binding the hub names for the version the target runs before the
-   * deploy it is asking for. Only that hub reaches this field.
+   * GitOps binding the hub names for the version it last saw the target run.
+   * Only that hub reaches this field.
    *
-   * A remote node has no GitOps application rows (they are hub-owned), so it
-   * cannot resolve this binding itself. What the node knows about its own
-   * version comes first (`bindingOnNode`): the hub may have missed an answer.
+   * It never decides which version the point names (`bindingOnNode`), because
+   * the hub may have missed an answer. When the node has proven the same one, it
+   * adds the acceptance reference, which a remote node cannot resolve itself.
    */
   gitopsBinding?: GitOpsRecoveryCapture;
 }
@@ -521,30 +486,28 @@ export class StackUpdateRecoveryService {
    * The current point, when it holds what ran before an apply that never
    * finished. The next apply keeps it where a new capture would hold what the
    * unfinished one left and would supersede it. That is so when this apply
-   * brings the version of the unfinished one, with its compose file still on
-   * disk, and also while no container was created since, because what the point
-   * holds is then still what runs. Refuses while a restore of the stack is still
-   * open, as a capture does.
+   * brings the compose file that is still on disk, and also while no container
+   * was created since, because what the point holds is then still what runs.
+   * Refuses while a restore of the stack is still open, as a capture does.
    */
   public async getUnfinishedCurrent(
     nodeId: number,
     stackName: string,
-    apply: { onDisk: BlueprintMarker | null; brings: BlueprintMarker; sameComposeFile: boolean },
+    sameComposeFile: boolean,
   ): Promise<StackUpdateRecoveryGenerationRow | null> {
     const current = this.getCurrent(nodeId, stackName);
     if (!current?.content_path) return null;
-    const version = recordedVersion(current, apply.onDisk);
-    const isUnfinished = version
-      ? version.isHeld && version.next !== undefined
-      // On a point of an earlier release, only an apply that marked it is known to have stopped this way.
-      : !isFinished(current) && await this.hasFilesReplaced(current);
-    if (!isUnfinished) return null;
-    const isSentAgain = apply.sameComposeFile && (!version || version.next?.generationId === (apply.brings.generationId ?? null));
-    if (!isSentAgain) {
-      const before = new Set(version?.next?.containers ?? capturedContainerIds(current));
-      if ((await this.listContainerIds(nodeId, stackName)).some((id) => !before.has(id))) return null;
+    const record = readStackVersion(nodeId, stackName);
+    const holdsVersion = record?.next !== undefined
+      && !!current.gitops_generation_id && current.gitops_generation_id === record.version.generationId;
+    const isMarked = !isFinished(current) && await this.hasFilesReplaced(current);
+    if (!holdsVersion && !isMarked) return null;
+    if (!sameComposeFile) {
+      const isStarted = current.phase !== 'handoff_committed';
+      if (isStarted && !holdsVersion) return null;
+      const before = holdsVersion ? record.containers : capturedContainerIds(current);
+      if (!await hasOnlyContainers(nodeId, stackName, before)) return null;
       // Undoing this apply must not depend on a point that lacks an edit made since.
-      const isStarted = version ? version.isReplaced : current.phase !== 'handoff_committed';
       if (isStarted && await this.hasFilesChangedSinceCapture(current.id)) return null;
     }
     await this.assertNoBlockingRestoreIntent(nodeId, stackName);
@@ -552,104 +515,45 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Whether the stack runs the version recorded on this point: its compose file
-   * is on disk, Compose was given no other one since, and no container was
-   * replaced since an apply set out to bring another version.
-   */
-  private async isProven(row: StackUpdateRecoveryGenerationRow, version: StackVersion): Promise<boolean> {
-    if (version.isReplaced || version.composeSha256 === null) return false;
-    if (await RollbackGenerationStore.composeFileSha256(row.node_id, row.stack_name) !== version.composeSha256) return false;
-    return !version.next || isSameSet(version.next.containers, await this.listContainerIds(row.node_id, row.stack_name));
-  }
-
-  private async listContainerIds(nodeId: number, stackName: string): Promise<string[]> {
-    const containers = await DockerController.getInstance(nodeId).getDocker().listContainers({
-      all: true, filters: { label: [`com.docker.compose.project=${stackName}`] },
-    });
-    return containers.filter((info) => !isComposeOneOff(info.Labels)).map((info) => info.Id);
-  }
-
-  /**
    * Whether this version is the one the stack was last proven to run. A run that
    * was cut short since does not matter: applying the version again repairs
-   * that. The Blueprint marker alone does not tell: no restore writes it.
+   * that. Without a record the marker decides: this only tells whether the
+   * earlier point stays, and names nothing.
    */
-  public async isLastProven(nodeId: number, stackName: string, onDisk: BlueprintMarker, applied: BlueprintMarker): Promise<boolean> {
+  public isLastProven(nodeId: number, stackName: string, onDisk: BlueprintMarker, applied: BlueprintMarker): boolean {
     if (applied.generationId === undefined || applied.applicationId !== onDisk.applicationId) return false;
-    const last = this.lastPoint(nodeId, stackName);
-    const recorded = recordedVersion(last, onDisk);
-    if (recorded) return recorded.generationId === applied.generationId;
-    return (await this.versionOnNode(onDisk, { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, last))?.generationId === applied.generationId;
+    const record = readStackVersion(nodeId, stackName);
+    return (record ? record.version.generationId : onDisk.generationId) === applied.generationId;
   }
 
   /**
    * Record which version an apply sets out to bring, and with which compose
-   * file: on the point it took, or else on the last one. Returns what to do once
-   * the earlier files are back, given whether Compose was started meanwhile.
+   * file. `onDisk` is the marker the apply found, or null for a stack it has
+   * just created. Returns what to do if the apply stops before Compose, once
+   * the earlier files are back.
    */
-  public async recordApply(
+  public recordApply(
     nodeId: number,
     stackName: string,
-    ownPointId: string | null,
-    onDisk: BlueprintMarker,
+    onDisk: BlueprintMarker | null,
     applied: BlueprintMarker,
     composeContent: string,
-  ): Promise<(started: boolean) => Promise<void>> {
-    const row = ownPointId !== null ? this.get(ownPointId) : this.lastPoint(nodeId, stackName);
-    if (!row) return async () => undefined;
-    const db = DatabaseService.getInstance();
-    const before = recordedVersion(row, onDisk) ?? await this.versionFromEarlierRelease(row, onDisk);
-    const containers = await this.listContainerIds(nodeId, stackName);
-    const brought: VersionFile = {
-      generationId: applied.generationId ?? null,
-      artifactSetId: applied.artifactSetId ?? null,
-      fromGit: isMarkerFromGit(applied),
-      composeSha256: createHash('sha256').update(composeContent).digest('hex'),
-    };
-    const markers = [markerKey(onDisk), markerKey(applied)];
-    if (brought.generationId !== null && brought.generationId === before.generationId
-      && await RollbackGenerationStore.composeFileSha256(nodeId, stackName) === before.composeSha256) {
-      // The version proven last, over itself: nothing else is on its way any more.
-      const { next: _unfinished, ...running } = before;
-      db.updateStackUpdateRecoveryGeneration(row.id, { running_version: JSON.stringify({ ...running, markers }) });
-      return async () => undefined;
-    }
-    const version: StackVersion = {
-      ...before,
-      // While an earlier apply is unfinished, what was proven before it still stands.
-      isReplaced: before.next ? before.isReplaced : !await this.isProven(row, before),
-      // An earlier point no longer holds what runs once other files were edited.
-      isHeld: before.isHeld && (before.next !== undefined || ownPointId !== null || !await this.hasFilesChangedSinceCapture(row.id)),
+  ): () => void {
+    const before = onDisk && readStackVersion(nodeId, stackName);
+    const unknown = { generationId: null, artifactSetId: null, fromGit: onDisk !== null && isMarkerFromGit(onDisk), composeSha256: null };
+    const { version, containers, next } = before ?? { version: unknown, containers: [] };
+    writeStackVersion(nodeId, stackName, {
       // Files of the unfinished apply this one replaces can be left.
-      fromGit: before.fromGit || before.next?.fromGit === true,
-      next: { ...brought, containers: before.next?.containers ?? containers },
-      markers,
-    };
-    db.updateStackUpdateRecoveryGeneration(row.id, {
-      running_version: JSON.stringify(version),
-      ...(row.status === 'restored_current' ? { status: 'active' } : {}),
+      version: { ...version, fromGit: version.fromGit || next?.fromGit === true },
+      containers,
+      next: {
+        generationId: applied.generationId ?? null,
+        artifactSetId: applied.artifactSetId ?? null,
+        fromGit: isMarkerFromGit(applied),
+        composeSha256: createHash('sha256').update(composeContent).digest('hex'),
+      },
     });
-    return async (started) => {
-      if (started && !isSameSet(containers, await this.listContainerIds(nodeId, stackName))) return;
-      db.updateStackUpdateRecoveryGeneration(row.id, {
-        running_version: row.running_version ?? null,
-        ...(row.status === 'restored_current' ? { status: row.status } : {}),
-      });
-    };
-  }
-
-  /** What a point of an earlier release says of the version the stack has. */
-  private async versionFromEarlierRelease(row: StackUpdateRecoveryGenerationRow, onDisk: BlueprintMarker): Promise<StackVersion> {
-    const found = await this.versionOnNode(onDisk, { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, row);
-    const isUnfinished = !found && row.created_by === BLUEPRINT_ROLLOUT_CAPTURE;
-    const version: StackVersion = {
-      ...(found ?? UNKNOWN_VERSION),
-      composeSha256: await RollbackGenerationStore.composeFileSha256(row.node_id, row.stack_name),
-      isReplaced: !found,
-      isHeld: isUnfinished || row.status === 'restored_current',
-      markers: [markerKey(onDisk)],
-    };
-    return isUnfinished ? { ...version, next: { ...UNKNOWN_VERSION, composeSha256: null, containers: capturedContainerIds(row) } } : version;
+    return () => writeStackVersion(nodeId, stackName, before);
   }
 
   /**
@@ -969,7 +873,7 @@ export class StackUpdateRecoveryService {
 
       overridePath = await this.writeRecoveryOverride(nodeId, stackName, generationId, services);
 
-      const { binding, version, fromGit } = await this.bindingOnNode(stackName, nodeId, input.gitopsBinding, services);
+      const { binding, fromGit } = await this.bindingOnNode(stackName, nodeId, input.gitopsBinding, services);
 
       const now = Date.now();
       const row: StackUpdateRecoveryGenerationRow = {
@@ -996,7 +900,6 @@ export class StackUpdateRecoveryService {
         released_by: null,
         ...binding,
         from_git: fromGit ? 1 : 0,
-        running_version: JSON.stringify(version),
       };
       DatabaseService.getInstance().insertStackUpdateRecoveryGeneration(row);
       return row;
@@ -1033,12 +936,12 @@ export class StackUpdateRecoveryService {
    * logged rather than swallowed, and the degraded shape is the same one legacy
    * rows carry.
    *
-   * On a Blueprint stack the last recovery point says which version the stack has
-   * (`StackVersion`), whatever the control instance has seen of it. A version
-   * nothing on the node proves is not named: a rollback to it is then refused
-   * rather than answered with another version. Nor is one while a service is
-   * unsettled, because the rollback would leave stopped what nobody had
-   * stopped. The point still records which version its files are.
+   * Outside a Direct application, a version is named only from what this node has
+   * proven (`provenVersion`), whatever the marker says or the control instance
+   * has seen of it. One that is not proven is not named: a rollback to it is
+   * then refused rather than answered with another version. Nor is one while a
+   * service is unsettled, because the rollback would leave stopped what nobody
+   * had stopped. The point still records whether its files are from Git.
    *
    * `fromGit` is a question of its own (`isProjectFromGit`): a point that names
    * no version can hold a project from Git, and one that names a version can
@@ -1049,46 +952,21 @@ export class StackUpdateRecoveryService {
     nodeId: number,
     named: GitOpsRecoveryCapture | undefined,
     services: StackRecoveryServiceCapture[],
-  ): Promise<{ binding: GitOpsRecoveryCapture; version: StackVersion; fromGit: boolean }> {
+  ): Promise<{ binding: GitOpsRecoveryCapture; fromGit: boolean }> {
     const known = named ?? this.bindingFromGitOpsRows(stackName, nodeId);
     try {
-      const last = this.lastPoint(nodeId, stackName);
-      const marker = await this.readBlueprintMarker(nodeId, stackName);
-      const fromGit = await this.isProjectFromGit(nodeId, stackName, marker, known);
-      const composeSha256 = await RollbackGenerationStore.composeFileSha256(nodeId, stackName);
-      const base = { composeSha256, isReplaced: false, isHeld: true, markers: [markerKey(marker)] };
-      if (!marker || (!named && GitOpsStore.getInstance().getLiveDirectApplication(stackName))) {
-        // No apply of a Blueprint to go by. What the last point named is still
-        // what a stack without GitOps rows runs.
-        const binding = named || known.gitops_generation_id || !last ? known : bindingOf(last);
-        return {
-          binding, fromGit,
-          version: { ...base, generationId: binding.gitops_generation_id, artifactSetId: binding.gitops_artifact_set_id, fromGit },
-        };
+      const proven = await provenVersion(nodeId, stackName);
+      const fromGit = await this.isProjectFromGit(nodeId, stackName, proven, known);
+      if (!named && GitOpsStore.getInstance().getLiveDirectApplication(stackName)) {
+        // What the last point named is still what runs when the rows do not tell.
+        const previous = known.gitops_generation_id ? undefined : this.getCurrent(nodeId, stackName);
+        return { binding: previous?.gitops_generation_id ? bindingOf(previous) : known, fromGit };
       }
-      const found = await this.versionOnNode(marker, known, last);
-      // An up that is given one of the recorded files still proves its version.
-      const recorded = recordedVersion(last, marker);
-      const next = recorded?.next && { ...recorded.next, containers: await this.listContainerIds(nodeId, stackName) };
-      if (!found) {
-        return {
-          binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, fromGit,
-          version: recorded ? { ...recorded, isReplaced: true, isHeld: true, next } : { ...base, ...UNKNOWN_VERSION, fromGit },
-        };
-      }
-      const binding = nameOf(found, marker, known, last);
-      return {
-        binding: services.some((service) => service.unsettled) ? { ...EMPTY_GITOPS_RECOVERY_CAPTURE } : binding,
-        version: { ...base, ...found, next },
-        fromGit,
-      };
+      const isNamed = proven !== null && proven.generationId !== null && !services.some((service) => service.unsettled);
+      return { binding: isNamed ? bindingTo(proven, known) : { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, fromGit };
     } catch (error) {
       this.warnUnbound(stackName, error);
-      return {
-        binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE },
-        version: { ...UNKNOWN_VERSION, composeSha256: null, isReplaced: true, isHeld: true, markers: [] },
-        fromGit: true,
-      };
+      return { binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, fromGit: true };
     }
   }
 
@@ -1103,23 +981,22 @@ export class StackUpdateRecoveryService {
   private async isProjectFromGit(
     nodeId: number,
     stackName: string,
-    marker: BlueprintMarker | null,
+    proven: VersionFile | null,
     known: GitOpsRecoveryCapture,
   ): Promise<boolean> {
     const db = DatabaseService.getInstance();
     const point = this.getCurrent(nodeId, stackName);
-    const version = recordedVersion(point ?? this.lastPoint(nodeId, stackName), marker);
     if (typeof db.getGitSource(stackName)?.last_applied_commit_sha === 'string') {
       // A Rollback to a project from before Git leaves the source as it was.
-      // Only a recorded no outweighs it: a point of an earlier release proves
-      // nothing.
-      const isBeforeGit = version?.isHeld && !version.fromGit && point?.status === 'restored_current'
-        && await this.hasCapturedComposeFile(point);
-      return !isBeforeGit;
+      return !(proven && !proven.fromGit && point?.status === 'restored_current');
     }
-    if (version && marker && !version.next) return version.fromGit;
-    if (version?.fromGit || version?.next?.fromGit || (point && (isPointFromGit(point) || isUnfinishedRollout(point)))) return true;
-    return marker ? isMarkerFromGit(marker) : isGitGeneration(db.getDb(), known.gitops_generation_id);
+    if (proven) return proven.fromGit;
+    const record = readStackVersion(nodeId, stackName);
+    const marker = await this.readBlueprintMarker(nodeId, stackName);
+    if (record?.version.fromGit || record?.next?.fromGit || (marker && isMarkerFromGit(marker))) return true;
+    if (record && !record.next) return false;
+    if (point && (isPointFromGit(point) || isUnfinishedRollout(point))) return true;
+    return !marker && isGitGeneration(db.getDb(), known.gitops_generation_id);
   }
 
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
@@ -1139,58 +1016,29 @@ export class StackUpdateRecoveryService {
     );
   }
 
-  /** The version the stack runs, or null when nothing on the node proves one. */
-  private async versionOnNode(
-    marker: BlueprintMarker,
-    known: GitOpsRecoveryCapture,
-    last: StackUpdateRecoveryGenerationRow | undefined,
-  ): Promise<KnownVersion | null> {
-    const recorded = recordedVersion(last, marker);
-    if (last && recorded) return await this.isProven(last, recorded) ? knownVersion(recorded) : null;
-
-    // No point, or one of an earlier release, which recorded no version.
-    const fromMarker = {
-      generationId: marker.generationId ?? null, artifactSetId: marker.artifactSetId ?? null, fromGit: isMarkerFromGit(marker),
-    };
-    if (!last) return fromMarker;
-    if (!isFinished(last) || last.status === 'recovery_required') return null;
-    if (!versionOf(marker) || last.gitops_generation_id === fromMarker.generationId) return fromMarker;
-    if (last.status === 'restored_current') {
-      // It still stands if the control instance says so too, or while its
-      // compose file is the one on disk: an apply that takes no point may have
-      // replaced it since.
-      if (!last.gitops_generation_id) return null;
-      const isKnown = !last.running_version && known.gitops_generation_id === last.gitops_generation_id;
-      const stands = isKnown || await this.hasCapturedComposeFile(last);
-      return stands ? { generationId: last.gitops_generation_id, artifactSetId: last.gitops_artifact_set_id ?? null, fromGit: true } : null;
+  /**
+   * A restore of this point went through, so the stack has the version it holds.
+   * One of an earlier release proves none. An apply that is undone (`isUndoOnly`)
+   * leaves what was proven before it, unless that was not what ran.
+   */
+  private async recordRestore(row: StackUpdateRecoveryGenerationRow, isUndoOnly: boolean): Promise<void> {
+    const { node_id: nodeId, stack_name: stackName } = row;
+    const record = readStackVersion(nodeId, stackName);
+    const ids = await containersOrNone(nodeId, stackName);
+    if (isUndoOnly) {
+      const isSame = !!row.gitops_generation_id && row.gitops_generation_id === record?.version.generationId;
+      if (record) writeStackVersion(nodeId, stackName, { ...record, containers: isSame ? ids : [] });
+      return;
     }
-    // The rollout that took this point finished, and wrote the marker.
-    if (last.created_by === BLUEPRINT_ROLLOUT_CAPTURE) return fromMarker;
-    // The backup of a restored version can have been released since.
-    if (last.released_at !== null) return null;
-    // A backup or an update brings no version, so it cannot disagree with a
-    // marker that was right. Earlier releases named such a point after the one
-    // before it.
-    return !last.gitops_generation_id || known.gitops_generation_id === fromMarker.generationId ? fromMarker : null;
-  }
-
-  /** The record of a restore that went through. A point of an earlier release proves no version, so it gets none. */
-  private async versionRestoredFrom(row: StackUpdateRecoveryGenerationRow): Promise<StackVersion | null> {
-    if (typeof row.from_git !== 'number') return null;
-    const marker = await this.readBlueprintMarker(row.node_id, row.stack_name).catch(() => null);
-    return {
-      generationId: row.gitops_generation_id ?? null,
-      artifactSetId: row.gitops_artifact_set_id ?? null,
-      fromGit: isPointFromGit(row),
-      composeSha256: await RollbackGenerationStore.composeFileSha256(row.node_id, row.stack_name),
-      isReplaced: false,
-      isHeld: true,
-      markers: [markerKey(marker)],
-    };
-  }
-
-  private lastPoint(nodeId: number, stackName: string): StackUpdateRecoveryGenerationRow | undefined {
-    return DatabaseService.getInstance().getLastStackUpdateRecovery(nodeId, stackName);
+    writeStackVersion(nodeId, stackName, typeof row.from_git !== 'number' ? null : {
+      version: {
+        generationId: row.gitops_generation_id ?? null,
+        artifactSetId: row.gitops_artifact_set_id ?? null,
+        fromGit: isPointFromGit(row),
+        composeSha256: await RollbackGenerationStore.composeFileSha256(nodeId, stackName),
+      },
+      containers: ids,
+    });
   }
 
   private async hasFilesReplaced(row: StackUpdateRecoveryGenerationRow): Promise<boolean> {
@@ -1218,7 +1066,7 @@ export class StackUpdateRecoveryService {
   private async isRolloutStack(nodeId: number, stackName: string): Promise<boolean> {
     try {
       const marker = await this.readBlueprintMarker(nodeId, stackName);
-      return marker !== null && versionOf(marker) !== null;
+      return marker !== null && isMarkerFromGit(marker) && marker.generationId !== undefined;
     } catch {
       return true;
     }
@@ -1226,21 +1074,12 @@ export class StackUpdateRecoveryService {
 
   /** Whether another version was on its way and it is not proven that the stack still runs, or runs again, a known one. */
   private async isLeftHalfWay(point: StackUpdateRecoveryGenerationRow): Promise<boolean> {
-    const isRunOpen = DatabaseService.getInstance().isComposeRunOpen(point.node_id, point.stack_name);
-    const version = stackVersionOf(point);
-    if (version) return (version.next !== undefined || (version.isReplaced && isRunOpen)) && !await this.isProven(point, version);
+    const { node_id: nodeId, stack_name: stackName } = point;
+    const isRunOpen = DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName);
+    const record = readStackVersion(nodeId, stackName);
+    if (record?.next) return await provenVersion(nodeId, stackName) === null;
+    if (record) return isRunOpen && !await hasOnlyContainers(nodeId, stackName, record.containers);
     return point.phase === 'handoff_committed' || ((!isFinished(point) || point.status === 'recovery_required') && isRunOpen);
-  }
-
-  /** Whether the stack's compose file is still the one this point captured. */
-  private async hasCapturedComposeFile(row: StackUpdateRecoveryGenerationRow): Promise<boolean> {
-    if (!row.content_path) return false;
-    const captured = await RollbackGenerationStore.readVerifiedGeneration(row.node_id, row.stack_name, row.content_path);
-    const entry = captured.entries.find((e) => e.relativePath === PRIMARY_COMPOSE_FILENAME && e.state === 'present');
-    if (!entry) return false;
-    const { content } = await FileSystemService.getInstance(row.node_id)
-      .readStackFile(row.stack_name, PRIMARY_COMPOSE_FILENAME);
-    return content !== undefined && createHash('sha256').update(content).digest('hex') === entry.contentSha256;
   }
 
   /**
@@ -1945,21 +1784,13 @@ export class StackUpdateRecoveryService {
           generationContentPath,
         );
       }
-      const restored = await this.versionRestoredFrom(row);
-      if (isUndoOnly) {
-        // The point of before stays the last one, and the stack has again what it had.
-        const last = this.lastPoint(row.node_id, row.stack_name);
-        const recorded = stackVersionOf(last);
-        if (last && recorded && restored) {
-          db.updateStackUpdateRecoveryGeneration(last.id, { running_version: JSON.stringify({ ...restored, isHeld: recorded.isHeld }) });
-        }
-      } else {
+      await this.recordRestore(row, isUndoOnly);
+      if (!isUndoOnly) {
         db.updateStackUpdateRecoveryGeneration(generationId, {
           status: 'restored_current',
           phase: 'immediate_verified',
           is_current: 1,
           artifact_expires_at: null,
-          running_version: restored && JSON.stringify(restored),
         });
       }
       // The probe saw every service run that ran at the capture. One that was

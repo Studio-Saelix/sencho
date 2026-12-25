@@ -61,7 +61,7 @@ import {
 } from '../services/driftDismissals';
 import { MAX_TARGET_COUNT, readDismissalMode } from '../helpers/dismissalMode';
 import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
-import { isPointFromGit } from '../services/gitops/recoveryCapture';
+import { isPointFromGit, namedRollbackRefusal } from '../services/gitops/recoveryCapture';
 import { ComposeDoctorService } from '../services/ComposeDoctorService';
 import { RULE_IDS, isPreflightNoteFinding } from '../services/preflight/rules';
 import { parseServiceImages, isPreflightAckActive } from '../utils/preflight-ack-filter';
@@ -79,7 +79,7 @@ import { UpdateGuardService, SingleServiceUpdateReadinessError } from '../servic
 import { HealthGateService } from '../services/HealthGateService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
-import { stoppedServicesOf, unsettledPointReason } from '../services/recoveryServicesJson';
+import { stoppedServicesOf } from '../services/recoveryServicesJson';
 import { UNCERTAIN_BACKUP_CODE } from '../helpers/uncertainBackupError';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import type { FailureClassification } from '../services/updateGuard/types';
@@ -3776,13 +3776,11 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       });
       return;
     }
-    if (expectedGitopsGenerationId !== null && currentGen
-      && currentGen.gitops_generation_id !== expectedGitopsGenerationId) {
-      res.status(409).json({
-        error: (currentGen.gitops_generation_id ? null : unsettledPointReason(currentGen.services_json))
-          ?? 'The current recovery point does not restore the requested application generation.',
-        code: 'RECOVERY_POINT_MISMATCH',
-      });
+    const refusal = expectedGitopsGenerationId !== null && currentGen
+      ? namedRollbackRefusal(currentGen, expectedGitopsGenerationId)
+      : null;
+    if (refusal) {
+      res.status(409).json({ error: refusal, code: 'RECOVERY_POINT_MISMATCH' });
       return;
     }
     // Any current recovery row uses compensateWithCandidate. Policy is evaluated

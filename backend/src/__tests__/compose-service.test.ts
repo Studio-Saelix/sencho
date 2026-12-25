@@ -263,7 +263,7 @@ vi.mock('../services/DatabaseService', () => ({
       }),
       openComposeRun: () => { const wasOpen = composeRun.open; composeRun.open = true; return wasOpen; },
       closeComposeRun: () => { composeRun.open = false; },
-      stackWentThrough: () => { composeRun.open = false; },
+      getStackVersion: () => null,
     }),
   },
 }));

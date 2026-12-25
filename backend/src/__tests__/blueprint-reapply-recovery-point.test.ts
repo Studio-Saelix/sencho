@@ -15,6 +15,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import { createHash } from 'crypto';
 import path from 'path';
 import { existsSync, promises as fsPromises, readFileSync } from 'fs';
 import request from 'supertest';
@@ -189,6 +190,17 @@ const markerFor = (generationId: string, lastApplied: number) => JSON.stringify(
   blueprintId, revision: 1, lastApplied, applicationId: 'application', generationId, artifactSetId: `artifacts-${generationId}`,
 });
 
+/** What this release has recorded once an up of this version has gone through. */
+const provenToRun = (version: string) => db.setStackVersion(nodeId, STACK, JSON.stringify({
+  version: {
+    generationId: version, artifactSetId: `artifacts-${version}`, fromGit: true,
+    composeSha256: createHash('sha256').update(fileText('compose.yaml')).digest('hex'),
+  },
+  containers: world.containers.map((c) => c.id),
+}));
+/** The stack was last worked on by a release that records no version. */
+const upgraded = () => db.setStackVersion(nodeId, STACK, null);
+
 beforeEach(async () => {
   (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
   Object.assign(world, { containers: [], up: null, refusal: null, services: null, progress: '' });
@@ -202,6 +214,7 @@ beforeEach(async () => {
   await fsPromises.writeFile(path.join(world.stackDir, '.env'), 'MODE=one\n');
   await fsPromises.writeFile(path.join(world.stackDir, '.blueprint.json'), markerFor('A', 1));
   composeUp([]);
+  provenToRun('A');
 
   const { default: DockerController } = await import('../services/DockerController');
   vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue(docker as never);
@@ -816,7 +829,10 @@ it('says which services a rollback leaves stopped because they were stopped when
 });
 
 const PROVIDER_REFUSED = 'A stack from Git cannot use it';
-const ordinaryStack = () => fsPromises.rm(path.join(world.stackDir, '.blueprint.json'), { force: true });
+const ordinaryStack = async () => {
+  await fsPromises.rm(path.join(world.stackDir, '.blueprint.json'), { force: true });
+  upgraded();
+};
 const linkGitSource = () => db.upsertGitSource({
   stack_name: STACK, repo_url: 'https://git.example.com/team/app.git', branch: 'main', compose_path: 'compose.yaml',
   compose_paths: ['compose.yaml'], context_dir: null, sync_env: false, env_path: null, auth_type: 'none',
@@ -825,7 +841,8 @@ const linkGitSource = () => db.upsertGitSource({
 } as Parameters<typeof db.upsertGitSource>[0]);
 
 /** An earlier release recorded neither Git nor the version of the stack on a point. */
-const takenByAnEarlierRelease = (columns = 'from_git = NULL, running_version = NULL') => {
+const takenByAnEarlierRelease = (columns = 'from_git = NULL') => {
+  upgraded();
   db.getDb().prepare(`UPDATE stack_update_recovery_generations SET ${columns} WHERE id = ?`).run(current()!.id);
 };
 
@@ -896,7 +913,7 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
     expect((await rollBack()).status).toBe(200);
     expect(fileText('compose.yaml')).toBe(compose('A'));
     for (let taken = 0; taken < 3; taken += 1) {
-      expect(await backup()).toMatchObject({ gitops_generation_id: 'inline-A', from_git: 0 });
+      expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 0 });
     }
     // Until the next apply, the marker of B still speaks for what is on disk.
     await inlineApply('E');
@@ -919,7 +936,7 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
   it('leaves out what Compose quotes after a Rollback to a point of an earlier release that names no version', async () => {
     await applies(apply, 'B', 'A', outside('B'));
     await backup();
-    takenByAnEarlierRelease('from_git = NULL, running_version = NULL, gitops_generation_id = NULL');
+    takenByAnEarlierRelease('from_git = NULL, gitops_generation_id = NULL');
     expect((await rollBack()).status).toBe(200);
     // Nothing says what that point held, so the marker of B decides.
     expect(await backup()).toMatchObject({ from_git: 1 });
@@ -972,7 +989,7 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
   });
 
   // The project a point holds stays one from Git, whatever the stack is now.
-  describe.each<[string, () => Promise<unknown>]>([
+  describe.each<[string, () => Promise<unknown>, string?]>([
     ['after a version that was cut short', async () => {
       await applies(apply, 'B', 'A');
       await stopDuringUp(apply, 'C', 'B', () => composeUp([]), outside('C'));
@@ -996,12 +1013,12 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
       expect((await rollBack()).status).toBe(200);
       await backup();
       await backup();
-    }],
-  ])('and rolled back to a point without a version, taken %s', (_when, takePoint) => {
+    }, 'B'],
+  ])('and rolled back to a point taken %s', (_when, takePoint, name) => {
     beforeEach(async () => {
       await takePoint();
       await inlineApply('E');
-      expect(current()).toMatchObject({ gitops_generation_id: null });
+      expect(current()).toMatchObject({ gitops_generation_id: name ?? null });
       world.progress = '';
     });
 
@@ -1153,10 +1170,10 @@ describe.each<[string, (version: string, marker: ReturnType<typeof inlineMarker>
   if (isControlInstance) {
     it('is judged by the generation the control instance recorded once its marker is gone', async () => {
       await ordinaryStack();
-      expect(await backup()).toMatchObject({ gitops_generation_id: 'inline-I', from_git: 0 });
+      expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 0 });
       const { GitOpsStore } = await import('../services/gitops/store');
       vi.mocked(GitOpsStore.getInstance().getTarget).mockReturnValue({ applied_generation_id: 'from-git' } as never);
-      expect(await backup()).toMatchObject({ gitops_generation_id: 'from-git', from_git: 1 });
+      expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 1 });
     });
   }
 
@@ -1342,6 +1359,7 @@ describe.each<[string, Apply]>([
     world.containers = [];
     await editFile('compose.yaml', TEXT);
     composeUp([]);
+    provenToRun('A');
     await rollOut('B', 'A');
   });
   afterEach(() => world.tags.delete('web:latest'));
@@ -1534,7 +1552,7 @@ describe('naming the version a stack backup holds', () => {
   });
 
   it('is still taken for a stack no Blueprint manages', async () => {
-    await fsPromises.rm(path.join(world.stackDir, '.blueprint.json'));
+    await ordinaryStack();
     db.openComposeRun(nodeId, STACK);
     expect(await backup()).toMatchObject({ is_current: 1, gitops_generation_id: null });
   });
@@ -1723,11 +1741,13 @@ describe('naming the version a stack backup holds', () => {
     expect((await rollBackTo('B')).status).toBe(409);
   });
 
-  it('names the version while its container is still the one that runs', async () => {
+  it('names none while the stack has a container that no up of Sencho made', async () => {
     await applies(apply, 'B', 'A');
     world.containers.push({ ...world.containers[0], id: 'successor', state: 'created' });
     await backup();
-    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+    expect((await rollBackTo('B')).status).toBe(409);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('B'));
   });
 
   it.each(['exited', 'paused'] as const)('names the version of a service someone left %s, and leaves it stopped', async (state) => {
@@ -1772,18 +1792,22 @@ describe('naming the version a stack backup holds', () => {
     await expectRollbackReturnsA();
   });
 
-  it('names none when the marker on the node cannot be read, and is refused if a service is down as well', async () => {
+  it('names the version also when the marker on the node cannot be read, and is refused if a service is down as well', async () => {
     await applies(apply, 'B', 'A');
     await editFile('.blueprint.json', 'not a marker');
     world.containers[0].state = 'restarting';
     await expect(backup()).rejects.toMatchObject(uncertain);
     world.containers[0].state = 'running';
-    expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 1 });
+    expect(await backup()).toMatchObject({ gitops_generation_id: 'B', from_git: 1 });
   });
 
   it('goes by the rollout a repair names, which an older control instance sends without the application', async () => {
     const { applicationId: _application, ...marker } = JSON.parse(markerFor('B', 1));
-    await editFile('.blueprint.json', JSON.stringify({ ...marker, rolloutGenerationId: 'rollout' }));
+    const res = await request(app).post('/api/blueprints/apply-local').set('Authorization', machineCredential()).send({
+      stackName: STACK, composeContent: compose('B'), allowGitManagedContent: true,
+      markerContent: JSON.stringify({ ...marker, rolloutGenerationId: 'rollout' }),
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await backup()).toMatchObject({ gitops_generation_id: 'B', from_git: 1 });
   });
 
@@ -1796,13 +1820,6 @@ describe('naming the version a stack backup holds', () => {
     expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
   });
 
-  it('goes by the node when an earlier release named a backup after the wrong version', async () => {
-    await applies(apply, 'B', 'A');
-    const { id } = await backup();
-    db.getDb().prepare('UPDATE stack_update_recovery_generations SET gitops_generation_id = ?, running_version = NULL WHERE id = ?').run('A', id);
-    await applies(apply, 'C', 'B');
-    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
-  });
 });
 
 /** Deploys of the whole stack that no rollout asked for and that take no point. */
@@ -1855,7 +1872,7 @@ describe.each<[string, () => Promise<unknown>]>([
   const edits: [string, string][] = [['', 'MODE=one\n'], [' and an env file edit', 'MODE=two\n']];
   const cases = waysIn.flatMap(([way, cut]) => edits.map(([edit, env]) => [`${way}${edit}`, cut, env] as const));
 
-  beforeEach(async () => { world.containers = []; composeUp([]); });
+  beforeEach(async () => { world.containers = []; composeUp([]); provenToRun('A'); });
 
   it.each(cases)('rolls back to B, with %s', async (_what, cut, env) => {
     await cut();
@@ -1892,6 +1909,7 @@ describe('a rollout after one that Sencho stopped before Compose', () => {
   it('keeps the point of A next to a one-off task and an older leftover of the project', async () => {
     const other = { image: 'sha256:other', config: 'other', state: 'exited' } as const;
     world.containers.push({ ...other, id: 'leftover', service: 'gone' });
+    provenToRun('A');
     await stopsBeforeUp(() => onRemoteNode('B', 'A'));
     const point = current()!.id;
     world.containers.push({ ...other, id: 'task', oneOff: true });
@@ -1920,19 +1938,23 @@ describe('a rollout after one that Sencho stopped before Compose', () => {
 
   it('keeps the point of A when an earlier release took it', async () => {
     await stopsBeforeUp(() => onRemoteNode('B', 'A'));
-    db.getDb().prepare('UPDATE stack_update_recovery_generations SET from_git = NULL, running_version = NULL').run();
+    takenByAnEarlierRelease();
     const point = current()!.id;
     await applies(onRemoteNode, 'C', 'A');
     expect(current()?.id).toBe(point);
-    await expectRollbackReturnsA();
+    expect((await rollBackTo('A')).status).toBe(409);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('A'));
   });
 
   it('keeps the point of A however often it is cut short and sent again, also when an earlier release took it', async () => {
     await stopDuringUp(onRemoteNode, 'B', 'A', () => composeUp([]));
-    db.getDb().prepare('UPDATE stack_update_recovery_generations SET from_git = NULL, running_version = NULL').run();
+    takenByAnEarlierRelease();
     for (let sent = 0; sent < 2; sent += 1) await stopDuringUp(onRemoteNode, 'B', 'A');
     await applies(onRemoteNode, 'B', 'A');
-    expect(await rollBackTo('A')).toEqual({ status: 200, code: undefined, compose: compose('A') });
+    expect((await rollBackTo('A')).status).toBe(409);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('A'));
   });
 
   it('keeps the point of A when only a file was edited in between', async () => {
@@ -1960,6 +1982,7 @@ describe('naming the version after an apply that takes no point', () => {
   beforeEach(async () => {
     world.containers = [];
     composeUp([]);
+    provenToRun('A');
     await applies(apply, 'B', 'A');
     expect((await rollBack('A')).status).toBe(200);
   });
@@ -2061,21 +2084,21 @@ describe('a rollout after one that Sencho stopped while Compose ran', () => {
     expect(fileText('compose.yaml')).toBe(compose('B'));
   });
 
-  it('does not take B for C when only the version differs and not the compose file', async () => {
+  it('keeps the point of A when the next version has the same compose file, and then names that version', async () => {
     await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
     const point = current()!.id;
     await applies(apply, 'C', 'A', compose('B'));
-    expect(current()?.id).not.toBe(point);
-    expect((await rollBack('A')).status).toBe(409);
+    expect(current()?.id).toBe(point);
+    expect(await backup()).toMatchObject({ gitops_generation_id: 'C' });
+    await applies(apply, 'D', 'C');
+    expect((await rollBackTo('B')).status).toBe(409);
+    expect((await rollBackTo('C')).status).toBe(200);
   });
 });
 
 describe('naming a version that was applied over itself and cut short', () => {
   it.each<[string, () => Promise<unknown>]>([
     ['and nothing followed', async () => undefined],
-    ['after Compose had replaced its container', async () => {
-      world.containers = [{ ...world.containers[0], id: 'recreated' }];
-    }],
     ['and a deploy failed after it', async () => {
       const { ComposeService } = await import('../services/ComposeService');
       world.up = async () => { throw new Error('up failed'); };
@@ -2089,14 +2112,24 @@ describe('naming a version that was applied over itself and cut short', () => {
     await expectRollbackReturnsA();
   });
 
-  it.each<[number, () => Promise<void>]>([[409, async () => undefined], [200, byLabel]])('answers %d after a Rollback to it that failed, by what followed', async (status, next) => {
+  it('names none once Compose had replaced its container, until an up goes through', async () => {
+    await stopDuringUp(onRemoteNode, 'A', 'A');
+    world.containers = [{ ...world.containers[0], id: 'recreated' }];
+    await applies(onRemoteNode, 'B', 'A');
+    expect((await rollBackTo('A')).status).toBe(409);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('A'));
+  });
+
+  it.each<[string, () => Promise<void>]>([['nothing', async () => undefined], ['a deploy', byLabel]])('names it after a Rollback to it that failed before it replaced anything, and %s followed', async (_what, next) => {
     await stopDuringUp(onRemoteNode, 'A', 'A');
     await applies(onRemoteNode, 'A', 'A');
     world.up = async () => { throw new Error('up failed'); };
     expect((await rollBack()).status).not.toBe(200);
     await next();
     await applies(onRemoteNode, 'B', 'A');
-    expect((await rollBackTo('A')).status).toBe(status);
+    expect((await rollBackTo('A')).status).toBe(200);
+    await applies(onRemoteNode, 'B', 'A');
     expect((await rollBack()).status).toBe(200);
     expect(fileText('compose.yaml')).toBe(compose('A'));
   });
@@ -2114,24 +2147,27 @@ it('names no version after a Rollback to another one that failed once Compose ha
 
 describe('a stack an earlier release worked on after this one', () => {
   const apply = onRemoteNode;
-  beforeEach(async () => { world.containers = []; composeUp([]); await applies(apply, 'B', 'A'); });
+  beforeEach(async () => { world.containers = []; composeUp([]); provenToRun('A'); await applies(apply, 'B', 'A'); });
 
-  it('goes by the marker an apply of that release wrote', async () => {
+  it('names neither what an apply of that release brought nor what ran before', async () => {
     await editFile('compose.yaml', compose('C'));
     await editFile('.blueprint.json', markerFor('C', applied += 1));
     composeUp([]);
     await applies(apply, 'D', 'C');
-    expect(await rollBackTo('B')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('D') });
-    expect(await rollBackTo('C')).toEqual({ status: 200, code: undefined, compose: compose('C') });
+    for (const version of ['B', 'C']) expect((await rollBackTo(version)).status).toBe(409);
+    // This rollout is the first one that this release saw through.
+    await applies(apply, 'E', 'D');
+    expect(await rollBackTo('D')).toEqual({ status: 200, code: undefined, compose: compose('D') });
   });
 
-  it('goes by the point that release restored', async () => {
-    const before = current()!.running_version;
+  it('names no version that release restored', async () => {
+    const before = db.getStackVersion(nodeId, STACK);
     expect((await rollBack('A')).status).toBe(200);
-    db.updateStackUpdateRecoveryGeneration(current()!.id, { running_version: before });
+    db.setStackVersion(nodeId, STACK, before);
     await applies(apply, 'C', 'A');
-    expect(await rollBackTo('B')).toEqual({ status: 409, code: 'RECOVERY_POINT_MISMATCH', compose: compose('C') });
-    expect(await rollBackTo('A')).toEqual({ status: 200, code: undefined, compose: compose('A') });
+    for (const version of ['A', 'B']) expect((await rollBackTo(version)).status).toBe(409);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('A'));
   });
 });
 
@@ -2144,7 +2180,7 @@ const ask = async (version: string) => {
 
 describe('a version is only named when Compose was given its file', () => {
   const apply = onRemoteNode;
-  beforeEach(async () => { world.containers = []; composeUp([]); });
+  beforeEach(async () => { world.containers = []; composeUp([]); provenToRun('A'); });
 
   /** Sencho stops when it is about to write the compose file. */
   const stopsAtTheWrite = async (send: () => Promise<unknown>) => {
@@ -2258,9 +2294,10 @@ describe('a version is only named when Compose was given its file', () => {
     });
 
     it('are not presumed when no apply from Git was cut short', async () => {
-      await applies(apply, 'I', 'A');
-      db.getDb().prepare('UPDATE stack_update_recovery_generations SET running_version = json_set(running_version, ?, json(?)) WHERE id = ?')
-        .run('$.fromGit', 'false', current()!.id);
+      expect((await request(app).post('/api/blueprints/apply-local').set('Authorization', machineCredential()).send({
+        stackName: STACK, composeContent: compose('I'), allowGitManagedContent: true,
+        markerContent: JSON.stringify({ blueprintId, revision: 2, lastApplied: applied += 1 }),
+      })).status).toBe(200);
       await editFile('compose.yaml', compose('Z'));
       expect(await backup()).toMatchObject({ from_git: 0 });
       await byLabel();
@@ -2369,15 +2406,6 @@ describe('a version is only named when Compose was given its file', () => {
     expect(await ask('B')).toBe('200 B running');
   });
 
-  it('goes by the current point when the clock was set back before it was taken', async () => {
-    await applies(apply, 'B', 'A');
-    await stopsBeforeUp(() => apply('C', 'B'));
-    db.getDb().prepare('UPDATE stack_update_recovery_generations SET created_at = 1 WHERE id = ?').run(current()!.id);
-    await byLabel();
-    await applies(apply, 'D', 'B');
-    expect(await ask('C')).toBe('200 C running');
-  });
-
   it('does not take the point of A for one of B after a repeated apply of B failed and was undone', async () => {
     await applies(apply, 'B', 'A');
     world.up = async () => { throw new Error('up failed'); };
@@ -2465,13 +2493,13 @@ describe('a version is only named when Compose was given its file', () => {
     expect(await ask('A')).toBe('409 C running');
   });
 
-  it('names what an earlier release brought back after this one', async () => {
+  it('names none that an earlier release brought back after this one', async () => {
     await applies(apply, 'B', 'A');
     await editFile('compose.yaml', compose('A'));
     composeUp([]);
     await editFile('.blueprint.json', markerFor('A', applied += 1));
     await applies(apply, 'C', 'A');
-    expect(await ask('A')).toBe('200 A running');
+    expect(await ask('A')).toBe('409 C running');
   });
 
   it("does not name A when only its file was put back after another one was deployed", async () => {
@@ -2566,5 +2594,209 @@ describe('a version is only named when Compose was given its file', () => {
     expect(whatRuns()).toBe('B running');
     await applies(apply, 'C', 'A');
     expect(await ask('B')).toBe('200 B running');
+  });
+});
+
+/** The node has no other evidence of a version than its record: neither the marker nor the control instance names one. */
+describe.each<[string, Apply]>([
+  ['the control instance itself', onControlInstance],
+  ['a remote node', onRemoteNode],
+])('a version is only named from what this node has recorded, on %s', (_where, apply) => {
+  const edited = `${compose('A')}    command: edited\n`;
+  /** Every version it could be asked for is refused with a reason, and the own Rollback still works. */
+  const refusesAll = async (reason: RegExp, runs: string) => {
+    for (const version of ['A', 'B', 'inline-I']) {
+      const before = whatRuns();
+      const res = await rollBack(version);
+      expect(res.status, version).toBe(409);
+      expect(res.body).toMatchObject({ code: 'RECOVERY_POINT_MISMATCH', error: expect.stringMatching(reason) });
+      expect(res.body.error).toContain("The stack's own Rollback");
+      expect(whatRuns()).toBe(before);
+    }
+    expect((await rollBack()).status).toBe(200);
+    expect(whatRuns()).toBe(runs);
+  };
+
+  describe('after a first rollout', () => {
+    beforeEach(async () => {
+      await fsPromises.rm(world.stackDir, { recursive: true });
+      world.containers = [];
+      upgraded();
+      await applies(apply, 'A', null);
+      expect(current()).toBeUndefined();
+    });
+
+    it('names it on the next rollout, also when the control instance never saw it finish', async () => {
+      await applies(apply, 'B', null);
+      expect(await ask('A')).toBe('200 A running');
+      await applies(apply, 'C', null);
+      expect(await ask('A')).toBe('200 A running');
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      ['deployed and backed up', async () => { await byLabel(); await backup(); }],
+      ['deployed before the next rollout', async () => { await byLabel(); await applies(apply, 'B', 'A'); }],
+      ['not deployed before the next rollout', () => applies(apply, 'B', 'A')],
+    ])('does not name a Compose file that was edited and %s', async (_what, next) => {
+      await editFile('compose.yaml', edited);
+      await next();
+      await refusesAll(/names no version.*The Compose file was edited/, 'A running');
+      expect(fileText('compose.yaml')).toBe(edited);
+    });
+
+    it('does not name it once Compose was run in a shell with another file, although its own is back', async () => {
+      await editFile('compose.yaml', edited);
+      composeUp([]);
+      await editFile('compose.yaml', compose('A'));
+      await applies(apply, 'B', 'A');
+      await refusesAll(/containers were created outside Sencho/, 'A running');
+    });
+
+    it('keeps A to go back to when the next one is cut short, sent again and cut short again', async () => {
+      await stopDuringUp(apply, 'B', null, () => composeUp([]));
+      await stopDuringUp(apply, 'B', null, () => { world.containers = []; });
+      await applies(apply, 'B', null);
+      expect(await ask('A')).toBe('200 A running');
+      expect(fileText('compose.yaml')).toBe(compose('A'));
+    });
+  });
+
+  it('leaves no record of a first rollout that failed', async () => {
+    await fsPromises.rm(world.stackDir, { recursive: true });
+    world.containers = [];
+    upgraded();
+    world.up = failingUp;
+    expect((await apply('A', null)).ok).toBe(false);
+    expect(existsSync(world.stackDir)).toBe(false);
+    expect(db.getStackVersion(nodeId, STACK)).toBeNull();
+  });
+
+  describe('after an update from a release that kept no record', () => {
+    /** B runs, brought by the earlier release, with the point of A it took. */
+    beforeEach(async () => {
+      await applies(apply, 'B', 'A');
+      takenByAnEarlierRelease();
+    });
+
+    it('refuses the points of that release and the first new one, and names what the next rollout replaces', async () => {
+      await refusesAll(/taken by an earlier version of Sencho/, 'A running');
+      upgraded();
+      await applies(apply, 'C', 'B');
+      await refusesAll(/no rollout had gone through since Sencho was updated/, 'A running');
+      await applies(apply, 'D', 'C');
+      await applies(apply, 'E', 'D');
+      expect(await ask('D')).toBe('200 D running');
+    });
+
+    it.each<[string, () => Promise<unknown>, string]>([
+      ['a backup', backup, 'B'],
+      ['an edited Compose file, a deploy and a backup', async () => { await editFile('compose.yaml', `${compose('B')}# edited\n`); await byLabel(); await backup(); }, 'B'],
+      ['a backup without the marker of the Blueprint', async () => { await fsPromises.rm(path.join(world.stackDir, '.blueprint.json')); await backup(); }, 'B'],
+      ['a deploy that completed a rollout the earlier release had cut short', async () => {
+        await editFile('compose.yaml', compose('C'));
+        await byHand();
+        await applies(apply, 'D', 'B');
+      }, 'C'],
+    ])('names nothing after %s', async (_what, next, runs) => {
+      await next();
+      await refusesAll(/names no version/, `${runs} running`);
+    });
+
+    it('names the running version again once it was authorized again', async () => {
+      await applies(apply, 'B', 'B');
+      expect(await backup()).toMatchObject({ gitops_generation_id: 'B' });
+      await applies(apply, 'C', 'B');
+      expect(await ask('B')).toBe('200 B running');
+    });
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['with a point', () => apply('A', 'A')],
+    ['without one', () => enforce('A')],
+  ])('does not name A after a repair to it that was refused before Compose, %s', async (_what, repair) => {
+    await stopsBeforeUp(() => apply('B', 'A'));
+    composeUp([]);
+    await editFile('compose.yaml', compose('A'));
+    const { ComposeService } = await import('../services/ComposeService');
+    const before = db.getStackVersion(nodeId, STACK);
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValueOnce(new Error('refused'));
+    await repair();
+    expect(db.getStackVersion(nodeId, STACK)).toBe(before);
+    await applies(apply, 'C', 'A');
+    await refusesAll(/an operation did not finish/, 'B running');
+  });
+
+  it('does not name the Inline version the control instance names once another one was deployed', async () => {
+    expect((await request(app).post('/api/blueprints/apply-local').set('Authorization', machineCredential()).send({
+      stackName: STACK, composeContent: compose('I'), allowGitManagedContent: true, markerContent: JSON.stringify(inlineMarker('I')),
+    })).status).toBe(200);
+    await stopsBeforeUp(() => apply('C', 'inline-I'));
+    await byLabel();
+    await applies(apply, 'D', 'inline-I');
+    expect(await ask('inline-I')).toBe('409 D running');
+    expect(await ask('C')).toBe('200 C running');
+  });
+
+  it('gives the file of B back, not one that was saved over it, after B was sent again and cut short', async () => {
+    for (const works of [true, false]) {
+      await applies(apply, 'B', 'A');
+      await editFile('compose.yaml', compose('Z'));
+      await stopDuringUp(apply, 'B', 'B', () => composeUp([]));
+      if (!works) world.up = failingUp;
+      expect((await apply('C', 'B')).ok).toBe(works);
+      if (works) expect((await rollBack()).status).toBe(200);
+      expect(fileText('compose.yaml')).toBe(compose('B'));
+      expect(whatRuns()).toBe('B running');
+    }
+  });
+
+  it('keeps naming a version when one of its services was updated, and not when that one had an edited file', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const update = async () => {
+      world.up = async () => { composeUp([]); world.containers = world.containers.map((c) => ({ ...c, id: `updated-${applied += 1}` })); };
+      await ComposeService.getInstance(nodeId).updateService(STACK, 'web', false);
+    };
+    await applies(apply, 'B', 'A');
+    await update();
+    expect(await backup()).toMatchObject({ gitops_generation_id: 'B' });
+    await editFile('compose.yaml', compose('Z'));
+    await update();
+    await editFile('compose.yaml', compose('B'));
+    expect(await backup()).toMatchObject({ gitops_generation_id: null });
+  });
+
+  it('leaves the record alone when a rollback is refused', async () => {
+    await applies(apply, 'B', 'A');
+    const before = db.getStackVersion(nodeId, STACK);
+    const eligibility = await import('../services/rollbackEligibility');
+    vi.spyOn(eligibility, 'assessGenerationEligibility').mockResolvedValue('prohibited' as never);
+    expect((await rollBack('A')).status).not.toBe(200);
+    expect(db.getStackVersion(nodeId, STACK)).toBe(before);
+  });
+
+  it('still deploys when the containers cannot be listed afterwards, and names nothing until the next up', async () => {
+    const { default: DockerController } = await import('../services/DockerController');
+    await applies(apply, 'B', 'A');
+    const list = docker.listContainers;
+    const real = DockerController.prototype.getDocker;
+    world.up = async () => {
+      composeUp([]);
+      vi.mocked(real).mockReturnValue({ ...docker, listContainers: async (query?: Parameters<typeof list>[0]) => {
+        if (/listStackContainerIds/.test(new Error().stack ?? '')) throw new Error('daemon busy');
+        return list(query);
+      } } as never);
+    };
+    await applies(apply, 'C', 'B');
+    vi.mocked(real).mockReturnValue(docker as never);
+    expect(await backup().then(() => current()?.gitops_generation_id, (error: { code?: string }) => error.code)).toBeNull();
+    await byLabel();
+    expect(await backup()).toMatchObject({ gitops_generation_id: 'C' });
+  });
+
+  it('says which version the point holds when it is another one', async () => {
+    await applies(apply, 'B', 'A');
+    const res = await rollBack('Z');
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/holds another version than the one selected.*own Rollback restores the one it holds.*roll it out again/);
   });
 });

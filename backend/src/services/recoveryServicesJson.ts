@@ -140,8 +140,8 @@ export function unsettledServicesOf(servicesJson: string): string[] {
 export function unsettledPointReason(servicesJson: string): string | null {
   const names = unsettledServicesOf(servicesJson);
   if (names.length === 0) return null;
-  return `The recovery point was taken while a service was not running normally (${names.join(', ')}), so it does not stand for a version. `
-    + 'The stack\'s own Rollback can still restore it.';
+  return `The recovery point was taken while a service was not running normally (${names.join(', ')}), so it names no version. `
+    + 'The stack\'s own Rollback can still restore it, but leaves that service as it was. Rolling the Blueprint out again starts it.';
 }
 
 /**

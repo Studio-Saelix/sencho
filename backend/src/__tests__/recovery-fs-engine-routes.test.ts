@@ -3334,7 +3334,7 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
           : { code: 'docker_endpoint_protected' });
         // The same rollback a hub runs on its own local node, without the HTTP
         // hop: the same answer as the node route, and no restore attempted.
-        const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local' } as never);
+        const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local', from_git: 1 } as never);
         const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
         const local = await restoreTargetToGeneration({
           app: { id: 'app-local' } as GitOpsApplicationRow,
@@ -3561,7 +3561,7 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
         } else {
           expect(evaluate, `${label} deploy`).toHaveBeenCalled();
         }
-        const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local' } as never);
+        const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local', from_git: 1 } as never);
         const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
         const expectedLocal = dangling && variant.expectedDangling ? variant.expectedDangling : variant.expectedRecovery ?? expected;
         // The node's rollback route restores the recovery generation the same way.
@@ -3611,7 +3611,7 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
 
     // A recovery up pins the root and the override: the local rollback and the
     // node's rollback route refuse it before anything is restored.
-    const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local' } as never);
+    const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local', from_git: 1 } as never);
     const local = await restoreTargetToGeneration({
       app: { id: 'app-local' } as GitOpsApplicationRow,
       stackName: 'web', nodeId, generationId: 'gen-local', actor: 'tester', role: 'admin', scopedActions: ['stack:deploy'],
@@ -3692,7 +3692,7 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
       const res = await request(app).post('/api/stacks/web/update').set('Cookie', adminCookie);
       expect(res.status, variant.name).toBe(409);
       expect(res.body.code, variant.name).toBe(variant.update);
-      const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local' } as never);
+      const current = vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-local', gitops_generation_id: 'gen-local', from_git: 1 } as never);
       const local = await restoreTargetToGeneration({
         app: { id: 'app-local' } as GitOpsApplicationRow,
         stackName: 'web', nodeId, generationId: 'gen-local', actor: 'tester', role: 'admin', scopedActions: ['stack:deploy'],
