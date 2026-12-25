@@ -504,14 +504,16 @@ export class GitProjectManifestService {
      * Public projection of refusals for every API surface (summary, pull, and
      * abort messages): high-sensitivity refusals lose their source path and
      * the path text is scrubbed (case-insensitively) from the reason so
-     * secret file names never cross the API.
+     * secret file names never cross the API. The declaration is added after
+     * that, or a short path such as `env` would be scrubbed out of it too.
      */
     toPublicRefusals(refusals: RefusalInfo[]): RefusalInfo[] {
         return refusals.map((r) => {
             if (r.sensitivity !== 'high' || r.sourcePath === null) return r;
             const pattern = r.sourcePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const scrubbedReason = r.reason.replace(new RegExp(pattern, 'gi'), '[redacted]');
-            return { ...r, sourcePath: null, reason: scrubbedReason };
+            const { declaredBy, ...rest } = r;
+            return { ...rest, sourcePath: null, reason: declaredBy ? `${scrubbedReason} (${declaredBy})` : scrubbedReason };
         });
     }
 
@@ -1046,6 +1048,9 @@ export class GitProjectManifestService {
             //    without a recursive directory delete; their owned files are
             //    removed one path at a time. A failed unlink fails the promotion.
             const newPaths = new Set(managed.map((i) => i.materializedPath!));
+            // A file can move between a build context and the inputs; what the
+            // new generation wrote above stays, whichever of them owned it before.
+            const written = new Set(incomingFiles);
             const removed: ComposeInputEntry[] = [];
             const fsSvc = FileSystemService.getInstance();
             // Context files are reconciled file-level for both retained and
@@ -1059,7 +1064,7 @@ export class GitProjectManifestService {
                 for (const entry of priorManifest.inputs) {
                     if (entry.ownership !== 'managed' || entry.state !== 'present' || entry.materializedPath === null) continue;
                     if (entry.deletionAuthority !== 'sencho') continue;
-                    if (newPaths.has(entry.materializedPath)) continue;
+                    if (newPaths.has(entry.materializedPath) || written.has(entry.materializedPath)) continue;
                     if (entry.dependencyKind === 'build-context' || entry.dependencyKind === 'build-additional-context') {
                         removed.push({ ...entry, state: 'tombstoned', contentSha256: null, sizeBytes: null });
                         continue;
@@ -1072,6 +1077,7 @@ export class GitProjectManifestService {
                     for (const priorFile of priorCtx.files) {
                         if (newFiles.has(priorFile.path)) continue;
                         const rel = priorCtx.repoPath ? `${priorCtx.repoPath}/${priorFile.path}` : priorFile.path;
+                        if (written.has(rel)) continue;
                         await fsSvc.deleteStackPath(stackName, rel, false, { protectedEnabled: false });
                         await this.tryRemoveEmptyParents(stackName, rel, fsSvc);
                     }

@@ -9,8 +9,7 @@ import { detectSopsContent, isComposePrimaryPath } from './detect';
 import { SopsIdentityStore } from './identityStore';
 import { GitOpsStore } from '../store';
 import { createHash } from 'crypto';
-import { promises as fsPromises } from 'fs';
-import path from 'path';
+import { RepoTree } from '../../../helpers/repoTree';
 
 export function parseSecretCapabilityFromJson(raw: string | null): SecretCapability | null {
   if (raw === null) return null;
@@ -166,9 +165,10 @@ export function syncEnvInputEntry(envContent: string): ComposeInputEntry {
 export async function classifyInventoryEncryption(
   cloneDir: string,
   inputs: ComposeInputEntry[],
-): Promise<{ inputs: ComposeInputEntry[]; composeRefusals: Array<{ reason: string }> }> {
-  const composeRefusals: Array<{ reason: string }> = [];
+): Promise<{ inputs: ComposeInputEntry[]; refusals: Array<{ reason: string }> }> {
+  const refusals: Array<{ reason: string }> = [];
   const classified: ComposeInputEntry[] = [];
+  const tree = new RepoTree(cloneDir);
 
   for (const input of inputs) {
     const base = {
@@ -186,17 +186,27 @@ export async function classifyInventoryEncryption(
       classified.push(base);
       continue;
     }
-    const abs = path.join(cloneDir, input.sourcePath.replace(/\\/g, '/'));
+    const found = tree.lookup(input.sourcePath.replace(/\\/g, '/'), { followLast: false });
+    if (found.kind === 'missing') {
+      classified.push(base);
+      continue;
+    }
     let content: string;
     try {
-      content = await fsPromises.readFile(abs, 'utf8');
-    } catch {
+      if (found.kind !== 'found') throw new Error(`lookup ended as ${found.kind}`);
+      content = (await tree.read(found)).toString('utf8');
+    } catch (e) {
+      // Without its content the file cannot be called unencrypted.
+      const { code, message } = e as NodeJS.ErrnoException;
+      console.error('[GitOps] Could not read an input to classify its encryption:', code ?? message);
+      const name = input.sensitivity === 'high' ? `A declared ${input.dependencyKind} file` : input.sourcePath;
+      refusals.push({ reason: `${name} cannot be read to check whether it is encrypted` });
       classified.push(base);
       continue;
     }
     const result = classifyInputEncryption(content, input.role);
     if (result.encryption === 'sops-unsupported' && isComposePrimaryPath(input.role)) {
-      composeRefusals.push({ reason: result.refusalReason ?? 'Encrypted compose files are not supported' });
+      refusals.push({ reason: result.refusalReason ?? 'Encrypted compose files are not supported' });
     }
     classified.push({
       ...input,
@@ -206,7 +216,7 @@ export async function classifyInventoryEncryption(
     });
   }
 
-  return { inputs: classified, composeRefusals };
+  return { inputs: classified, refusals };
 }
 
 export function buildSecretCapability(args: {

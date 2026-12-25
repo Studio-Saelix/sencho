@@ -6,6 +6,7 @@
 import path from 'path';
 import type { RunInput } from '../types/gitProjectManifest';
 import { placeInStack } from './composeInputParse';
+import { staysInFolder } from './repoTree';
 import { isKnownServiceKey, namesNoOtherBuildInput, namesOutsideProfile } from './composeRunKeys';
 import { unescapeRenderedDollar } from './senchoLabels';
 
@@ -33,9 +34,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> => (
 /** The only build folders that Compose renders as they are written. It makes any other an absolute path. */
 const FETCHED_FOLDER = /^(?:(?:https?|git|ssh|docker-image):\/\/|git@|github\.com\/)/;
 
-/** Where the text of a model is in the stack folder, or null when it can be outside. */
+/** Where the text of a model is in the stack folder, or null when it can be outside, also through a link. */
 function placeOf(value: unknown, roots: readonly string[], base: string | null = null): string | null {
-  return typeof value === 'string' ? placeInStack(unescapeRenderedDollar(value), base, roots) : null;
+  const place = typeof value === 'string' ? placeInStack(unescapeRenderedDollar(value), base, roots) : null;
+  return place !== null && roots.every((root) => staysInFolder(root, place)) ? place : null;
 }
 
 function buildsFromOutside(build: unknown, { roots }: RenderedPlaces): boolean {
