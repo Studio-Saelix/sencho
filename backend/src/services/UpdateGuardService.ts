@@ -459,6 +459,7 @@ export class UpdateGuardService {
       ? 'not_recorded'
       : storedComposeCoverage(storedManifest);
 
+    const notInFiles = recordedServicesNotInFiles(currentGen?.services_json ?? '');
     const recoveryGeneration = currentGen
       ? {
         exists: true as const,
@@ -466,7 +467,9 @@ export class UpdateGuardService {
         restoreCoverage,
         composeCoverage,
         nothingRunning: recordedNothingRunning(currentGen.services_json),
-        servicesNotInFiles: recordedServicesNotInFiles(currentGen.services_json).length > 0,
+        servicesNotInFiles: notInFiles.noneLeft || notInFiles.looksRenamed
+          ? 'refused' as const
+          : notInFiles.names.length > 0 ? 'left_out' as const : undefined,
       }
       : { exists: false as const };
 

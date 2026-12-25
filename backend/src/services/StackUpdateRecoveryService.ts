@@ -98,14 +98,28 @@ export const PROJECT_NOT_RECORDED =
   'This recovery point does not say which Compose project it was taken from, and its files select a project name that differs from the stack name, so Sencho cannot tell whether it holds the previous version. '
   + 'Nothing was changed; the next deploy or update records a new recovery point.';
 
+function namedServices(services: readonly string[]): string {
+  return `${services.length === 1 ? 'the service' : 'the services'} ${services.map((name) => `"${name}"`).join(', ')}`;
+}
+
 /** `services` is empty when their names must not be shown. */
 export function servicesNotInFilesRefusal(services: readonly string[]): string {
-  const named = services.map((name) => `"${name}"`).join(', ');
   return 'This recovery point cannot bring back the previous version: its files do not define '
     + (services.length === 0
       ? 'a service that was running when it was taken. '
-      : `${services.length === 1 ? 'the service' : 'the services'} ${named}, which ran when it was taken. `)
-    + 'The rollback changed nothing; to go back, put the earlier Compose files back and deploy.';
+      : `${namedServices(services)}, which ran when it was taken. `)
+    // A tag that an update moved names the version that failed, and deploying
+    // that again removes the containers that still run.
+    + 'The rollback changed nothing. To go back, put the earlier Compose files back with an image version that worked '
+    + '(the same tag may name a newer image now), and deploy.';
+}
+
+/** After a restore that left services out. `services` is empty when their names must not be shown. */
+export function servicesNotRestored(services: readonly string[]): string {
+  const it = services.length === 1 ? 'it' : 'them';
+  return `The previous version is back without ${services.length === 0 ? 'one or more services' : namedServices(services)}`
+    + `${services.length === 0 ? ' that' : ', which'} ran before: its files do not define ${it}. `
+    + `To run ${it} again, add ${it} to the Compose files and deploy.`;
 }
 
 /** A failure's message, followed by what happened to the containers it had set aside. */
@@ -321,8 +335,21 @@ function opaqueRollbackTag(generationId: string, serviceName: string): string {
  * branch on completion.
  */
 export type CompensationOutcome =
-  | { rolledBack: true }
+  /** `notRestored` is a sentence on the services that ran before and that the restored files do not define. */
+  | { rolledBack: true; notRestored?: string }
   | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string };
+
+/**
+ * What asks for a restore, which decides what it may leave undone.
+ *
+ * - `manual`: an operator's rollback. The running version is not known to be
+ *   broken, so it is refused when a service looks renamed, or when nothing ran.
+ * - `rollout`: a rollout's rollback to the version before it. Refused when it
+ *   would start nothing.
+ * - `failed_run`: a deploy or update that failed. As a rollout, but a stack that
+ *   ran nothing before is settled back to that.
+ */
+export type RestoreCause = 'manual' | 'rollout' | 'failed_run';
 
 /**
  * The compose-up a compensation drives, passed through by the caller so the
@@ -870,11 +897,23 @@ export class StackUpdateRecoveryService {
     }));
   }
 
+  /**
+   * This stack's containers under another project than the files select now,
+   * found by their labels. Several earlier projects can have some left: the one
+   * that runs, and then the newest, holds the previous version.
+   */
   private async listRenamedContainers(nodeId: number, stackName: string) {
     const controller = DockerController.getInstance(nodeId);
-    const ids = new Set((await controller.getLegacyOrphanContainersByStack(stackName)).map((orphan) => orphan.Id));
-    if (ids.size === 0) return [];
-    return (await controller.getDocker().listContainers({ all: true })).filter((info) => ids.has(info.Id));
+    const projects = new Map(
+      (await controller.listProjectMembers(stackName))
+        .filter((member) => member.own)
+        .map((member) => [member.id, member.project]),
+    );
+    if (projects.size === 0) return [];
+    const own = (await controller.getDocker().listContainers({ all: true })).filter((info) => projects.has(info.Id));
+    const running = own.filter((info) => info.State === 'running');
+    const [latest] = (running.length > 0 ? running : own).sort((a, b) => b.Created - a.Created);
+    return own.filter((info) => projects.get(info.Id) === projects.get(latest?.Id));
   }
 
   /** A decrypt overlay of the files on disk, or null when they have no encrypted input. */
@@ -1382,21 +1421,16 @@ export class StackUpdateRecoveryService {
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
+    cause: Exclude<RestoreCause, 'failed_run'> = 'manual',
   ): Promise<CompensationOutcome> {
-    return this.compensate(generationId, composeUp, policyOptions, true);
+    return this.compensate(generationId, composeUp, policyOptions, cause);
   }
 
-  /**
-   * `needsPreviousVersion` refuses a generation that recorded nothing running:
-   * an operator's rollback has no version to bring back then. A failed deploy
-   * or update still settles back to it, because nothing running is what it
-   * found; `compensateWithCandidate` then says that no version came back.
-   */
   private async compensate(
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions: PolicyEnforcementOptions | undefined,
-    needsPreviousVersion: boolean,
+    cause: RestoreCause,
   ): Promise<CompensationOutcome> {
     const row = this.get(generationId);
     // No row means there is nothing to restore here, so the failure moved
@@ -1428,7 +1462,7 @@ export class StackUpdateRecoveryService {
       // generation says that the project is from Git.
       const fromGit = isGitGeneration(DatabaseService.getInstance().getDb(), row.gitops_generation_id);
       return await runAsGitProject(fromGit, row.stack_name, () => (
-        this.compensateUnderFileLease(generationId, row, composeUp, policyOptions, needsPreviousVersion)
+        this.compensateUnderFileLease(generationId, row, composeUp, policyOptions, cause)
       ));
     } finally {
       lease.release();
@@ -1487,7 +1521,7 @@ export class StackUpdateRecoveryService {
     row: StackUpdateRecoveryGenerationRow,
     composeUp: CompensationComposeUp,
     policyOptions: PolicyEnforcementOptions | undefined,
-    needsPreviousVersion: boolean,
+    cause: RestoreCause,
   ): Promise<CompensationOutcome> {
     // Finish any leftover restore transaction for this generation before a new
     // restore can overwrite pre-restore/ with an already-restored tree.
@@ -1546,12 +1580,16 @@ export class StackUpdateRecoveryService {
         );
       }
       const notInFiles = recordedServicesNotInFiles(row.services_json);
-      if (notInFiles.length > 0) {
+      let notRestored: string | undefined;
+      if (notInFiles.names.length > 0) {
         // A stack from Git can take a service name from a file outside its repository.
-        const shown = await isGitProject(row.stack_name, row.node_id) ? [] : notInFiles;
-        throw Object.assign(new Error(servicesNotInFilesRefusal(shown)), { code: 'ROLLBACK_PROHIBITED' });
+        const shown = await isGitProject(row.stack_name, row.node_id) ? [] : notInFiles.names;
+        if (notInFiles.noneLeft || (cause === 'manual' && notInFiles.looksRenamed)) {
+          throw Object.assign(new Error(servicesNotInFilesRefusal(shown)), { code: 'ROLLBACK_PROHIBITED' });
+        }
+        notRestored = servicesNotRestored(shown);
       }
-      if (needsPreviousVersion && recordedNothingRunning(row.services_json)) {
+      if (cause !== 'failed_run' && recordedNothingRunning(row.services_json)) {
         throw Object.assign(new Error(NOTHING_TO_ROLL_BACK_TO), { code: 'ROLLBACK_PROHIBITED' });
       }
       const held = await resolveHeldImageTargets(row, servicesParsed.services);
@@ -1587,6 +1625,7 @@ export class StackUpdateRecoveryService {
           this.captureGitOpsBindingOrEmpty(row.stack_name, row.node_id).gitops_generation_id ?? null,
         ),
         shortGenerationId(row.id),
+        new Set(servicesParsed.services.flatMap((service) => service.replicas.flatMap(({ containerId }) => containerId ?? []))),
       );
       currentVersion = replaced;
 
@@ -1671,7 +1710,7 @@ export class StackUpdateRecoveryService {
         composeResult?.mutatedByCompose ? 'bound' : 'unbound',
       ) ?? null;
       this.armReservedRecoveryRun(reservation, row);
-      return { rolledBack: true };
+      return { rolledBack: true, ...(notRestored ? { notRestored } : {}) };
     } catch (error) {
       const code = (error as { code?: string }).code;
       const runtimeNote = await currentVersion?.putBack() ?? null;
@@ -1765,7 +1804,9 @@ export class StackUpdateRecoveryService {
    *
    * A restore of a generation that recorded nothing running removes what the
    * failed run started, and then throws `NO_PREVIOUS_VERSION`: no version runs
-   * again, so no caller may report one as restored.
+   * again, so no caller may report one as restored. A restore that left out a
+   * service that ran before throws `SERVICES_NOT_RESTORED` for the same reason,
+   * with the rest of the previous version running.
    */
   public async compensateWithCandidate(
     generationId: string,
@@ -1773,9 +1814,12 @@ export class StackUpdateRecoveryService {
     policyOptions?: PolicyEnforcementOptions,
   ): Promise<boolean> {
     const nothingRan = recordedNothingRunning(this.get(generationId)?.services_json ?? '');
-    const outcome = await this.compensate(generationId, composeUp, policyOptions, false);
+    const outcome = await this.compensate(generationId, composeUp, policyOptions, 'failed_run');
     if (outcome.rolledBack && nothingRan) {
       throw Object.assign(new Error(NO_PREVIOUS_VERSION), { code: 'NO_PREVIOUS_VERSION' });
+    }
+    if (outcome.rolledBack && outcome.notRestored) {
+      throw Object.assign(new Error(outcome.notRestored), { code: 'SERVICES_NOT_RESTORED' });
     }
     return outcome.rolledBack;
   }
@@ -1868,6 +1912,8 @@ export class StackUpdateRecoveryService {
       const scaleZeroServices = new Set<string>();
 
       for (const svc of expected) {
+        // The restored files do not define it, so it cannot run.
+        if (svc.notInFiles) continue;
         const imageIds = new Set<string>();
         for (const replica of svc.replicas) {
           if (replica.imageId?.trim()) imageIds.add(replica.imageId);

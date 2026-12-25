@@ -290,6 +290,19 @@ describe('restoreTargetToGeneration on a remote node', () => {
     expect(config.headers[PROXY_SCOPED_STACK_ACTIONS_HEADER]).toContain('stack:deploy');
   });
 
+  it('carries back which services the node left out', async () => {
+    const nodeId = insertNode('remote', 'https://remote.example.com:1852');
+    const app = remoteApp(nodeId);
+    const target = {
+      app, stackName: 'bp-stack', nodeId, generationId: 'gen-restore', actor: 'operator', role: 'admin', scopedActions: [],
+    };
+    const post = vi.spyOn(axios, 'post');
+    post.mockResolvedValue({ status: 200, data: { gitopsGenerationId: 'gen-restore', notRestored: 'without "cache"' } });
+    expect(await restoreTargetToGeneration(target)).toEqual({ ok: true, notRestored: 'without "cache"' });
+    post.mockResolvedValue({ status: 200, data: { gitopsGenerationId: 'gen-restore', notRestored: { cache: 1 } } });
+    expect(await restoreTargetToGeneration(target)).toEqual({ ok: true });
+  });
+
   it('carries back the decision the node allowed the restore on', async () => {
     const nodeId = insertNode('remote', 'https://remote.example.com:1852');
     const app = remoteApp(nodeId);
@@ -669,16 +682,17 @@ describe('restoreTargetToGeneration on a local node', () => {
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
     const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride').mockResolvedValue({ mutatedByCompose: true });
     const confirmHeldImages = async () => undefined;
-    vi.spyOn(recovery, 'compensateWithCandidateOutcome').mockImplementation(async (_id, composeUp) => {
+    const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome').mockImplementation(async (_id, composeUp) => {
       await composeUp('/override.yml', null, undefined, confirmHeldImages);
-      return { rolledBack: true };
+      return { rolledBack: true, notRestored: 'without "cache"' };
     });
 
     const outcome = await restoreTargetToGeneration({
       app, stackName: 'bp-stack-6', nodeId, generationId: 'gen-restore', actor: 'operator', role: 'admin', scopedActions: ['stack:deploy'],
     });
 
-    expect(outcome).toEqual({ ok: true });
+    expect(outcome).toEqual({ ok: true, notRestored: 'without "cache"' });
+    expect(compensate.mock.calls[0][3]).toBe('rollout');
     expect(up.mock.calls[0][5]).toBe(confirmHeldImages);
   });
 });

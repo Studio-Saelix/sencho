@@ -1881,7 +1881,8 @@ export class BlueprintService {
                             }
                         } catch (compError) {
                             notRestored = rollbackErrorNote(compError);
-                            const cleanedUp = (compError as { code?: unknown } | null)?.code === 'NO_PREVIOUS_VERSION';
+                            const compCode = (compError as { code?: unknown } | null)?.code;
+                            const cleanedUp = compCode === 'NO_PREVIOUS_VERSION' || compCode === 'SERVICES_NOT_RESTORED';
                             // The earlier compose file is back all the same.
                             if (cleanedUp && tookUpUnstarted) previousComposeContent = null;
                             // A data restore's fence or the project claim
@@ -1889,8 +1890,9 @@ export class BlueprintService {
                             // failed compensation: nothing was started.
                             if (cleanedUp) {
                                 console.warn(
-                                    '[BlueprintService] The failed apply of "%s" was cleaned up; the stack had nothing running before',
+                                    '[BlueprintService] The failed apply of "%s" was rolled back: %s',
                                     sanitizeForLog(stackName),
+                                    sanitizeForLog(BlueprintService.formatError(compError)),
                                 );
                             } else if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
                                 console.warn(

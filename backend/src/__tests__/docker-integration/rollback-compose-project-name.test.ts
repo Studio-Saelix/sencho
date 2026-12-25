@@ -281,17 +281,56 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     await call('delete', `/${stack}`);
   });
 
-  it('brings back a version that shares a fixed container name with the one it replaces', async () => {
-    const stack = `${RUN}cn`;
+  it.each([
+    ['', null, '-custom'],
+    [' that starts with the current project name', '-custom', null],
+  ])('brings back a version that shares a fixed container name%s with the one it replaces', async (_which, first, second) => {
+    const stack = `${RUN}cn${first === null ? 'a' : 'b'}`;
+    const named = (suffix: string | null) => (suffix === null ? null : `${stack}${suffix}`);
     const fixed = [STAY_UP, `    container_name: ${stack}-fixed`];
-    await gitStack(stack, { 'compose.yaml': composeText(null, BASE_IMAGE, fixed) }, false);
-    await applyCommit(stack, { 'compose.yaml': composeText(`${stack}-custom`, NEXT_IMAGE, fixed) });
-    expect(running(stack).map((c) => c.project)).toEqual([`${stack}-custom`]);
+    await gitStack(stack, { 'compose.yaml': composeText(named(first), BASE_IMAGE, fixed) }, false);
+    await applyCommit(stack, { 'compose.yaml': composeText(named(second), NEXT_IMAGE, fixed) });
+    expect(running(stack).map((c) => c.project)).toEqual([named(second) ?? stack]);
 
     const res = await call('post', `/${stack}/rollback`, {});
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(running(stack).map((c) => [c.project, c.image])).toEqual([[stack, imageId(BASE_IMAGE)]]);
+    expect(running(stack).map((c) => [c.project, c.image])).toEqual([[named(first) ?? stack, imageId(BASE_IMAGE)]]);
+  });
+
+  describe('when a save renamed the project from a name that Sencho did not give it', () => {
+    const two = '    scale: 2';
+
+    it.each([
+      ['one custom name to another', '-foo', []],
+      ['the stack name, with two replicas,', '', [two]],
+      ['one custom name to another, with two replicas,', '-foo', [two]],
+    ])('replaces every container of the previous version: %s', async (_how, first, extra) => {
+      const stack = `${RUN}sr${first.length}${extra.length}`;
+      await editorStack(stack, composeText(first ? `${stack}${first}` : null, GOOD_V1, extra));
+      await deploy(stack);
+      await save(stack, composeText(`${stack}-bar`, GOOD_V2, extra));
+      await deploy(stack);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const previous = [`${stack}-bar`, imageId(GOOD_V1)];
+      expect(running(stack).map((c) => [c.project, c.image])).toEqual([previous, ...extra.map(() => previous)]);
+    });
+
+    it('brings the previous version back when that deploy crashes', async () => {
+      const stack = `${RUN}sx`;
+      await editorStack(stack, composeText(`${stack}-foo`, GOOD_V1));
+      await deploy(stack);
+      await save(stack, composeText(`${stack}-bar`, CRASHING));
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(true);
+      expect(running(stack).map((c) => [c.project, c.image])).toEqual([[`${stack}-bar`, imageId(GOOD_V1)]]);
+    });
   });
 
   it('brings the previous image back when a save renamed the project', async () => {
@@ -452,6 +491,97 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(running(stack).filter((c) => c.service === 'web').map((c) => c.image)).toEqual([imageId(GOOD_V1)]);
       expect(names(stack)).toEqual(['tool', 'web']);
+    });
+  });
+
+  describe('when a service was removed', () => {
+    /** One service per entry, each running its image's own command. */
+    const services = (images: Record<string, string>) => [
+      'services:',
+      ...Object.entries(images).flatMap(([name, image]) => composeText(null, image).split('\n').slice(1, -1)
+        .map((line) => (line === '  web:' ? `  ${name}:` : line))),
+      '',
+    ].join('\n');
+    const now = (stack: string) => running(stack).map((c) => [c.service, c.image]).sort();
+    const WITHOUT_CACHE = 'The previous version is back without the service "cache", which ran before: its files do not define it.';
+
+    it('brings the others back when the deploy that removed it crashes, and names it', async () => {
+      const stack = `${RUN}rd`;
+      await editorStack(stack, services({ web: GOOD_V1, cache: GOOD_V1 }));
+      await deploy(stack);
+      await save(stack, services({ web: CRASHING }));
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(now(stack)).toEqual([['web', imageId(GOOD_V1)]]);
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack).toBe(false);
+      expect(res.body.error).toContain('Container exited after deployment');
+      expect(res.body.error).toContain(WITHOUT_CACHE);
+    });
+
+    it('brings the others back when an update after the save fails, and names it', async () => {
+      const stack = `${RUN}ru`;
+      const moving = `${RUN}-moving:1`;
+      docker(['tag', GOOD_V1, moving]);
+      await editorStack(stack, services({ web: moving, cache: GOOD_V1 }));
+      await deploy(stack);
+      await save(stack, services({ web: moving }));
+      docker(['tag', CRASHING, moving]);
+
+      const res = await call('post', `/${stack}/update`, {});
+
+      expect(now(stack)).toEqual([['web', imageId(GOOD_V1)]]);
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack).toBe(false);
+      expect(res.body.error).toContain(WITHOUT_CACHE);
+    });
+
+    it('rolls the others back when asked to, and names it', async () => {
+      const stack = `${RUN}rm`;
+      await editorStack(stack, services({ web: GOOD_V1, cache: GOOD_V1 }));
+      await deploy(stack);
+      await save(stack, services({ web: GOOD_V2 }));
+      await deploy(stack);
+
+      const readiness = await call('get', `/${stack}/rollback-readiness`);
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(now(stack)).toEqual([['web', imageId(GOOD_V1)]]);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.message).toContain(WITHOUT_CACHE);
+      expect(res.body.notRestored).toContain(WITHOUT_CACHE);
+      expect(readiness.body.overall).toBe('partial');
+      expect(readiness.body.items).toContainEqual(expect.objectContaining({ id: 'recovery_generation', state: 'warning' }));
+    });
+
+    it('rolls the others back without the service name for a Git commit that was deployed later', async () => {
+      const stack = `${RUN}ro`;
+      const long = (images: Record<string, string>) => services(images).replaceAll('    init: true', `    init: true\n${STAY_UP}`);
+      await gitStack(stack, { 'compose.yaml': long({ web: BASE_IMAGE, cache: BASE_IMAGE }) }, false);
+      await applyCommit(stack, { 'compose.yaml': long({ web: NEXT_IMAGE }) }, false);
+      await deploy(stack);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(now(stack)).toEqual([['web', imageId(BASE_IMAGE)]]);
+      expect(res.body.message).toContain('without one or more services that ran before: its files do not define them');
+      expect(res.body.message).not.toContain('"cache"');
+    });
+
+    it('brings back what kept its name when the deploy that renamed another service crashes', async () => {
+      const stack = `${RUN}rk`;
+      await editorStack(stack, services({ web: GOOD_V1, worker: GOOD_V1 }));
+      await deploy(stack);
+      await save(stack, services({ site: CRASHING, worker: GOOD_V2 }));
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(now(stack)).toEqual([['worker', imageId(GOOD_V1)]]);
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack).toBe(false);
+      expect(res.body.error).toContain('without the service "web", which ran before');
     });
   });
 

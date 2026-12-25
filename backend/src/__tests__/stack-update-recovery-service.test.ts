@@ -687,6 +687,19 @@ describe('StackUpdateRecoveryService', () => {
     vi.useRealTimers();
   });
 
+  it.each([[true, true], [false, false]])('probeRecoveredStack expects a service outside the restored files: not when it is marked so (%s)', async (marked, answer) => {
+    const missing = {
+      serviceName: 'cache', scale: 1, hasBuild: false, declaredImageRef: null, referenceKind: 'none', replicas: [],
+      ...(marked ? { notInFiles: true } : {}),
+    };
+    mockListContainers.mockResolvedValue([]);
+    vi.useFakeTimers();
+    const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', JSON.stringify([missing]));
+    await vi.advanceTimersByTimeAsync(3100);
+    await expect(promise).resolves.toBe(answer);
+    vi.useRealTimers();
+  });
+
   it('probeRecoveredStack rejects restarting and unhealthy expected containers', async () => {
     const servicesJson = JSON.stringify([{
       serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest',

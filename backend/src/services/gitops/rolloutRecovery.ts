@@ -59,14 +59,19 @@ export type RolloutRollbackTargetResult = {
   error?: string;
   /** Set on a restore whose policy gate allowed on evidence that was not a clean pass. */
   policyEvidence?: AllowedPolicyEvidence;
+  /** Set on a restore that left out services which ran before: a sentence on them. */
+  notRestored?: string;
 };
 
 export type RestoreTargetOutcome =
   /**
    * `policyEvidence` is present when the restore's policy gate allowed on
    * evidence that was not a clean pass, so the rollback response can say so.
+   *
+   * `notRestored` says which services that ran before the restored files do not
+   * define. The restore is complete without them: a repeat brings back no more.
    */
-  | { ok: true; policyEvidence?: AllowedPolicyEvidence }
+  | { ok: true; policyEvidence?: AllowedPolicyEvidence; notRestored?: string }
   | {
       ok: false;
       code: string;
@@ -403,6 +408,7 @@ function restoreLocal(args: {
               args.stackName, overridePath, undefined, invocation, overlay, beforeUp,
             ),
           policyOptions(args.actor, args.app.id, (allowed) => { policyEvidence = allowed; }),
+          'rollout',
         );
         if (!compensation.rolledBack) {
           return {
@@ -414,7 +420,11 @@ function restoreLocal(args: {
             failureClass: compensation.failureClass,
           };
         }
-        return { ok: true as const, ...(policyEvidence ? { policyEvidence } : {}) };
+        return {
+          ok: true as const,
+          ...(policyEvidence ? { policyEvidence } : {}),
+          ...(compensation.notRestored ? { notRestored: compensation.notRestored } : {}),
+        };
       } catch (error) {
         // A data restore's fence refusing the restore's up is a refusal with
         // its own code and class, not a failure to log.
@@ -507,6 +517,7 @@ async function restoreRemote(args: {
       code?: unknown;
       gitopsGenerationId?: unknown;
       failureClass?: unknown;
+      notRestored?: unknown;
     } | null;
     if (res.status >= 200 && res.status < 300) {
       // The node must confirm the restored generation. A node that does not
@@ -523,7 +534,11 @@ async function restoreRemote(args: {
         };
       }
       const policyEvidence = parseRemotePolicyEvidence(body);
-      return policyEvidence ? { ok: true, policyEvidence } : { ok: true };
+      return {
+        ok: true,
+        ...(policyEvidence ? { policyEvidence } : {}),
+        ...(typeof body.notRestored === 'string' && body.notRestored ? { notRestored: body.notRestored } : {}),
+      };
     }
     const code = typeof body?.code === 'string' && body.code.length > 0
       ? body.code

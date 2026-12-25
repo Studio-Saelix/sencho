@@ -244,7 +244,7 @@ describe('buildRollbackItems', () => {
 
   it.each([
     ['recorded nothing running', { nothingRunning: true }, /recorded no running containers/],
-    ['lacks a service that was running', { servicesNotInFiles: true }, /do not define a service that was running/],
+    ['lacks a service that was running', { servicesNotInFiles: 'refused' as const }, /do not define a service that was running/],
   ])('is not ready when the generation %s', (_what, recorded, pattern) => {
     const items = buildRollbackItems(baseInputs({
       recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', ...recorded },
@@ -253,6 +253,16 @@ describe('buildRollbackItems', () => {
     expect(item.state).toBe('blocked');
     expect(item.detail).toMatch(pattern);
     expect(aggregateRollbackOverall(items)).toBe('not_ready');
+  });
+
+  it('is partial when a rollback leaves out a removed service', () => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', servicesNotInFiles: 'left_out' },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('warning');
+    expect(item.detail).toContain('brings back the other services');
+    expect(aggregateRollbackOverall(items)).toBe('partial');
   });
 
   it.each(['omits_inputs', 'unreadable', 'not_recorded'] as const)('makes no exact-restore claim for %s coverage', (restoreCoverage) => {

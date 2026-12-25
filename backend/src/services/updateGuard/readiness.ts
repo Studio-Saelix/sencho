@@ -480,8 +480,8 @@ export type RecoveryGenerationInfo =
     composeCoverage?: StoredComposeCoverage;
     /** The capture found no running container, so a rollback to it is refused. */
     nothingRunning?: boolean;
-    /** A service that ran at capture is not in the captured files, so a rollback to it is refused. */
-    servicesNotInFiles?: boolean;
+    /** A service that ran at capture is not in the captured files: what a rollback does about it. */
+    servicesNotInFiles?: 'refused' | 'left_out';
   };
 
 /** What a stored generation holds of the compose layers it selected. */
@@ -619,12 +619,19 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
         label: 'Recovery generation',
         detail: `${named} recorded no running containers, so a rollback has no previous version to bring back. The next deploy or update of the running stack records a new one.`,
       });
-    } else if (recoveryInfo.servicesNotInFiles) {
+    } else if (recoveryInfo.servicesNotInFiles === 'refused') {
       items.push({
         id: 'recovery_generation',
         state: 'blocked',
         label: 'Recovery generation',
-        detail: `${named} holds files that do not define a service that was running when it was taken, so a rollback cannot bring back the previous version. Put the earlier Compose files back and deploy instead.`,
+        detail: `${named} holds files that do not define a service that was running when it was taken, so a rollback cannot bring back the previous version. Put the earlier Compose files back with an image version that worked, and deploy instead.`,
+      });
+    } else if (recoveryInfo.servicesNotInFiles === 'left_out') {
+      items.push({
+        id: 'recovery_generation',
+        state: 'warning',
+        label: 'Recovery generation',
+        detail: `${named} holds files that do not define a service that was running when it was taken. A rollback brings back the other services and leaves that one out.`,
       });
     } else {
       const detail = detailByCoverage[recoveryInfo.restoreCoverage];
@@ -759,7 +766,8 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
  * compose_source gates not_ready, as does a recovery generation a rollback
  * would refuse; ready additionally requires env coverage and
  * a known previous image tag. A generation that records its own omissions, or
- * whose coverage could not be read or was never recorded, restores partially,
+ * whose coverage could not be read or was never recorded, or whose files miss a
+ * service that was removed, restores partially,
  * so it caps the overall state at partial rather than letting the badge
  * contradict the rows beneath it. volume_data, healthchecks, and last_deploy
  * are disclosures and never gate the overall state.
@@ -773,7 +781,7 @@ export function aggregateRollbackOverall(items: RollbackReadinessItem[]): Rollba
     return byId.get('compose_source') === 'unknown' ? 'partial' : 'not_ready';
   }
   const policy = byId.get('policy_eligibility');
-  if (policy === 'unknown' || policy === 'warning') {
+  if (policy === 'unknown' || policy === 'warning' || byId.get('recovery_generation') === 'warning') {
     return 'partial';
   }
   if (byId.get('env_keys') === 'ready' && byId.get('previous_images') === 'ready') {

@@ -21,7 +21,7 @@ vi.mock('../services/ComposeService', () => ({
 import { ReplacedProject } from '../services/recoveryReplacedProject';
 
 const member = (id: string, project: string, over: Record<string, unknown> = {}) =>
-  ({ id, name: `${project}-web-1`, live: true, project, own: true, ...over });
+  ({ id, name: `${project}-web-1`, fixedName: false, live: true, project, own: true, ...over });
 const replaced = (current: string | null) => new ReplacedProject(1, 'app', current, 'abc123');
 
 describe('ReplacedProject', () => {
@@ -51,6 +51,18 @@ describe('ReplacedProject', () => {
     expect(docker.removeContainers).toHaveBeenCalledWith(['new-1']);
   });
 
+  it('replaces what the capture recorded under an earlier project, and only that', async () => {
+    docker.listProjectMembers.mockResolvedValue([
+      member('new-1', 'two'), member('old-1', 'one'), member('old-2', 'one', { own: false }), member('older-1', 'zero'),
+    ]);
+    const project = new ReplacedProject(1, 'app', 'two', 'abc123', new Set(['old-1', 'old-2', 'new-1']));
+    await project.stepAside('two');
+    expect(docker.stopContainer.mock.calls.map(([id]) => id)).toEqual(['old-1']);
+    expect(await project.putBack()).toContain('started again');
+    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['old-1']);
+    expect(docker.removeContainers).not.toHaveBeenCalled();
+  });
+
   it('refuses, by container id only, when a container of the current project may not be this stack\'s', async () => {
     docker.listProjectMembers.mockResolvedValue([member('new-1', 'secretname'), member('foreign-1', 'secretname', { own: false })]);
     const refusal = await replaced('secretname').stepAside('one').catch((error: Error) => error);
@@ -77,16 +89,16 @@ describe('ReplacedProject', () => {
 
   it('removes what a failed rollback created, then restores names and starts what ran', async () => {
     docker.listProjectMembers.mockResolvedValueOnce([
-      member('new-1', 'two', { name: 'fixed' }), member('new-2', 'two', { live: false }),
+      member('new-1', 'two', { name: 'two-fixed', fixedName: true }), member('new-2', 'two', { live: false }),
     ]);
     const project = replaced('two');
     await project.stepAside('one');
-    expect(docker.renameContainer).toHaveBeenCalledWith('new-1', 'fixed-replaced-abc123');
+    expect(docker.renameContainer).toHaveBeenCalledWith('new-1', 'two-fixed-replaced-abc123');
 
     docker.listProjectMembers.mockResolvedValueOnce([member('old-1', 'one'), member('new-1', 'two')]);
     expect(await project.putBack()).toContain('started again');
     expect(docker.removeContainers).toHaveBeenCalledWith(['old-1']);
-    expect(docker.renameContainer).toHaveBeenLastCalledWith('new-1', 'fixed');
+    expect(docker.renameContainer).toHaveBeenLastCalledWith('new-1', 'two-fixed');
     expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1']);
   });
 

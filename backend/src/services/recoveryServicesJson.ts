@@ -191,7 +191,26 @@ export function recordedNothingRunning(servicesJson: string): boolean {
   return parsed.ok && parsed.services.every((service) => service.scale === 0);
 }
 
-/** The services that ran at capture and that the captured files cannot bring back. */
-export function recordedServicesNotInFiles(servicesJson: string): string[] {
-  return parseServicesJson(servicesJson).filter((service) => service.notInFiles).map((service) => service.serviceName);
+export interface ServicesNotInFiles {
+  /** The services that ran at capture and that the captured files cannot bring back. */
+  names: string[];
+  /** There are such services, and none that the files define ran: a restore would start nothing. */
+  noneLeft: boolean;
+  /**
+   * There are such services, and the files define one that had no container at
+   * capture. That is what a renamed service looks like; when services were only
+   * removed, every service in the files had one.
+   */
+  looksRenamed: boolean;
+}
+
+export function recordedServicesNotInFiles(servicesJson: string): ServicesNotInFiles {
+  const services = parseServicesJson(servicesJson);
+  const names = services.filter((service) => service.notInFiles).map((service) => service.serviceName);
+  const inFiles = services.filter((service) => !service.notInFiles);
+  return {
+    names,
+    noneLeft: names.length > 0 && inFiles.every((service) => service.scale === 0),
+    looksRenamed: names.length > 0 && inFiles.some((service) => service.replicas.length === 0),
+  };
 }

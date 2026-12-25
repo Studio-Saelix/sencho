@@ -1,6 +1,6 @@
 /**
  * What a failed deployment or health check says about the automatic rollback
- * that did not bring the previous version back.
+ * that did not bring the previous version back, or not all of it.
  *
  * The note is stored and notified, so it holds only Sencho's own words. A
  * restore's message is not that: most of its sentences carry a Compose, Docker
@@ -20,11 +20,13 @@ import { isRollbackPolicyBlock } from './policyGate';
 import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
 
 const NOTE_START = 'The automatic rollback failed';
+/** For a restore that worked, but that left out services the restored files do not define. */
+const INCOMPLETE_START = 'The rollback is incomplete';
 /** For a restore that may have worked: its answer or the record of it was lost. */
 export const UNCONFIRMED_ROLLBACK_NOTE = 'Sencho could not confirm the automatic rollback.';
 /** Stands before a note that is older than the text above it. */
 const EARLIER = 'Earlier: ';
-const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:${NOTE_START}[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
+const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:(?:${NOTE_START}|${INCOMPLETE_START})[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
 
 const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
   [DOCKER_ENDPOINT_PROTECTED_CODE, 'the check that protects the Docker connection of this node refused it'],
@@ -55,9 +57,12 @@ const PROHIBITED_MESSAGES: readonly RegExp[] = [
   /^The held image for service "[\w.-]+" could not be checked$/,
   /^The held image for service "[\w.-]+" is no longer the one this rollback point captured\. Deploy the version you want again$/,
   /^There is nothing to roll back to: this recovery point recorded no running containers\. Nothing was changed; the next deploy or update of the running stack records a new recovery point$/,
-  /^This recovery point cannot bring back the previous version: its files do not define (?:a service that was running when it was taken|the services? "[\w.-]+"(?:, "[\w.-]+")*, which ran when it was taken)\. The rollback changed nothing; to go back, put the earlier Compose files back and deploy$/,
+  /^This recovery point cannot bring back the previous version: its files do not define (?:a service that was running when it was taken|the services? "[\w.-]+"(?:, "[\w.-]+")*, which ran when it was taken)\. The rollback changed nothing\. To go back, put the earlier Compose files back with an image version that worked \(the same tag may name a newer image now\), and deploy$/,
   /^This recovery point does not say which Compose project it was taken from, and its files select a project name that differs from the stack name, so Sencho cannot tell whether it holds the previous version\. Nothing was changed; the next deploy or update records a new recovery point$/,
 ];
+
+/** What a restore that left services out says first; the rest of its message is advice. */
+const LEFT_OUT = /^The previous version is back without (?:one or more services that|the services? "[\w.-]+"(?:, "[\w.-]+")*, which) ran before: its files do not define (?:it|them)(?=\.)/;
 
 /** Text beyond this is not looked at: some 900 images named by digest. */
 const MAX_MESSAGE = 100_000;
@@ -98,9 +103,16 @@ export function rollbackNote(failure: { code?: unknown; error?: string } | null,
     : 'It may not have started the previous version.'}`;
 }
 
+/** The note for a restore that left services out; `message` is its sentence on them. */
+export function incompleteRollbackNote(message: string): string {
+  const leftOut = message.length > MAX_REASON ? undefined : message.match(LEFT_OUT)?.[0];
+  return `${INCOMPLETE_START}. ${leftOut ?? 'The previous version is back without one or more services that ran before'}.`;
+}
+
 /** The note for the error a rollback on this node ended with. */
 export function rollbackErrorNote(error: unknown): string {
   const { code, failureClass } = (error ?? {}) as { code?: unknown; failureClass?: unknown };
+  if (code === 'SERVICES_NOT_RESTORED') return incompleteRollbackNote(error instanceof Error ? error.message : '');
   return rollbackNote(
     { code, error: error instanceof Error ? error.message : '' },
     // This one is thrown after the clean-up, when it is certain that no version was started.

@@ -224,7 +224,7 @@ export class ComposeRollbackError extends Error {
    */
   public gitopsDeployOperationId?: string;
 
-  /** `rollbackNote` is a sentence on why the rollback brought no version back; it is part of the message. */
+  /** `rollbackNote` says why the rollback did not bring back all that ran before; it is part of the message. */
   constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackNote?: string) {
     super(
       getErrorMessage(originalError, 'Compose operation failed')
@@ -250,9 +250,10 @@ function isNonFatalCompensationError(error: unknown): boolean {
   return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
 }
 
-/** The rollback cleaned up, but the stack had run nothing before. */
-function isNoPreviousVersionError(error: unknown): error is Error {
-  return error instanceof Error && (error as { code?: string }).code === 'NO_PREVIOUS_VERSION';
+/** The rollback ran, but the stack had run nothing before, or not all of it could come back. */
+function isIncompleteRollbackError(error: unknown): error is Error {
+  const code = (error as { code?: string }).code;
+  return error instanceof Error && (code === 'NO_PREVIOUS_VERSION' || code === 'SERVICES_NOT_RESTORED');
 }
 
 function isRollbackProhibitedError(error: unknown): error is Error {
@@ -281,7 +282,7 @@ async function compensateOrSwallow(
       onNotRestored?.(`The rollback did not run: ${compError.message}`);
       return false;
     }
-    if (isNoPreviousVersionError(compError)) {
+    if (isIncompleteRollbackError(compError)) {
       onNotRestored?.(compError.message);
       return false;
     }

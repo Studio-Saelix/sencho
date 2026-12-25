@@ -4,7 +4,7 @@ import { restoreFailureMutated, restoreTargetToGeneration } from './rolloutRecov
 import { healthHoldReason } from './healthPolicy';
 import { targetRestoreInFlight } from './recoveryClaim';
 import { noteRollbackOnDeployment } from './blueprintDeploymentProducers';
-import { UNCONFIRMED_ROLLBACK_NOTE, rollbackNote } from '../../helpers/rollbackNote';
+import { UNCONFIRMED_ROLLBACK_NOTE, incompleteRollbackNote, rollbackNote } from '../../helpers/rollbackNote';
 import { ROLE_PERMISSIONS, type PermissionAction } from '../../middleware/permissions';
 import { sanitizeForLog } from '../../utils/safeLog';
 
@@ -236,7 +236,11 @@ export async function executeHealthRolloutDecision(args: {
               capturedSourceAcceptanceRef,
               envelope,
             });
-            noteRollbackOnDeployment(application.blueprint_id, args.nodeId, null);
+            noteRollbackOnDeployment(
+              application.blueprint_id,
+              args.nodeId,
+              outcome.notRestored ? incompleteRollbackNote(outcome.notRestored) : null,
+            );
             return { action: 'rollback', reason: decision.reason };
           }
           // Partial failure is reported as partial. Reporting a single target's

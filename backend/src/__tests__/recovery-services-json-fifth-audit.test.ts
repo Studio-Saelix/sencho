@@ -70,12 +70,23 @@ describe('parseServicesJsonStrict', () => {
     }])).ok).toBe(false);
   });
 
-  it('keeps which services ran without being in the captured files', () => {
-    const json = JSON.stringify([
-      validService({ serviceName: 'site', scale: 0, replicas: [] }),
-      validService({ serviceName: 'web', referenceKind: 'none', declaredImageRef: null, replicas: [], notInFiles: true }),
-    ]);
-    expect(recordedServicesNotInFiles(json)).toEqual(['web']);
-    expect(recordedNothingRunning(json)).toBe(false);
+  describe('services that ran without being in the captured files', () => {
+    const missing = validService({ serviceName: 'web', referenceKind: 'none', declaredImageRef: null, replicas: [], notInFiles: true });
+    const ran = validService({ serviceName: 'worker' });
+    const stopped = { ...ran, scale: 0, replicas: ran.replicas.map((replica) => ({ ...replica, state: 'stopped' as const })) };
+    const never = validService({ serviceName: 'site', scale: 0, replicas: [] });
+
+    it.each([
+      ['the only service was renamed', [never, missing], { names: ['web'], noneLeft: true, looksRenamed: true }],
+      ['one of two was renamed', [never, ran, missing], { names: ['web'], noneLeft: false, looksRenamed: true }],
+      ['one was removed', [ran, missing], { names: ['web'], noneLeft: false, looksRenamed: false }],
+      ['one was removed beside a stopped one', [ran, stopped, missing], { names: ['web'], noneLeft: false, looksRenamed: false }],
+      ['one was removed and the other had stopped', [stopped, missing], { names: ['web'], noneLeft: true, looksRenamed: false }],
+      ['one was added and none removed', [ran, never], { names: [], noneLeft: false, looksRenamed: false }],
+    ])('are told apart when %s', (_what, services, expected) => {
+      const json = JSON.stringify(services);
+      expect(recordedServicesNotInFiles(json)).toEqual(expected);
+      expect(recordedNothingRunning(json)).toBe(false);
+    });
   });
 });

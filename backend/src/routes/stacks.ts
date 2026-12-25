@@ -3783,6 +3783,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       });
       return;
     }
+    let notRestored: string | undefined;
     // Any current recovery row uses compensateWithCandidate. Policy is evaluated
     // against the restored target inside compensate, not the live pre-restore project.
     if (currentGen) {
@@ -3819,6 +3820,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
             },
           ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
+          expectedGitopsGenerationId === null ? 'manual' : 'rollout',
         );
         if (!compensation.rolledBack) {
           res.status(500).json({
@@ -3832,6 +3834,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           notifyActionFailure('rollback', stackName, new Error('rollback restore did not complete'), req.user?.username ?? 'system');
           return;
         }
+        notRestored = compensation.notRestored;
       } catch (compError: unknown) {
         const compCode = (compError as { code?: string }).code;
         const compFailureClass = restoreFailureClassOf(compError);
@@ -3888,7 +3891,8 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // node that ignored the request cannot be reported as a restore.
       markCommunitySupportMilestone(res, 'recovery');
       res.json({
-        message: 'Stack rolled back from recovery generation.',
+        message: ['Stack rolled back from recovery generation.', notRestored].filter(Boolean).join(' '),
+        ...(notRestored ? { notRestored } : {}),
         recoveryId: currentGen.id,
         gitopsGenerationId: currentGen.gitops_generation_id ?? null,
         ...policyEvidenceFor(res),

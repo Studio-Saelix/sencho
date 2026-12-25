@@ -627,6 +627,28 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
   });
 });
 
+describe('a rollback to files that do not define a service that ran', () => {
+  const ran = () => service('worker', [replica(PASSING, HOLD_WEB)]);
+  const added = () => service('site', []);
+  const missing = () => ({ ...service('web', []), scale: 1, notInFiles: true });
+  const restore = (cause: 'manual' | 'rollout') => m.recovery
+    .compensateWithCandidateOutcome(GEN, async () => ({ mutatedByCompose: true }), undefined, cause)
+    .catch((error: Error & { code?: string }) => ({ code: error.code, message: error.message }));
+
+  it.each([
+    ['manual', 'was removed', () => [ran(), missing()], true],
+    ['manual', 'looks renamed', () => [added(), ran(), missing()], false],
+    ['rollout', 'looks renamed', () => [added(), ran(), missing()], true],
+    ['rollout', 'was the only one that ran', () => [added(), missing()], false],
+  ] as const)('of a %s restore, when that service %s', async (cause, _what, services, restored) => {
+    local.set(HOLD_WEB, PASSING);
+    insertPoint(services());
+    expect(await restore(cause)).toEqual(restored
+      ? { rolledBack: true, notRestored: expect.stringContaining('back without the service "web"') }
+      : { code: 'ROLLBACK_PROHIBITED', message: expect.stringContaining('do not define the service "web"') });
+  });
+});
+
 describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashes on %s', (where) => {
   const markerFile = () => path.join(process.env.COMPOSE_DIR as string, STACK, '.blueprint.json');
   const NOT_RESTORED = 'It did not restore the previous version.';
@@ -639,6 +661,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     up: () => Promise<unknown> = async () => ({ mutatedByCompose: true }),
     contentPath: string | null = null,
     earlier: { note: string; refusedBeforeStart?: boolean } | null = null,
+    alsoRan: unknown[] = [],
   ) {
     const { BlueprintService } = await import('../services/BlueprintService');
     const { FileSystemService } = await import('../services/FileSystemService');
@@ -655,7 +678,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     vi.spyOn(m.recovery, 'getUnstartedCurrent').mockResolvedValue(null as never);
     vi.spyOn(m.recovery, 'markFilesReplaced').mockResolvedValue(undefined);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
-      [service('web', imageId ? [replica(imageId, HOLD_WEB)] : [])], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
+      [service('web', imageId ? [replica(imageId, HOLD_WEB)] : []), ...alsoRan], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
     ) as never);
     const proto = Object.getPrototypeOf(m.compose) as typeof m.compose;
     vi.spyOn(proto, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, context) => {
@@ -719,6 +742,14 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
   it('says that there was no version to bring back when the stack had nothing running before', async () => {
     const { outcome, row, upPrevious } = await crashOver(null);
     expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed: the stack had no running containers before, so there was no version to bring back\. It did not restore the previous version\.$/);
+    expect(row?.last_error).toBe(outcome.error);
+    expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that a service that ran before is not in the earlier files, once the others are back, without its name', async () => {
+    const cache = { ...service('cache', []), scale: 1, notInFiles: true };
+    const { outcome, row, upPrevious } = await crashOver(PASSING, undefined, null, null, [cache]);
+    expect(outcome.error).toMatch(/details\.\nThe rollback is incomplete\. The previous version is back without one or more services that ran before: its files do not define them\.$/);
     expect(row?.last_error).toBe(outcome.error);
     expect(upPrevious).toHaveBeenCalledTimes(1);
   });

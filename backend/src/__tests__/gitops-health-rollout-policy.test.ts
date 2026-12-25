@@ -2066,6 +2066,18 @@ describe('retry, stop, and rollback', () => {
       expect(row()?.last_error).toBe('The automatic rollback failed. It did not restore the previous version.');
     });
 
+    it('says on the node which services a rollback that worked left out', async () => {
+      const { fixture, row, notice } = await deployed();
+      const said = 'The previous version is back without the service "cache", which ran before: its files do not define it.';
+      await proxyAnswers(fixture, 200, {
+        gitopsGenerationId: genId(fixture, 'pre-rollout'),
+        notRestored: `${said} To run it again, add it to the Compose files and deploy.`,
+      });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(`The rollback is incomplete. ${said}`);
+      expect(await notice()).toEqual([]);
+    });
+
     it('leaves nothing on the node when the rollback succeeds', async () => {
       const { fixture, row, notice } = await deployed();
       await mockRestore();

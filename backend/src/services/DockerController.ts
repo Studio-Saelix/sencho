@@ -232,6 +232,8 @@ interface OwnershipIndex {
 export interface ProjectMember {
   id: string;
   name: string;
+  /** Its name is not the one Compose makes from the project, so it comes from `container_name`. */
+  fixedName: boolean;
   /** Not created, exited or dead. */
   live: boolean;
   /** Normalized Compose project; can come from a decrypted value. */
@@ -5392,9 +5394,13 @@ class DockerController {
     const deployed = all.filter((c) => !DockerController.isComposeOneOff(c.Labels ?? {}));
     return Promise.all(deployed.map(async (c) => {
       const labels = c.Labels ?? {};
+      const name = c.Names?.[0]?.replace(/^\//, '') ?? '';
+      const parts = ['project', 'service', 'container-number'].map((key) => labels[`com.docker.compose.${key}`] ?? '');
       return {
         id: c.Id,
-        name: c.Names?.[0]?.replace(/^\//, '') ?? '',
+        name,
+        // Compose joins the parts with `_` in its compatibility mode.
+        fixedName: name !== parts.join('-') && name !== parts.join('_'),
         live: !PRUNEABLE_CONTAINER_STATES.has((c.State ?? '').toLowerCase()),
         project: normalizeComposeProjectName(labels['com.docker.compose.project'] ?? ''),
         own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null,

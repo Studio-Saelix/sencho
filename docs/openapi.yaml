@@ -4237,7 +4237,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
-                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up.
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "503":
@@ -4560,7 +4560,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
-                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up.
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "409":
@@ -4581,7 +4581,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SuccessMessage"
+                allOf:
+                  - $ref: "#/components/schemas/SuccessMessage"
+                  - type: object
+                    properties:
+                      notRestored:
+                        type: string
+                        description: Present when a service that ran before is not in the restored files, so it was not started. `message` ends with the same text.
               example:
                 message: 'Stack rolled back: compose and env files restored.'
         "403":
