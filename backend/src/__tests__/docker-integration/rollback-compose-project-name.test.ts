@@ -298,30 +298,108 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     expect(running(stack).map((c) => [c.project, c.image])).toEqual([[named(first) ?? stack, imageId(BASE_IMAGE)]]);
   });
 
-  describe('when a save renamed the project from a name that Sencho did not give it', () => {
-    const two = '    scale: 2';
+  describe('when another project name was used for the stack before', () => {
+    const PORT = 20_000 + (process.pid % 30_000);
+    const port = (offset: number) => [`    ports: ["${PORT + offset}:80"]`];
+    const two = ['    scale: 2'];
+    const DATA = ['    volumes: ["data:/data"]', 'volumes:', '  data: {}'];
+    const STILL_RUNS = 'The version before the project name changed was not touched and still runs under its earlier name.';
+    const OTHER_VOLUMES = 'The previous version runs under the changed project name, which has its own volumes.';
+
+    /** Every container of the projects named like the stack, stopped ones too, with the data it sees. */
+    const all = (stack: string) => docker(['ps', '-a', '--no-trunc', '--format', '{{.ID}} {{.Label "com.docker.compose.project"}} {{.State}}'])
+      .split('\n').filter((line) => line.split(' ')[1]?.startsWith(stack)).sort();
+    const mark = (id: string) => docker(['exec', id, 'sh', '-c', 'echo kept > /data/marker']);
+    const data = (id: string) => docker(['exec', id, 'sh', '-c', 'cat /data/marker 2>/dev/null || echo empty']);
+    const byHand = (stack: string, project: string, ...args: string[]) => execFileSync(
+      'docker', ['compose', '-p', project, ...args], { cwd: path.join(process.env.COMPOSE_DIR!, stack), stdio: 'pipe' },
+    );
+
+    async function deployed(stack: string, name: string | null, extra: string[] = []): Promise<string[]> {
+      await editorStack(stack, composeText(name, GOOD_V1, [...extra, ...DATA]));
+      await deploy(stack);
+      mark(running(stack)[0].id);
+      return all(stack);
+    }
+
+    async function expectRefused(stack: string, reason: string): Promise<void> {
+      const before = all(stack);
+      const readiness = await call('get', `/${stack}/rollback-readiness`);
+      const res = await call('post', `/${stack}/rollback`, {});
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toContain(reason);
+      expect(all(stack)).toEqual(before);
+      expect(readiness.body.items).toContainEqual(expect.objectContaining({ id: 'recovery_generation', state: 'blocked' }));
+    }
 
     it.each([
-      ['one custom name to another', '-foo', []],
-      ['the stack name, with two replicas,', '', [two]],
-      ['one custom name to another, with two replicas,', '-foo', [two]],
-    ])('replaces every container of the previous version: %s', async (_how, first, extra) => {
-      const stack = `${RUN}sr${first.length}${extra.length}`;
-      await editorStack(stack, composeText(first ? `${stack}${first}` : null, GOOD_V1, extra));
-      await deploy(stack);
-      await save(stack, composeText(`${stack}-bar`, GOOD_V2, extra));
-      await deploy(stack);
+      ['one custom name to another, and the new version crashes', 'a', '-foo', '-bar', CRASHING, []],
+      ['one custom name to another, with two replicas', 'b', '-foo', '-bar', CRASHING, two],
+      ['one custom name to another, with a published port', 'c', '-foo', '-bar', GOOD_V2, port(0)],
+      ['a custom name back to the stack name, with a published port', 'd', '-foo', '', GOOD_V2, port(1)],
+    ])('leaves the version before a failed deploy running with its data: %s', async (_how, tag, first, second, image, extra) => {
+      const stack = `${RUN}k${tag}`;
+      const before = await deployed(stack, `${stack}${first}`, extra);
+      await save(stack, composeText(`${stack}${second}`, image, [...extra, ...DATA]));
 
-      const res = await call('post', `/${stack}/rollback`, {});
+      const res = await call('post', `/${stack}/deploy`, {});
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      const previous = [`${stack}-bar`, imageId(GOOD_V1)];
-      expect(running(stack).map((c) => [c.project, c.image])).toEqual([previous, ...extra.map(() => previous)]);
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(false);
+      expect(res.body.error).toContain(`${STILL_RUNS} The containers of the new version were removed.`);
+      expect(all(stack)).toEqual(before);
+      expect(data(running(stack)[0].id)).toBe('kept');
+      await expectRefused(stack, STILL_RUNS);
     });
 
-    it('brings the previous version back when that deploy crashes', async () => {
-      const stack = `${RUN}sx`;
-      await editorStack(stack, composeText(`${stack}-foo`, GOOD_V1));
+    it('leaves it running when an update after the rename fails', async () => {
+      const stack = `${RUN}ku`;
+      const before = await deployed(stack, `${stack}-foo`);
+      await save(stack, composeText(`${stack}-bar`, CRASHING, DATA));
+
+      const res = await call('post', `/${stack}/update`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(false);
+      expect(res.body.error).toContain(STILL_RUNS);
+      expect(all(stack)).toEqual(before);
+    });
+
+    it('refuses a manual rollback while the version before a rename still runs beside the new one', async () => {
+      const stack = `${RUN}km`;
+      const [before] = await deployed(stack, `${stack}-foo`);
+      await save(stack, composeText(`${stack}-bar`, GOOD_V2, DATA));
+      await deploy(stack);
+      expect(all(stack)).toHaveLength(2);
+
+      await expectRefused(stack, STILL_RUNS);
+      expect(all(stack)).toContain(before);
+
+      docker(['rm', '-f', before.split(' ')[0]]);
+      const res = await call('post', `/${stack}/rollback`, {});
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.notRestored).toContain(OTHER_VOLUMES);
+      expect(running(stack).map((c) => [c.project, c.image])).toEqual([[`${stack}-bar`, imageId(GOOD_V1)]]);
+    });
+
+    it('starts the previous image under the new name when the deploy removed its containers, and says that the volumes differ', async () => {
+      const stack = `${RUN}ks`;
+      await deployed(stack, null);
+      await save(stack, composeText(`${stack}-bar`, CRASHING, DATA));
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(false);
+      expect(res.body.error).toContain(OTHER_VOLUMES);
+      const [now] = running(stack);
+      expect([now.project, now.image, data(now.id)]).toEqual([`${stack}-bar`, imageId(GOOD_V1), 'empty']);
+      expect(docker(['run', '--rm', '-v', `${stack}_data:/data`, BASE_IMAGE, 'cat', '/data/marker'])).toBe('kept');
+    });
+
+    it('reports a rollback when the containers are gone and the version had no volumes', async () => {
+      const stack = `${RUN}kn`;
+      await editorStack(stack, composeText(null, GOOD_V1));
       await deploy(stack);
       await save(stack, composeText(`${stack}-bar`, CRASHING));
 
@@ -330,6 +408,155 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
       expect(res.status, JSON.stringify(res.body)).toBe(500);
       expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(true);
       expect(running(stack).map((c) => [c.project, c.image])).toEqual([[`${stack}-bar`, imageId(GOOD_V1)]]);
+    });
+
+    it('does not report a rollback when the deploy removed only one of two replicas', async () => {
+      const stack = `${RUN}kp`;
+      const before = await deployed(stack, null, two);
+      await save(stack, composeText(`${stack}-bar`, CRASHING, [...two, ...DATA]));
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(false);
+      expect(res.body.error).toContain('1 of the 2 containers of the version before the project name changed still runs under its earlier name.');
+      expect(all(stack)).toHaveLength(1);
+      expect(before).toContain(all(stack)[0]);
+      await expectRefused(stack, '1 of the 2 containers');
+    });
+
+    it.each([
+      ['running', 'h', []],
+      ['stopped', 'i', ['stop']],
+    ])('ignores a project started by hand from the stack folder: %s', async (_state, tag, then) => {
+      const stack = `${RUN}k${tag}`;
+      await editorStack(stack, composeText(null, GOOD_V1, DATA));
+      byHand(stack, `${stack}-staging`, 'up', '-d');
+      mark(running(stack)[0].id);
+      if (then.length > 0) byHand(stack, `${stack}-staging`, ...then);
+      const staging = all(stack);
+      expect(staging).toHaveLength(1);
+
+      await save(stack, composeText(null, CRASHING, DATA));
+      const crashed = await call('post', `/${stack}/deploy`, {});
+
+      expect(crashed.status, JSON.stringify(crashed.body)).toBe(500);
+      expect(crashed.body.rolledBack, JSON.stringify(crashed.body)).toBe(false);
+      expect(crashed.body.error).toContain('There was no previous version to bring back');
+      expect(all(stack)).toEqual(staging);
+
+      await save(stack, composeText(null, GOOD_V2, DATA));
+      await deploy(stack);
+      expect(all(stack)).toHaveLength(2);
+      await expectRefused(stack, 'There is nothing to roll back to');
+      expect(all(stack)).toContain(staging[0]);
+    });
+
+    it('leaves a newer copy started by hand out of a rename', async () => {
+      const stack = `${RUN}kw`;
+      await deployed(stack, `${stack}-foo`);
+      await save(stack, composeText(`${stack}-foo`, GOOD_V2, DATA));
+      byHand(stack, `${stack}-staging`, 'up', '-d');
+      const before = all(stack);
+      await save(stack, composeText(`${stack}-bar`, CRASHING, DATA));
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(false);
+      expect(res.body.error).toContain(STILL_RUNS);
+      expect(all(stack)).toEqual(before);
+
+      docker(['rm', '-f', running(`${stack}-foo`)[0].id]);
+      const staging = all(`${stack}-staging`);
+      const rollback = await call('post', `/${stack}/rollback`, {});
+      expect(rollback.status, JSON.stringify(rollback.body)).toBe(200);
+      expect(running(`${stack}-bar`).map((c) => c.image)).toEqual([imageId(GOOD_V1)]);
+      expect(all(`${stack}-staging`)).toEqual(staging);
+    });
+
+    it('ignores a project with its own Compose file in the stack folder', async () => {
+      const stack = `${RUN}kt`;
+      await editorStack(stack, composeText(null, CRASHING));
+      fs.writeFileSync(
+        path.join(process.env.COMPOSE_DIR!, stack, 'tools.yaml'),
+        composeText(null, GOOD_V1).replace('  web:', '  adminer:'),
+      );
+      byHand(stack, `${stack}-tools`, '-f', 'tools.yaml', 'up', '-d');
+      const tools = all(stack);
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.error).toContain('There was no previous version to bring back');
+      expect(res.body.error).not.toContain('adminer');
+      expect(all(stack)).toEqual(tools);
+    });
+
+    it('knows the name a stack from Git was first deployed under, before it had a recovery point', async () => {
+      const stack = `${RUN}kg`;
+      await gitStack(stack, { 'compose.yaml': composeText(`${stack}-foo`, BASE_IMAGE, [STAY_UP, ...DATA]) }, false);
+      const before = all(stack);
+      const crashing = composeText(`${stack}-bar`, BASE_IMAGE, ['    command: ["false"]', ...DATA]);
+      await applyCommit(stack, { 'compose.yaml': crashing }, false);
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(false);
+      expect(res.body.error).toContain(STILL_RUNS);
+      expect(all(stack)).toEqual(before);
+    });
+
+    it('only removes the new version when a rollout is rolled back while the one before a rename runs', async () => {
+      const stack = `${RUN}kr`;
+      await gitStack(stack, { 'compose.yaml': composeText(`${stack}-foo`, BASE_IMAGE, [STAY_UP, ...DATA]) }, false);
+      const before = all(stack);
+      await applyCommit(stack, { 'compose.yaml': composeText(`${stack}-bar`, NEXT_IMAGE, [STAY_UP, ...DATA]) }, false);
+      await deploy(stack);
+      expect(all(stack)).toHaveLength(2);
+      const { DatabaseService } = await import('../../services/DatabaseService');
+      const [point] = DatabaseService.getInstance().listStackUpdateRecoveryForStack(1, stack);
+
+      const res = await call('post', `/${stack}/rollback`, { expectedGitopsGenerationId: point.gitops_generation_id });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body).toMatchObject({ code: 'PREVIOUS_VERSION_RUNS', failureClass: 'pre_mutation' });
+      expect(res.body.error).toContain(`${STILL_RUNS} The containers of the new version were removed.`);
+      expect(all(stack)).toEqual(before);
+    });
+
+    it('does not show or store an encrypted project name', async () => {
+      const stack = `${RUN}ke`;
+      const { identity, recipient } = await ageIdentity();
+      const files = async (project: string, command: string) => ({
+        'compose.yaml': composeText('${PROJECT_NAME}', BASE_IMAGE, [`    command: ${command}`]),
+        '.env': await buildSopsAgeDotenvDocument({ values: { PROJECT_NAME: project }, identity, recipient }),
+      });
+      await gitStack(stack, { 'compose.yaml': composeText(null, BASE_IMAGE, [STAY_UP]), '.env': 'A=b\n' }, true);
+      expect((await call('post', `/${stack}/git-source/sops-identities/import`, { identity })).status).toBe(201);
+      await applyCommit(stack, await files(`${stack}-one`, '["sleep", "3600"]'));
+      const before = all(`${stack}-one`);
+      await applyCommit(stack, await files(`${stack}-two`, '["sleep", "3600"]'), false);
+      const logged = captureConsole();
+
+      const commitSha = gitRepo!.commit(await files(`${stack}-two`, '["false"]'));
+      const pull = await call('post', `/${stack}/git-source/pull`, {});
+      const res = await call('post', `/${stack}/git-source/apply`, {
+        commitSha, planFingerprint: pull.body.planFingerprint ?? pull.body.plan?.fingerprint, deploy: true,
+      });
+      const rollback = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.body.deployed, JSON.stringify(res.body)).not.toBe(true);
+      expect(rollback.status, JSON.stringify(rollback.body)).toBe(409);
+      expect(rollback.body.error).toContain(STILL_RUNS);
+      expect(all(`${stack}-one`)).toEqual(before);
+      const { DatabaseService } = await import('../../services/DatabaseService');
+      const db = DatabaseService.getInstance();
+      const rows = db.listStackUpdateRecoveryForStack(1, stack);
+      expect(rows[0].earlier_project).toBeTruthy();
+      expect(db.getDeployedProjects(1, stack)).toHaveLength(3);
+      expect(logged() + JSON.stringify([res.body, rollback.body, rows, db.getDeployedProjects(1, stack)])).not.toMatch(new RegExp(`${stack}-(one|two)`));
+      await call('delete', `/${stack}`);
     });
   });
 
@@ -553,6 +780,24 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
       expect(res.body.notRestored).toContain(WITHOUT_CACHE);
       expect(readiness.body.overall).toBe('partial');
       expect(readiness.body.items).toContainEqual(expect.objectContaining({ id: 'recovery_generation', state: 'warning' }));
+    });
+
+    it.each([
+      ['scale', ['    scale: 0']],
+      ['deploy.replicas', ['    deploy:', '      replicas: 0']],
+    ])('rolls the others back beside a service the files set to zero with %s', async (_how, zero) => {
+      const stack = `${RUN}rz${zero.length}`;
+      const spare = services({ spare: GOOD_V1 }).replace('services:\n', '').trimEnd().split('\n').concat(zero, '').join('\n');
+      await editorStack(stack, services({ web: GOOD_V1, cache: GOOD_V1 }) + spare);
+      await deploy(stack);
+      await save(stack, services({ web: GOOD_V2 }) + spare);
+      await deploy(stack);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(now(stack)).toEqual([['web', imageId(GOOD_V1)]]);
+      expect(res.body.notRestored).toBe(`${WITHOUT_CACHE} To run it again, add it to the Compose files and deploy.`);
     });
 
     it('rolls the others back without the service name for a Git commit that was deployed later', async () => {

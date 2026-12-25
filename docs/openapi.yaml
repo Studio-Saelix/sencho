@@ -4237,7 +4237,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
-                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so.
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so. Also false when an edit changed the Compose project name and the previous version either still runs under its earlier name, with only the failed containers removed, or runs under the new name without its earlier volumes; `error` says which.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "503":
@@ -4560,7 +4560,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
-                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so.
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so. Also false when an edit changed the Compose project name and the previous version either still runs under its earlier name, with only the failed containers removed, or runs under the new name without its earlier volumes; `error` says which.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "409":
@@ -4587,7 +4587,7 @@ paths:
                     properties:
                       notRestored:
                         type: string
-                        description: Present when a service that ran before is not in the restored files, so it was not started. `message` ends with the same text.
+                        description: Present when the previous version is back without something it had, such as a service that is not in the restored files or the volumes of an earlier Compose project name. `message` ends with the same text.
               example:
                 message: 'Stack rolled back: compose and env files restored.'
         "403":
@@ -4600,6 +4600,14 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: "There is nothing to roll back to: this stack has no backup."
+        "409":
+          description: The rollback was refused and changed nothing, for example because the previous version still runs under an earlier Compose project name. `error` says why.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "There is nothing to roll back to: this recovery point recorded no running containers. Nothing was changed; the next deploy or update of the running stack records a new recovery point."
         "500":
           $ref: "#/components/responses/InternalError"
 

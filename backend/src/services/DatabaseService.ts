@@ -444,6 +444,9 @@ export interface HealthGateRunRow {
 
 /** Pre-update image snapshot enabling a manual per-service restore after a service-scoped update. */
 
+/** How many names of a renamed stack are remembered. */
+const MAX_DEPLOYED_PROJECTS = 20;
+
 /** Full-stack update recovery generation. Separate from service_update_recovery. */
 export interface StackUpdateRecoveryGenerationRow {
     id: string;
@@ -473,6 +476,8 @@ export interface StackUpdateRecoveryGenerationRow {
     gitops_generation_id?: string | null;
     gitops_artifact_set_id?: string | null;
     gitops_source_acceptance_ref?: string | null;
+    /** JSON on the earlier project name the captured containers ran under; null when the files selected it. */
+    earlier_project?: string | null;
 }
 
 /** Durable cleanup tombstone for stack/node deletion artifact sweep. */
@@ -1912,7 +1917,7 @@ export class DatabaseService {
         this.migrateGitSourcePrivateCa();
         this.migrateGitSourceManifest();
         this.migrateGitSourceChangePlan();
-        this.migrateGitOpsRecoveryColumns();
+        this.migrateRecoveryColumns();
         this.migrateGitOpsCreateCheckpointSshDeployKey();
         this.migrateGitOpsPauseOrigin();
         this.migrateGitOpsRolloutWithdrawal();
@@ -3088,6 +3093,13 @@ export class DatabaseService {
         ON stack_update_recovery_generations(status, artifact_expires_at);
       CREATE INDEX IF NOT EXISTS idx_stack_update_recovery_phase_lease
         ON stack_update_recovery_generations(phase, operation_lease_expires_at);
+
+      CREATE TABLE IF NOT EXISTS stack_deployed_projects (
+        node_id INTEGER NOT NULL,
+        stack_name TEXT NOT NULL,
+        projects_json TEXT NOT NULL,
+        PRIMARY KEY (node_id, stack_name)
+      );
 
       CREATE TABLE IF NOT EXISTS stack_update_cleanup_pending (
         id TEXT PRIMARY KEY,
@@ -4289,10 +4301,11 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('stack_git_sources', 'last_plan_outcome', 'TEXT');
     }
 
-    private migrateGitOpsRecoveryColumns(): void {
+    private migrateRecoveryColumns(): void {
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_generation_id', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_artifact_set_id', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_source_acceptance_ref', 'TEXT');
+        this.tryAddColumn('stack_update_recovery_generations', 'earlier_project', 'TEXT');
     }
 
     private migrateGitOpsPauseOrigin(): void {
@@ -6831,8 +6844,8 @@ stmt.run('gitops_schema_version', '1');
                 operation_kind, override_path, services_json, health_gate_id, gate_retain_until,
                 artifact_expires_at, operation_lease_expires_at, created_at, updated_at,
                 created_by, artifacts_retired, gitops_generation_id, gitops_artifact_set_id,
-                gitops_source_acceptance_ref
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                gitops_source_acceptance_ref, earlier_project
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             row.id, row.node_id, row.stack_name, row.status, row.phase, row.is_current,
             row.backup_slot_id, row.content_path ?? null, row.operation_kind ?? null,
@@ -6841,7 +6854,23 @@ stmt.run('gitops_schema_version', '1');
             row.created_at, row.updated_at, row.created_by, row.artifacts_retired ?? 0,
             row.gitops_generation_id ?? null, row.gitops_artifact_set_id ?? null,
             row.gitops_source_acceptance_ref ?? null,
+            row.earlier_project ?? null,
         );
+    }
+
+    /** Keyed fingerprints of the Compose projects Sencho deployed this stack under, the last one last. */
+    public getDeployedProjects(nodeId: number, stackName: string): string[] {
+        const row = this.db.prepare(
+            'SELECT projects_json FROM stack_deployed_projects WHERE node_id = ? AND stack_name = ?'
+        ).get(nodeId, stackName) as { projects_json: string } | undefined;
+        return row ? JSON.parse(row.projects_json) as string[] : [];
+    }
+
+    public addDeployedProject(nodeId: number, stackName: string, fingerprint: string): void {
+        const others = this.getDeployedProjects(nodeId, stackName).filter((known) => known !== fingerprint);
+        this.db.prepare(
+            'INSERT OR REPLACE INTO stack_deployed_projects (node_id, stack_name, projects_json) VALUES (?, ?, ?)'
+        ).run(nodeId, stackName, JSON.stringify([...others, fingerprint].slice(-MAX_DEPLOYED_PROJECTS)));
     }
 
     public getStackUpdateRecoveryGeneration(id: string): StackUpdateRecoveryGenerationRow | undefined {
@@ -7149,6 +7178,7 @@ stmt.run('gitops_schema_version', '1');
         this.db.prepare(
             'DELETE FROM stack_update_recovery_generations WHERE node_id = ? AND stack_name = ?'
         ).run(nodeId, stackName);
+        this.db.prepare('DELETE FROM stack_deployed_projects WHERE node_id = ? AND stack_name = ?').run(nodeId, stackName);
     }
 
     public insertCleanupPending(row: StackUpdateCleanupPendingRow): void {
@@ -7961,6 +7991,7 @@ stmt.run('gitops_schema_version', '1');
             this.db.prepare('DELETE FROM stack_exposure WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM health_gate_runs WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_update_recovery_generations WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM stack_deployed_projects WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM service_update_recovery WHERE node_id = ?').run(id);
             this.db.prepare('UPDATE blueprints SET pinned_node_id = NULL WHERE pinned_node_id = ?').run(id);
             this.deleteRoleAssignmentsByResource('node', String(id));

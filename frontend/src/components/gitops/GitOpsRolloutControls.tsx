@@ -17,6 +17,7 @@ import {
   setGitOpsHealthRolloutPolicy,
   supersedeGitOpsRollout,
   type RolloutRollbackScope,
+  type RolloutRollbackTargetResult,
 } from '@/lib/gitopsAuthorityApi';
 import { HEALTH_ROLLOUT_POLICY_STATE, livePlacementFacet, liveRolloutFacet } from '@/lib/gitopsState';
 import { policyReadFor } from '@/lib/gitopsAuthorityPolicy';
@@ -113,6 +114,16 @@ const FAILED_RUNTIME_STATES: ReadonlySet<GitOpsRuntimeStatus> = new Set([
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.length > 0 ? error.message : fallback;
+}
+
+/** What the restored targets lack, each sentence once with the nodes it is about. Empty when they lack nothing. */
+function notRestoredSummary(results: RolloutRollbackTargetResult[], label: (nodeId: number) => string): string {
+  const nodesBySentence = new Map<string, string[]>();
+  for (const { nodeId, notRestored } of results) {
+    if (!notRestored) continue;
+    nodesBySentence.set(notRestored, [...(nodesBySentence.get(notRestored) ?? []), label(nodeId)]);
+  }
+  return [...nodesBySentence].map(([sentence, nodes]) => `${nodes.join(', ')}: ${sentence}`).join(' ');
 }
 
 function targetLooksFailed(target: GitOpsTargetProjection): boolean {
@@ -622,15 +633,15 @@ function RollbackRolloutDialog({
       const result = await rollbackGitOpsRollout(applicationId, { generationId: selectedGenerationId, scope });
       const restored = result.results.filter(entry => entry.status === 'restored').length;
       const failed = result.results.filter(entry => entry.status === 'failed');
+      const missing = notRestoredSummary(result.results, label);
       if (result.ok) {
-        toast.success(`Rolled back ${restored} target${restored === 1 ? '' : 's'}`);
+        const done = `Rolled back ${restored} target${restored === 1 ? '' : 's'}`;
+        if (missing) toast.warning(`${done}, but not completely. ${missing}`);
+        else toast.success(done);
       } else {
         const firstError = failed[0]?.error;
-        toast.warning(
-          firstError
-            ? `Rollback failed on ${failed.length} of ${result.results.length} targets: ${firstError}`
-            : `Rollback failed on ${failed.length} of ${result.results.length} targets`,
-        );
+        const summary = `Rollback failed on ${failed.length} of ${result.results.length} targets${firstError ? `: ${firstError}` : ''}`;
+        toast.warning(missing ? `${summary.replace(/\.$/, '')}. ${missing}` : summary);
       }
       onOpenChange(false);
       onChanged();

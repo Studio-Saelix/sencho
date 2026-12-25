@@ -28,6 +28,16 @@ export const UNCONFIRMED_ROLLBACK_NOTE = 'Sencho could not confirm the automatic
 const EARLIER = 'Earlier: ';
 const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:(?:${NOTE_START}|${INCOMPLETE_START})[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
 
+/** The code of a rollback that left the previous version running under its earlier project name. */
+export const PREVIOUS_VERSION_RUNS = 'PREVIOUS_VERSION_RUNS';
+
+/** What a rollback on this node throws when it ran to its end without bringing back all that ran before. */
+export const INCOMPLETE_ROLLBACK_CODES: ReadonlySet<unknown> = new Set([
+  'NO_PREVIOUS_VERSION',
+  'SERVICES_NOT_RESTORED',
+  PREVIOUS_VERSION_RUNS,
+]);
+
 const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
   [DOCKER_ENDPOINT_PROTECTED_CODE, 'the check that protects the Docker connection of this node refused it'],
   [SECRET_VOLUME_PROTECTED_CODE, 'the check that protects volumes holding secrets refused it'],
@@ -37,6 +47,7 @@ const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
   ['GENERATION_CONTENT_MISSING', 'the files of the rollback point are missing or incomplete'],
   ['HELD_IMAGE_MISSING', 'an image held for the rollback is missing'],
   ['NO_PREVIOUS_VERSION', 'the stack had no running containers before, so there was no version to bring back'],
+  [PREVIOUS_VERSION_RUNS, 'the version before the project name changed still runs under its earlier name, so it was left alone'],
   ['RECOVERY_PROBE_FAILED', 'the restored containers did not pass the check after the start'],
   ['NO_RECOVERY_POINT', 'the node holds no rollback point for this stack'],
   ['RECOVERY_POINT_MISMATCH', 'the rollback point on the node is for another version'],
@@ -63,6 +74,9 @@ const PROHIBITED_MESSAGES: readonly RegExp[] = [
 
 /** What a restore that left services out says first; the rest of its message is advice. */
 const LEFT_OUT = /^The previous version is back without (?:one or more services that|the services? "[\w.-]+"(?:, "[\w.-]+")*, which) ran before: its files do not define (?:it|them)(?=\.)/;
+
+/** What a restore under a changed project name says first about the volumes. */
+const OTHER_VOLUMES = 'The previous version runs under the changed project name, which has its own volumes';
 
 /** Text beyond this is not looked at: some 900 images named by digest. */
 const MAX_MESSAGE = 100_000;
@@ -103,10 +117,11 @@ export function rollbackNote(failure: { code?: unknown; error?: string } | null,
     : 'It may not have started the previous version.'}`;
 }
 
-/** The note for a restore that left services out; `message` is its sentence on them. */
+/** The note for a restore that left services or volumes out; `message` says which. */
 export function incompleteRollbackNote(message: string): string {
   const leftOut = message.length > MAX_REASON ? undefined : message.match(LEFT_OUT)?.[0];
-  return `${INCOMPLETE_START}. ${leftOut ?? 'The previous version is back without one or more services that ran before'}.`;
+  const missing = [leftOut, message.includes(OTHER_VOLUMES) ? OTHER_VOLUMES : undefined].filter(Boolean);
+  return `${INCOMPLETE_START}. ${missing.join('. ') || 'The previous version is back without one or more services that ran before'}.`;
 }
 
 /** The note for the error a rollback on this node ended with. */

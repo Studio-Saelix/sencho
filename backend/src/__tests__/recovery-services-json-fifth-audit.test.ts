@@ -75,6 +75,7 @@ describe('parseServicesJsonStrict', () => {
     const ran = validService({ serviceName: 'worker' });
     const stopped = { ...ran, scale: 0, replicas: ran.replicas.map((replica) => ({ ...replica, state: 'stopped' as const })) };
     const never = validService({ serviceName: 'site', scale: 0, replicas: [] });
+    const zero = validService({ serviceName: 'spare', scale: 0, replicas: [], zeroReplicas: true });
 
     it.each([
       ['the only service was renamed', [never, missing], { names: ['web'], noneLeft: true, looksRenamed: true }],
@@ -82,6 +83,8 @@ describe('parseServicesJsonStrict', () => {
       ['one was removed', [ran, missing], { names: ['web'], noneLeft: false, looksRenamed: false }],
       ['one was removed beside a stopped one', [ran, stopped, missing], { names: ['web'], noneLeft: false, looksRenamed: false }],
       ['one was removed and the other had stopped', [stopped, missing], { names: ['web'], noneLeft: true, looksRenamed: false }],
+      ['one was removed beside one set to zero', [ran, zero, missing], { names: ['web'], noneLeft: false, looksRenamed: false }],
+      ['one was renamed beside one set to zero', [ran, zero, never, missing], { names: ['web'], noneLeft: false, looksRenamed: true }],
       ['one was added and none removed', [ran, never], { names: [], noneLeft: false, looksRenamed: false }],
     ])('are told apart when %s', (_what, services, expected) => {
       const json = JSON.stringify(services);

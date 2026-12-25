@@ -5,6 +5,7 @@ import {
   UNCONFIRMED_ROLLBACK_NOTE, incompleteRollbackNote, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
 } from '../helpers/rollbackNote';
 import { decideEvidenceGate } from '../services/securityEvidence';
+import { VOLUMES_OF_EARLIER_NAME } from '../services/recoveryEarlierProject';
 import { NOTHING_TO_ROLL_BACK_TO, PROJECT_NOT_RECORDED, servicesNotInFilesRefusal, servicesNotRestored } from '../services/StackUpdateRecoveryService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import type { PolicyViolation } from '../services/PolicyEnforcement';
@@ -96,6 +97,15 @@ describe('the note about a failed automatic rollback', () => {
       expect(note).toBe(`The rollback is incomplete. The previous version is back ${ending}`);
       expect(rollbackNoteIn(withRollbackNote('crash', note))).toBe(note);
       expect(withoutRollbackNote(withRollbackNote('crash', note))).toBe('crash');
+    });
+
+    it('says that the volumes differ, alone and after the services', () => {
+      const volumes = 'The previous version runs under the changed project name, which has its own volumes.';
+      expect(incompleteRollbackNote(VOLUMES_OF_EARLIER_NAME)).toBe(`The rollback is incomplete. ${volumes}`);
+      expect(incompleteRollbackNote(`${servicesNotRestored(['web'])} ${VOLUMES_OF_EARLIER_NAME}`)).toBe(
+        'The rollback is incomplete. The previous version is back without the service "web", which ran before: '
+        + `its files do not define it. ${volumes}`,
+      );
     });
 
     it('repeats nothing it does not know', () => {

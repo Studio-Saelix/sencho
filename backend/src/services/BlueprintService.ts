@@ -29,7 +29,7 @@ import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { runAsGitProject } from '../helpers/gitComposeOutput';
-import { rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
+import { INCOMPLETE_ROLLBACK_CODES, rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -1882,7 +1882,7 @@ export class BlueprintService {
                         } catch (compError) {
                             notRestored = rollbackErrorNote(compError);
                             const compCode = (compError as { code?: unknown } | null)?.code;
-                            const cleanedUp = compCode === 'NO_PREVIOUS_VERSION' || compCode === 'SERVICES_NOT_RESTORED';
+                            const cleanedUp = INCOMPLETE_ROLLBACK_CODES.has(compCode);
                             // The earlier compose file is back all the same.
                             if (cleanedUp && tookUpUnstarted) previousComposeContent = null;
                             // A data restore's fence or the project claim

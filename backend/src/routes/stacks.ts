@@ -26,6 +26,7 @@ import {
 import { SENCHO_UPDATE_LABEL } from '../helpers/senchoLabels';
 import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import DockerController from '../services/DockerController';
+import { PREVIOUS_VERSION_RUNS } from '../helpers/rollbackNote';
 import { DatabaseService, type ScanPolicy, type StackDossierFields } from '../services/DatabaseService';
 import { type CacheFetchOutcome } from '../services/CacheService';
 import { buildStackStatusesEvidence } from '../services/stackStatusesEvidence';
@@ -3846,6 +3847,22 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
             error: (compError as Error).message || 'Rollback is prohibited for this generation',
             code: 'ROLLBACK_PROHIBITED',
             ...(block.violations ? policyBlockPayload(block.policy, block.violations, block.evidence) : {}),
+            ...compFailureClass,
+          });
+          return;
+        }
+        if (compCode === PREVIOUS_VERSION_RUNS) {
+          // The new version was removed, and the one before it was never replaced.
+          HealthGateService.getInstance().supersedeForContainerOp(
+            req.nodeId,
+            stackName,
+            'the stack was rolled back during the observation',
+          );
+          invalidateNodeCaches(req.nodeId);
+          await retireRollbackServiceRecoveries(req.nodeId, stackName);
+          res.status(409).json({
+            error: (compError as Error).message,
+            code: PREVIOUS_VERSION_RUNS,
             ...compFailureClass,
           });
           return;

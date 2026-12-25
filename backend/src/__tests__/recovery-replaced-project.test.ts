@@ -51,18 +51,6 @@ describe('ReplacedProject', () => {
     expect(docker.removeContainers).toHaveBeenCalledWith(['new-1']);
   });
 
-  it('replaces what the capture recorded under an earlier project, and only that', async () => {
-    docker.listProjectMembers.mockResolvedValue([
-      member('new-1', 'two'), member('old-1', 'one'), member('old-2', 'one', { own: false }), member('older-1', 'zero'),
-    ]);
-    const project = new ReplacedProject(1, 'app', 'two', 'abc123', new Set(['old-1', 'old-2', 'new-1']));
-    await project.stepAside('two');
-    expect(docker.stopContainer.mock.calls.map(([id]) => id)).toEqual(['old-1']);
-    expect(await project.putBack()).toContain('started again');
-    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['old-1']);
-    expect(docker.removeContainers).not.toHaveBeenCalled();
-  });
-
   it('refuses, by container id only, when a container of the current project may not be this stack\'s', async () => {
     docker.listProjectMembers.mockResolvedValue([member('new-1', 'secretname'), member('foreign-1', 'secretname', { own: false })]);
     const refusal = await replaced('secretname').stepAside('one').catch((error: Error) => error);

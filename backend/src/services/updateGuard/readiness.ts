@@ -482,6 +482,10 @@ export type RecoveryGenerationInfo =
     nothingRunning?: boolean;
     /** A service that ran at capture is not in the captured files: what a rollback does about it. */
     servicesNotInFiles?: 'refused' | 'left_out';
+    /** The previous version still runs under an earlier project name, so a rollback is refused. */
+    earlierVersionRuns?: boolean;
+    /** A rollback starts the previous version under a changed project name, without its volumes. */
+    otherVolumes?: boolean;
   };
 
 /** What a stored generation holds of the compose layers it selected. */
@@ -612,7 +616,14 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
       unreadable: `${named} exists, but what it holds could not be read.`,
       not_recorded: `${named} is available. What it holds was not recorded.`,
     };
-    if (recoveryInfo.nothingRunning) {
+    if (recoveryInfo.earlierVersionRuns) {
+      items.push({
+        id: 'recovery_generation',
+        state: 'blocked',
+        label: 'Recovery generation',
+        detail: `${named} holds a version that still runs under the name the project had before, so a rollback is refused. To go back to it, put the earlier Compose files back and deploy.`,
+      });
+    } else if (recoveryInfo.nothingRunning) {
       items.push({
         id: 'recovery_generation',
         state: 'blocked',
@@ -632,6 +643,13 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
         state: 'warning',
         label: 'Recovery generation',
         detail: `${named} holds files that do not define a service that was running when it was taken. A rollback brings back the other services and leaves that one out.`,
+      });
+    } else if (recoveryInfo.otherVolumes) {
+      items.push({
+        id: 'recovery_generation',
+        state: 'warning',
+        label: 'Recovery generation',
+        detail: `${named} was taken before the project name changed. A rollback starts the previous version under the changed name, which has its own volumes.`,
       });
     } else {
       const detail = detailByCoverage[recoveryInfo.restoreCoverage];

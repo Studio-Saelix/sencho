@@ -245,6 +245,7 @@ describe('buildRollbackItems', () => {
   it.each([
     ['recorded nothing running', { nothingRunning: true }, /recorded no running containers/],
     ['lacks a service that was running', { servicesNotInFiles: 'refused' as const }, /do not define a service that was running/],
+    ['holds a version that still runs under an earlier project name', { earlierVersionRuns: true, otherVolumes: true }, /still runs under the name the project had before/],
   ])('is not ready when the generation %s', (_what, recorded, pattern) => {
     const items = buildRollbackItems(baseInputs({
       recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', ...recorded },
@@ -262,6 +263,16 @@ describe('buildRollbackItems', () => {
     const item = items.find((entry) => entry.id === 'recovery_generation')!;
     expect(item.state).toBe('warning');
     expect(item.detail).toContain('brings back the other services');
+    expect(aggregateRollbackOverall(items)).toBe('partial');
+  });
+
+  it('is partial when a rollback starts the previous version under a changed project name', () => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', otherVolumes: true },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('warning');
+    expect(item.detail).toContain('has its own volumes');
     expect(aggregateRollbackOverall(items)).toBe('partial');
   });
 

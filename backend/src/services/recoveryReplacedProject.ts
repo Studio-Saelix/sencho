@@ -1,7 +1,6 @@
 /**
  * The containers a rollback replaces when the files it restores select another
- * Compose project than the current ones, or than the one the previous version
- * was recorded under.
+ * Compose project than the current ones.
  *
  * Compose only replaces containers of the project it runs, so an `up` of the
  * previous version under its own name leaves the renamed version running beside
@@ -37,18 +36,12 @@ export class ReplacedProject {
   private target: string | null = null;
   private targetExisted = false;
 
-  /**
-   * `current` is the project the current files select, or null when it could not
-   * be read. `recorded` are the containers of the previous version at capture:
-   * when a save renamed the project just before, some may still run under its
-   * earlier name, and the restore starts their replacements beside them.
-   */
+  /** `current` is the project the current files select, or null when it could not be read. */
   constructor(
     private readonly nodeId: number,
     private readonly stackName: string,
     private readonly current: string | null,
     private readonly suffix: string,
-    private readonly recorded: ReadonlySet<string> = new Set(),
   ) {}
 
   private get docker(): DockerController {
@@ -57,7 +50,7 @@ export class ReplacedProject {
 
   /** Stop the current version so `target` can start. Refuses before touching anything it cannot prove is this stack's. */
   public async stepAside(target: string): Promise<void> {
-    if (this.current === target && this.recorded.size === 0) return;
+    if (this.current === target) return;
     const members = await this.docker.listProjectMembers(this.stackName);
     if (this.current === null) {
       const strays = members.filter((member) => member.own && member.live && member.project !== target);
@@ -68,8 +61,7 @@ export class ReplacedProject {
         + 'Nothing was started or replaced; fix the current files, or stop those containers on the host, then try again.',
       );
     }
-    const replaced = members.filter((member) => member.project !== target
-      && (member.project === this.current || (member.own && this.recorded.has(member.id))));
+    const replaced = members.filter((member) => member.project === this.current);
     if (replaced.length === 0) return;
     const unproven = replaced.filter((member) => !member.own && member.live);
     if (unproven.length > 0) {

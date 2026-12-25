@@ -63,6 +63,19 @@ import type {
 import { getBackupBaseDir, RollbackGenerationStore } from './RollbackGenerationStore';
 import { normalizeComposeProjectName } from './composeIdentity';
 import { ReplacedProject } from './recoveryReplacedProject';
+import {
+  earlierProjectOf,
+  earlierVersionLeft,
+  earlierVersionLeftRunning,
+  earlierVersionRefusal,
+  findEarlierVersion,
+  recordDeployedProject,
+  removeRenamedVersion,
+  usesProjectVolume,
+  VOLUMES_OF_EARLIER_NAME,
+  type EarlierVersionLeft,
+} from './recoveryEarlierProject';
+import { PREVIOUS_VERSION_RUNS } from '../helpers/rollbackNote';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
@@ -335,7 +348,7 @@ function opaqueRollbackTag(generationId: string, serviceName: string): string {
  * branch on completion.
  */
 export type CompensationOutcome =
-  /** `notRestored` is a sentence on the services that ran before and that the restored files do not define. */
+  /** `notRestored` says what the previous version had and lacks now: services its files do not define, or its volumes. */
   | { rolledBack: true; notRestored?: string }
   | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string };
 
@@ -348,6 +361,9 @@ export type CompensationOutcome =
  *   would start nothing.
  * - `failed_run`: a deploy or update that failed. As a rollout, but a stack that
  *   ran nothing before is settled back to that.
+ *
+ * When the previous version still runs under an earlier project name, a manual
+ * rollback is refused, and the other two only remove the new version.
  */
 export type RestoreCause = 'manual' | 'rollout' | 'failed_run';
 
@@ -652,9 +668,12 @@ export class StackUpdateRecoveryService {
         filters: { label: [`com.docker.compose.project=${project}`] },
       });
       // Nothing runs under the name the files select: a stack whose name was
-      // just changed still runs the previous one, which the operation this
-      // protects is about to remove.
-      const recorded = inProject.length > 0 ? inProject : await this.listRenamedContainers(nodeId, stackName);
+      // just changed still runs the previous one.
+      const earlier = inProject.length > 0 ? null : await findEarlierVersion(nodeId, stackName);
+      const recorded = earlier
+        ? (await docker.listContainers({ all: true })).filter((info) => earlier.ids.has(info.Id))
+        : inProject;
+      let ownVolumes = false;
 
       for (const spec of model.services) {
         const declaredImageRef = spec.declaredImage;
@@ -691,6 +710,9 @@ export class StackUpdateRecoveryService {
                 repoDigest = null;
               }
             }
+            if (earlier && state === 'running') {
+              ownVolumes ||= usesProjectVolume(inspect.Mounts, labels['com.docker.compose.project']);
+            }
             replicas.push({
               containerId: info.Id,
               imageId,
@@ -713,6 +735,7 @@ export class StackUpdateRecoveryService {
           declaredImageRef,
           referenceKind,
           replicas,
+          ...(spec.expectedReplicas === 0 ? { zeroReplicas: true as const } : {}),
         });
       }
 
@@ -796,6 +819,13 @@ export class StackUpdateRecoveryService {
         released_at: null,
         released_by: null,
         ...gitopsBinding,
+        earlier_project: earlier
+          ? JSON.stringify({
+            fingerprint: earlier.fingerprint,
+            running: recorded.filter((info) => info.State === 'running').length,
+            ownVolumes,
+          })
+          : null,
       };
       DatabaseService.getInstance().insertStackUpdateRecoveryGeneration(row);
       return row;
@@ -895,25 +925,6 @@ export class StackUpdateRecoveryService {
       replicas: [],
       notInFiles: true,
     }));
-  }
-
-  /**
-   * This stack's containers under another project than the files select now,
-   * found by their labels. Several earlier projects can have some left: the one
-   * that runs, and then the newest, holds the previous version.
-   */
-  private async listRenamedContainers(nodeId: number, stackName: string) {
-    const controller = DockerController.getInstance(nodeId);
-    const projects = new Map(
-      (await controller.listProjectMembers(stackName))
-        .filter((member) => member.own)
-        .map((member) => [member.id, member.project]),
-    );
-    if (projects.size === 0) return [];
-    const own = (await controller.getDocker().listContainers({ all: true })).filter((info) => projects.has(info.Id));
-    const running = own.filter((info) => info.State === 'running');
-    const [latest] = (running.length > 0 ? running : own).sort((a, b) => b.Created - a.Created);
-    return own.filter((info) => projects.get(info.Id) === projects.get(latest?.Id));
   }
 
   /** A decrypt overlay of the files on disk, or null when they have no encrypted input. */
@@ -1560,6 +1571,9 @@ export class StackUpdateRecoveryService {
     let filesRestored = false;
     let currentVersion: ReplacedProject | null = null;
     try {
+      const earlier = await earlierVersionLeft(row);
+      if (earlier) throw await this.leaveEarlierVersion(row, earlier, cause);
+
       // Eligibility (integrity + held images) before mutation. The security
       // posture is decided by the policy gate below, which carries the caller's
       // bypass and reports the decision.
@@ -1588,6 +1602,9 @@ export class StackUpdateRecoveryService {
           throw Object.assign(new Error(servicesNotInFilesRefusal(shown)), { code: 'ROLLBACK_PROHIBITED' });
         }
         notRestored = servicesNotRestored(shown);
+      }
+      if (earlierProjectOf(row)?.ownVolumes) {
+        notRestored = [notRestored, VOLUMES_OF_EARLIER_NAME].filter(Boolean).join(' ');
       }
       if (cause !== 'failed_run' && recordedNothingRunning(row.services_json)) {
         throw Object.assign(new Error(NOTHING_TO_ROLL_BACK_TO), { code: 'ROLLBACK_PROHIBITED' });
@@ -1625,7 +1642,6 @@ export class StackUpdateRecoveryService {
           this.captureGitOpsBindingOrEmpty(row.stack_name, row.node_id).gitops_generation_id ?? null,
         ),
         shortGenerationId(row.id),
-        new Set(servicesParsed.services.flatMap((service) => service.replicas.flatMap(({ containerId }) => containerId ?? []))),
       );
       currentVersion = replaced;
 
@@ -1650,6 +1666,7 @@ export class StackUpdateRecoveryService {
         if (!now.ok) throw Object.assign(new Error(now.error), { code: 'ROLLBACK_PROHIBITED' });
         restoredProject = project;
         await replaced.stepAside(project);
+        recordDeployedProject(row.node_id, row.stack_name, project);
       };
 
       // Only a callback that reports a Compose mutation licenses the deployed
@@ -1752,12 +1769,14 @@ export class StackUpdateRecoveryService {
       // before Compose ran, and the files are back where
       // they were: no container changed, and the recovery point is still intact
       // for a later restore, so it is neither marked recovery_required nor
-      // flattened into a failed restore.
+      // flattened into a failed restore. The same holds when the previous
+      // version still runs under an earlier project name.
       const refusedBeforeAnyMovement = (isDockerEndpointProtectedError(error)
         || isSecretVolumeProtectedError(error)
         || error instanceof ComposeProjectClaimError
         || isDataRestoreFenceError(error)
-        || code === 'ROLLBACK_PROHIBITED')
+        || code === 'ROLLBACK_PROHIBITED'
+        || code === PREVIOUS_VERSION_RUNS)
         && runtimeNote === null && !revertFailed && filesRevertedClean;
       if (refusedBeforeAnyMovement) failureClass = 'pre_mutation';
       gitopsRecovery?.failed(failureClass);
@@ -1781,6 +1800,7 @@ export class StackUpdateRecoveryService {
         || code === 'GENERATION_CONTENT_MISSING'
         || code === 'HELD_IMAGE_MISSING'
         || code === 'RECOVERY_PROBE_FAILED'
+        || code === PREVIOUS_VERSION_RUNS
       ) {
         throw error;
       }
@@ -1796,6 +1816,28 @@ export class StackUpdateRecoveryService {
   }
 
   /**
+   * The previous version still runs under the name the project had before, with
+   * its data, so a restore under the changed name would replace it with an empty
+   * copy. Only the new version is taken away, and only when it failed. Answers
+   * the error the restore ends with.
+   */
+  private async leaveEarlierVersion(
+    row: StackUpdateRecoveryGenerationRow,
+    earlier: EarlierVersionLeft,
+    cause: RestoreCause,
+  ): Promise<Error> {
+    if (cause === 'manual') {
+      return Object.assign(new Error(earlierVersionRefusal(earlier)), { code: 'ROLLBACK_PROHIBITED' });
+    }
+    const filesBack = await this.revertToGenerationContentUnderLease(row.id, row);
+    const kept = await removeRenamedVersion(row);
+    return Object.assign(new Error(earlierVersionLeftRunning(earlier, kept)), {
+      code: PREVIOUS_VERSION_RUNS,
+      ...(filesBack ? {} : { restoreRevertFailed: true }),
+    });
+  }
+
+  /**
    * The boolean shape, for callers that only decide what to do next.
    *
    * A caller that has to classify the failure uses
@@ -1805,8 +1847,10 @@ export class StackUpdateRecoveryService {
    * A restore of a generation that recorded nothing running removes what the
    * failed run started, and then throws `NO_PREVIOUS_VERSION`: no version runs
    * again, so no caller may report one as restored. A restore that left out a
-   * service that ran before throws `SERVICES_NOT_RESTORED` for the same reason,
-   * with the rest of the previous version running.
+   * service that ran before, or its volumes, throws `SERVICES_NOT_RESTORED` for
+   * the same reason, with the rest of the previous version running. One that left
+   * the previous version running under its earlier project name throws
+   * `PREVIOUS_VERSION_RUNS`.
    */
   public async compensateWithCandidate(
     generationId: string,

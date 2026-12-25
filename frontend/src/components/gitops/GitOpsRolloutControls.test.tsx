@@ -362,6 +362,60 @@ describe('GitOpsRolloutControls', () => {
     ));
   });
 
+  it('says what a completed rollback did not bring back, once per reason', async () => {
+    const user = userEvent.setup();
+    const cache = 'The previous version is back without the service "cache", which ran before.';
+    const volumes = 'The previous version runs under the changed project name, which has its own volumes.';
+    vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
+      ok: true,
+      results: [
+        { nodeId: 1, status: 'restored', notRestored: cache },
+        { nodeId: 2, status: 'restored', notRestored: cache },
+        { nodeId: 3, status: 'restored', notRestored: volumes },
+        { nodeId: 4, status: 'restored' },
+      ],
+    });
+    renderControls(
+      blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }),
+      () => true,
+      true,
+      () => {},
+      [{ generationId: 'gen-lkg' }],
+    );
+
+    await user.click(screen.getByTestId('gitops-action-rollback'));
+    await user.click(screen.getByTestId('gitops-confirm-rollback'));
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(
+      `Rolled back 4 targets, but not completely. node 1, node 2: ${cache} node 3: ${volumes}`,
+    ));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('says both what failed and what a restored target lacks', async () => {
+    const user = userEvent.setup();
+    const cache = 'The previous version is back without the service "cache", which ran before.';
+    vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
+      ok: false,
+      results: [
+        { nodeId: 1, status: 'failed', error: 'The node is busy.' },
+        { nodeId: 2, status: 'restored', notRestored: cache },
+      ],
+    });
+    renderControls(
+      blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }),
+      () => true,
+      true,
+      () => {},
+      [{ generationId: 'gen-lkg' }],
+    );
+
+    await user.click(screen.getByTestId('gitops-action-rollback'));
+    await user.click(screen.getByTestId('gitops-confirm-rollback'));
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(
+      `Rollback failed on 1 of 2 targets: The node is busy. node 2: ${cache}`,
+    ));
+  });
+
   it('scopes a rollback to the failed targets', async () => {
     const user = userEvent.setup();
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({

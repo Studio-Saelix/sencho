@@ -29,6 +29,8 @@ export interface StackRecoveryServiceCapture {
    * It has no replicas: nothing is held for it, because the files cannot start it.
    */
   notInFiles?: true;
+  /** The captured files set the service to no replicas, so it is expected to have had none. */
+  zeroReplicas?: true;
 }
 
 export type ParsedServicesJson =
@@ -105,6 +107,7 @@ function parseServiceCapture(raw: unknown): StackRecoveryServiceCapture | null {
     referenceKind: s.referenceKind as ImageReferenceKind,
     replicas,
     ...(s.notInFiles === true ? { notInFiles: true } : {}),
+    ...(s.zeroReplicas === true ? { zeroReplicas: true } : {}),
   };
 }
 
@@ -197,9 +200,9 @@ export interface ServicesNotInFiles {
   /** There are such services, and none that the files define ran: a restore would start nothing. */
   noneLeft: boolean;
   /**
-   * There are such services, and the files define one that had no container at
-   * capture. That is what a renamed service looks like; when services were only
-   * removed, every service in the files had one.
+   * There are such services, and the files define one that should have had a
+   * container at capture and had none. That is what a renamed service looks
+   * like; when services were only removed, every service in the files had one.
    */
   looksRenamed: boolean;
 }
@@ -211,6 +214,6 @@ export function recordedServicesNotInFiles(servicesJson: string): ServicesNotInF
   return {
     names,
     noneLeft: names.length > 0 && inFiles.every((service) => service.scale === 0),
-    looksRenamed: names.length > 0 && inFiles.some((service) => service.replicas.length === 0),
+    looksRenamed: names.length > 0 && inFiles.some((service) => service.replicas.length === 0 && !service.zeroReplicas),
   };
 }

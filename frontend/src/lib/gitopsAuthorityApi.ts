@@ -206,6 +206,8 @@ export type RolloutRollbackTargetResult = {
   nodeId: number;
   status: 'restored' | 'failed';
   error?: string;
+  /** What the previous version had and lacks now, on a restore that did not bring back all of it. */
+  notRestored?: string;
 };
 
 export type RolloutRollbackResult = {
@@ -329,12 +331,15 @@ export async function rollbackGitOpsRollout(
   const results: RolloutRollbackTargetResult[] = [];
   for (const entry of rawResults) {
     if (typeof entry !== 'object' || entry === null) continue;
-    const { nodeId, status, error } = entry as { nodeId?: unknown; status?: unknown; error?: unknown };
+    const { nodeId, status, error, notRestored } = entry as {
+      nodeId?: unknown; status?: unknown; error?: unknown; notRestored?: unknown;
+    };
     if (typeof nodeId !== 'number' || (status !== 'restored' && status !== 'failed')) continue;
     results.push({
       nodeId,
       status,
       ...(typeof error === 'string' ? { error } : {}),
+      ...(typeof notRestored === 'string' && notRestored ? { notRestored } : {}),
     });
   }
   return { ok: payload.ok === true, results };

@@ -51,6 +51,8 @@ import {
   ComposeExpansionRefusal,
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
+import { recordDeployedProject } from './recoveryEarlierProject';
+import { INCOMPLETE_ROLLBACK_CODES } from '../helpers/rollbackNote';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import {
   forgetUnread,
@@ -250,10 +252,10 @@ function isNonFatalCompensationError(error: unknown): boolean {
   return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
 }
 
-/** The rollback ran, but the stack had run nothing before, or not all of it could come back. */
+/** The rollback ran, but it did not bring back all that ran before. */
 function isIncompleteRollbackError(error: unknown): error is Error {
   const code = (error as { code?: string }).code;
-  return error instanceof Error && (code === 'NO_PREVIOUS_VERSION' || code === 'SERVICES_NOT_RESTORED');
+  return error instanceof Error && INCOMPLETE_ROLLBACK_CODES.has(code);
 }
 
 function isRollbackProhibitedError(error: unknown): error is Error {
@@ -3135,6 +3137,7 @@ export class ComposeService {
             }
           }
           ctx?.beforeUp?.();
+          recordDeployedProject(this.nodeId, stackName, project);
           gitopsDeploy = this.beginGitOpsDeploy(stackName, ctx?.gitopsDeployOperationId);
           try {
             if (legacyOrphans.length > 0) {
@@ -4328,6 +4331,7 @@ export class ComposeService {
       if (!recoverySvc.markReconciling(candidate.id)) {
         throw new Error('Failed to mark recovery generation as reconciling after handoff');
       }
+      recordDeployedProject(this.nodeId, stackName, project);
 
       if (classified.status === 'orphans') {
         sendOutput(`=== Removing ${classified.ids.length} legacy orphan container(s) ===\n`);
