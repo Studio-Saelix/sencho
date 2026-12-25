@@ -1010,10 +1010,11 @@ async function planCandidates(
             continue;
         }
         // Nothing is pulled over what the node holds, so a hook starts the
-        // variant Docker picks there. Without a copy, only the pull decides.
+        // variant Docker picks there. Without a copy, only the pull decides. An
+        // update still pulls an image named by digest, so both variants count.
         const held = await heldImage(nodeId, ref);
         if (!held) continue;
-        const kept = onlyHooksRun(ref)
+        const kept = onlyHooksRun(ref) && !registryMode
             ? entries.filter((entry) => entry.kind !== 'installed' || entry.unproven)
             : entries;
         const covered = kept.some((entry) => entry.kind === 'installed' && !entry.unproven

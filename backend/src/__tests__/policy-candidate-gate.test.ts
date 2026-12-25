@@ -1896,9 +1896,10 @@ describe('the image of a hook', () => {
     candidates.localImageExists.mockImplementation(async (_nodeId: number, ref: string, platform?: { os: string; architecture: string } | null) =>
       (platform ? node.get(ref)?.variants.includes(`${platform.os}/${platform.architecture}`) ?? false : node.has(ref)));
     candidates.localImagePlatform.mockImplementation(async (_nodeId: number, ref: string) => started(ref) ?? null);
-    candidates.resolve.mockImplementation(async (_nodeId: number, ref: string, platform: { os: string; architecture: string }) => ({
-      ...CANDIDATE_RESOLUTION, ref, platform: `${platform.os}/${platform.architecture}`,
-    }));
+    candidates.resolve.mockImplementation(async (_nodeId: number, ref: string, platform: { os: string; architecture: string }) =>
+      (ref.includes('@')
+        ? { kind: 'installed', ref, why: 'digest_pinned' }
+        : { ...CANDIDATE_RESOLUTION, ref, platform: `${platform.os}/${platform.architecture}` }));
     trivyStub.scanImagePreflight.mockImplementation(scan);
   });
 
@@ -1944,10 +1945,14 @@ describe('the image of a hook', () => {
 
     it('is judged the same when it is named by digest', async () => {
       const pinned = `registry.example.com/hook@${INDEX}`;
-      project([spec('web', REF, { hooks: [pinned] })], ARM, [REF, pinned]);
+      project([spec('web', REF, { hooks: [pinned] })], ARM, [pinned]);
       node.set(pinned, holds(NODE));
       expect(await operation('registry')).toBe('refused before the pull');
       expect(await operation('compose')).toBe('refused before the pull');
+      // An update pulls the default variant, which the older store puts in the place of the held one.
+      refused = ARM;
+      expect(await operation('registry')).toBe('refused before the pull');
+      expect(await operation('compose')).toBe('started');
     });
 
     it('is still judged after the pull when a scan that failed before it is accepted', async () => {
