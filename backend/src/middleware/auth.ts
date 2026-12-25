@@ -431,11 +431,12 @@ function dropQueuedCookie(res: Response, name: string): void {
  * (a full disk can fail either), nothing is stored and the response carries
  * only the cookies it had before, so a refused request leaves no half-made
  * account, no used-up code and no cookie for a session that does not exist.
+ * It waits for another process that is writing, such as a command-line tool.
  */
 export function signInTransaction<T>(res: Response, work: () => T): T {
   const queuedCookies = res.getHeader('Set-Cookie');
   try {
-    return DatabaseService.getInstance().transaction(work);
+    return DatabaseService.getInstance().transaction(work, 'immediate');
   } catch (error) {
     if (queuedCookies === undefined) res.removeHeader('Set-Cookie');
     else res.setHeader('Set-Cookie', queuedCookies);

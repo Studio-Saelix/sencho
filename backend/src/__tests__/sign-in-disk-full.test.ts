@@ -9,6 +9,9 @@
  * test goes through the public route and the real transaction.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { spawn } from 'child_process';
+import { once } from 'events';
+import path from 'path';
 import request from 'supertest';
 import Database from 'better-sqlite3';
 import { OTP } from 'otplib';
@@ -67,6 +70,21 @@ function failNextCommit(): void {
       work();
       throw new Database.SqliteError('database or disk is full', 'SQLITE_FULL');
     }) as T);
+}
+
+/**
+ * Hold the database's write lock from a second process for `ms`, as one of the
+ * command-line tools does while it writes. Resolves once the lock is held.
+ */
+async function lockFromAnotherProcess(ms: number): Promise<void> {
+  const script = `
+    const db = require('better-sqlite3')(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE');
+    process.stdout.write('locked');
+    setTimeout(() => db.exec('COMMIT'), ${ms});
+  `;
+  const holder = spawn(process.execPath, ['-e', script, path.join(tmpDir, 'sencho.db')], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await once(holder.stdout, 'data');
 }
 
 type Reply = { status: number; body: unknown; headers: Record<string, unknown> };
@@ -346,6 +364,36 @@ describe('signing out', () => {
 
     freeSpace();
     expect((await submitCode(cookie, await authenticator.generate({ secret }))).status).toBe(200);
+  });
+});
+
+describe('while another process is writing to the database', () => {
+  it('a directory sign-in waits and succeeds', async () => {
+    vi.spyOn(SSOService.getInstance(), 'authenticateLDAP').mockImplementation(async () => {
+      await lockFromAnotherProcess(400);
+      return { success: true, user: { providerId: 'id-locked', preferredUsername: 'locked-ldap', email: 'locked@example.com', role: 'viewer' } };
+    });
+    const res = await request(app).post('/api/auth/sso/ldap').send({ username: 'locked-ldap', password: 'any-password' });
+    expect(res.body).toEqual({ success: true, message: 'Login successful' });
+    expect(issuedCookies(res)).toHaveLength(1);
+  });
+
+  it('confirming two-factor waits and succeeds', async () => {
+    const { userId, secret } = await seedMfaUser('locked-enrol', 'locked-enrol-pass');
+    db.upsertUserMfa(userId, { enabled: false, backup_codes_json: null });
+    const token = sessionFor('locked-enrol');
+    // The last step before the writes, so the lock is held when they start.
+    const { MfaService } = await import('../services/MfaService');
+    const hashBackupCodes = MfaService.hashBackupCodes.bind(MfaService);
+    vi.spyOn(MfaService, 'hashBackupCodes').mockImplementation(async (codes) => {
+      const hashes = await hashBackupCodes(codes);
+      await lockFromAnotherProcess(400);
+      return hashes;
+    });
+    const res = await request(app).post('/api/auth/mfa/enroll/confirm').set('Authorization', `Bearer ${token}`)
+      .send({ code: await authenticator.generate({ secret }) });
+    expect(res.status).toBe(200);
+    expect(db.getUserMfa(userId)!.enabled).toBe(1);
   });
 });
 

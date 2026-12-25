@@ -6026,10 +6026,14 @@ stmt.run('gitops_schema_version', '1');
      * received_pushed_at watermark write atomic. If either step fails, both
      * roll back. A rollback also drops the settings cache, which may have been
      * filled from rows that no longer exist.
+     *
+     * `immediate` takes the write lock at the start. A deferred transaction that
+     * reads before it writes fails at once when another process holds that lock;
+     * an immediate one waits for it, as a single write does.
      */
-    public transaction<T>(fn: () => T): T {
+    public transaction<T>(fn: () => T, mode: 'deferred' | 'immediate' = 'deferred'): T {
         try {
-            return this.db.transaction(fn)();
+            return this.db.transaction(fn)[mode]();
         } catch (error) {
             this.cachedGlobalSettings = null;
             throw error;
