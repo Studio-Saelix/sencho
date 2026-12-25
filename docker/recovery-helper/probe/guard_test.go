@@ -149,6 +149,30 @@ func TestNestedMountsListsOnlyMountsBelowTheRoot(t *testing.T) {
 	}
 }
 
+// The kernel escapes only the ordinary space, tab, newline and backslash in
+// these paths. Every other space is part of the name.
+func TestNestedMountsKeepsOtherSpacesInNames(t *testing.T) {
+	spaces := []string{"\u3000", "\u00a0", "\u0085", "\u1680", "\u2003", "\u2028", "\u202f", "\v", "\f", "\r"}
+	for _, space := range spaces {
+		cases := []struct{ name, line, want string }{
+			{"mount path", "31 30 8:2 / /data/photos" + space + "2026 rw - ext4 /dev/sdb rw", "photos" + space + "2026"},
+			{"start of the mount path", "31 30 8:2 / /data/" + space + "photos rw - ext4 /dev/sdb rw", space + "photos"},
+			{"whole mount path", "31 30 8:2 / /data/" + space + " rw - ext4 /dev/sdb rw", space},
+			{"source path", "31 30 8:2 /srv/data" + space + "disk /data/uploads rw - ext4 /dev/sdb rw", "uploads"},
+			{"both paths", "31 30 8:2 /srv/" + space + " /data/a\\040b" + space + " rw - ext4 /dev/sdb rw", "a b" + space},
+		}
+		for _, c := range cases {
+			mounts, _, err := nestedMounts("/data", strings.NewReader(c.line+"\n"))
+			if err != nil {
+				t.Fatalf("%s with %q: %v", c.name, space, err)
+			}
+			if !reflect.DeepEqual(mounts, []string{c.want}) {
+				t.Errorf("%s with %q: got %q, want %q", c.name, space, mounts, c.want)
+			}
+		}
+	}
+}
+
 func TestNestedMountsCapsTheAnswer(t *testing.T) {
 	var lines []string
 	for i := 0; i < maxReportedMounts+5; i++ {
