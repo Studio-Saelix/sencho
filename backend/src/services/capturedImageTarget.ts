@@ -15,7 +15,7 @@
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
 import { withCapturedProject } from '../helpers/capturedProject';
-import { effectiveServicePlatform, heldVariants, nodePlatformFor } from './candidateImage';
+import { coversSeveralPlatforms, effectiveServicePlatform, heldVariants, nodePlatformFor, type LocalImage } from './candidateImage';
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './DatabaseService';
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
@@ -52,20 +52,6 @@ export interface CapturedImageTarget {
  */
 export type ServicePlatforms = Map<string, { platform: string | null; hook: boolean }>;
 
-interface LocalImage {
-  Id?: string;
-  RepoDigests?: string[];
-  Os?: string;
-  Architecture?: string;
-  Variant?: string;
-  Descriptor?: { mediaType?: string };
-}
-
-const INDEX_MEDIA_TYPES: ReadonlySet<string> = new Set([
-  'application/vnd.oci.image.index.v1+json',
-  'application/vnd.docker.distribution.manifest.list.v2+json',
-]);
-
 /** The image a reference resolves to on the node, or null when the node does not hold it. */
 export async function inspectLocalImage(nodeId: number, ref: string): Promise<LocalImage | null> {
   try {
@@ -92,16 +78,6 @@ async function localScanRef(
   if (!repoDigest || isSenchoRollbackHoldRef(repoDigest)) return imageId;
   const resolved = await inspectLocalImage(nodeId, repoDigest).catch(() => null);
   return resolved?.Id === imageId ? repoDigest : imageId;
-}
-
-/**
- * Whether one ID can stand for several platform variants. A classic store's ID
- * names one image config. A multi-platform store's names whatever was pulled:
- * an index, whose digest is then the ID itself.
- */
-function coversSeveralPlatforms(image: LocalImage): boolean {
-  if (image.Descriptor?.mediaType) return INDEX_MEDIA_TYPES.has(image.Descriptor.mediaType);
-  return (image.RepoDigests ?? []).some((digest) => digest.endsWith(`@${image.Id}`));
 }
 
 /** The reference a registry serves this multi-platform image under, or the ID when none is known. */

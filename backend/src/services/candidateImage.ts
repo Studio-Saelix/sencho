@@ -302,6 +302,31 @@ export async function localImageExists(
   }
 }
 
+/** What the daemon reports about an image it holds. */
+export interface LocalImage {
+  Id?: string;
+  RepoDigests?: string[];
+  Os?: string;
+  Architecture?: string;
+  Variant?: string;
+  Descriptor?: { mediaType?: string };
+}
+
+const INDEX_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'application/vnd.oci.image.index.v1+json',
+  'application/vnd.docker.distribution.manifest.list.v2+json',
+]);
+
+/**
+ * Whether one ID can stand for several platform variants. A classic store's ID
+ * names one image config. A multi-platform store's names whatever was pulled:
+ * an index, whose digest is then the ID itself.
+ */
+export function coversSeveralPlatforms(image: LocalImage): boolean {
+  if (image.Descriptor?.mediaType) return INDEX_MEDIA_TYPES.has(image.Descriptor.mediaType);
+  return (image.RepoDigests ?? []).some((digest) => digest.endsWith(`@${image.Id}`));
+}
+
 /** What a node holds under a reference. */
 export interface HeldImage {
   id: string | null;
@@ -309,7 +334,7 @@ export interface HeldImage {
   platform: string | null;
   /** The registry digests of the image. */
   digests: string[];
-  /** The store can hold other variants of the image too. The containerd store, which alone reports a descriptor, does. */
+  /** The node can hold other variants of the image too. */
   severalVariants: boolean;
 }
 
@@ -325,7 +350,7 @@ export async function heldImage(nodeId: number, ref: string): Promise<HeldImage 
       id: info.Id ?? null,
       platform: imagePlatformLabel(info),
       digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
-      severalVariants: Boolean((info as { Descriptor?: unknown }).Descriptor),
+      severalVariants: coversSeveralPlatforms(info),
     };
   } catch (error) {
     return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [], severalVariants: true };
