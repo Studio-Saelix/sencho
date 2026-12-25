@@ -1993,6 +1993,15 @@ describe('retry, stop, and rollback', () => {
       expect(await notice()).toEqual([{ message: expect.stringContaining(`: ${NOTE}`) }]);
     });
 
+    it('repeats no text of a restore that failed for a reason Sencho did not word', async () => {
+      const { fixture, row, notice } = await deployed();
+      await mockRestore({ ok: false, code: 'EACCES', error: "EACCES: permission denied, open '/srv/private.env'" });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      const generic = 'The automatic rollback failed. The previous version may not be running.';
+      expect(row()?.last_error).toBe(generic);
+      expect(await notice()).toEqual([{ message: expect.stringMatching(/: The automatic rollback failed\. [^/]*$/) }]);
+    });
+
     it('leaves nothing on the node when the rollback succeeds', async () => {
       const { fixture, row, notice } = await deployed();
       await mockRestore();

@@ -4,7 +4,7 @@ import { restoreFailureMutated, restoreTargetToGeneration } from './rolloutRecov
 import { healthHoldReason } from './healthPolicy';
 import { targetRestoreInFlight } from './recoveryClaim';
 import { noteRollbackOnDeployment } from './blueprintDeploymentProducers';
-import { rollbackNote } from '../../helpers/rollbackNote';
+import { restoreOutcomeNote, rollbackNote } from '../../helpers/rollbackNote';
 import { ROLE_PERMISSIONS, type PermissionAction } from '../../middleware/permissions';
 import { sanitizeForLog } from '../../utils/safeLog';
 
@@ -245,7 +245,7 @@ export async function executeHealthRolloutDecision(args: {
           // and no restore that can ever complete.
           recordFailureClass = restoreFailureMutated(outcome) ? 'partial' : 'pre_mutation';
           recordAttempted = true;
-          const note = rollbackNote(outcome.error, recordFailureClass === 'pre_mutation');
+          const note = restoreOutcomeNote(outcome, recordFailureClass === 'pre_mutation');
           noteRollbackOnDeployment(application.blueprint_id, args.nodeId, note);
           transitions.rollbackPartialFailed({
             applicationId: args.applicationId,

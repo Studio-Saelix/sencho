@@ -1,6 +1,6 @@
 /** What a failure says about the automatic rollback that did not bring the previous version back. */
 import { describe, expect, it } from 'vitest';
-import { rollbackErrorNote, rollbackNote, withRollbackNote, withoutRollbackNote } from '../helpers/rollbackNote';
+import { restoreOutcomeNote, rollbackErrorNote, rollbackNote, withRollbackNote, withoutRollbackNote } from '../helpers/rollbackNote';
 
 const refusal = (message: string, over: object) => Object.assign(new Error(message), over);
 
@@ -20,6 +20,12 @@ describe('the note about a failed automatic rollback', () => {
   it('quotes no text that Sencho did not write', () => {
     expect(rollbackErrorNote(new Error('/srv/private.env: TOKEN=abc'))).not.toContain('TOKEN');
     expect(rollbackErrorNote('TOKEN=abc')).not.toContain('TOKEN');
+  });
+
+  it('keeps a limited part of what a node answers, and still says how it ended', () => {
+    const note = restoreOutcomeNote({ code: 'ROLLBACK_PROHIBITED', error: 'x'.repeat(100_000) }, true);
+    expect(note.length).toBeLessThan(2200);
+    expect(note).toMatch(/The previous version was not restored\.$/);
   });
 
   it('is replaced by a newer one, and taken off without touching the failure it was added to', () => {
