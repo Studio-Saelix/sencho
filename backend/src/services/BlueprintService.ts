@@ -1743,12 +1743,12 @@ export class BlueprintService {
                             recoverySvc.resumeUnfinished(unfinished.id);
                         };
                     } else {
-                        // The version the node already runs, with nothing to
+                        // The version the node had last, with nothing to
                         // write: the earlier point stays the current one.
                         reapplies = sameComposeFile
                             && onDisk !== null
                             && recoverySvc.getCurrent(nodeId, stackName) !== undefined
-                            && await recoverySvc.runsVersion(nodeId, stackName, onDisk, expected)
+                            && await recoverySvc.isLastProven(nodeId, stackName, onDisk, expected)
                             && !await fs.hasAlternateRootComposeFiles(stackName);
                         // The capture reports what Compose says about the
                         // project it finds, so that project is checked first.
@@ -1793,12 +1793,13 @@ export class BlueprintService {
                     }
                 }
                 if (onDisk) handOffRecovery ??= () => { handedOff = true; };
-                let filesPutBack: (started: boolean) => void = () => undefined;
+                let filesPutBack: (started: boolean) => Promise<void> = async () => undefined;
                 let composeWritten = false;
                 try {
+                    // The candidate of a repeat apply never becomes the last point.
+                    if (onDisk) filesPutBack = await recoverySvc.recordApply(nodeId, stackName, reapplies ? null : recoveryId, onDisk, expected, composeContent);
                     if (!reapplies) {
                         if (recoveryId !== null) await recoverySvc.markFilesReplaced(recoveryId);
-                        if (onDisk) filesPutBack = await recoverySvc.recordApply(nodeId, stackName, recoveryId, onDisk, expected);
                         await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
                         composeWritten = true;
                         // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
@@ -1933,7 +1934,7 @@ export class BlueprintService {
                     } else if (previousComposeContent !== null) {
                         try {
                             await fs.writeStackFile(stackName, COMPOSE_FILENAME, previousComposeContent);
-                            if (!recovered && (recoveryId === null || handedOff)) filesPutBack(handedOff);
+                            await filesPutBack(handedOff);
                         } catch (restoreErr) {
                             console.warn(
                                 '[BlueprintService] Failed to restore prior compose for "%s" after apply error: %s',

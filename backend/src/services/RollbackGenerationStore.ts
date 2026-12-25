@@ -14,6 +14,7 @@ import path from 'path';
 import { CryptoService } from './CryptoService';
 import { FileSystemService, isModeApplicationError, type DeclarationSetPublication } from './FileSystemService';
 import { isValidStackName } from '../utils/validation';
+import { PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
 import { sanitizeForLog } from '../utils/safeLog';
 import {
   ROLLBACK_GENERATION_SCHEMA_VERSION,
@@ -1161,6 +1162,16 @@ export class RollbackGenerationStore {
         throw Object.assign(new Error('Symlink escapes stack root'), { code: 'SYMLINK_ESCAPE' });
       }
       return roots;
+    }
+  }
+
+  /** Checksum of the stack's compose file, or null when there is none or it cannot be read. */
+  static async composeFileSha256(nodeId: number, stackName: string): Promise<string | null> {
+    try {
+      return await this.liveFileSha256(nodeId, stackName, PRIMARY_COMPOSE_FILENAME);
+    } catch (error) {
+      console.warn('[RollbackGeneration] Could not read the compose file of %s: %s', sanitizeForLog(stackName), sanitizeForLog((error as Error).message));
+      return null;
     }
   }
 

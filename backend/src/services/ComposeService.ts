@@ -86,6 +86,7 @@ import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/s
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
 import { gitSecretsAreaBase } from './gitops/managedPaths';
+import { RollbackGenerationStore } from './RollbackGenerationStore';
 import {
   PERSISTENT_BIND_REFUSAL,
   PERSISTENT_BIND_UNSAFE,
@@ -2106,18 +2107,19 @@ export class ComposeService {
    * prove that the stack runs. If an earlier run had not finished, this one
    * says nothing about it, so the record is left as it was.
    */
-  private async runPartialCompose(stackName: string, run: () => Promise<void>): Promise<void> {
+  private async runPartialCompose(stackName: string, run: () => Promise<void>, isUp = false): Promise<void> {
     const db = DatabaseService.getInstance();
-    const wasOpen = db.openComposeRun(this.nodeId, stackName);
+    const given = isUp ? await RollbackGenerationStore.composeFileSha256(this.nodeId, stackName) : undefined;
+    const wasOpen = db.openComposeRun(this.nodeId, stackName, given);
     try {
       await run();
     } catch (error) {
       // Refused before Compose was started, so no container was touched.
       const refused = isDataRestoreFenceError(error) || error instanceof ComposeExpansionRefusal;
-      if (refused && !wasOpen) db.closeComposeRun(this.nodeId, stackName, 'other');
+      if (refused && !wasOpen) db.closeComposeRun(this.nodeId, stackName);
       throw error;
     }
-    if (!wasOpen) db.closeComposeRun(this.nodeId, stackName, 'other');
+    if (!wasOpen) db.closeComposeRun(this.nodeId, stackName);
   }
 
   private createContainerCrashError(exitCode: number): Error {
@@ -2845,6 +2847,7 @@ export class ComposeService {
     let gitopsArmed = false;
     let upLease = null as FsWorkLeaseLike | null;
     let composeHandedOff = false;
+    let composeSha256: string | null = null;
 
     try {
       await this.withRegistryAuth(async (env) => {
@@ -2961,7 +2964,8 @@ export class ComposeService {
           // The snapshots are retired further down, once this has provably
           // succeeded.
           await this.supersedeGatesForContainerOp(stackName, 'the stack was redeployed during the observation');
-          DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
+          composeSha256 = await RollbackGenerationStore.composeFileSha256(this.nodeId, stackName);
+          DatabaseService.getInstance().openComposeRun(this.nodeId, stackName, composeSha256);
           composeHandedOff = true;
           await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, upLease);
         } finally {
@@ -2994,7 +2998,7 @@ export class ComposeService {
         }
       }
 
-      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName, 'stack');
+      DatabaseService.getInstance().stackWentThrough(this.nodeId, stackName, composeSha256);
       if (atomic && recoverySvc && recoveryId) {
         if (!recoverySvc.markImmediateVerified(recoveryId)) {
           console.warn(
@@ -3395,7 +3399,9 @@ export class ComposeService {
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
         beforeUp?.();
-        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
+        // The images come from the recovery point, so the file alone does not
+        // tell what this starts. The restore records it once it went through.
+        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName, null);
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
         lease.release();
@@ -3966,6 +3972,7 @@ export class ComposeService {
     // Compose, so there is no deploy to record.
     let gitopsDeploy: ReturnType<ComposeService['beginGitOpsDeploy']> = null;
     let composeHandedOff = false;
+    let composeSha256: string | null = null;
     let upLease: FsWorkLeaseLike | null = null;
 
     // Dynamic import avoids a static cycle (recovery imports getComposeCommandTimeoutMs).
@@ -4098,7 +4105,8 @@ export class ComposeService {
         // Set only once Compose is genuinely about to receive the mutation:
         // reading compose args or resolving registry auth can still fail with
         // the previous workload provably intact.
-        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
+        composeSha256 = await RollbackGenerationStore.composeFileSha256(this.nodeId, stackName);
+        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName, composeSha256);
         composeHandedOff = true;
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, upLease ?? undefined);
       }, sendOutput);
@@ -4124,7 +4132,7 @@ export class ComposeService {
         }
       }
 
-      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName, 'stack');
+      DatabaseService.getInstance().stackWentThrough(this.nodeId, stackName, composeSha256);
       if (!recoverySvc.markImmediateVerified(candidate.id)) {
         console.warn(
           '[ComposeService] Could not CAS immediate_verified for recovery %s',
@@ -4357,7 +4365,7 @@ export class ComposeService {
       const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', serviceName]);
       await this.runPartialCompose(stackName, () => (
         this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs())
-      ));
+      ), true);
     }, sendOutput);
   }
 
@@ -4399,7 +4407,7 @@ export class ComposeService {
         if (beforeUp) await beforeUp();
         await this.runPartialCompose(stackName, () => (
           this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease)
-        ));
+        ), true);
       } finally {
         lease.release();
       }

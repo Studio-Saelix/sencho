@@ -1,38 +1,59 @@
 import type { StackUpdateRecoveryGenerationRow } from '../DatabaseService';
 
-/**
- * Which version the files of a stack are, and whether it runs. It is kept on the
- * last recovery point of the stack, because the point says what ran before.
- *
- * Only what writes the files of a version sets it: a Blueprint apply, a restore,
- * and the capture of a new point, which carries it over. `state` then follows
- * the Compose runs of the stack, whoever starts them
- * (`DatabaseService.openComposeRun` and `closeComposeRun`).
- */
-export interface StackVersion {
+/** A version, and the compose file that is all of it a node gets. */
+export interface VersionFile {
+  /** Null when there is none to name: `fromGit` then tells an Inline version from an unknown one. */
   generationId: string | null;
   artifactSetId: string | null;
+  /** Whether its files are from Git. On the proven version also when files of a forgotten apply from Git can be left. */
   fromGit: boolean;
+  composeSha256: string | null;
+}
+
+/**
+ * The version a stack was last proven to run. It is kept on the last recovery
+ * point of the stack, because the point says what ran before.
+ *
+ * Nothing here is what an operation meant to do. A version is proven when an up
+ * of the whole stack was given its compose file and went through
+ * (`DatabaseService.stackWentThrough`), whoever asked for the up, or when a
+ * restore brought it back. It is named only while its file is still on disk and
+ * no other one has been given to Compose since.
+ */
+export interface StackVersion extends VersionFile {
+  /** Compose was given another file since, or something else than an up of Sencho replaced a container of an unfinished apply. */
+  isReplaced: boolean;
+  /** Whether the point holds what ran before `next`, or without one what runs. */
+  isHeld: boolean;
   /**
-   * What the point holds: this version itself, what ran before it, or something
-   * older still.
+   * What the last apply set out to bring, until an up of the whole stack goes
+   * through. It says nothing about the files on disk. `containers` are the ones
+   * the stack had before.
    */
-  point: 'same' | 'previous' | 'older';
-  /**
-   * `written`: the files are there and nothing has been started since. `started`:
-   * a run has begun and none has gone through. `runs`: one has. `unknown`:
-   * nothing says which version the files are.
-   */
-  state: 'unknown' | 'written' | 'started' | 'runs';
-  /** The version was applied or restored over itself, so it is the one that runs in any state. */
-  isRepeated?: boolean;
-  /** The containers of the stack when the files of the first version that has not gone through since were written. */
-  containers?: string[];
-  /** The generation the Blueprint marker named then. An apply writes its own only at its end. */
-  marker: string | null;
+  next?: VersionFile & { containers: string[] };
+  /** The Blueprint markers this release can have left. Another one means that an earlier release has worked on the stack. */
+  markers: string[];
 }
 
 /** The version recorded on this point, or null on a point of an earlier release. */
 export function stackVersionOf(row: StackUpdateRecoveryGenerationRow | undefined): StackVersion | null {
-  return row?.stack_version ? JSON.parse(row.stack_version) as StackVersion : null;
+  return row?.running_version ? JSON.parse(row.running_version) as StackVersion : null;
+}
+
+/** The record once Compose was given this compose file. */
+export function givenToCompose(version: StackVersion, composeSha256: string | null): StackVersion {
+  return composeSha256 !== null && composeSha256 === version.composeSha256 ? version : { ...version, isReplaced: true };
+}
+
+/** The record once an up of the whole stack that was given this compose file went through. */
+export function wentThrough({ next, ...version }: StackVersion, composeSha256: string | null): StackVersion {
+  if (composeSha256 !== null && next?.composeSha256 === composeSha256) {
+    const { containers: _before, ...brought } = next;
+    return { ...version, ...brought, isReplaced: false, isHeld: false };
+  }
+  if (composeSha256 !== null && version.composeSha256 === composeSha256) {
+    return { ...version, isReplaced: false, isHeld: version.isHeld && !version.isReplaced };
+  }
+  // The file can be an edited one of the apply that is forgotten here.
+  return { ...version, fromGit: version.fromGit || next?.fromGit === true, isReplaced: true, isHeld: false };
 }
