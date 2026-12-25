@@ -61,7 +61,7 @@ On every one of these actions, Sencho:
 
 1. Picks the matching enabled policy by precedence (node-scoped over fleet-wide, stack-pattern over catch-all, then lowest id) on the target node.
 2. If the policy has **Block on deploy** off, lets the deploy proceed and evaluates the post-deploy scan against the policy for alerting.
-3. If **Block on deploy** is on, enumerates the stack's images with `docker compose config --images` and decides, per service, which image the operation will actually run: the registry image for anything the operation pulls, and the installed image for everything else (a digest-pinned reference, a build-only service, or an image Compose will not fetch). A registry image is resolved to its digest for the [platform the service runs](#the-platform-each-service-runs) and scanned as `repo@sha256:<platform digest>`, so a floating tag is evaluated as the image it points at now, in the variant the service will run. An installed image that names a different child than the one the daemon holds for that reference (a service `platform:`, the project's `DOCKER_DEFAULT_PLATFORM`, or a digest pin of a multi-arch index) is read from the registry for that child, addressed by the image's own digest with the platform selector, because the Docker image source Trivy uses always reads the daemon's default child. A scan whose report describes another platform is refused instead of being filed under the requested one, so a child that cannot be read is not replaced by another child's findings; the scan then fails and the evidence setting decides the deploy. Each enabled block condition (known-exploited, fixable, severity threshold) is then evaluated against the scan's non-suppressed findings.
+3. If **Block on deploy** is on, enumerates the stack's images with `docker compose config --images` and decides, per service, which image the operation will actually run: the registry image for anything the operation pulls, and the installed image for everything else (a digest-pinned reference, an [image given by its ID](#images-given-by-their-id), a build-only service, or an image Compose will not fetch). A registry image is resolved to its digest for the [platform the service runs](#the-platform-each-service-runs) and scanned as `repo@sha256:<platform digest>`, so a floating tag is evaluated as the image it points at now, in the variant the service will run. An installed image that names a different child than the one the daemon holds for that reference (a service `platform:`, the project's `DOCKER_DEFAULT_PLATFORM`, or a digest pin of a multi-arch index) is read from the registry for that child, addressed by the image's own digest with the platform selector, because the Docker image source Trivy uses always reads the daemon's default child. A scan whose report describes another platform is refused instead of being filed under the requested one, so a child that cannot be read is not replaced by another child's findings; the scan then fails and the evidence setting decides the deploy. Each enabled block condition (known-exploited, fixable, severity threshold) is then evaluated against the scan's non-suppressed findings.
 4. If no image matches a block condition, the deploy proceeds. A post-deploy drift scan still runs in the background.
 5. If an image reference cannot be read, counts that image as a failed scan. See [Image references that cannot be read](#image-references-that-cannot-be-read).
 6. If the compose file fails to parse, enforcement fails closed: the deploy is rejected with a single synthetic violation labeled `(compose parse error)` so a malformed file cannot slip past the gate.
@@ -97,6 +97,17 @@ An image can take its name from an encrypted value. Sencho names such an image b
 
 Sometimes the text left after Compose fills in the variables is not an image reference Sencho can scan: for example, a variable is empty, so `web:${TAG}` becomes `web:`, or its value holds a space. Sencho scans the other images and treats this one as a failed scan, so [Evidence availability](#evidence-availability) decides: **Scan failed** when you start the operation, or **Candidate not evaluated** for an automatic operation that pulls. Both block by default. The message names the image, or its service for a stack from Git, and says what to do next: correct the image or its variables in the Compose files, or deploy a stack with encrypted files through Git apply.
 
+### Images given by their ID
+
+A service or a `pre_start` hook can name an image by its ID, for example `image: sha256:3f7c1b9d0a2e`, whole or shortened. An ID always means an image the node already holds, because no registry can serve one. Sencho scans that image under its ID and applies the policy to it like any other, on a deploy, an update and every other gated operation.
+
+Sencho counts the image as a failed scan, so [Evidence availability](#evidence-availability) decides, when:
+
+- The node holds no image with that ID. Load the image on the node, or name it by tag or digest.
+- The service's `platform:` or the project's `DOCKER_DEFAULT_PLATFORM` names another platform than the variant the node starts for that ID. Name the image by tag or digest.
+
+With **Honor suppressions in deploy blocks** on, a suppression whose image pattern is a name such as `nginx*` does not cover an image given by its ID. Set the pattern to the ID as the Compose file writes it, or leave it blank.
+
 ### The platform each service runs
 
 An image tag can hold a separate variant for each platform, and the variants can have different findings. Sencho evaluates the variant Docker Compose will run, in this order:
@@ -120,7 +131,7 @@ A block policy can only block on what it managed to find out. When the scanner c
 | Setting | Applies when | Default | Allow | Warn | Block |
 |---|---|---|---|---|---|
 | **Scanner unavailable** | The vulnerability scanner is not installed or not responding on this node. | Allow | Deploy proceeds, with a warning alert once per hour per stack. | Deploy proceeds, with a warning alert. | The deploy is rejected. |
-| **Scan failed** | A scan started for an image and did not finish, or the image reference cannot be read. | Block | Deploy proceeds. | Deploy proceeds, with a warning alert. | The deploy is rejected. |
+| **Scan failed** | A scan started for an image and did not finish, the image reference cannot be read, or the node holds no image with the given ID. | Block | Deploy proceeds. | Deploy proceeds, with a warning alert. | The deploy is rejected. |
 | **Candidate not evaluated** | The image an automatic update, scheduled run, webhook, or Git-managed source would run cannot be evaluated. | Block | The operation proceeds. | The operation proceeds, with a warning alert. | The operation is held. |
 
 Some details worth knowing:
@@ -221,6 +232,9 @@ Neither drift mechanism blocks, stops, or quarantines a running stack automatica
   </Accordion>
   <Accordion title="The block dialog says Sencho could not read the image reference">
     The reference of that image is not valid once its variables are filled in. Check that every variable in the service's `image:` line has a value in the stack's `.env` or [project environment files](/features/environment-guardrails#project-environment-file), and that the tag uses only letters, digits, `.`, `_` and `-` and ends with a letter or a digit. When the message says the stack's files are encrypted, deploy from **Git Source** with **Deploy after apply** instead. See [Image references that cannot be read](#image-references-that-cannot-be-read).
+  </Accordion>
+  <Accordion title="The block dialog says this node holds no image with that ID">
+    The Compose file names the image by its ID, and an ID cannot be pulled. Load the image on this node, for example with `docker load`, or change the `image:` line to a tag or a digest. An ID can differ between nodes, so a stack that runs on several nodes needs a tag or a digest. See [Images given by their ID](#images-given-by-their-id).
   </Accordion>
   <Accordion title="The block dialog names a service instead of an image">
     A row such as `(image of service web)` stands for an image whose name can come from an encrypted value, or whose reference cannot be read in a stack from Git. Find the image in that service's `image:` line and the variables it uses.
