@@ -2114,10 +2114,10 @@ export class ComposeService {
     } catch (error) {
       // Refused before Compose was started, so no container was touched.
       const refused = isDataRestoreFenceError(error) || error instanceof ComposeExpansionRefusal;
-      if (refused && !wasOpen) db.closeComposeRun(this.nodeId, stackName);
+      if (refused && !wasOpen) db.closeComposeRun(this.nodeId, stackName, 'other');
       throw error;
     }
-    if (!wasOpen) db.closeComposeRun(this.nodeId, stackName);
+    if (!wasOpen) db.closeComposeRun(this.nodeId, stackName, 'other');
   }
 
   private createContainerCrashError(exitCode: number): Error {
@@ -2994,7 +2994,7 @@ export class ComposeService {
         }
       }
 
-      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName);
+      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName, 'stack');
       if (atomic && recoverySvc && recoveryId) {
         if (!recoverySvc.markImmediateVerified(recoveryId)) {
           console.warn(
@@ -4124,7 +4124,7 @@ export class ComposeService {
         }
       }
 
-      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName);
+      DatabaseService.getInstance().closeComposeRun(this.nodeId, stackName, 'stack');
       if (!recoverySvc.markImmediateVerified(candidate.id)) {
         console.warn(
           '[ComposeService] Could not CAS immediate_verified for recovery %s',

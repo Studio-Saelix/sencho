@@ -37,7 +37,6 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { isPathWithinBase } from '../utils/validation';
 import {
     BLUEPRINT_MARKER_FILENAME,
-    isMarkerFromGit,
     parseBlueprintMarker,
     type BlueprintMarker,
 } from '../helpers/blueprintMarker';
@@ -252,13 +251,6 @@ export type MarkerRead =
     | { kind: 'missing' }
     | { kind: 'present'; marker: BlueprintMarker }
     | { kind: 'failed'; error: string };
-
-/** Whether the stack was last deployed from the application generation this apply brings. */
-function isSameVersion(onDisk: BlueprintMarker | null, applied: BlueprintMarker): boolean {
-    return onDisk?.generationId !== undefined
-        && onDisk.generationId === applied.generationId
-        && onDisk.applicationId === applied.applicationId;
-}
 
 /** Say in the failure of an apply that nothing was put back and why, and what the operator can do. */
 function noteNothingPutBack(error: unknown, why: string): void {
@@ -1734,7 +1726,7 @@ export class BlueprintService {
                 const recoverySvc = StackUpdateRecoveryService.getInstance();
                 if (options.captureRecovery === true && !createdStack) {
                     const sameComposeFile = previousComposeContent === composeContent;
-                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, { sameComposeFile });
+                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, { onDisk, brings: expected, sameComposeFile });
                     if (unfinished) {
                         // An earlier apply of this rollout never finished and
                         // its point is the current one. This apply takes it up
@@ -1744,21 +1736,15 @@ export class BlueprintService {
                             recoveryId = unfinished.id;
                             handedOff = true;
                             tookUpUnfinished = true;
-                            if (!recoverySvc.resumeUnfinished(unfinished.id)) {
-                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
-                            }
+                            recoverySvc.resumeUnfinished(unfinished.id);
                         };
                     } else {
-                        // The version the node already has, with nothing to
-                        // write: the earlier point stays the current one. From
-                        // a rollback until the next apply the marker names the
-                        // version that was left, so it says nothing about what
-                        // runs.
-                        const current = recoverySvc.getCurrent(nodeId, stackName);
-                        reapplies = isSameVersion(onDisk, expected)
-                            && sameComposeFile
-                            && current !== undefined
-                            && !await recoverySvc.holdsWhatRuns(current)
+                        // The version the node already runs, with nothing to
+                        // write: the earlier point stays the current one.
+                        reapplies = sameComposeFile
+                            && onDisk !== null
+                            && recoverySvc.getCurrent(nodeId, stackName) !== undefined
+                            && await recoverySvc.runsVersion(nodeId, stackName, onDisk, expected)
                             && !await fs.hasAlternateRootComposeFiles(stackName);
                         // The capture reports what Compose says about the
                         // project it finds, so that project is checked first.
@@ -1802,20 +1788,13 @@ export class BlueprintService {
                         }
                     }
                 }
-                let begun: string | null = null;
-                if (options.captureRecovery !== true && onDisk && isMarkerFromGit(onDisk)) {
-                    begun = await recoverySvc.beginApplyWithoutPoint(nodeId, stackName, {
-                        version: expected.generationId, isMarkerVersion: isSameVersion(onDisk, expected),
-                    });
-                    handOffRecovery = () => {
-                        handedOff = true;
-                        if (begun !== null) recoverySvc.markReconciling(begun);
-                    };
-                }
+                if (onDisk) handOffRecovery ??= () => { handedOff = true; };
+                let filesPutBack: (started: boolean) => void = () => undefined;
                 let composeWritten = false;
                 try {
                     if (!reapplies) {
                         if (recoveryId !== null) await recoverySvc.markFilesReplaced(recoveryId);
+                        if (onDisk) filesPutBack = await recoverySvc.recordApply(nodeId, stackName, recoveryId, onDisk, expected);
                         await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
                         composeWritten = true;
                         // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
@@ -1868,8 +1847,7 @@ export class BlueprintService {
                     // verified then leaves an unfinished apply, which a repeat
                     // takes up, and not a finished one under the old marker.
                     await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
-                    if (!isMarkerFromGit(expected)) await recoverySvc.markProjectReplaced(nodeId, stackName);
-                    await recoverySvc.settleAfterApply(nodeId, stackName);
+                    recoverySvc.settleAfterApply(nodeId, stackName);
                     if (reapplies && recoveryId !== null) await this.settleUnusedRecovery(recoveryId, nodeId, stackName, true);
                 } catch (err) {
                     // An apply that fails once Compose may have started
@@ -1880,6 +1858,7 @@ export class BlueprintService {
                     // cannot complete is logged and the original failure still
                     // surfaces.
                     let filesBack = !composeWritten;
+                    let recovered = false;
                     // An apply that wrote no file has none to put back.
                     if (reapplies) previousComposeContent = null;
                     // Files someone changed after the capture are not
@@ -1900,7 +1879,7 @@ export class BlueprintService {
                             // restore's up names refuses it before any file
                             // moves (compensateWithCandidate asks).
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                            const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
+                            recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
                                 async (overridePath, invocation, overlay) => {
                                     await ComposeService.getInstance(nodeId)
@@ -1950,7 +1929,7 @@ export class BlueprintService {
                     } else if (previousComposeContent !== null) {
                         try {
                             await fs.writeStackFile(stackName, COMPOSE_FILENAME, previousComposeContent);
-                            if (begun !== null && !handedOff) recoverySvc.cancelApplyWithoutPoint(begun);
+                            if (!recovered && (recoveryId === null || handedOff)) filesPutBack(handedOff);
                         } catch (restoreErr) {
                             console.warn(
                                 '[BlueprintService] Failed to restore prior compose for "%s" after apply error: %s',

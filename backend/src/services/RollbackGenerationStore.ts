@@ -32,15 +32,7 @@ const GENERATION_JSON = 'generation.json';
 const FILES_DIR = 'files';
 const PRE_RESTORE_DIR = 'pre-restore';
 const RESTORE_INTENT_FILE = 'restore-intent.json';
-
-/**
- * What is recorded in a captured generation. `files-replaced`: the operation
- * that captured it replaces the captured files, so if the process stops before
- * the operation settles, the generation may hold the only copy of them.
- * `marker-outdated`: the Blueprint marker on the node did not name the version
- * that was captured.
- */
-export type GenerationMark = 'files-replaced' | 'marker-outdated' | 'project-replaced';
+const FILES_REPLACED_FILE = 'files-replaced';
 
 /**
  * Declaration-set brackets of restore transactions that have rewritten the
@@ -968,12 +960,16 @@ export class RollbackGenerationStore {
     }
   }
 
-  /** Record a mark durably on this generation, before the operation goes on. */
-  static async writeMark(nodeId: number, stackName: string, generationId: string, mark: GenerationMark): Promise<void> {
+  /**
+   * Record, before it writes the first one, that an operation replaces the
+   * files this generation captured. If the process stops before the operation
+   * settles, it says the generation may hold the only copy of them.
+   */
+  static async markFilesReplaced(nodeId: number, stackName: string, generationId: string): Promise<void> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
     const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
-    const markPath = path.resolve(genResolved, mark);
+    const markPath = path.resolve(genResolved, FILES_REPLACED_FILE);
     // Inline barrier at the mark write sink.
     if (!markPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
@@ -981,31 +977,12 @@ export class RollbackGenerationStore {
     await fsPromises.writeFile(markPath, '', { flush: true });
   }
 
-  /** Take back a mark. Returns whether there was one. */
-  static async clearMark(nodeId: number, stackName: string, generationId: string, mark: GenerationMark): Promise<boolean> {
+  /** Whether `markFilesReplaced` was recorded for this generation. */
+  static async hasFilesReplaced(nodeId: number, stackName: string, generationId: string): Promise<boolean> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
     const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
-    const markPath = path.resolve(genResolved, mark);
-    // Inline barrier at the mark delete sink.
-    if (!markPath.startsWith(genResolved + path.sep)) {
-      throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
-    }
-    try {
-      await fsPromises.rm(markPath);
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
-      throw e;
-    }
-  }
-
-  /** Whether this mark was recorded on this generation. */
-  static async hasMark(nodeId: number, stackName: string, generationId: string, mark: GenerationMark): Promise<boolean> {
-    assertSafeStackName(stackName);
-    assertSafeGenerationId(generationId);
-    const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
-    const markPath = path.resolve(genResolved, mark);
+    const markPath = path.resolve(genResolved, FILES_REPLACED_FILE);
     // Inline barrier at the mark read sink.
     if (!markPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });

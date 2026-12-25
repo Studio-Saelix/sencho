@@ -6,9 +6,9 @@ function refusal(message: string): Error {
 }
 
 /**
- * The stack is between two versions, although all of it can run: a deploy by
- * hand does not complete a rollout that was cut short. Also answers a snapshot
- * restore, so it does not speak of a backup.
+ * The files of another version were written and no up of the whole stack has gone
+ * through since, although all of it can run. Also answers a snapshot restore, so
+ * it does not speak of a backup.
  */
 export function unfinishedStackError(stackName: string): Error {
   return refusal(

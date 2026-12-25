@@ -30,6 +30,7 @@ import { PLACEMENT_POLICY_REASONS } from './gitops/placementPolicy';
 import type { DismissalMode } from './findingDismissals/types';
 import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
 import { applyApiTokenNodeAdministrationColumn } from './apiTokenNodeAdministration';
+import { stackVersionOf, type StackVersion } from './gitops/stackVersion';
 
 export type { SnapshotFileReadResult } from '../helpers/snapshotFileDecrypt';
 export type { RollbackOperationKind } from '../types/rollbackGeneration';
@@ -477,6 +478,8 @@ export interface StackUpdateRecoveryGenerationRow {
      * version. Null on points of earlier releases. Read it with `isPointFromGit`.
      */
     from_git?: number | null;
+    /** Which version the stack has since this point, as JSON. Read it with `stackVersionOf`. */
+    stack_version?: string | null;
 }
 
 /** Durable cleanup tombstone for stack/node deletion artifact sweep. */
@@ -4270,6 +4273,7 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_artifact_set_id', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_source_acceptance_ref', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'from_git', 'INTEGER');
+        this.tryAddColumn('stack_update_recovery_generations', 'stack_version', 'TEXT');
     }
 
     private migrateGitOpsPauseOrigin(): void {
@@ -6808,8 +6812,8 @@ stmt.run('gitops_schema_version', '1');
                 operation_kind, override_path, services_json, health_gate_id, gate_retain_until,
                 artifact_expires_at, operation_lease_expires_at, created_at, updated_at,
                 created_by, artifacts_retired, gitops_generation_id, gitops_artifact_set_id,
-                gitops_source_acceptance_ref, from_git
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                gitops_source_acceptance_ref, from_git, stack_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             row.id, row.node_id, row.stack_name, row.status, row.phase, row.is_current,
             row.backup_slot_id, row.content_path ?? null, row.operation_kind ?? null,
@@ -6817,7 +6821,7 @@ stmt.run('gitops_schema_version', '1');
             row.gate_retain_until, row.artifact_expires_at, row.operation_lease_expires_at,
             row.created_at, row.updated_at, row.created_by, row.artifacts_retired ?? 0,
             row.gitops_generation_id ?? null, row.gitops_artifact_set_id ?? null,
-            row.gitops_source_acceptance_ref ?? null, row.from_git ?? null,
+            row.gitops_source_acceptance_ref ?? null, row.from_git ?? null, row.stack_version ?? null,
         );
     }
 
@@ -6828,6 +6832,15 @@ stmt.run('gitops_schema_version', '1');
     public getCurrentStackUpdateRecovery(nodeId: number, stackName: string): StackUpdateRecoveryGenerationRow | undefined {
         return this.db.prepare(
             'SELECT * FROM stack_update_recovery_generations WHERE node_id = ? AND stack_name = ? AND is_current = 1 LIMIT 1'
+        ).get(nodeId, stackName) as StackUpdateRecoveryGenerationRow | undefined;
+    }
+
+    /** The point the stack took last, also when its protection was released since. */
+    public getLastStackUpdateRecovery(nodeId: number, stackName: string): StackUpdateRecoveryGenerationRow | undefined {
+        return this.db.prepare(
+            `SELECT * FROM stack_update_recovery_generations
+             WHERE node_id = ? AND stack_name = ? AND status NOT IN ('candidate', 'abandoned')
+             ORDER BY is_current DESC, created_at DESC LIMIT 1`
         ).get(nodeId, stackName) as StackUpdateRecoveryGenerationRow | undefined;
     }
 
@@ -6848,7 +6861,7 @@ stmt.run('gitops_schema_version', '1');
         patch: Partial<Pick<StackUpdateRecoveryGenerationRow,
             'status' | 'phase' | 'is_current' | 'override_path' | 'health_gate_id' |
             'gate_retain_until' | 'artifact_expires_at' | 'operation_lease_expires_at' | 'services_json' |
-            'content_path' | 'operation_kind'>>,
+            'content_path' | 'operation_kind' | 'stack_version'>>,
     ): void {
         const keys = Object.keys(patch) as Array<keyof typeof patch>;
         if (keys.length === 0) return;
@@ -7134,10 +7147,14 @@ stmt.run('gitops_schema_version', '1');
      * was cut short or failed. By itself that says nothing about how the stack
      * is now: it only means that a service that is down may be down because of
      * that run. Returns whether an earlier run had left it open.
+     *
+     * Every run Sencho starts passes here, so this is also where a version whose
+     * files were only written counts as started.
      */
     public openComposeRun(nodeId: number, stackName: string): boolean {
         const wasOpen = this.isComposeRunOpen(nodeId, stackName);
         if (!wasOpen) this.setSystemState(composeRunKey(nodeId, stackName), String(Date.now()));
+        this.moveStackVersion(nodeId, stackName, ['written'], 'started');
         return wasOpen;
     }
 
@@ -7145,8 +7162,20 @@ stmt.run('gitops_schema_version', '1');
         return this.getSystemState(composeRunKey(nodeId, stackName)) !== null;
     }
 
-    public closeComposeRun(nodeId: number, stackName: string): void {
+    /** `stack`: an up of the whole stack has gone through, so the version its files are is the one that runs. */
+    public closeComposeRun(nodeId: number, stackName: string, wentThrough: 'stack' | 'other'): void {
         this.db.prepare('DELETE FROM system_state WHERE key = ?').run(composeRunKey(nodeId, stackName));
+        if (wentThrough === 'stack') this.moveStackVersion(nodeId, stackName, ['written', 'started'], 'runs');
+    }
+
+    private moveStackVersion(
+        nodeId: number, stackName: string, from: StackVersion['state'][], to: StackVersion['state'],
+    ): void {
+        const last = this.getLastStackUpdateRecovery(nodeId, stackName);
+        const version = stackVersionOf(last);
+        if (last && version && from.includes(version.state)) {
+            this.updateStackUpdateRecoveryGeneration(last.id, { stack_version: JSON.stringify({ ...version, state: to }) });
+        }
     }
 
     public insertCleanupPending(row: StackUpdateCleanupPendingRow): void {
@@ -7216,7 +7245,7 @@ stmt.run('gitops_schema_version', '1');
                 "UPDATE stack_update_cleanup_pending SET status = 'ready', updated_at = ? WHERE id = ? AND status = 'prepared'"
             ).run(Date.now(), intentId);
             this.deleteStackUpdateRecoveryGenerations(nodeId, stackName);
-            this.closeComposeRun(nodeId, stackName);
+            this.closeComposeRun(nodeId, stackName, 'other');
             this.deleteServiceUpdateRecoveries(nodeId, stackName);
             this.deleteStackDecryptOverlays(nodeId, stackName);
             return true;
