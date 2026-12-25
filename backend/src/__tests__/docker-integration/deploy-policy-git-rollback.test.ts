@@ -249,18 +249,25 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
   });
 
   it.each([
-    ['an image reference that cannot be read', `${WEB}  job:\n    image: job:\${TAG}\n    profiles: [extra]\n`, { COMPOSE_PROFILES: 'extra', TAG: 'two words' }],
-    ['files Compose cannot read', `${WEB}  job:\n    image: job:1\n    profiles: [extra]\n    depends_on: [missing]\n`, { COMPOSE_PROFILES: 'extra', TAG: 'two words' }],
-  ])('follows the Scan failed setting for %s', async (_name, services, values) => {
+    ['an image reference that cannot be read', `${WEB}  job:\n    image: job:\${TAG}\n    profiles: [extra]\n`, { COMPOSE_PROFILES: 'extra', TAG: 'two words' },
+      'could not read the image reference, so the image was not scanned. Check the image', 'the reference of (image of service job) could not be read'],
+    ['files Compose cannot read', `${WEB}  job:\n    image: job:1\n    profiles: [extra]\n    depends_on: [missing]\n`, { COMPOSE_PROFILES: 'extra', TAG: 'two words' },
+      'could not read the Compose project of this version, so its images were not scanned. Try again', 'the Compose project of this version could not be read'],
+  ])('follows the Scan failed setting for %s', async (_name, services, values, says, warns) => {
+    const { NotificationService } = await import('../../services/NotificationService');
+    const alerts = vi.spyOn(NotificationService.getInstance(), 'dispatchAlert');
     const point = await rollbackPoint(services, values);
     const refused = await rollback(point);
     expect(refused).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect((refused as Error).message).toContain(says);
+    expect((refused as Error).message.match(/Sencho could not read/g)).toHaveLength(1);
     await expectNothingMoved(point);
     (await db()).updateGlobalSetting('security_scan_failure', 'warn');
     const reported: AllowedPolicyEvidence[] = [];
     expect(await rollback(point, { onAllowed: (evidence) => reported.push(evidence) })).toEqual({ rolledBack: true });
     expect(ups).toHaveLength(1);
     expect(reported.at(-1)?.evidence.outcome).toBe('warn');
+    expect(alerts.mock.calls.map(([, , message]) => message).join('\n')).toContain(warns);
     expect(JSON.stringify([(refused as Error).message, reported])).not.toContain('two words');
     expect(await stored()).not.toContain('two words');
     expect(logged.join('\n')).not.toContain('two words');

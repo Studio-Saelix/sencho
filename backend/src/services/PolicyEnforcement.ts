@@ -41,6 +41,7 @@ import {
     NODE_WIDE_EVIDENCE_TARGET,
     summarizeEvidenceApplications,
     UNREADABLE_IMAGE_REFERENCE,
+    UNREADABLE_PROJECT,
     type EvidenceAvailabilityOutcome,
     type EvidenceGateDecision,
     type EvidenceRuleApplication,
@@ -1880,9 +1881,10 @@ async function evaluateNamedImageRefs(
             const target = fromGit && imageRef === ref
                 ? imageNamesByService([ref], platforms && !('failure' in platforms) ? platforms : null).get(ref) ?? imageRef
                 : imageRef;
+            const unread = ref === UNREAD_CANDIDATE;
             const reason = captured
                 ? 'Not a valid image reference, so no scan was attempted'
-                : await unreadableReferenceReason(stackName, nodeId, fromGit, opts.imageNames !== undefined);
+                : unread ? UNREADABLE_PROJECT : await unreadableReferenceReason(stackName, nodeId, fromGit, opts.imageNames !== undefined);
             evidenceRecords.push({
                 source: 'vulnerability_scan',
                 state: 'not_evaluated',
@@ -1903,7 +1905,9 @@ async function evaluateNamedImageRefs(
                 target,
             });
             if (rule.outcome === 'warn' && opts.recordAllowedEvidence !== false) {
-                notifyEvidenceWarningOnce(nodeId, stackName, rule.key, `the reference of ${target} could not be read`);
+                notifyEvidenceWarningOnce(nodeId, stackName, rule.key, unread
+                    ? 'the Compose project of this version could not be read'
+                    : `the reference of ${target} could not be read`);
             }
             if (rule.outcome === 'block') violations.push(unavailableViolation(target, reason));
             continue;

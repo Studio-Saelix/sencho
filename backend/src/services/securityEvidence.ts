@@ -86,6 +86,9 @@ export const NODE_WIDE_EVIDENCE_TARGET = '(node)';
  */
 export const UNREADABLE_IMAGE_REFERENCE = 'Sencho could not read the image reference, so the image was not scanned.';
 
+/** The same for a version from Git whose project does not render, so no image of it is known. */
+export const UNREADABLE_PROJECT = 'Sencho could not read the Compose project of this version, so its images were not scanned. Try again, or apply another version from Git Source.';
+
 /** What an operator-configured rule decided to do about one evidence state. */
 export type EvidenceAvailabilityOutcome = 'allow' | 'warn' | 'block';
 

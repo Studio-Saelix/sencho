@@ -21,7 +21,7 @@ import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry'
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
-import { NODE_WIDE_EVIDENCE_TARGET, UNREADABLE_IMAGE_REFERENCE, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
+import { NODE_WIDE_EVIDENCE_TARGET, UNREADABLE_IMAGE_REFERENCE, UNREADABLE_PROJECT, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
 
 export { allowedPolicyEvidence, type AllowedPolicyEvidence };
 
@@ -116,7 +116,8 @@ export function describePolicyBlock(
   const block = describeBlock(policy, violations, action, evidence);
   // Unlike a failed scan, which is tried again, this stays until the operator
   // acts, so the message says on what.
-  const causes = new Set(violations.flatMap(({ error }) => (error?.startsWith(UNREADABLE_IMAGE_REFERENCE) ? [error] : [])));
+  const causes = new Set(violations.flatMap(({ error }) =>
+    (error === UNREADABLE_PROJECT || error?.startsWith(UNREADABLE_IMAGE_REFERENCE) ? [error] : [])));
   return causes.size > 0 ? `${block}. ${[...causes].join(' ')}` : block;
 }
 
