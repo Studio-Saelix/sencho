@@ -147,23 +147,34 @@ A rollout can bring a node the version it already runs, because you authorized t
 
 If such a rollout fails, Sencho puts back what ran just before it, and the previous version stays available. The one state it cannot put back is a service whose containers run two different images, which an earlier operation can leave when it is cut short. The failure then says that nothing was put back.
 
+If a rollout of the running version is cut short after Compose had stopped or removed a service, and the repeat fails, that service stays down: Sencho cannot tell it from a service that someone stopped. Send the version again when the cause is fixed, or use the stack's **Rollback**.
+
 If a rollout is cut short on the node, the recovery generation of the version before it stays when you send the same version again. A new version with the same Compose file counts as the same version here, for example when only the image behind a tag such as `latest` changed. **Rollback** then goes back past both of them. The recovery generation also stays when a rollout fails and the automatic restore of the previous version fails too, unless one of these applies, in which case the next rollout captures what is on the node:
 
 - A container of the stack runs again, and it has another image or a file of the project was edited.
+- Someone started a service that was stopped before the rollout.
 - The rollout that failed came after another version that was cut short.
 
-If the version you send again fails, Sencho puts back what ran just before it. If nothing changed since the rollout was cut short, that is the previous version. If a container of the new version already ran, or someone updated or started a service in the meantime, that state comes back, with the files as they were then. If nothing ran, or one service had containers of two different images, the previous version is restored instead. In each case the recovery generation stays, and **Roll back rollout** goes to the version it names.
+If the version you send again fails, Sencho restores the previous version as a whole, with its Compose file and every service, when nobody edited another file of the project since and one of these applies:
 
-It also stays when you roll out another version, if no container was created in between and the recovery generation names its application generation. What happens to an edited file depends on whether Compose had started when the rollout was cut short:
+- No container was started since the rollout was cut short. A service that was stopped or removed in the meantime, by Compose or by someone, comes back too.
+- Compose had not started when the rollout was cut short, and a container that ran before it still runs. A service that someone started, updated, or replaced by hand after that goes back to how it was before the rollout.
+- Nothing runs, or one service has containers of two different images.
 
-- **Compose had not started.** The recovery generation stays. The next rollout overwrites an edited Compose file, and going back replaces the other edited files, such as `.env`. The project already has the Compose file of the rollout that was cut short. If someone starts a stopped service then and the next rollout fails, the service runs again and that Compose file stays.
-- **Compose had started.** If a file was edited since, the Compose file included, the next rollout of another version first captures what is on the node then. It does so too if a container was created, for example when a **Deploy**, a deploy by label, or a scheduled one brings the version that was cut short.
+In every other case Sencho puts back what ran just before you sent the version again, with the files as they were then. That happens when a container of the new version already ran, when someone updated or started a service after Compose had started, and when a file such as `.env` was edited since. The project then has the Compose file of the new version. A service that still ran the previous version keeps its image but starts with that Compose file, and a service that the new version no longer has is removed. If putting this state back fails too, an image that ran only since the rollout was cut short is in no recovery generation.
+
+In each case the recovery generation stays, and **Roll back rollout** goes to the version it names.
+
+It also stays when you roll out another version, if no container that was started in between runs and the recovery generation names its application generation. What else counts depends on whether Compose had started when the rollout was cut short:
+
+- **Compose had not started.** The recovery generation also stays when someone started, updated, or replaced a service by hand, as long as a container that ran before the rollout still runs. Going back returns that service to how it was before the rollout. The next rollout overwrites an edited Compose file, and going back replaces the other edited files, such as `.env`.
+- **Compose had started.** If a file was edited since, the Compose file included, the next rollout of another version first captures what is on the node then. It does so too if a container that was created since runs, for example when a **Deploy**, a deploy by label, or a scheduled one brings the version that was cut short.
 
 If someone put a second Compose file next to the project's own, such as `docker-compose.yml`, the next rollout captures the project first, because it removes that file.
 
 In each of these cases the recovery generation stays only if it holds what ran just before the rollout that did not finish. A recovery generation of the same version can be older than that: its image was updated since, or a service that was stopped at the capture was started. The next rollout then captures what runs now. Starting a stopped service after the rollout that did not finish can also make the next rollout of another version capture what runs then, and the earlier version can no longer be restored.
 
-If a rollout of another version that kept such a recovery generation fails, or a repeat for which nothing ran, Sencho puts the previous version back only if nobody changed the project's files in the meantime. If someone did, for example in `.env`, Sencho leaves the files as they are, reports the failure and keeps the recovery generation. Use the stack's **Rollback** to go back to it.
+If a rollout of another version that kept such a recovery generation fails, or a repeat for which nothing ran or one service had containers of two images, Sencho puts the previous version back only if nobody changed the project's files in the meantime. If someone did, for example in `.env`, Sencho leaves the files as they are, reports the failure and keeps the recovery generation. Use the stack's **Rollback** to go back to it.
 
 A recovery generation names an application generation only when the node itself has recorded that this version runs. What the control instance or the marker file in the project says is not enough. The node writes the record when a rollout, deploy, update, or drift repair of the whole stack goes through with the Compose file of the version, however it was started, and when a **Rollback** restores the version. The record counts while the Compose file is still the same and the stack has no container that was created in another way. A recovery generation names none in these cases:
 

@@ -65,7 +65,7 @@ From 0.100.0, each node records which version of a Git-managed Blueprint it runs
 
 To have rollback by version available for your next change, authorize the version that runs now once more after you upgrade the node. If nothing in the project changed, including `.env`, no container is replaced.
 
-When a rollout was cut short and you send the same version again, the node now keeps the recovery generation of the version before it. If the repeat fails, the node puts back what ran just before the repeat, which can be the new version, and **Roll back rollout** restores the earlier one. See [After an update from an earlier release](/features/git-managed-blueprints#after-an-update-from-an-earlier-release).
+When a rollout was cut short and you send the same version again, the node now keeps the recovery generation of the version before it. **Roll back rollout** restores that version when the node's record proves it. See [After an update from an earlier release](/features/git-managed-blueprints#after-an-update-from-an-earlier-release). If the repeat fails, the node puts back the earlier version, or what ran just before the repeat, for example when a container of the new version already ran.
 
 ### Scheduled retention on the control instance
 
