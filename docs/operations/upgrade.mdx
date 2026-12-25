@@ -63,7 +63,9 @@ The preview names each node that Apply cannot redeploy yet, with what to fix: a 
 
 From 0.100.0, each node records which version of a Git-managed Blueprint it runs, and **Roll back rollout** restores a node only when that record proves the version. Nothing was recorded before the upgrade, so **Roll back rollout** refuses the recovery generations captured before the upgrade and the one the first rollout after the upgrade captures. For the same reason, a **Roll back** health policy holds that first rollout instead of restoring the previous version. The stack's own **Rollback** works throughout.
 
-To have rollback by version available for your next change, authorize the version that runs now once more after you upgrade the node. If nothing in the project changed, including `.env`, no container is replaced. See [After an update from an earlier release](/features/git-managed-blueprints#after-an-update-from-an-earlier-release).
+To have rollback by version available for your next change, authorize the version that runs now once more after you upgrade the node. If nothing in the project changed, including `.env`, no container is replaced.
+
+When a rollout was cut short and you send the same version again, the node now keeps the recovery generation of the version before it. If the repeat fails, the node puts back what ran just before the repeat, which can be the new version, and **Roll back rollout** restores the earlier one. See [After an update from an earlier release](/features/git-managed-blueprints#after-an-update-from-an-earlier-release).
 
 ### Scheduled retention on the control instance
 
