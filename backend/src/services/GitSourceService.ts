@@ -94,6 +94,8 @@ import { cleanupUnclaimedManagedRoot, removeOperationOwnedPaths } from './gitops
 import { managedAreaBase } from './gitops/managedPaths';
 import { getRegistryDeliveryContext, getRegistryDeliveryLockContext } from '../helpers/registryDeliveryContext';
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
+import { ownEnvFiles } from '../helpers/ownEnvFiles';
+import { RepoTree } from '../helpers/repoTree';
 import { runDockerCompose as spawnDockerCompose } from '../helpers/dockerComposeRunner';
 import { gitProjectReads, hostFileFailure, UNREAD_PROJECT, type ProjectReads } from '../helpers/gitComposeOutput';
 import { prepareComposeAdmission, type FsWorkLeaseLike } from '../helpers/composeArgvFence';
@@ -773,59 +775,46 @@ export function isLfsPointer(content: string): boolean {
  * warn the caller that any paths inside submodule directories will be
  * empty at deploy time.
  */
-async function hasSubmodules(dir: string): Promise<boolean> {
-    try {
-        const stat = await fsPromises.stat(path.join(dir, '.gitmodules'));
-        return stat.isFile() && stat.size > 0;
-    } catch {
-        return false;
-    }
+function hasSubmodules(dir: string): boolean {
+    const found = new RepoTree(dir).lookup('.gitmodules', { followLast: true });
+    // One that is there but cannot be looked up still says the repository has them.
+    if (found.kind !== 'found') return found.kind !== 'missing';
+    return found.stat.isFile() && found.stat.size > 0;
 }
 
 async function readRepoFile(rootDir: string, relPath: string, label: string): Promise<string> {
-    const root = path.resolve(rootDir);
     const safeRel = relPath.split('/').map(s => path.basename(s)).join('/');
-    const abs = path.resolve(root, safeRel);
-    if (!isPathWithinBase(abs, root)) {
-        throw new GitSourceError('FILE_NOT_FOUND', `${label} resolves outside the repository.`);
+    const tree = new RepoTree(rootDir);
+    if (!tree.contains(safeRel)) {
+        throw new GitSourceError('FILE_NOT_FOUND', `${label} ${relPath} resolves outside the repository.`);
     }
-
-    let stat;
-    try {
-        stat = await fsPromises.lstat(abs);
-    } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+    const found = tree.lookup(safeRel, { followLast: false });
+    switch (found.kind) {
+        case 'missing':
             throw new GitSourceError('FILE_NOT_FOUND', `File not found in repository: ${relPath}`);
-        }
-        throw new GitSourceError('GIT_ERROR', scrubCredentials((e as Error).message));
+        case 'link':
+            throw new GitSourceError('FILE_NOT_FOUND', `${label} cannot be a symbolic link.`);
+        case 'outside':
+            throw new GitSourceError('FILE_NOT_FOUND', `${label} ${relPath} goes through a symbolic link that leaves the repository.`);
+        case 'git-meta':
+            throw new GitSourceError('FILE_NOT_FOUND', `${label} ${relPath} cannot target the .git metadata directory.`);
+        case 'unreadable':
+            throw new GitSourceError('GIT_ERROR', `${label} ${relPath} could not be read.`);
     }
-    if (stat.isSymbolicLink()) {
-        throw new GitSourceError('FILE_NOT_FOUND', `${label} cannot be a symbolic link.`);
+    if (!found.stat.isFile()) {
+        throw new GitSourceError('GIT_ERROR', `${label} ${relPath} is not a regular file.`);
     }
     // Bound the in-memory read. The clone byte cap only limits the total
     // on-disk workspace, not any single file within it, so reject an
     // oversized compose/env file before reading it into a string.
-    if (stat.size > MAX_REPO_FILE_BYTES) {
-        throw new GitSourceError('GIT_ERROR', `${label} is too large (${formatBytes(stat.size)}); the maximum is ${formatBytes(MAX_REPO_FILE_BYTES)}.`);
+    if (found.stat.size > MAX_REPO_FILE_BYTES) {
+        throw new GitSourceError('GIT_ERROR', `${label} is too large (${formatBytes(found.stat.size)}); the maximum is ${formatBytes(MAX_REPO_FILE_BYTES)}.`);
     }
-
-    let real;
     try {
-        real = await fsPromises.realpath(abs);
+        return (await tree.read(found)).toString('utf-8');
     } catch (e) {
-        throw new GitSourceError('GIT_ERROR', scrubCredentials((e as Error).message));
-    }
-    if (!isPathWithinBase(real, root)) {
-        throw new GitSourceError('FILE_NOT_FOUND', `${label} resolves outside the repository.`);
-    }
-
-    try {
-        return await fsPromises.readFile(real, 'utf-8');
-    } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-            throw new GitSourceError('FILE_NOT_FOUND', `File not found in repository: ${relPath}`);
-        }
-        throw new GitSourceError('GIT_ERROR', scrubCredentials((e as Error).message));
+        console.error('[GitSource] Could not read %s from the clone: %s', sanitizeForLog(relPath), sanitizeForLog((e as Error).message));
+        throw new GitSourceError('GIT_ERROR', `${label} ${relPath} could not be read.`);
     }
 }
 
@@ -1700,7 +1689,7 @@ export class GitSourceService {
             // with --no-recurse-submodules, so any path that lives inside a
             // submodule directory will be empty after apply. Users need to know.
             const warnings: string[] = [];
-            if (await hasSubmodules(fetched.dir)) {
+            if (hasSubmodules(fetched.dir)) {
                 console.warn(`[GitSource] Submodules detected in ${repoHost(repoUrl)}; contents not cloned.`);
                 warnings.push(SUBMODULE_WARNING);
             }
@@ -2001,10 +1990,10 @@ export class GitSourceService {
         const applicationId = GitOpsStore.getInstance().getLiveDirectApplication(stackName)?.id ?? stackName;
         const policy = getEncryptedSourcePolicy(stackName);
         const classified = await classifyInventoryEncryption(cloneDir, inventory.inputs);
-        if (classified.composeRefusals.length > 0) {
+        if (classified.refusals.length > 0) {
             throw new GitSourceError(
                 'GIT_ERROR',
-                classified.composeRefusals.map((r) => r.reason).join('; '),
+                classified.refusals.map((r) => r.reason).join('; '),
             );
         }
         inventory.inputs = classified.inputs;
@@ -2142,7 +2131,7 @@ export class GitSourceService {
         const discovery = ComposeInputDiscoveryService.getInstance();
         const settingRefusal = await discovery.composeFileVariableRefusal(candidateAbs, localFiles, contextDir, envFiles);
         if (settingRefusal !== null) return { ok: false, error: settingRefusal, whenDecrypted: settingRefusal };
-        const { refusal, hostFileKeys } = await discovery.checkStagedProject(candidateAbs, localFiles, contextDir);
+        const { refusal, hostFileKeys } = await discovery.checkStagedProject(candidateAbs, localFiles, contextDir, ownEnvFiles(nodeId, stackName));
         if (refusal !== null) return { ok: false, error: refusal, whenDecrypted: WITHHELD_STAGED_REFUSAL };
         return { ok: true, args, hostFileKeys };
     }
@@ -2156,9 +2145,12 @@ export class GitSourceService {
         syncEnv: boolean,
         validationRoot?: string,
     ): Promise<{ ok: boolean; error?: string; whenDecrypted?: string }> {
-        const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
         const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
-        const candidateAbs = validationRoot ?? path.join(dataDir, 'git-managed', String(nodeId), stackName, candidateRelPath);
+        const managedRoot = path.resolve(stackManagedRoot(stackName));
+        const stagedAbs = path.resolve(managedRoot, candidateRelPath);
+        // Inline barrier ahead of the reads below (CodeQL path-injection).
+        if (!stagedAbs.startsWith(managedRoot + path.sep)) return { ok: false, error: 'Invalid candidate path' };
+        const candidateAbs = validationRoot ?? stagedAbs;
         const invocation = await this.candidateInvocation(stackName, candidateAbs, composePaths, contextDir, syncEnv);
         if (!invocation.ok) return invocation;
         const { hostFileKeys } = invocation;
@@ -2374,7 +2366,7 @@ export class GitSourceService {
             if (!stackDir.startsWith(composeDir + path.sep) || !primary.startsWith(composeDir + path.sep)) return everything;
             await fsPromises.access(primary);
             if (await discovery.composeFileVariableRefusal(stackDir, files, contextDir, envFiles) !== null) return everything;
-            const { refusal, ...reads } = await discovery.checkStagedProject(stackDir, files, contextDir);
+            const { refusal, ...reads } = await discovery.checkStagedProject(stackDir, files, contextDir, ownEnvFiles(nodeId, stackName));
             return refusal === null ? reads : everything;
         } catch (err) {
             console.warn(
@@ -5902,10 +5894,10 @@ export class GitSourceService {
             bounds,
         });
         const classified = await classifyInventoryEncryption(candidateAbs, inventory.inputs);
-        if (classified.composeRefusals.length > 0) {
+        if (classified.refusals.length > 0) {
             return {
                 ok: false,
-                reason: classified.composeRefusals.map((r) => r.reason).join('; '),
+                reason: classified.refusals.map((r) => r.reason).join('; '),
             };
         }
         inventory.inputs = classified.inputs;
@@ -8461,6 +8453,7 @@ export class GitSourceService {
             candidateAbs,
             gitSourceLocalComposeFiles(src.compose_paths),
             src.context_dir,
+            ownEnvFiles(NodeRegistry.getInstance().getDefaultNodeId(), stackName),
         );
         if (refusal !== null) {
             throw new GitSourceError('GIT_ERROR', `Candidate validation failed: ${refusal}`);

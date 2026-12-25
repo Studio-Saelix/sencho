@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { detectSopsContent } from '../services/gitops/sops/detect';
 import { decryptSopsAgeDocument, SopsDecryptError } from '../services/gitops/sops/decode';
 import {
   buildSecretCapability,
+  classifyInventoryEncryption,
   lkgBlockedByMissingRecipients,
   parseSecretCapabilityFromJson,
 } from '../services/gitops/sops/capability';
@@ -190,5 +194,59 @@ describe('lkgBlockedByMissingRecipients', () => {
   it('returns false for legacy rows without capability evidence', () => {
     expect(lkgBlockedByMissingRecipients(null, new Set())).toBe(false);
     expect(parseSecretCapabilityFromJson(null)).toBeNull();
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('classifyInventoryEncryption', () => {
+  const ENCRYPTED = `DB_PASSWORD=ENC[AES256_GCM,data:abc,iv:abc,tag:abc,type:str]
+sops_mac=ENC[AES256_GCM,data:abc,iv:abc,tag:abc,type:str]
+sops_version=3.9.0
+sops_age__list_0__map_recipient=age1example000000000000000000000000000000000000000000000000000
+sops_age__list_0__map_enc=-----BEGIN AGE ENCRYPTED FILE-----\\nYWdl\\n-----END AGE ENCRYPTED FILE-----
+`;
+  let clone: string;
+
+  const envInput = (sourcePath: string): ComposeInputEntry => ({
+    sourcePath,
+    materializedPath: sourcePath,
+    role: 'env',
+    dependencyKind: 'env_file',
+    ownership: 'managed',
+    provenance: 'fetch',
+    sensitivity: 'high',
+    contentSha256: 'a'.repeat(64),
+    sizeBytes: 1,
+    state: 'present',
+    deletionAuthority: 'sencho',
+    note: null,
+  });
+
+  beforeEach(() => {
+    clone = fs.mkdtempSync(path.join(os.tmpdir(), 'classify-inputs-'));
+    fs.mkdirSync(path.join(clone, 'real'));
+    fs.writeFileSync(path.join(clone, 'real', 'app.env'), ENCRYPTED);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(clone, { recursive: true, force: true });
+  });
+
+  it('classifies a file reached through a folder link of the repository', async () => {
+    fs.symlinkSync('real', path.join(clone, 'alias'));
+    const result = await classifyInventoryEncryption(clone, [envInput('alias/app.env')]);
+    expect(result.refusals).toEqual([]);
+    expect(result.inputs[0].encryption).toBe('sops-age');
+  });
+
+  it.each([
+    ['is itself a link', 'app.env', 'real/app.env'],
+    ['goes through a link that points outside the repository', 'settings/app.env', '../elsewhere'],
+    ['cannot be looked up', 'loop/app.env', 'loop'],
+  ])('refuses a path that %s instead of calling it unencrypted', async (_name, sourcePath, target) => {
+    fs.symlinkSync(target, path.join(clone, sourcePath.split('/')[0]));
+    const result = await classifyInventoryEncryption(clone, [envInput(sourcePath)]);
+    expect(result.refusals).toEqual([{ reason: 'A declared env_file file cannot be read to check whether it is encrypted' }]);
   });
 });

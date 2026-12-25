@@ -104,6 +104,12 @@ export interface RefusalInfo {
    * older manifests (treated as not sensitive).
    */
   sensitivity?: InputSensitivity;
+  /**
+   * The declaration a high-sensitivity refusal comes from. Public projections
+   * add it to the reason once the path is redacted, so it must not hold a path
+   * that is itself sensitive.
+   */
+  declaredBy?: string;
 }
 
 export interface BuildContextPlan {

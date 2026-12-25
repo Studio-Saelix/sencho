@@ -1652,19 +1652,12 @@ describe('GitSourceService.fetchFromGit (size limits)', () => {
     it('rejects a compose file larger than the per-file read cap', async () => {
         // The workspace cap bounds the on-disk clone, not a single file, so
         // readRepoFile guards the in-memory read by file size.
-        mockSuccessfulClone();
-        const { promises: fsp } = await import('fs');
-        const lstatSpy = vi.spyOn(fsp, 'lstat').mockResolvedValue({
-            isSymbolicLink: () => false,
-            size: 11 * 1024 * 1024,
-        } as Awaited<ReturnType<typeof fsp.lstat>>);
+        mockSuccessfulClone({ compose: '#'.repeat(11 * 1024 * 1024) });
 
         await expect(svc().fetchFromGit(fetchParams)).rejects.toMatchObject({
             code: 'GIT_ERROR',
             message: expect.stringMatching(/too large/i),
         });
-
-        lstatSpy.mockRestore();
     });
 
     it('surfaces a clone-size error and forwards the configured cap to the transport', async () => {
@@ -2754,12 +2747,13 @@ describe('GitSourceService.fetchFromGit (.git metadata guard)', () => {
         })).resolves.toBeDefined();
     });
 
-    it('rejects compose paths that are symbolic links', async () => {
-        mockSuccessfulClone();
-        const { promises: fsp } = await import('fs');
-        const lstatSpy = vi.spyOn(fsp, 'lstat').mockResolvedValue({
-            isSymbolicLink: () => true,
-        } as Awaited<ReturnType<typeof fsp.lstat>>);
+    it.runIf(process.platform !== 'win32')('rejects compose paths that are symbolic links', async () => {
+        mockSuccessfulClone({ composePath: 'real.yaml' });
+        const writeClone = mockGitClone.getMockImplementation()!;
+        mockGitClone.mockImplementation(async (args: { dir: string }) => {
+            await writeClone(args);
+            fs.symlinkSync('real.yaml', path.join(args.dir, 'compose.yaml'));
+        });
 
         await expect(svc().fetchFromGit({
             repoUrl: 'https://github.com/example/repo.git',
@@ -2769,8 +2763,6 @@ describe('GitSourceService.fetchFromGit (.git metadata guard)', () => {
             code: 'FILE_NOT_FOUND',
             message: expect.stringMatching(/symbolic link/i),
         });
-
-        lstatSpy.mockRestore();
     });
 });
 
@@ -2829,6 +2821,21 @@ describe('GitSourceService.fetchFromGit (LFS + submodule detection)', () => {
         expect(result.warnings).toEqual(
             expect.arrayContaining([expect.stringMatching(/submodules/i)]),
         );
+    });
+
+    it.runIf(process.platform !== 'win32')('returns a submodule warning when .gitmodules cannot be looked up', async () => {
+        mockSuccessfulClone();
+        const writeClone = mockGitClone.getMockImplementation()!;
+        mockGitClone.mockImplementation(async (args: { dir: string }) => {
+            await writeClone(args);
+            fs.symlinkSync('.gitmodules', path.join(args.dir, '.gitmodules'));
+        });
+        const result = await svc().fetchFromGit({
+            repoUrl: 'https://github.com/example/repo.git',
+            branch: 'main',
+            composePaths: ['compose.yaml'],
+        });
+        expect(result.warnings).toEqual([expect.stringMatching(/submodules/i)]);
     });
 
     it('returns no warnings when .gitmodules is absent', async () => {
