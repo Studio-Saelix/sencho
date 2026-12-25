@@ -1502,6 +1502,12 @@ export interface VulnerabilityScan {
      * (null when unset), while a fixture may describe a scan without one.
      */
     vuln_db_updated_at?: number | null;
+    /**
+     * The ID of the image the scanner read, as its report gives it. Null for an
+     * older row, a report that names none, and a row of a project with decrypted
+     * values.
+     */
+    scanned_image_id?: string | null;
 }
 
 // Fail-closed allowlist of the scanners_used values that ran the vulnerability
@@ -2623,7 +2629,8 @@ export class DatabaseService {
         status TEXT NOT NULL DEFAULT 'completed',
         error TEXT,
         stack_context TEXT,
-        vuln_db_updated_at INTEGER
+        vuln_db_updated_at INTEGER,
+        scanned_image_id TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_vuln_scans_node_image ON vulnerability_scans(node_id, image_ref);
@@ -4541,6 +4548,9 @@ stmt.run('gitops_schema_version', '1');
     private migrateScanPlatformColumn(): void {
         this.tryAddColumn('vulnerability_scans', 'platform', 'TEXT');
         this.tryAddColumn('vulnerability_scans', 'packages_read', 'INTEGER');
+        // The image the scanner read, so a stored scan answers for an image ID
+        // only when it read that image. Null for older rows.
+        this.tryAddColumn('vulnerability_scans', 'scanned_image_id', 'TEXT');
     }
 
     private migrateNotificationCategory(): void {
@@ -10974,7 +10984,7 @@ stmt.run('gitops_schema_version', '1');
             'secret_count', 'misconfig_count', 'scanners_used',
             'highest_severity', 'os_info', 'trivy_version', 'scan_duration_ms',
             'triggered_by', 'status', 'error', 'stack_context', 'policy_evaluation',
-            'vuln_db_updated_at', 'packages_read',
+            'vuln_db_updated_at', 'packages_read', 'scanned_image_id',
         ]);
         const fields: string[] = [];
         const values: unknown[] = [];

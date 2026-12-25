@@ -10,9 +10,11 @@
 export type ImageReferenceKind = 'moving_tag' | 'digest_pinned' | 'none';
 
 /**
- * Whether a reference is an image ID, whole or shortened. It then names an image
- * the node holds, and nothing a registry could serve: Docker refuses to give an
- * image the name `sha256`.
+ * Whether a reference is written as an image ID, whole or shortened. It then
+ * names an image the node holds, and nothing a registry could serve. On the
+ * containerd image store a build, a commit, an import or a load can also create a
+ * tag with this text. Docker reads a whole ID as the ID first, and Trivy reads the
+ * tag first, so `TrivyService` checks which image a scan of an ID read.
  */
 export function isImageId(ref: string): boolean {
   return ref.startsWith('sha256:');

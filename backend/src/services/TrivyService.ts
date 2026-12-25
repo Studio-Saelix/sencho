@@ -30,6 +30,7 @@ import {
     platformCacheKey,
 } from './gitops/platformNames';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
+import { isImageId } from './imageReferenceKind';
 
 const execFileAsync = promisify(execFile);
 
@@ -315,6 +316,8 @@ export interface TrivyScanResult {
     imageDigest: string | null;
     /** The platform of the image these findings describe, when known. */
     platform?: string | null;
+    /** The ID of the image the scanner read, when its report named one. */
+    scannedImageId?: string | null;
     scannedAt: number;
     totalVulnerabilities: number;
     criticalCount: number;
@@ -459,6 +462,8 @@ export function parseTrivyOutput(raw: string): {
      * "reported something else".
      */
     imagePlatform: string | null;
+    /** The ID of the image the scanner read, or null when the report names none. */
+    imageId: string | null;
 } {
     let parsed: TrivyRawOutput;
     try {
@@ -547,7 +552,8 @@ export function parseTrivyOutput(raw: string): {
     });
     const packagesRead = osInfo !== null
         || (parsed.Results ?? []).some((r) => r.Class === 'os-pkgs' || r.Class === 'lang-pkgs');
-    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform };
+    const imageId = parsed.Metadata?.ImageID || null;
+    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform, imageId };
 }
 
 /**
@@ -569,6 +575,24 @@ function scanReadPlatformMatches(requested: string, read: string): boolean {
 
 /** An image ID or a digest reference: it names one image for good, unlike a tag. */
 const CONTENT_ADDRESSED_REF = /(?:^|@)sha256:[0-9a-f]{64}$/;
+
+const BARE_HEX = /^[0-9a-f]+$/;
+
+/** Whether `ref` names, by its ID, the image Docker knows as `id`. Docker also takes the hex alone. */
+function namesImageById(ref: string, id: string | null): boolean {
+    return isImageId(ref) || (BARE_HEX.test(ref) && id !== null && id.startsWith(`sha256:${ref}`));
+}
+
+/**
+ * Whether the image a stored scan read is known to be the one this request is
+ * about. A tag can carry the text of an image ID, and the scanner then reads the
+ * tag, so a request for an ID takes only a row that recorded that very image. A
+ * row written for an ID without that record answers for no request.
+ */
+function readTheImageAsked(cached: VulnerabilityScan, idAsked: string | null | undefined): boolean {
+    if (idAsked !== undefined) return idAsked !== null && cached.scanned_image_id === idAsked;
+    return Boolean(cached.scanned_image_id) || !namesImageById(cached.image_ref, cached.image_digest);
+}
 
 class TrivyService {
     private static instance: TrivyService;
@@ -820,6 +844,22 @@ class TrivyService {
         }
     }
 
+    /**
+     * The whole ID Docker gives for a reference that is an image ID: undefined
+     * when the reference is not one, null when Docker gives none.
+     */
+    private async getIdAsked(imageRef: string, nodeId: number): Promise<string | null | undefined> {
+        if (!isImageId(imageRef) && !BARE_HEX.test(imageRef)) return undefined;
+        let id: string | null = null;
+        try {
+            const docker = DockerController.getInstance(nodeId).getDocker();
+            id = (await docker.getImage(imageRef).inspect()).Id || null;
+        } catch (err) {
+            diag(`getIdAsked: read failed: ${getErrorMessage(err, 'unknown')}`);
+        }
+        return namesImageById(imageRef, id) ? id : undefined;
+    }
+
     private scanKey(nodeId: number, imageRef: string): string {
         return `${nodeId}:${imageRef}`;
     }
@@ -895,13 +935,16 @@ class TrivyService {
      * the row to have been produced by the database build Trivy holds now, and
      * that build to still be inside its own `NextUpdate` window. A row written
      * before database revisions were recorded has no revision, so it misses once
-     * and the fresh scan records one.
+     * and the fresh scan records one. Under both rules the row must have read the
+     * image asked for (`readTheImageAsked`).
      */
     private async canReuseCachedScan(
         cached: VulnerabilityScan,
         rule: 'digest' | 'database',
         now: number,
+        idAsked: string | null | undefined,
     ): Promise<boolean> {
+        if (!readTheImageAsked(cached, idAsked)) return false;
         if (now - cached.scanned_at >= DIGEST_CACHE_TTL_MS) return false;
         if (rule !== 'database') return true;
         const info = await this.getVulnerabilityDbInfo();
@@ -937,6 +980,7 @@ class TrivyService {
         repoDigestRef: string | null;
         digest: string | null;
         cacheable: boolean;
+        idAsked: string | null | undefined;
     }> {
         const localDigest = options.digest === undefined || options.digest === null;
         const pinnedDigest = imageRef.includes('@')
@@ -1004,6 +1048,7 @@ class TrivyService {
             repoDigestRef,
             digest,
             cacheable,
+            idAsked: options.scanRef === undefined ? await this.getIdAsked(imageRef, nodeId) : undefined,
         };
     }
 
@@ -1040,6 +1085,7 @@ class TrivyService {
             cached,
             options.cacheRule ?? 'digest',
             Date.now(),
+            request.idAsked,
         );
         return reusable ? cached : null;
     }
@@ -1082,6 +1128,7 @@ class TrivyService {
                 repoDigestRef,
                 digest,
                 cacheable,
+                idAsked,
             } = request;
             diag(
                 `scanImage: digest=${digest ?? 'null'} platform=${cachePlatform ?? 'null'} `
@@ -1095,7 +1142,7 @@ class TrivyService {
                     scannersUsed,
                     cachePlatform ?? undefined,
                 );
-                if (cached && (await this.canReuseCachedScan(cached, options.cacheRule ?? 'digest', startedAt))) {
+                if (cached && (await this.canReuseCachedScan(cached, options.cacheRule ?? 'digest', startedAt, idAsked))) {
                     diag(
                         `scanImage: cache hit for digest=${digest} scanId=${cached.id} ageMs=${startedAt - cached.scanned_at}`,
                     );
@@ -1112,6 +1159,7 @@ class TrivyService {
                         imageRef,
                         imageDigest: digest,
                         platform: cached.platform ?? cachePlatform,
+                        scannedImageId: cached.scanned_image_id ?? null,
                         fromCache: true,
                         cachedScanId: cached.id,
                         databaseUpdatedAt: cached.vuln_db_updated_at ?? null,
@@ -1214,7 +1262,17 @@ class TrivyService {
                 diag(
                     `scanImage: trivy exited after ${Date.now() - execStart}ms, output=${stdout.length} bytes`,
                 );
-                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform } = parseTrivyOutput(stdout);
+                const {
+                    vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform, imageId,
+                } = parseTrivyOutput(stdout);
+                // The containers run the image Docker finds for an ID. A child
+                // read from the registry was asked for by digest instead.
+                if (idAsked !== undefined && !scanFromRegistry && (idAsked === null || imageId !== idAsked)) {
+                    throw new Error(
+                        'The scanner did not read the image this ID names on the node. A tag with the same text as the ID '
+                        + 'can cause this. Remove that tag, or name the image by another tag or by digest.',
+                    );
+                }
                 // The row, its cache key and its evidence will carry the
                 // requested platform. Refuse to write findings that describe
                 // another child: a missing report is "cannot prove", not a
@@ -1268,6 +1326,7 @@ class TrivyService {
                     imageRef,
                     imageDigest: digest,
                     platform: cachePlatform,
+                    scannedImageId: imageId,
                     scannedAt: Date.now(),
                     totalVulnerabilities: vulnerabilities.length,
                     criticalCount: critical,
@@ -1405,6 +1464,7 @@ class TrivyService {
             db.updateVulnerabilityScan(scanId, {
                 image_digest: result.imageDigest,
                 platform: result.platform ?? null,
+                scanned_image_id: opts.shownAs ? null : result.scannedImageId ?? null,
                 scanned_at: result.scannedAt,
                 total_vulnerabilities: result.totalVulnerabilities,
                 critical_count: result.criticalCount,
