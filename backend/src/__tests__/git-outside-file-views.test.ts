@@ -477,13 +477,13 @@ describe('the views of a stack that names files outside the repository', () => {
     });
 
     it('gives the same reason for a start error when Docker does not say which stack the container is from', async () => {
-        const { UNREAD_START_FAILURE } = await import('../helpers/gitComposeOutput');
+        const { CONTAINER_START_FAILURE, forgetOutsideInputs, UNREAD_START_FAILURE } = await import('../helpers/gitComposeOutput');
         await forgetEveryInput();
         const { FileSystemService } = await import('../services/FileSystemService');
         const DockerController = (await import('../services/DockerController')).default;
-        const expectReason = async () => {
+        const expectReason = async (message = UNREAD_START_FAILURE) => {
             inspectFails = true;
-            await expect(DockerController.getInstance(nodeId).startContainer(containers[0].Id)).rejects.toMatchObject({ message: UNREAD_START_FAILURE, statusCode: 500 });
+            await expect(DockerController.getInstance(nodeId).startContainer(containers[0].Id)).rejects.toMatchObject({ message, statusCode: 500 });
             inspectFails = false;
         };
         const stackName = await unreadStack();
@@ -491,9 +491,21 @@ describe('the views of a stack that names files outside the repository', () => {
         await expectReason();
         await correct(stackName);
         await expectReason();
-        vi.spyOn(FileSystemService.prototype, 'getStacks').mockRejectedValue(new Error('no answer'));
         await forgetEveryInput();
-        await expectReason();
+        // The stacks cannot be listed.
+        const composeDir = process.env.COMPOSE_DIR!;
+        await fsp.rename(composeDir, `${composeDir}.away`);
+        try {
+            await expectReason();
+        } finally {
+            await fsp.rename(`${composeDir}.away`, composeDir);
+        }
+        // Only a stack that is deleted now has built from outside its folder.
+        const deleted = await gitStack((name) => writePlain(name, HOST_BUILD));
+        await read(`/api/stacks/${deleted}/label-inventory`);
+        forgetOutsideInputs(deleted, nodeId);
+        vi.spyOn(FileSystemService.prototype, 'getStacksStrict').mockResolvedValue([]);
+        await expectReason(CONTAINER_START_FAILURE);
     });
 
     /** The answer of every GET route for images, containers and what the node holds, for the listed container and its image. */

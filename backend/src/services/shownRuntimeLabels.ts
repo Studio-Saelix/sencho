@@ -192,12 +192,12 @@ export async function shownStartError(
         && !isMadeByCompose(labels, await labelsOfImage(nodeId, Image)))) message = CONTAINER_START_FAILURE;
   } catch {
     // Nothing says which stack this is, so any on the node can be the one.
-    const canHold = (input: OutsideInput) => anyStackHolds(nodeId, input).catch((error: unknown) => {
+    const canHold = (input: OutsideInput) => anyStackHolds(nodeId, input, true).catch((error: unknown) => {
       console.warn('[RuntimeLabels] Could not read the stacks of the node: %s', sanitizeForLog(getErrorMessage(error, 'unknown')));
       return true;
     });
     if (await canHold('unread')) message = UNREAD_START_FAILURE;
-    else if (await canHold('build') || await canHold('seccomp')) message = CONTAINER_START_FAILURE;
+    else if (deletedStackBuiltFromOutside(nodeId) || await canHold('build') || await canHold('seccomp')) message = CONTAINER_START_FAILURE;
   }
   return message === null ? error : Object.assign(new Error(message), { statusCode });
 }
@@ -216,11 +216,12 @@ interface ImageLayer {
   Comment: string;
 }
 
-/** Whether the containers of any stack from Git on the node can hold such an input. */
-async function anyStackHolds(nodeId: number, input: OutsideInput): Promise<boolean> {
+/** Whether the containers of any stack from Git on the node can hold such an input. `strict` throws when the stacks cannot be listed. */
+async function anyStackHolds(nodeId: number, input: OutsideInput, strict = false): Promise<boolean> {
   if (anyOutsideInput(nodeId, input)) return true;
   // A stack that nothing has read yet has no record.
-  for (const stackName of await FileSystemService.getInstance(nodeId).getStacks()) {
+  const files = FileSystemService.getInstance(nodeId);
+  for (const stackName of await (strict ? files.getStacksStrict() : files.getStacks())) {
     if ((await deployedOutsideInputs(stackName, nodeId)).has(input)) return true;
   }
   return false;
