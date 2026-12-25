@@ -59,28 +59,30 @@ const FILE_KEYS = ['env_file', 'label_file'] as const;
 /**
  * The files outside `roots`, also through a link, that the services of a model
  * name, and the override that leaves them out. `parsed` is a render that did
- * not read the env files, because only that one lists them.
+ * not read the env files, because only that one lists them. `ownEnvFiles` are
+ * the env files in a root that are the stack's own, whatever they link to.
  */
 export function outsideServiceFiles(
   parsed: unknown,
   roots: readonly string[],
+  ownEnvFiles: ReadonlySet<string>,
 ): { files: OutsideServiceFile[]; override: string } {
   const files: OutsideServiceFile[] = [];
   const lines = ['services:'];
-  const isInside = (entry: unknown): boolean => {
+  const isInside = (key: ServiceFileKey, entry: unknown): boolean => {
     const file = path.resolve(entryPath(entry));
-    return roots.map((root) => path.resolve(root))
-      .some((root) => file.startsWith(root + path.sep) && staysInFolder(root, path.relative(root, file)));
+    return roots.map((root) => path.resolve(root)).some((root) => file.startsWith(root + path.sep)
+      && ((key === 'env_file' && ownEnvFiles.has(path.relative(root, file))) || staysInFolder(root, path.relative(root, file))));
   };
   for (const [service, definition] of servicesOf(parsed)) {
     const kept: string[] = [];
     for (const key of FILE_KEYS) {
       const entries = entriesOf(definition[key]);
-      const outside = entries.filter((entry) => !isInside(entry));
+      const outside = entries.filter((entry) => !isInside(key, entry));
       if (outside.length === 0) continue;
       files.push(...outside.map((entry) => ({ service, key, path: entryPath(entry) })));
       // JSON is YAML, and the render wrote each `$` the way Compose reads it back.
-      kept.push(`    ${key}: !override ${JSON.stringify(entries.filter(isInside))}`);
+      kept.push(`    ${key}: !override ${JSON.stringify(entries.filter((entry) => isInside(key, entry)))}`);
     }
     if (kept.length > 0) lines.push(`  ${JSON.stringify(service)}:`, ...kept);
   }

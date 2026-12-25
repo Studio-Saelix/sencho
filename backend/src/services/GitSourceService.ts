@@ -93,6 +93,7 @@ import { cleanupUnclaimedManagedRoot, removeOperationOwnedPaths } from './gitops
 import { managedAreaBase } from './gitops/managedPaths';
 import { getRegistryDeliveryContext, getRegistryDeliveryLockContext } from '../helpers/registryDeliveryContext';
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
+import { ownEnvFiles } from '../helpers/ownEnvFiles';
 import { RepoTree } from '../helpers/repoTree';
 import { runDockerCompose as spawnDockerCompose } from '../helpers/dockerComposeRunner';
 import { gitProjectReads, hostFileFailure, UNREAD_PROJECT, type ProjectReads } from '../helpers/gitComposeOutput';
@@ -2133,7 +2134,7 @@ export class GitSourceService {
         const discovery = ComposeInputDiscoveryService.getInstance();
         const settingRefusal = await discovery.composeFileVariableRefusal(candidateAbs, localFiles, contextDir, envFiles);
         if (settingRefusal !== null) return { ok: false, error: settingRefusal, whenDecrypted: settingRefusal };
-        const { refusal, hostFileKeys } = await discovery.checkStagedProject(candidateAbs, localFiles, contextDir);
+        const { refusal, hostFileKeys } = await discovery.checkStagedProject(candidateAbs, localFiles, contextDir, ownEnvFiles(nodeId, stackName));
         if (refusal !== null) return { ok: false, error: refusal, whenDecrypted: WITHHELD_STAGED_REFUSAL };
         try {
             await assertComposeInputsWithinExpansionLimits({
@@ -2303,7 +2304,7 @@ export class GitSourceService {
             if (!stackDir.startsWith(composeDir + path.sep) || !primary.startsWith(composeDir + path.sep)) return everything;
             await fsPromises.access(primary);
             if (await discovery.composeFileVariableRefusal(stackDir, files, contextDir, envFiles) !== null) return everything;
-            const { refusal, ...reads } = await discovery.checkStagedProject(stackDir, files, contextDir);
+            const { refusal, ...reads } = await discovery.checkStagedProject(stackDir, files, contextDir, ownEnvFiles(nodeId, stackName));
             return refusal === null ? reads : everything;
         } catch (err) {
             console.warn(
@@ -8382,6 +8383,7 @@ export class GitSourceService {
             candidateAbs,
             gitSourceLocalComposeFiles(src.compose_paths),
             src.context_dir,
+            ownEnvFiles(NodeRegistry.getInstance().getDefaultNodeId(), stackName),
         );
         if (refusal !== null) {
             throw new GitSourceError('GIT_ERROR', `Candidate validation failed: ${refusal}`);

@@ -84,9 +84,6 @@ export interface ContextCopyPlan {
     srcRel: string;
     /** Candidate-relative destination (same layout as deploy). */
     destRel: string;
-    matcher: DockerIgnoreMatcher | null;
-    /** Clone-relative path of the dockerignore file applied (for diagnostics). */
-    dockerignoreRel: string | null;
 }
 
 export interface CopyResult {
@@ -235,6 +232,27 @@ async function readOptionalText(
     return content === null ? { refused: lookupRefusal('unreadable', label) } : { text: content.toString('utf8') };
 }
 
+/** Whether a build context can hold a copy of the entry. */
+function isStageable(stat: fs.Stats, bounds: ManifestBounds): boolean {
+    return stat.isDirectory() || (stat.isFile() && stat.size <= bounds.maxFileBytes);
+}
+
+/** An ignore file of a build context, with its repository path. */
+interface ContextIgnore {
+    path: string;
+    matcher: DockerIgnoreMatcher;
+}
+
+/**
+ * Which of the ignore files that apply to a build context leave an entry out.
+ * `above` is the answer for its folder: what is below a folder that one of them
+ * leaves out is left out by that one as well. A file the context lacks (null)
+ * leaves nothing out.
+ */
+function leftOutBy(ignores: ReadonlyArray<ContextIgnore | null>, rel: string, isDir: boolean, above: readonly boolean[]): boolean[] {
+    return ignores.map((ignore, i) => above[i] || (ignore?.matcher.matches(rel, isDir) ?? false));
+}
+
 function parseSubmodulePaths(gitmodules: string): string[] {
     const paths: string[] = [];
     for (const line of gitmodules.split(/\r?\n/)) {
@@ -334,6 +352,63 @@ export class ComposeInputDiscoveryService {
         return { ok: true, sizeBytes: stat.size, contentSha256: createHash('sha256').update(content).digest('hex'), content };
     }
 
+    /** An ignore file of a build context, null when there is none, or why the one there is cannot be used. */
+    private async readContextIgnore(tree: RepoTree, relPath: string): Promise<ContextIgnore | null | { refusal: RefusalInfo }> {
+        const ignoreFile = await readOptionalText(tree, relPath, `Docker ignore file ${relPath}`);
+        if ('refused' in ignoreFile) return { refusal: this.refusal(relPath, ignoreFile.refused.kind, ignoreFile.refused.reason, true) };
+        if (ignoreFile.text === null) return null;
+        try {
+            return { path: relPath, matcher: compileDockerIgnore(ignoreFile.text.split(/\r?\n/)) };
+        } catch (e) {
+            console.error('[ComposeInputDiscovery] Could not compile a Docker ignore file:', (e as Error).message);
+            return { refusal: this.refusal(relPath, 'invalid-ignore-file', `Docker ignore file ${relPath} has a pattern that is not valid`, true) };
+        }
+    }
+
+    /**
+     * Stage a file that a build reads and the walk of its context did not stage:
+     * the Dockerfile and the ignore files, which Docker reads whatever they leave
+     * out. Returns null for a Dockerfile that is not there or not a file, which
+     * the build reports. A copy of a link's target is staged at the place of the link.
+     */
+    private async buildFileEntry(
+        tree: RepoTree,
+        relPath: string,
+        materializedPath: string,
+        note: string,
+        bounds: ManifestBounds,
+    ): Promise<ComposeInputEntry | null | { refusal: RefusalInfo }> {
+        const found = tree.lookup(relPath, { followLast: true });
+        if (found.kind === 'missing' || (found.kind === 'found' && !found.stat.isFile())) return null;
+        const isLink = tree.lookup(relPath, { followLast: false }).kind === 'link';
+        const sourcePath = isLink && found.kind === 'found' ? found.path : relPath;
+        const classified = await this.classifyPath(tree, sourcePath, bounds);
+        if (!classified.ok) return { refusal: classified.refusal };
+        return this.dockerfileEntry(sourcePath, materializedPath, classified, note);
+    }
+
+    private dockerfileEntry(
+        sourcePath: string,
+        materializedPath: string,
+        { contentSha256, sizeBytes }: { contentSha256: string; sizeBytes: number },
+        note: string,
+    ): ComposeInputEntry {
+        return {
+            sourcePath,
+            materializedPath,
+            role: 'dockerfile',
+            dependencyKind: 'dockerfile',
+            ownership: 'managed',
+            provenance: 'fetch',
+            sensitivity: 'medium',
+            contentSha256,
+            sizeBytes,
+            state: 'present',
+            deletionAuthority: 'sencho',
+            note,
+        };
+    }
+
     /**
      * Plan build contexts with dockerignore semantics and byte accounting.
      * Context inputs arrive parser-resolved: sourcePath = the repository
@@ -419,43 +494,46 @@ export class ComposeInputDiscoveryService {
             // Docker's ignore selection: the context-root .dockerignore applies
             // by default; a Dockerfile-specific ignore file named
             // `<DockerfileName>.dockerignore` next to the dockerfile, in the
-            // context or not, takes precedence when present, and the root one
-            // is then not consulted. The one that applies must be usable: a
-            // context planned without it would hold files the author excludes.
+            // context or not, takes precedence when present. The one that
+            // applies must be usable: a context planned without it would hold
+            // files the author excludes.
             const inContextRoot = (rel: string): string => (sourceRoot ? `${sourceRoot}/${rel}` : rel);
-            const ignoreRels = [inContextRoot('.dockerignore')];
-            let ignoredFor = dockerfileRel;
+            // Another compose file of the project can name the Dockerfile of
+            // this service as well; the last one wins when they are merged.
+            const namedElsewhere = !isPrimaryContext ? [] : dockerfileInputs
+                .filter((i) => i !== dockerfileDecl && i.service === input.service && i.sourcePath !== null)
+                .map((i) => path.posix.normalize(path.posix.join(sourceRoot, i.sourcePath!)))
+                .filter((rel) => rel.startsWith(inContextRoot('')) && tree.lookup(rel, { followLast: true }).kind === 'found');
+            let dockerfilePath = dockerfileRel ?? namedElsewhere.at(-1) ?? null;
             // Docker looks for these two names when no file of the project
             // says which Dockerfile the service has.
             if (isPrimaryContext && !dockerfileServices.has(input.service ?? '')) {
                 const names = ['Dockerfile', 'dockerfile'].map(inContextRoot);
-                ignoredFor = names.find((rel) => tree.lookup(rel, { followLast: true }).kind !== 'missing') ?? names[0];
+                dockerfilePath = names.find((rel) => tree.lookup(rel, { followLast: true }).kind !== 'missing') ?? names[0];
             }
-            if (ignoredFor !== null) ignoreRels.unshift(`${ignoredFor}.dockerignore`);
-            let matcher: DockerIgnoreMatcher | null = null;
-            let dockerignoreRel: string | null = null;
-            let ignoreRefusal: RefusalInfo | null = null;
-            for (const rel of ignoreRels) {
-                const ignoreFile = await readOptionalText(tree, rel, `Docker ignore file ${rel}`);
-                if ('refused' in ignoreFile) {
-                    ignoreRefusal = this.refusal(rel, ignoreFile.refused.kind, ignoreFile.refused.reason, true);
-                    break;
-                }
-                if (ignoreFile.text !== null) {
-                    try {
-                        matcher = compileDockerIgnore(ignoreFile.text.split(/\r?\n/));
-                        dockerignoreRel = rel;
-                    } catch (e) {
-                        console.error('[ComposeInputDiscovery] Could not compile a Docker ignore file:', (e as Error).message);
-                        ignoreRefusal = this.refusal(rel, 'invalid-ignore-file', `Docker ignore file ${rel} has a pattern that is not valid`, true);
-                    }
-                    break;
-                }
-            }
-            if (ignoreRefusal) {
-                refusals.push(ignoreRefusal);
+            const specific = dockerfilePath === null ? null : await this.readContextIgnore(tree, `${dockerfilePath}.dockerignore`);
+            if (specific !== null && 'refusal' in specific) {
+                refusals.push(specific.refusal);
                 continue;
             }
+            // BuildKit reads the specific file and the classic builder only the
+            // root one, and the node may have either. Unless this compose file
+            // names a Dockerfile in the context, a file is left out only when
+            // both leave it out, so that each builder finds what it sends.
+            const ignores: Array<ContextIgnore | null> = [];
+            if (specific !== null) ignores.push(specific);
+            if (specific === null || dockerfileRel === null || dockerfileOutsideContext) {
+                const root = await this.readContextIgnore(tree, inContextRoot('.dockerignore'));
+                if (root === null || !('refusal' in root)) {
+                    ignores.push(root);
+                } else if (specific === null) {
+                    refusals.push(root.refusal);
+                    continue;
+                } else {
+                    ignores.push(null); // BuildKit does not read it here
+                }
+            }
+            const nothingAbove = ignores.map(() => false);
             // Submodule containment (mirrors the ordinary-input check below):
             // a context rooted inside a submodule, or a submodule directory
             // inside the context, omits content the author's build would
@@ -479,7 +557,7 @@ export class ComposeInputDiscoveryService {
                 let prefix = '';
                 for (const seg of rel.split('/')) {
                     prefix = prefix ? `${prefix}/${seg}` : seg;
-                    if (matcher?.matches(prefix, true) ?? false) return false;
+                    if (leftOutBy(ignores, prefix, true, nothingAbove).some(Boolean)) return false;
                 }
                 return true;
             });
@@ -501,34 +579,12 @@ export class ComposeInputDiscoveryService {
                     refusals.push(this.refusal(dockerfileRel, 'out-of-bounds', `Dockerfile ${dockerfileRel} cannot be reproduced in the stack layout`, true));
                     continue;
                 }
-                // Its own ignore file goes with it, so a build on the node picks the same one.
-                const besideDockerfile = dockerignoreRel === `${dockerfileRel}.dockerignore` ? ['', '.dockerignore'] : [''];
-                let outsideRefusal: RefusalInfo | null = null;
-                for (const suffix of besideDockerfile) {
-                    const classified = await this.classifyPath(tree, `${dockerfileRel}${suffix}`, bounds);
-                    if (!classified.ok) {
-                        outsideRefusal = classified.refusal;
-                        break;
-                    }
-                    entries.push({
-                        sourcePath: `${dockerfileRel}${suffix}`,
-                        materializedPath: `${dfMaterialized}${suffix}`,
-                        role: 'dockerfile',
-                        dependencyKind: 'dockerfile',
-                        ownership: 'managed',
-                        provenance: 'fetch',
-                        sensitivity: 'medium',
-                        contentSha256: classified.contentSha256,
-                        sizeBytes: classified.sizeBytes,
-                        state: 'present',
-                        deletionAuthority: 'sencho',
-                        note: `${suffix ? 'Ignore file of a Dockerfile' : 'Dockerfile'} outside the build context; materialized at its stack-relative path`,
-                    });
-                }
-                if (outsideRefusal) {
-                    refusals.push(outsideRefusal);
+                const classified = await this.classifyPath(tree, dockerfileRel!, bounds);
+                if (!classified.ok) {
+                    refusals.push(classified.refusal);
                     continue;
                 }
+                entries.push(this.dockerfileEntry(dockerfileRel!, dfMaterialized, classified, 'Dockerfile outside the build context; materialized at its stack-relative path'));
             }
 
             // Walk the context subtree: filtered bytes, ignored count, LFS and
@@ -541,10 +597,10 @@ export class ComposeInputDiscoveryService {
             const contextFiles: Array<{ path: string; sha256: string; sizeBytes: number }> = [];
             // A name is only put in a message once the lookup confirms it.
             const unreadableInContext = `Build context ${sourceRoot || '.'} holds an entry that cannot be read`;
-            const walk = async (rel: string): Promise<void> => {
+            const walk = async (rel: string, above: readonly boolean[]): Promise<void> => {
                 const entriesList = await tree.list(inContextRoot(rel));
                 if (entriesList === null) {
-                    specialInContext = unreadableInContext;
+                    if (!above.some(Boolean)) specialInContext = unreadableInContext;
                     return;
                 }
                 for (const entry of entriesList) {
@@ -558,11 +614,18 @@ export class ComposeInputDiscoveryService {
                         // copy must not be hash-guarded against it.
                         continue;
                     }
-                    if (matcher?.matches(childRel, entry.isDirectory())) {
+                    const leftOut = leftOutBy(ignores, childRel, entry.isDirectory(), above);
+                    if (leftOut.every(Boolean)) {
                         ignoredCount += 1;
                         continue;
                     }
                     const found = tree.lookup(inContextRoot(childRel), { followLast: false });
+                    // An entry that cannot be staged is no refusal when one of
+                    // the ignore files leaves it out.
+                    if (leftOut.some(Boolean) && !(found.kind === 'found' && isStageable(found.stat, bounds))) {
+                        ignoredCount += 1;
+                        continue;
+                    }
                     if (found.kind === 'link') {
                         specialInContext = `${childRel} is a symbolic link inside the build context`;
                         return;
@@ -573,7 +636,7 @@ export class ComposeInputDiscoveryService {
                     }
                     const st = found.stat;
                     if (st.isDirectory()) {
-                        await walk(childRel);
+                        await walk(childRel, leftOut);
                         if (specialInContext) return;
                         continue;
                     }
@@ -586,16 +649,38 @@ export class ComposeInputDiscoveryService {
                         return;
                     }
                     const content = await readEntry(tree, found);
+                    const isPointer = content !== null && isLfsPointer(content.toString('utf8', 0, LFS_POINTER_PREFIX_LEN + 64));
+                    if (leftOut.some(Boolean) && (content === null || isPointer)) {
+                        ignoredCount += 1;
+                        continue;
+                    }
                     if (content === null) {
                         specialInContext = unreadableInContext;
                         return;
                     }
                     contextBytes += st.size;
                     contextFiles.push({ path: childRel, sha256: createHash('sha256').update(content).digest('hex'), sizeBytes: st.size });
-                    if (isLfsPointer(content.toString('utf8', 0, LFS_POINTER_PREFIX_LEN + 64))) lfsInContext = true;
+                    if (isPointer) lfsInContext = true;
                 }
             };
-            await walk('');
+            await walk('', nothingAbove);
+
+            // Docker reads these whatever the patterns leave out.
+            const buildFiles = [...(dockerfileOutsideContext ? [] : [dockerfilePath]), ...namedElsewhere, ...ignores.map((ignore) => ignore?.path ?? null)]
+                .filter((rel): rel is string => rel !== null);
+            const stagedInContext = new Set(contextFiles.map((file) => inContextRoot(file.path)));
+            let buildFileRefusal: RefusalInfo | null = null;
+            for (const rel of buildFiles) {
+                if (stagedInContext.has(rel)) continue;
+                const place = path.posix.normalize(path.posix.join(materializedRoot, path.posix.relative(sourceRoot, rel)));
+                const entry = await this.buildFileEntry(tree, rel, place, 'Read by the build; staged whatever the ignore files leave out', bounds);
+                if (entry === null) continue;
+                if ('refusal' in entry) {
+                    buildFileRefusal = entry.refusal;
+                    break;
+                }
+                entries.push(entry);
+            }
 
             const isRepoRoot = sourceRoot === '';
             let note: string | null = null;
@@ -607,6 +692,10 @@ export class ComposeInputDiscoveryService {
                 refusals.push(this.refusal(sourceRoot, 'lfs-in-context', `Build context ${sourceRoot} contains Git LFS pointers`, true));
                 continue;
             }
+            if (buildFileRefusal !== null) {
+                refusals.push(buildFileRefusal);
+                continue;
+            }
             if (isRepoRoot) {
                 note = `Context is the repository root; bounded by GITSOURCE_MAX_BUILD_CONTEXT_BYTES (${bounds.maxContextBytes} bytes)`;
             }
@@ -616,7 +705,7 @@ export class ComposeInputDiscoveryService {
                 dockerfile: dockerfileRel,
                 contextBytes,
                 ignoredCount,
-                dockerignoreApplied: matcher !== null,
+                dockerignoreApplied: ignores.some((ignore) => ignore !== null),
                 excludedFromCopy: false,
                 note,
                 files: contextFiles,
@@ -625,8 +714,6 @@ export class ComposeInputDiscoveryService {
                 context: plan,
                 srcRel: sourceRoot,
                 destRel: materializedRoot,
-                matcher,
-                dockerignoreRel,
             });
             // Contexts are tracked in buildContexts with per-file inventories;
             // a materializedPath entry in the input list is only emitted for
@@ -717,12 +804,14 @@ export class ComposeInputDiscoveryService {
     /**
      * Check the compose files of a staged project in the layout Compose runs
      * them from. A staged project can be applied long after it was fetched, so
-     * the shape checks run on it too.
+     * the shape checks run on it too. `ownEnvFiles` are the env files directly
+     * in the project that are the stack's own, whatever they link to.
      */
     async checkStagedProject(
         rootDir: string,
         composeFiles: string[],
         contextDir: string | null,
+        ownEnvFiles: ReadonlySet<string>,
     ): Promise<StagedProjectCheck> {
         const refused = (refusal: string): StagedProjectCheck => ({ refusal, fileKeys: [], hostFileKeys: [], runInputs: [] });
         const refusals: RefusalInfo[] = [];
@@ -748,9 +837,8 @@ export class ComposeInputDiscoveryService {
         }
         for (const input of parsed.inputs) {
             const { kind, sourcePath, baseDir, fromFile } = input;
-            // The .env directly in the stack folder is the stack's own, whatever it links to.
-            const isEnv = kind === 'include-env' || (kind === 'interpolation-env' && sourcePath !== '.env');
-            if (isEnv && sourcePath !== null && !tree.keeps(sourcePath)) {
+            const isEnv = kind === 'include-env' || kind === 'interpolation-env';
+            if (isEnv && sourcePath !== null && !ownEnvFiles.has(sourcePath) && !tree.keeps(sourcePath)) {
                 return refused(`${declarationLabel(input)} is not a file of the repository`);
             }
             if (kind !== 'include' && kind !== 'extends') continue;
@@ -759,7 +847,7 @@ export class ComposeInputDiscoveryService {
         }
         const hostKinds = [
             ...parsed.inputs.filter(({ kind, materializedPath }) => materializedPath === null
-                || (isServiceFileKey(kind) && !tree.keeps(materializedPath))),
+                || (isServiceFileKey(kind) && !(kind === 'env_file' && ownEnvFiles.has(materializedPath)) && !tree.keeps(materializedPath))),
             ...parsed.dynamic,
         ].map((input) => input.kind);
         const kinds = [...parsed.inputs.map((input) => input.kind), ...hostKinds];

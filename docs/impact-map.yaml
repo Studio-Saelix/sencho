@@ -1036,6 +1036,7 @@ entries:
       - backend/src/utils/gitSourceHttp.ts
       - backend/src/utils/gitComposeFiles.ts
       - backend/src/helpers/gitSourceSelection.ts
+      - backend/src/helpers/ownEnvFiles.ts
       - backend/src/helpers/repoTree.ts
       - backend/src/types/gitChangePlan.ts
       - backend/src/types/gitProjectManifest.ts

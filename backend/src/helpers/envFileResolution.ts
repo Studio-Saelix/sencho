@@ -20,6 +20,7 @@ import { parseInterpolationRefs, type InterpolationRef } from './envVarParse';
 import { isDataRestoreFenceError } from './dataRestoreFenceError';
 import { linkSpellings } from './linkSpellings';
 import { isGitProject } from './gitComposeOutput';
+import { ownEnvFiles } from './ownEnvFiles';
 import { staysInFolder } from './repoTree';
 
 const MAX_COMPOSE_PARSE_BYTES = 1_048_576; // 1 MiB, matches the routes/stacks.ts bound
@@ -76,20 +77,17 @@ export interface EnvFileEntry {
   required: boolean;
 }
 
-/**
- * Mark the env files of a stack from Git that a link leads out of its folder.
- * `.env` and the project env files are the stack's own, whatever they link to:
- * the operator picks them, not the repository.
- */
+/** Mark the env files of a stack from Git that a link leads out of its folder, except the stack's own. */
 async function markLinkedOutside(nodeId: number, stackName: string, baseDir: string, envFiles: Iterable<PhysicalEnvFile>): Promise<void> {
   if (!await isGitProject(stackName, nodeId)) return;
   const composeDir = path.resolve(baseDir);
   const stackDir = path.resolve(composeDir, stackName);
+  const own = ownEnvFiles(nodeId, stackName);
   for (const file of envFiles) {
-    if (file.resolvedPath === null || file.isInterpolationSource) continue;
+    if (file.resolvedPath === null) continue;
     const relPath = path.relative(stackDir, file.resolvedPath);
     // The inline containment check is the CodeQL path-injection barrier for the lookup.
-    if (relPath !== '.env' && !(stackDir.startsWith(composeDir + path.sep) && staysInFolder(stackDir, relPath))) file.linkedOutside = true;
+    if (!own.has(relPath) && !(stackDir.startsWith(composeDir + path.sep) && staysInFolder(stackDir, relPath))) file.linkedOutside = true;
   }
 }
 

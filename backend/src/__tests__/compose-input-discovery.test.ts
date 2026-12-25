@@ -1196,7 +1196,13 @@ describe.skipIf(process.platform === 'win32')('inputs that are present but canno
         vi.spyOn(console, 'error').mockImplementation(() => undefined);
         return discovery().discoverFromClone({ cloneDir: clone, composePaths: ['compose.yaml'], contextDir, bounds: BOUNDS });
     }
-    const publicReasons = (result: Awaited<ReturnType<typeof discover>>) =>
+    type Discovered = Awaited<ReturnType<typeof discover>>;
+    /** Every file a pull stages, by its place in the stack folder. */
+    const stagedFiles = (result: Discovered): string[] => [...new Set([
+        ...result.inputs.filter((i) => i.ownership === 'managed' && i.dependencyKind !== 'build-context' && i.dependencyKind !== 'build-additional-context').map((i) => i.materializedPath!),
+        ...result.buildContexts.flatMap((c) => c.files.map((f) => path.posix.join(c.repoPath, f.path))),
+    ])].filter((file) => file !== 'compose.yaml').sort();
+    const publicReasons = (result: Discovered) =>
         GitProjectManifestService.getInstance().toPublicRefusals(result.refusals).map((r) => r.reason);
 
     it('names the project .env and an env_file called env once their paths are redacted', async () => {
@@ -1267,7 +1273,8 @@ describe.skipIf(process.platform === 'win32')('inputs that are present but canno
             { 'web/.dockerignore': '../shared/ignore' },
         );
         expect(result.refusals).toEqual([]);
-        expect(result.buildContexts[0].files.map((f) => f.path)).toEqual(['Dockerfile']);
+        expect(stagedFiles(result)).toEqual(['web/.dockerignore', 'web/Dockerfile']);
+        expect(result.inputs.find((i) => i.materializedPath === 'web/.dockerignore')).toMatchObject({ sourcePath: 'shared/ignore', ownership: 'managed' });
     });
 
     it('uses the Dockerfile-specific ignore file in place of the root one', async () => {
@@ -1279,51 +1286,149 @@ describe.skipIf(process.platform === 'win32')('inputs that are present but canno
             'web/Dockerfile.dockerignore': '*.log\n*.dockerignore\n.dockerignore\n',
         };
         const plain = await discover({ ...files, 'web/.dockerignore': '*.txt\n' });
-        expect(plain.buildContexts[0].files.map((f) => f.path).sort()).toEqual(['Dockerfile', 'b.txt']);
+        expect(stagedFiles(plain)).toEqual(['web/Dockerfile', 'web/Dockerfile.dockerignore', 'web/b.txt']);
         // The root one is not consulted, so what it links to does not matter.
         const linked = await discover(files, { 'web/.dockerignore': '../../elsewhere' });
         expect(linked.refusals).toEqual([]);
-        expect(linked.buildContexts[0].files.map((f) => f.path).sort()).toEqual(['Dockerfile', 'b.txt']);
+        expect(stagedFiles(linked)).toEqual(['web/Dockerfile', 'web/Dockerfile.dockerignore', 'web/b.txt']);
     });
 
-    const contextFiles = (result: Awaited<ReturnType<typeof discover>>) => result.buildContexts[0].files.map((f) => f.path).sort();
-    const ignoring = (ignored: string) => `${ignored}\n*.dockerignore\n.dockerignore\nDockerfile\ndockerfile\n`;
-    const APP = { 'web/a.log': 'a\n', 'web/b.txt': 'b\n', 'web/.dockerignore': ignoring('*.txt') };
+    describe('which files of a build context are staged', () => {
+        const NO_KEY = 'services:\n  web:\n    build: web\n';
+        const OUTSIDE = 'services:\n  web:\n    build:\n      context: web\n      dockerfile: ../shared/Dockerfile\n';
+        const ALL = '*\n';
+        const APP = { 'web/a.log': 'a\n', 'web/b.txt': 'b\n', 'web/src/c.txt': 'c\n' };
+        const IMAGE = 'FROM scratch\n';
 
-    it.each([
-        ['Dockerfile', 'Dockerfile.dockerignore', ['b.txt']],
-        ['dockerfile', 'dockerfile.dockerignore', ['b.txt']],
-        ['dockerfile', 'Dockerfile.dockerignore', ['a.log']],
-    ])('finds the ignore file of a Dockerfile that no key names: %s with %s', async (dockerfile, ignoreFile, files) => {
-        const result = await discover({
-            'compose.yaml': 'services:\n  web:\n    build: web\n', ...APP,
-            [`web/${dockerfile}`]: 'FROM scratch\n', [`web/${ignoreFile}`]: ignoring('*.log'),
+        // An ignore file that lists what a build may use often leaves out the
+        // Dockerfile and itself. Docker reads both all the same.
+        it.each([
+            ['the root one', BUILD, 'Dockerfile', '.dockerignore'],
+            ['the root one, with no key', NO_KEY, 'Dockerfile', '.dockerignore'],
+            ['the root one, with a lowercase Dockerfile', NO_KEY, 'dockerfile', '.dockerignore'],
+            ['the one of the Dockerfile', BUILD, 'Dockerfile', 'Dockerfile.dockerignore'],
+        ])('stages the Dockerfile and the ignore file that leaves them out: %s', async (_name, compose, dockerfile, ignoreFile) => {
+            const result = await discover({ 'compose.yaml': compose, ...APP, [`web/${dockerfile}`]: IMAGE, [`web/${ignoreFile}`]: `${ALL}!b.txt\n` });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual([`web/${dockerfile}`, `web/${ignoreFile}`, 'web/b.txt'].sort());
         });
-        expect(result.refusals).toEqual([]);
-        expect(contextFiles(result)).toEqual(files);
-    });
 
-    it.each([
-        ['an inline Dockerfile', 'services:\n  web:\n    build:\n      context: web\n      dockerfile_inline: FROM scratch\n'],
-        ['a Dockerfile of the host', 'services:\n  web:\n    build:\n      context: web\n      dockerfile: /opt/build/Dockerfile\n'],
-        ['an additional context', 'services:\n  web:\n    image: nginx\n    build:\n      context: other\n      additional_contexts:\n        web: web\n'],
-    ])('uses the root ignore file for %s', async (_name, compose) => {
-        const result = await discover({ 'compose.yaml': compose, ...APP, 'web/Dockerfile.dockerignore': ignoring('*.log'), 'other/Dockerfile': 'FROM scratch\n' });
-        expect(result.refusals).toEqual([]);
-        expect(result.buildContexts.find((context) => context.repoPath === 'web')?.files.map((f) => f.path)).toEqual(['a.log']);
-    });
+        it('stages a Dockerfile in a folder that the ignore file leaves out', async () => {
+            const result = await discover({
+                'compose.yaml': 'services:\n  web:\n    build:\n      context: .\n      dockerfile: docker/web/Dockerfile\n',
+                'docker/web/Dockerfile': IMAGE, 'docker/other.txt': 'o\n', 'b.txt': 'b\n', '.dockerignore': 'docker\n',
+            });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual(['.dockerignore', 'b.txt', 'docker/web/Dockerfile']);
+        });
 
-    it('takes the ignore file next to a Dockerfile outside the context, and stages it', async () => {
-        const files = { 'compose.yaml': 'services:\n  web:\n    build:\n      context: web\n      dockerfile: ../shared/Dockerfile\n', ...APP, 'shared/Dockerfile': 'FROM scratch\n' };
-        const staged = (result: Awaited<ReturnType<typeof discover>>) => result.inputs
-            .filter((i) => i.dependencyKind === 'dockerfile' && i.ownership === 'managed').map((i) => i.materializedPath);
-        const own = await discover({ ...files, 'shared/Dockerfile.dockerignore': ignoring('*.log') });
-        expect(own.refusals).toEqual([]);
-        expect(contextFiles(own)).toEqual(['b.txt']);
-        expect(staged(own)).toEqual(['shared/Dockerfile', 'shared/Dockerfile.dockerignore']);
-        const inContext = await discover({ ...files, 'web/Dockerfile.dockerignore': ignoring('*.log') });
-        expect(contextFiles(inContext)).toEqual(['a.log']);
-        expect(staged(inContext)).toEqual(['shared/Dockerfile']);
+        // With no key, one builder applies the file of the Dockerfile and another the root one.
+        it.each([
+            ['Dockerfile', 'web'], ['dockerfile', 'web'], ['Dockerfile', 'shared'],
+        ])('leaves out only what every ignore file leaves out: %s in %s', async (dockerfile, folder) => {
+            const result = await discover({
+                'compose.yaml': folder === 'web' ? NO_KEY : OUTSIDE, ...APP, 'web/both.txt': '\n',
+                [`${folder}/${dockerfile}`]: IMAGE,
+                [`${folder}/${dockerfile}.dockerignore`]: 'a.log\nboth.txt\nsrc\n',
+                'web/.dockerignore': 'b.txt\nboth.txt\nsrc/c.txt\n',
+            });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual([`${folder}/${dockerfile}`, `${folder}/${dockerfile}.dockerignore`, 'web/.dockerignore', 'web/a.log', 'web/b.txt'].sort());
+        });
+
+        it.each([['with no key', NO_KEY, 'web/Dockerfile'], ['outside the context', OUTSIDE, 'shared/Dockerfile']])(
+            'keeps every file when only the Dockerfile has an ignore file: %s', async (_name, compose, dockerfile) => {
+                const result = await discover({ 'compose.yaml': compose, ...APP, [dockerfile]: IMAGE, [`${dockerfile}.dockerignore`]: `${ALL}!b.txt\n` });
+                expect(result.refusals).toEqual([]);
+                expect(stagedFiles(result)).toEqual([dockerfile, `${dockerfile}.dockerignore`, 'web/a.log', 'web/b.txt', 'web/src/c.txt'].sort());
+            },
+        );
+
+        // An override file with no context makes the project directory a context
+        // too; its own ignore file leaves everything out here.
+        it.each([
+            ['only there', NO_KEY],
+            ['in both', 'services:\n  web:\n    build:\n      context: web\n      dockerfile: Other\n'],
+        ])('stages the Dockerfile that the override file names: %s', async (_name, compose) => {
+            const result = await discover({
+                'compose.yaml': compose, 'compose.override.yaml': 'services:\n  web:\n    build:\n      dockerfile: docker/Dockerfile\n', ...APP,
+                'web/Other': IMAGE, 'web/docker/Dockerfile': IMAGE, 'web/.dockerignore': `${ALL}!b.txt\n`, '.dockerignore': ALL,
+            });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual(['.dockerignore', 'compose.override.yaml', 'web/.dockerignore', ...(compose === NO_KEY ? [] : ['web/Other']), 'web/b.txt', 'web/docker/Dockerfile']);
+        });
+
+        it('uses the ignore file of a Dockerfile that only the override file names, next to the root one', async () => {
+            const result = await discover({
+                'compose.yaml': NO_KEY, 'compose.override.yaml': 'services:\n  web:\n    build:\n      dockerfile: Other\n', ...APP, 'web/both.txt': '\n',
+                'web/Other': IMAGE, 'web/Other.dockerignore': 'a.log\nboth.txt\n', 'web/.dockerignore': 'b.txt\nboth.txt\n', '.dockerignore': ALL,
+            });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual(['.dockerignore', 'compose.override.yaml', 'web/.dockerignore', 'web/Other', 'web/Other.dockerignore', 'web/a.log', 'web/b.txt', 'web/src/c.txt']);
+        });
+
+        it('does not take the ignore file of a Dockerfile name that Docker does not pick', async () => {
+            const result = await discover({ 'compose.yaml': NO_KEY, ...APP, 'web/dockerfile': IMAGE, 'web/.dockerignore': 'b.txt\n', 'web/Dockerfile.dockerignore': 'a.log\nb.txt\n' });
+            expect(stagedFiles(result)).toEqual(['web/.dockerignore', 'web/Dockerfile.dockerignore', 'web/a.log', 'web/dockerfile', 'web/src/c.txt']);
+        });
+
+        it.each([
+            ['an inline Dockerfile', 'services:\n  web:\n    build:\n      context: web\n      dockerfile_inline: FROM scratch\n'],
+            ['a Dockerfile of the host', 'services:\n  web:\n    build:\n      context: web\n      dockerfile: /opt/build/Dockerfile\n'],
+            ['an additional context', 'services:\n  web:\n    image: nginx\n    build:\n      context: other\n      additional_contexts:\n        web: web\n'],
+        ])('uses the root ignore file for %s', async (_name, compose) => {
+            const result = await discover({
+                'compose.yaml': compose, ...APP, 'other/Dockerfile': IMAGE,
+                'web/.dockerignore': 'b.txt\n', 'web/Dockerfile.dockerignore': 'a.log\nb.txt\n',
+            });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result).filter((file) => file.startsWith('web/'))).toEqual(['web/.dockerignore', 'web/Dockerfile.dockerignore', 'web/a.log', 'web/src/c.txt']);
+        });
+
+        const LFS = 'version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n';
+        describe.each(['.dockerignore', 'Dockerfile.dockerignore'])('an entry that cannot be staged and that %s leaves out', (ignoreFile) => {
+            it.each([
+                ['a link', {}, { 'web/x/l': '../b.txt' }, 'unsafe-context'],
+                ['an LFS pointer', { 'web/x/l': LFS }, {}, 'lfs-in-context'],
+                ['a large file', { 'web/x/l': 'x'.repeat(BOUNDS.maxFileBytes + 1) }, {}, 'unsafe-context'],
+            ])('is no refusal: %s', async (_name, extra, links, refusal) => {
+                const files = { 'compose.yaml': NO_KEY, 'web/Dockerfile': IMAGE, 'web/b.txt': 'b\n', 'web/.dockerignore': 'y\n', 'web/Dockerfile.dockerignore': 'y\n', ...extra };
+                const result = await discover({ ...files, [`web/${ignoreFile}`]: 'x\n' }, links);
+                expect(result.refusals).toEqual([]);
+                expect(stagedFiles(result)).toEqual(['web/.dockerignore', 'web/Dockerfile', 'web/Dockerfile.dockerignore', 'web/b.txt']);
+                expect((await discover(files, links)).refusals.map((r) => r.kind)).toEqual([refusal]);
+            });
+        });
+
+        it.each(['.dockerignore', 'Dockerfile.dockerignore'])('accepts a submodule that %s leaves out', async (ignoreFile) => {
+            const files = { 'compose.yaml': NO_KEY, '.gitmodules': '[submodule "sub"]\n\tpath = web/lib/sub\n', 'web/Dockerfile': IMAGE, 'web/lib/sub/.keep': '', 'web/.dockerignore': 'x\n', 'web/Dockerfile.dockerignore': 'x\n' };
+            expect((await discover({ ...files, [`web/${ignoreFile}`]: 'lib\n' })).refusals).toEqual([]);
+            expect((await discover(files)).refusals.map((r) => r.kind)).toEqual(['submodule']);
+        });
+
+        it('stages a copy of an ignore file that is a link and leaves itself out', async () => {
+            const result = await discover(
+                { 'compose.yaml': NO_KEY, 'web/Dockerfile': IMAGE, 'web/a.log': 'a\n', 'shared/ignore': '*.dockerignore\na.log\n' },
+                { 'web/Dockerfile.dockerignore': '../shared/ignore' },
+            );
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual(['web/Dockerfile', 'web/Dockerfile.dockerignore', 'web/a.log']);
+            expect(result.inputs.find((i) => i.materializedPath === 'web/Dockerfile.dockerignore')?.sourcePath).toBe('shared/ignore');
+        });
+
+        it('counts a root ignore file it cannot use as absent when the Dockerfile has its own', async () => {
+            const files = { 'compose.yaml': NO_KEY, ...APP, 'web/Dockerfile': IMAGE, 'web/.dockerignore': '[z-a]\n' };
+            const result = await discover({ ...files, 'web/Dockerfile.dockerignore': `${ALL}!b.txt\n` });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual(['web/.dockerignore', 'web/Dockerfile', 'web/Dockerfile.dockerignore', 'web/a.log', 'web/b.txt', 'web/src/c.txt']);
+            expect((await discover(files)).refusals.map((r) => r.kind)).toEqual(['invalid-ignore-file']);
+        });
+
+        it('says nothing about a Dockerfile that the repository does not have', async () => {
+            const result = await discover({ 'compose.yaml': BUILD, ...APP, 'web/.dockerignore': 'a.log\n' });
+            expect(result.refusals).toEqual([]);
+            expect(stagedFiles(result)).toEqual(['web/.dockerignore', 'web/b.txt', 'web/src/c.txt']);
+        });
     });
 
     describe('with a submodule behind a folder link', () => {

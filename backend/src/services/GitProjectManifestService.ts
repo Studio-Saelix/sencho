@@ -1048,6 +1048,9 @@ export class GitProjectManifestService {
             //    without a recursive directory delete; their owned files are
             //    removed one path at a time. A failed unlink fails the promotion.
             const newPaths = new Set(managed.map((i) => i.materializedPath!));
+            // A file can move between a build context and the inputs; what the
+            // new generation wrote above stays, whichever of them owned it before.
+            const written = new Set(incomingFiles);
             const removed: ComposeInputEntry[] = [];
             const fsSvc = FileSystemService.getInstance();
             // Context files are reconciled file-level for both retained and
@@ -1061,7 +1064,7 @@ export class GitProjectManifestService {
                 for (const entry of priorManifest.inputs) {
                     if (entry.ownership !== 'managed' || entry.state !== 'present' || entry.materializedPath === null) continue;
                     if (entry.deletionAuthority !== 'sencho') continue;
-                    if (newPaths.has(entry.materializedPath)) continue;
+                    if (newPaths.has(entry.materializedPath) || written.has(entry.materializedPath)) continue;
                     if (entry.dependencyKind === 'build-context' || entry.dependencyKind === 'build-additional-context') {
                         removed.push({ ...entry, state: 'tombstoned', contentSha256: null, sizeBytes: null });
                         continue;
@@ -1074,6 +1077,7 @@ export class GitProjectManifestService {
                     for (const priorFile of priorCtx.files) {
                         if (newFiles.has(priorFile.path)) continue;
                         const rel = priorCtx.repoPath ? `${priorCtx.repoPath}/${priorFile.path}` : priorFile.path;
+                        if (written.has(rel)) continue;
                         await fsSvc.deleteStackPath(stackName, rel, false, { protectedEnabled: false });
                         await this.tryRemoveEmptyParents(stackName, rel, fsSvc);
                     }

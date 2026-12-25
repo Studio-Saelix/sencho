@@ -8,6 +8,7 @@ import {
   type OutsideServiceFile,
   type ShownModel,
 } from '../helpers/outsideServiceFiles';
+import { ownEnvFiles } from '../helpers/ownEnvFiles';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { ComposeService } from './ComposeService';
@@ -36,7 +37,7 @@ export async function shownModel(nodeId: number, stackName: string, rendered: st
       if (!stackDir.startsWith(base + path.sep)) throw new Error('Invalid stack path');
       return stackDir;
     });
-    const { files, override } = outsideServiceFiles(JSON.parse(listing.rendered), stackDirs);
+    const { files, override } = outsideServiceFiles(JSON.parse(listing.rendered), stackDirs, ownEnvFiles(nodeId, stackName));
     outsideFiles = files;
     if (files.length === 0) return { parsed: full, full, outsideFiles };
     dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sencho-shown-model-'));
