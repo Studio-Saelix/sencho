@@ -3184,7 +3184,7 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
     } as unknown as ReturnType<typeof ComposeService.getInstance>);
     // The service path's own gate, inside restore.
     const enforcement = await import('../services/PolicyEnforcement');
-    const gate = vi.spyOn(enforcement, 'enforcePolicyForImageRefs');
+    const gate = vi.spyOn(enforcement, 'enforcePolicyForCapturedImages');
     const { StackUpdateOrchestrator } = await import('../services/StackUpdateOrchestrator');
     const orchestrator = StackUpdateOrchestrator.getInstance();
     const loadSpec = vi.spyOn(orchestrator as unknown as { loadServiceSpec: () => Promise<unknown> }, 'loadServiceSpec');
@@ -3425,7 +3425,7 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
       },
     } as unknown as ReturnType<typeof ComposeService.getInstance>);
     const enforcement = await import('../services/PolicyEnforcement');
-    const gate = vi.spyOn(enforcement, 'enforcePolicyForImageRefs');
+    const gate = vi.spyOn(enforcement, 'enforcePolicyForCapturedImages');
     const { StackUpdateOrchestrator } = await import('../services/StackUpdateOrchestrator');
     const orchestrator = StackUpdateOrchestrator.getInstance();
     const restoreCall = vi.spyOn(orchestrator, 'restore');

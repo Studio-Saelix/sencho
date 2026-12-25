@@ -2582,6 +2582,15 @@ describe('MonitorService - reconcileOrphanedScans', () => {
     expect(await run(db, { prune_orphaned_scans: '1' })).toEqual(['ghost:9']);
   });
 
+  it('keeps scans that name a held image by ID or registry digest, which Docker lists only under its hold name', async () => {
+    mockGetImages.mockResolvedValue([
+      { Id: 'sha256:config', RepoTags: ['sencho-rb/aaaaaaaaaaaa/web:hold'], RepoDigests: ['sencho-rb/aaaaaaaaaaaa/web@sha256:index'] },
+    ]);
+    mockGetStacks.mockResolvedValue(['web']);
+    const db = makeDb(['sha256:config', 'registry.example.com/web@sha256:index', 'sha256:gone', 'registry.example.com/web@sha256:gone']);
+    expect(await run(db, { prune_orphaned_scans: '1' })).toEqual(['registry.example.com/web@sha256:gone', 'sha256:gone']);
+  });
+
   it('skips stack reconciliation when getStacks returns empty (ambiguous), still purges image orphans', async () => {
     mockGetImages.mockResolvedValue([{ RepoTags: ['nginx:1'] }]);
     mockGetStacks.mockResolvedValue([]);

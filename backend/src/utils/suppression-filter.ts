@@ -7,7 +7,8 @@
  * A suppression matches a finding when:
  *   - cve_id equals the finding's vulnerability_id, AND
  *   - pkg_name is null OR equals the finding's pkg_name, AND
- *   - image_pattern is null OR matches the image reference (glob), AND
+ *   - image_pattern is null OR matches the image reference (glob; any of them,
+ *     when one image is known by several), AND
  *   - expires_at is null OR still in the future.
  */
 import type { CveSuppression } from '../services/DatabaseService';
@@ -84,10 +85,14 @@ export interface SuppressibleFinding {
     pkg_name: string;
 }
 
-function matchesImagePattern(pattern: string | null, imageRef: string): boolean {
+/** One image reference, or every reference one image is known by. */
+export type ImageReferences = string | readonly string[];
+
+function matchesImagePattern(pattern: string | null, imageRefs: ImageReferences): boolean {
     if (!pattern) return true;
     const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${escaped}$`).test(imageRef);
+    const matcher = new RegExp(`^${escaped}$`);
+    return typeof imageRefs === 'string' ? matcher.test(imageRefs) : imageRefs.some((ref) => matcher.test(ref));
 }
 
 function isActive(suppression: CveSuppression, now: number): boolean {
@@ -109,7 +114,7 @@ function effectiveStatus(suppression: CveSuppression): TriageStatus {
  */
 export function mayDismissOnImage(
     suppression: CveSuppression,
-    imageRef: string,
+    imageRef: ImageReferences,
     now: number = Date.now(),
 ): boolean {
     return isActive(suppression, now)
@@ -129,7 +134,7 @@ function specificityScore(s: CveSuppression): number {
 function pickFromBucket(
     bucket: CveSuppression[],
     finding: SuppressibleFinding,
-    imageRef: string,
+    imageRef: ImageReferences,
     now: number,
 ): CveSuppression | null {
     let best: CveSuppression | null = null;
@@ -179,7 +184,7 @@ export function findSuppression(
  */
 export function applySuppressions<T extends SuppressibleFinding>(
     findings: T[],
-    imageRef: string,
+    imageRef: ImageReferences,
     suppressions: CveSuppression[],
     now: number = Date.now(),
 ): Array<T & SuppressionDecision> {

@@ -34,7 +34,7 @@ case " $* " in
       case " $* " in *" --no-env-resolution "*) cat listing.json ;; *) cat full.json ;; esac
     fi ;;
   *" config "*) ;;
-  *) exit 1 ;;
+  *) [ -e "$bin/succeeds" ] || exit 1 ;;
 esac
 `;
 const LABEL_FILE = '/srv/app/outside.labels';
@@ -65,6 +65,8 @@ const NAMING = compose([`label_file: [ ${LABEL_FILE}, ./own.labels ]`, `env_file
 const HOST_BUILD = compose(['build: { context: ., dockerfile: /srv/app/Dockerfile }']);
 const HOST_PROFILE = compose(['security_opt: [ "seccomp:/srv/app/profile.json" ]']);
 const OWN_BUILD = compose(['build: .']);
+/** Counts as compose files that only Compose can read. */
+const ONLY_COMPOSE_READS = `# only Compose can read this\n${compose(['labels: { canary.name: "${CANARY}" }'])}`;
 
 describe('the views of a stack that names files outside the repository', () => {
     let tmpDir: string;
@@ -176,16 +178,21 @@ describe('the views of a stack that names files outside the repository', () => {
         labels: { 'own.inline': 'inline-value' }, ownLabels: {}, environment: {}, ownEnvironment: {},
     });
 
-    async function gitStack(put: (stackName: string) => Promise<void>): Promise<string> {
-        const stackName = `views-${++counter}`;
-        const sha = counter.toString(16).padStart(40, '0');
+    /** Put this compose file in the repository. */
+    function commit(content: string): void {
+        const sha = (++counter).toString(16).padStart(40, '0');
         mockResolveRef.mockResolvedValue({ commitSha: sha, kind: 'branch', ref: 'main' });
         mockFetchAtCommit.mockImplementation(async (req: { workspaceRoot: string }) => {
             const dir = path.join(req.workspaceRoot, 'repo');
             await fsp.mkdir(dir, { recursive: true });
-            await fsp.writeFile(path.join(dir, 'compose.yaml'), compose([]));
+            await fsp.writeFile(path.join(dir, 'compose.yaml'), content);
             return { commitSha: sha, dir };
         });
+    }
+
+    async function gitStack(put: (stackName: string) => Promise<void>, content = compose([])): Promise<string> {
+        commit(content);
+        const stackName = `views-${counter}`;
         await GitSourceService.getInstance().createStackFromGit({
             stackName, repoUrl: 'https://github.com/example/repo.git', branch: 'main', composePaths: ['compose.yaml'],
             contextDir: null, syncEnv: false, envPath: null, authType: 'none', token: null,
@@ -400,6 +407,107 @@ describe('the views of a stack that names files outside the repository', () => {
         expect((await read('/api/system/container-labels')).text).toContain('canary-value');
     });
 
+    /** Call a route of a stack as an admin. */
+    async function post(stackName: string, route: string, body: object = {}): Promise<request.Response> {
+        const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
+        return request(app).post(`/api/stacks/${stackName}/${route}`).set('Authorization', `Bearer ${token}`).send(body);
+    }
+
+    /** A stack whose applied compose files only Compose can read, with a container of it. */
+    async function unreadStack(): Promise<string> {
+        const { UNREAD_PROJECT } = await import('../helpers/gitComposeOutput');
+        const live = GitSourceService.prototype.liveProjectReads;
+        vi.spyOn(GitSourceService.prototype, 'liveProjectReads').mockImplementation(async function (this: import('../services/GitSourceService').GitSourceService, name, node) {
+            return await fsp.readFile(path.join(stackDir(name), 'compose.yaml'), 'utf8') === ONLY_COMPOSE_READS ? UNREAD_PROJECT : live.call(this, name, node);
+        });
+        const stackName = await gitStack((name) => writePlain(name, ONLY_COMPOSE_READS), ONLY_COMPOSE_READS);
+        run(stackName);
+        return stackName;
+    }
+
+    /** Pull and apply compose files that Sencho can read, without a deploy. */
+    async function correct(stackName: string): Promise<void> {
+        const content = compose(['labels: { own.inline: inline-value }']);
+        commit(content);
+        const pulled = await post(stackName, 'git-source/pull');
+        expect(pulled.status, pulled.text).toBe(200);
+        const { commitSha, planFingerprint } = pulled.body as { commitSha: string; planFingerprint: string };
+        const applied = await post(stackName, 'git-source/apply', { commitSha, planFingerprint, deploy: false });
+        expect(applied.status, applied.text).toBe(200);
+        expect(await fsp.readFile(path.join(stackDir(stackName), 'compose.yaml'), 'utf8')).toBe(content);
+        // What Compose renders for them.
+        await writePlain(stackName, content);
+    }
+
+    it('shows the labels and start errors of a corrected stack again once the whole stack is deployed', async () => {
+        const { UNREAD_START_FAILURE } = await import('../helpers/gitComposeOutput');
+        const stackName = await unreadStack();
+        const views = [`/api/stacks/${stackName}/label-inventory`, ...NODE_VIEWS];
+        const before = await start(stackName);
+        expect(before).toContain(UNREAD_START_FAILURE);
+        expect(withoutImageText(before)).not.toMatch(OUTSIDE_TEXT);
+
+        await correct(stackName);
+        for (const route of views) {
+            const { text } = await read(route);
+            expect(text, route).not.toMatch(OUTSIDE_TEXT);
+            // The project declares this one.
+            expect(text, route).toContain('inline-value');
+        }
+        const node = (await read('/api/system/container-labels')).body as { containers: Array<{ labelsLeftOut?: true }> };
+        expect(node.containers[0].labelsLeftOut).toBe(true);
+        // The image was made with the same files, so it cannot vouch for a label.
+        imageLabels = { ...OUTSIDE_LABELS };
+        expect((await read('/api/containers?all=true')).text).not.toMatch(OUTSIDE_TEXT);
+        const corrected = await start(stackName);
+        expect(corrected).toContain(UNREAD_START_FAILURE);
+        expect(withoutImageText(corrected)).not.toMatch(OUTSIDE_TEXT);
+
+        await fsp.writeFile(path.join(bin, 'succeeds'), '');
+        try {
+            const deployed = await post(stackName, 'deploy');
+            expect(deployed.status, deployed.text).toBe(200);
+        } finally {
+            await fsp.rm(path.join(bin, 'succeeds'));
+        }
+        run(stackName);
+        for (const route of views) expect((await read(route)).text, route).toContain('canary-value');
+        expect((await read('/api/containers?all=true')).text).toContain('canary-command');
+        expect(await start(stackName)).toContain('canary-user');
+    });
+
+    it('gives the same reason for a start error when Docker does not say which stack the container is from', async () => {
+        const { CONTAINER_START_FAILURE, forgetOutsideInputs, UNREAD_START_FAILURE } = await import('../helpers/gitComposeOutput');
+        await forgetEveryInput();
+        const { FileSystemService } = await import('../services/FileSystemService');
+        const DockerController = (await import('../services/DockerController')).default;
+        const expectReason = async (message = UNREAD_START_FAILURE) => {
+            inspectFails = true;
+            await expect(DockerController.getInstance(nodeId).startContainer(containers[0].Id)).rejects.toMatchObject({ message, statusCode: 500 });
+            inspectFails = false;
+        };
+        const stackName = await unreadStack();
+        // Nothing has read the stack yet.
+        await expectReason();
+        await correct(stackName);
+        await expectReason();
+        await forgetEveryInput();
+        // The stacks cannot be listed.
+        const composeDir = process.env.COMPOSE_DIR!;
+        await fsp.rename(composeDir, `${composeDir}.away`);
+        try {
+            await expectReason();
+        } finally {
+            await fsp.rename(`${composeDir}.away`, composeDir);
+        }
+        // Only a stack that is deleted now has built from outside its folder.
+        const deleted = await gitStack((name) => writePlain(name, HOST_BUILD));
+        await read(`/api/stacks/${deleted}/label-inventory`);
+        forgetOutsideInputs(deleted, nodeId);
+        vi.spyOn(FileSystemService.prototype, 'getStacksStrict').mockResolvedValue([]);
+        await expectReason(CONTAINER_START_FAILURE);
+    });
+
     /** The answer of every GET route for images, containers and what the node holds, for the listed container and its image. */
     async function nodeAnswers(stackName: string): Promise<Map<string, string>> {
         const { containersRouter, portsRouter } = await import('../routes/containers');
@@ -430,7 +538,7 @@ describe('the views of a stack that names files outside the repository', () => {
         ['without buildx, with a project that the repository sets', () => ({ 'com.docker.compose.image.builder': 'classic', 'com.docker.compose.project': 'clean' })],
         ['with buildx', (stackName) => ({ 'com.docker.compose.project': stackName, 'com.docker.compose.service': 'web', 'com.docker.compose.version': '5.8.1' })],
     ];
-    async function forgetEveryBuild(): Promise<void> {
+    async function forgetEveryInput(): Promise<void> {
         const { DatabaseService } = await import('../services/DatabaseService');
         DatabaseService.getInstance().getDb().prepare("DELETE FROM system_state WHERE key LIKE 'git_outside_%'").run();
     }
@@ -457,7 +565,7 @@ describe('the views of a stack that names files outside the repository', () => {
         // Without buildx nothing says which project built an image, so it is shown when none on the node builds from outside.
         const { FileSystemService } = await import('../services/FileSystemService');
         vi.spyOn(FileSystemService.prototype, 'getStacks').mockResolvedValue([local]);
-        await forgetEveryBuild();
+        await forgetEveryInput();
         const shown = await answersFor(local);
         expect(shown.get('/api/system/images/:id')).toContain('canary-author');
         expect(shown.get('/api/containers')).toContain('/canary-volume');
@@ -541,9 +649,9 @@ describe('the views of a stack that names files outside the repository', () => {
 
     it('leaves out the text of an image that was built without buildx, before anything has read the project and after it is deleted', async () => {
         const { forgetOutsideInputs } = await import('../helpers/gitComposeOutput');
-        await forgetEveryBuild();
+        await forgetEveryInput();
         const stackName = await gitStack((name) => writePlain(name, HOST_BUILD));
-        await forgetEveryBuild();
+        await forgetEveryInput();
         imageLabels = { ...builtBy[0][1](stackName), 'canary.label': 'canary-label' };
         const image = async () => (await read(`/api/system/images/${IMAGE_ID.slice(7)}`)).text;
         expect(await image()).not.toMatch(OUTSIDE_TEXT);
@@ -599,7 +707,7 @@ describe('the views of a stack that names files outside the repository', () => {
         expect(tool).toMatchObject({ Command: 'canary-command', Labels: { 'own.label': 'own-value' } });
 
         vi.spyOn(FileSystemService.prototype, 'getStacks').mockResolvedValue([own]);
-        await forgetEveryBuild();
+        await forgetEveryInput();
         const shown = await views();
         expect(shown.text).toContain('canary-author');
         expect(shown.text).toContain('canary-command');

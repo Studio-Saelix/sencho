@@ -438,6 +438,12 @@ describe('a recovery up refused by what it mounts', () => {
     expect(beforeUp).toHaveBeenCalledTimes(1);
     expect(composeMutations()).toHaveLength(1);
     expect(m.fsWorkInFlightCountForTests()).toBe(0);
+
+    // The caller's own last check can refuse too, and then nothing starts.
+    beforeUp.mockRejectedValue(new Error('the held image moved'));
+    await expect(recover()).rejects.toThrow('the held image moved');
+    expect(composeMutations()).toHaveLength(1);
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
   });
 });
 
