@@ -26,7 +26,6 @@ import {
   resolveComposeProjectContextForGeneration,
 } from './composeProjectContext';
 import {
-  collectImageIds,
   collectRollbackTags,
   parseServicesJsonStrict,
   recordedNothingRunning,
@@ -40,7 +39,8 @@ import type { ComposeMutationResult } from './ComposeService';
 import { HealthGateService } from './HealthGateService';
 import type { HealthRunReservation } from './gitops/transitions';
 import { assessGenerationEligibility } from './rollbackEligibility';
-import { enforcePolicyForImageRefs, type PolicyEnforcementOptions } from './PolicyEnforcement';
+import { checkHeldImages, resolveHeldImageTargets } from './capturedImageTarget';
+import { enforcePolicyForCapturedImages, type PolicyEnforcementOptions } from './PolicyEnforcement';
 import { describePolicyBlock } from '../helpers/policyGate';
 import type { GitSourceAppliedSpec } from './DatabaseService';
 import {
@@ -85,16 +85,17 @@ function looksLikeGenerationUuid(value: string): boolean {
   return GENERATION_UUID_RE.test(value);
 }
 
-const NOTHING_TO_ROLL_BACK_TO =
+// A stored note repeats these refusals only in the shapes `helpers/rollbackNote` lists.
+export const NOTHING_TO_ROLL_BACK_TO =
   'There is nothing to roll back to: this recovery point recorded no running containers. '
   + 'Nothing was changed; the next deploy or update of the running stack records a new recovery point.';
 
-const PROJECT_NOT_RECORDED =
+export const PROJECT_NOT_RECORDED =
   'This recovery point does not say which Compose project it was taken from, and its files select a project name that differs from the stack name, so Sencho cannot tell whether it holds the previous version. '
   + 'Nothing was changed; the next deploy or update records a new recovery point.';
 
 /** `services` is empty when their names must not be shown. */
-function servicesNotInFilesRefusal(services: readonly string[]): string {
+export function servicesNotInFilesRefusal(services: readonly string[]): string {
   const named = services.map((name) => `"${name}"`).join(', ');
   return 'This recovery point cannot bring back the previous version: its files do not define '
     + (services.length === 0
@@ -322,6 +323,9 @@ export type CompensationOutcome =
 /**
  * The compose-up a compensation drives, passed through by the caller so the
  * service never reaches for a node's runtime itself.
+ *
+ * `confirmHeldImages` must be awaited as the last step before Compose is
+ * spawned: a held tag can move while the gate scans, and it rejects then.
  */
 export type CompensationComposeUp = (
   overridePath: string,
@@ -660,6 +664,7 @@ export class StackUpdateRecoveryService {
               containerId: info.Id,
               imageId,
               repoDigest,
+              imageRef: inspect.Config?.Image || null,
               state,
               rollbackTag: null,
             });
@@ -1545,21 +1550,15 @@ export class StackUpdateRecoveryService {
       if (needsPreviousVersion && recordedNothingRunning(row.services_json)) {
         throw Object.assign(new Error(NOTHING_TO_ROLL_BACK_TO), { code: 'ROLLBACK_PROHIBITED' });
       }
-      const rollbackTags = collectRollbackTags(servicesParsed.services);
-      const heldRefs = rollbackTags.length > 0
-        ? rollbackTags
-        : collectImageIds(servicesParsed.services);
-      if (heldRefs.length === 0 && servicesParsed.services.some((s) => s.scale > 0)) {
-        throw Object.assign(
-          new Error('Recovery generation has no held image references for running services'),
-          { code: 'ROLLBACK_PROHIBITED' },
-        );
+      const held = await resolveHeldImageTargets(row, servicesParsed.services);
+      if (!held.ok) {
+        throw Object.assign(new Error(held.error), { code: 'ROLLBACK_PROHIBITED' });
       }
 
-      // Evaluate current policy against the exact held images rollback will launch
-      // (opaque tags / image ids), not the restored authored moving tags. This runs
-      // before any file moves, so a refusal changes nothing.
-      const gate = await enforcePolicyForImageRefs(row.stack_name, row.node_id, heldRefs, {
+      // Evaluate current policy against the exact captured images rollback will
+      // launch, not the opaque held tags or the restored authored moving tags. This
+      // runs before any file moves, so a refusal changes nothing.
+      const gate = await enforcePolicyForCapturedImages(row.stack_name, row.node_id, held.images, {
         bypass: policyOptions?.bypass ?? false,
         actor: policyOptions?.actor ?? 'recovery-compensate',
         ip: policyOptions?.ip,
@@ -1604,6 +1603,8 @@ export class StackUpdateRecoveryService {
         if (!restoredManifest?.capturedSelectedProject && project !== normalizeComposeProjectName(row.stack_name)) {
           throw Object.assign(new Error(PROJECT_NOT_RECORDED), { code: 'ROLLBACK_PROHIBITED' });
         }
+        const now = await checkHeldImages(row.node_id, servicesParsed.services, held.state);
+        if (!now.ok) throw Object.assign(new Error(now.error), { code: 'ROLLBACK_PROHIBITED' });
         restoredProject = project;
         await replaced.stepAside(project);
       };
@@ -1703,16 +1704,17 @@ export class StackUpdateRecoveryService {
         }
       }
       // The Docker endpoint guard, the secret volume guard, the project claim
-      // guard, or a data restore's fence on a compose file the recovery up
-      // names, refused that up before Compose ran, and the files are back where
+      // guard, a data restore's fence on a compose file the recovery up names,
+      // or a held tag that moved while the images were judged, refused that up
+      // before Compose ran, and the files are back where
       // they were: no container changed, and the recovery point is still intact
       // for a later restore, so it is neither marked recovery_required nor
       // flattened into a failed restore.
       const refusedBeforeAnyMovement = (isDockerEndpointProtectedError(error)
         || isSecretVolumeProtectedError(error)
         || error instanceof ComposeProjectClaimError
-        || code === 'ROLLBACK_PROHIBITED'
-        || isDataRestoreFenceError(error))
+        || isDataRestoreFenceError(error)
+        || code === 'ROLLBACK_PROHIBITED')
         && runtimeNote === null && !revertFailed && filesRevertedClean;
       if (refusedBeforeAnyMovement) failureClass = 'pre_mutation';
       gitopsRecovery?.failed(failureClass);
@@ -1720,9 +1722,6 @@ export class StackUpdateRecoveryService {
         Object.assign(error, { failureClass, ...(runtimeNote ? { runtimeNote } : {}) });
       }
       if (error instanceof Error) error.message = withRuntimeNote(error.message, runtimeNote);
-      if (code === 'ROLLBACK_PROHIBITED') {
-        throw error;
-      }
       if (refusedBeforeAnyMovement) {
         throw error;
       }
@@ -1735,7 +1734,8 @@ export class StackUpdateRecoveryService {
         status: 'recovery_required',
       });
       if (
-        code === 'GENERATION_CONTENT_MISSING'
+        code === 'ROLLBACK_PROHIBITED'
+        || code === 'GENERATION_CONTENT_MISSING'
         || code === 'HELD_IMAGE_MISSING'
         || code === 'RECOVERY_PROBE_FAILED'
       ) {

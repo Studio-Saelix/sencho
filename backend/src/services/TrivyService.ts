@@ -556,12 +556,17 @@ function scanReadPlatformMatches(requested: string, read: string): boolean {
     return expectedVariant === undefined || expectedVariant === readVariant;
 }
 
+/** An image ID or a digest reference: it names one image for good, unlike a tag. */
+const CONTENT_ADDRESSED_REF = /(?:^|@)sha256:[0-9a-f]{64}$/;
+
 class TrivyService {
     private static instance: TrivyService;
     private version: string | null = null;
     private binaryPath: string | null = null;
     private source: TrivySource = 'none';
     private scanningImages: Set<string> = new Set();
+    /** Pre-flight scans under way by ID or digest, so a second gate asking the same question shares the answer. */
+    private preflightsInFlight: Map<string, Promise<VulnerabilityScan>> = new Map();
     // Per-node lock so two node-wide scans (or a node scan and the scheduled
     // sweep) never overlap an expensive Trivy run on the same node.
     private scanningNodes: Set<number> = new Set();
@@ -1042,7 +1047,9 @@ class TrivyService {
         }
         const scanners = normalizeScanners(options.scanners);
         const scannersUsed = scanners.join(',');
-        const key = this.scanKey(nodeId, imageRef);
+        // Two platform variants of one reference are two images, so a scan of
+        // one does not stand in the way of the other's.
+        const key = this.scanKey(nodeId, options.platform ? `${imageRef}#${options.platform}` : imageRef);
         if (this.scanningImages.has(key)) {
             throw new Error('Already scanning this image');
         }
@@ -1522,6 +1529,12 @@ class TrivyService {
      * The post-update scan of the installed image reuses that row when its own
      * platform read matches the candidate's; a different child gets its own
      * row. The database cache rule applies here and only here.
+     *
+     * An identical request already under way is joined, not refused, when it
+     * names an image by ID or digest: the rollback readiness panel and a
+     * rollback ask about the same image, and an open panel must not turn the
+     * rollback into a failed scan. A tag is never joined: it can move during
+     * the scan, and the answer would then describe another image.
      */
     async scanImagePreflight(
         imageRef: string,
@@ -1529,7 +1542,12 @@ class TrivyService {
         stackName: string | null,
         opts: { scanRef?: string; digest?: string | null; platform?: string | null; useCache?: boolean } = {},
     ): Promise<VulnerabilityScan> {
-        return this.runScanAndPersist(
+        const key = CONTENT_ADDRESSED_REF.test(imageRef)
+            ? JSON.stringify([nodeId, imageRef, opts.scanRef, opts.digest, opts.platform, opts.useCache ?? true])
+            : null;
+        const underWay = key === null ? undefined : this.preflightsInFlight.get(key);
+        if (underWay) return underWay;
+        const scan = this.runScanAndPersist(
             imageRef,
             nodeId,
             'deploy-preflight',
@@ -1548,6 +1566,10 @@ class TrivyService {
                 ...(opts.platform ? { platform: opts.platform } : {}),
             },
         );
+        if (key === null) return scan;
+        const shared = scan.finally(() => this.preflightsInFlight.delete(key));
+        this.preflightsInFlight.set(key, shared);
+        return shared;
     }
 
     /**

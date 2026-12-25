@@ -657,6 +657,30 @@ describe('restoreTargetToGeneration on a local node', () => {
       failureClass: 'pre_mutation',
     });
   });
+
+  it('hands the restore\'s last held-image check to the up, which runs it just before Compose starts', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const nodeId = DatabaseService.getInstance().getNodes().find(node => node.type === 'local')!.id;
+    const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack-6' });
+    const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
+    const recovery = StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-6', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
+    const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride').mockResolvedValue({ mutatedByCompose: true });
+    const confirmHeldImages = async () => undefined;
+    vi.spyOn(recovery, 'compensateWithCandidateOutcome').mockImplementation(async (_id, composeUp) => {
+      await composeUp('/override.yml', null, undefined, confirmHeldImages);
+      return { rolledBack: true };
+    });
+
+    const outcome = await restoreTargetToGeneration({
+      app, stackName: 'bp-stack-6', nodeId, generationId: 'gen-restore', actor: 'operator', role: 'admin', scopedActions: ['stack:deploy'],
+    });
+
+    expect(outcome).toEqual({ ok: true });
+    expect(up.mock.calls[0][5]).toBe(confirmHeldImages);
+  });
 });
 
 describe('restoreFailureMutated', () => {

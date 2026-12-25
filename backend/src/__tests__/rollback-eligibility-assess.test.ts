@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mockInspectByRef = vi.fn(async (_ref: string) => ({ Id: 'ok' }));
+const mockInspectByRef = vi.fn(async (_ref: string) => ({ Id: 'sha256:aaa' }));
 
 vi.mock('../services/DockerController', () => ({
   default: {
@@ -25,7 +25,7 @@ vi.mock('../services/RollbackGenerationStore', () => ({
 }));
 
 vi.mock('../services/PolicyEnforcement', () => ({
-  enforcePolicyForImageRefs: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
+  enforcePolicyForCapturedImages: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
 }));
 
 import { assessGenerationEligibility } from '../services/rollbackEligibility';
@@ -77,7 +77,7 @@ function baseRow(over: Partial<StackUpdateRecoveryGenerationRow> = {}): StackUpd
 describe('assessGenerationEligibility', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockInspectByRef.mockResolvedValue({ Id: 'ok' });
+    mockInspectByRef.mockResolvedValue({ Id: IMAGE_ID });
   });
 
   it('prohibits structurally malformed services_json such as [{}]', async () => {
@@ -89,7 +89,7 @@ describe('assessGenerationEligibility', () => {
       if (ref === HOLD_TAG) {
         throw Object.assign(new Error('No such image'), { statusCode: 404 });
       }
-      return { Id: 'ok' };
+      return { Id: IMAGE_ID };
     });
 
     await expect(assessGenerationEligibility(baseRow())).resolves.toBe('eligible_with_warning');
@@ -102,23 +102,23 @@ describe('assessGenerationEligibility', () => {
   });
 
   it('asks the gate not to record an allowed decision, since a poll allows nothing', async () => {
-    const { enforcePolicyForImageRefs } = await import('../services/PolicyEnforcement');
+    const { enforcePolicyForCapturedImages } = await import('../services/PolicyEnforcement');
     await assessGenerationEligibility(baseRow());
-    expect(enforcePolicyForImageRefs).toHaveBeenCalledWith(
+    expect(enforcePolicyForCapturedImages).toHaveBeenCalledWith(
       'my-stack',
       1,
-      expect.any(Array),
+      [expect.objectContaining({ ref: IMAGE_ID, platform: null })],
       expect.objectContaining({ actor: 'rollback-eligibility', recordAllowedEvidence: false }),
     );
   });
 
   it('leaves the security posture to the caller when it asks to defer it', async () => {
-    const { enforcePolicyForImageRefs } = await import('../services/PolicyEnforcement');
-    vi.mocked(enforcePolicyForImageRefs).mockResolvedValueOnce({ ok: false, bypassed: false, violations: [] });
+    const { enforcePolicyForCapturedImages } = await import('../services/PolicyEnforcement');
+    vi.mocked(enforcePolicyForCapturedImages).mockResolvedValueOnce({ ok: false, bypassed: false, violations: [] });
 
     // A blocking posture would prohibit a normal assessment; deferred, it is not consulted.
     await expect(assessGenerationEligibility(baseRow(), { deferSecurityPosture: true })).resolves.toBe('unknown');
-    expect(enforcePolicyForImageRefs).not.toHaveBeenCalled();
+    expect(enforcePolicyForCapturedImages).not.toHaveBeenCalled();
   });
 
   it('still prohibits on integrity when the security posture is deferred', async () => {

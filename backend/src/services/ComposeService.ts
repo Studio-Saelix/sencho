@@ -45,6 +45,8 @@ import {
 } from '../utils/authoredComposeArgs';
 import {
   assertComposeInputsWithinExpansionLimits,
+  composeFileEnvWithLayer,
+  composeModelInputPaths,
   composeFileVariable,
   ComposeExpansionRefusal,
 } from '../helpers/composeExpansionGuard';
@@ -54,6 +56,7 @@ import {
   forgetUnread,
   gitComposeCommand,
   hidesPulls,
+  isGitProject,
   LEFT_OUT_STREAM,
   LeftOutComposeError,
   leftOutMessage,
@@ -82,7 +85,8 @@ import {
   type FsWorkLeaseLike,
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { DIGEST_PIN_TEMP_PREFIX } from '../helpers/digestPinTempDir';
+import type { CapturedProject } from '../helpers/capturedProject';
+import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
@@ -133,6 +137,9 @@ import {
   type SecretConsumerContainer,
   type SecretVolumeNodeFacts,
 } from './preflight/secretVolumeUse';
+
+/** The key of the compose layer that asks Compose for the project's default platform. */
+const PLATFORM_LAYER_KEY = 'x-sencho-platform';
 
 /** True when a generation capture recorded an invocation object (prefix may be empty). */
 function hasUsableCapturedInvocation(
@@ -217,7 +224,7 @@ export class ComposeRollbackError extends Error {
    */
   public gitopsDeployOperationId?: string;
 
-  /** `rollbackRefusal` is why the Docker endpoint guard refused the rollback; it is part of the message. */
+  /** `rollbackRefusal` is why a guard or the deploy policy refused the rollback; it is part of the message. */
   constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackRefusal?: string) {
     super(
       getErrorMessage(originalError, 'Compose operation failed')
@@ -263,8 +270,8 @@ async function compensateOrSwallow(
     if (
       compError instanceof DockerEndpointProtectedError
       || compError instanceof ComposeProjectClaimError
-      || isRollbackProhibitedError(compError)
       || isDataRestoreFenceError(compError)
+      || isRollbackProhibitedError(compError)
     ) {
       onRefused?.(compError.message);
       return false;
@@ -3634,6 +3641,69 @@ export class ComposeService {
   }
 
   /**
+   * The platform each service of a project runs as: its own `platform`, or the
+   * project-wide `DOCKER_DEFAULT_PLATFORM`. `up` applies that default and
+   * `config` does not show it, so a layer added to the render asks Compose for
+   * the value; the environment `config` can print is not parsed, because a
+   * value that spans lines can look like another variable there. Null leaves the
+   * choice to the daemon. `source` reads a captured project, through the
+   * invocation it was captured with, instead of the live one. A failure names
+   * missing variables at most: Compose errors can quote file content, and
+   * callers record and show the message. For a captured project from Git it
+   * names none, because Compose reads the copy without the rules a stack from
+   * Git has, and a file outside the repository can name them.
+   */
+  public async servicePlatforms(
+    stackName: string,
+    source?: { project: CapturedProject; invocation: RollbackInvocationRecord | null },
+  ): Promise<Map<string, string | null>> {
+    const captured = source?.project;
+    const dir = captured?.dir ?? this.resolveValidatedStackDir(stackName);
+    // The Mesh layer names no platform, and regenerating it writes live state.
+    const invocation = source?.invocation ? { ...source.invocation, meshEnabled: false } : null;
+    let model: { services?: Record<string, { platform?: string } | null>; [PLATFORM_LAYER_KEY]?: unknown };
+    let inputs: string[] = [];
+    const layerDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), PLATFORM_LAYER_TEMP_PREFIX));
+    try {
+      const layer = path.join(layerDir, 'platform.yml');
+      await fs.promises.writeFile(layer, `${PLATFORM_LAYER_KEY}: "\${DOCKER_DEFAULT_PLATFORM:-}"\n`, { flag: 'wx', mode: 0o600 });
+      const [, ...args] = await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, invocation, captured?.dir);
+      // A rollback always names its files. A capture that did not record them
+      // gets the ones it holds under the names Compose looks for.
+      if (captured && !args.includes('-f')) {
+        for (const names of [COMPOSE_ROOT_FILENAMES, COMPOSE_OVERRIDE_FILENAMES]) {
+          const held = names.find((name) => fs.existsSync(path.join(dir, name)));
+          if (held) args.push('-f', held);
+        }
+      }
+      let env: Record<string, string> | null = null;
+      if (args.includes('-f')) {
+        args.push('-f', layer);
+      } else {
+        env = await composeFileEnvWithLayer({ cwd: dir, invocation: args, layer });
+        if (!env) throw new Error('the environment that selects the compose files could not be read');
+      }
+      args.push('config', '--format', 'json', '--no-env-resolution');
+      if (captured) inputs = await composeModelInputPaths({ cwd: dir, invocation: args });
+      model = JSON.parse(await this.captureCompose(args, dir, 20_000, env ?? undefined));
+    } catch (error) {
+      const missing = captured && await isGitProject(stackName, this.nodeId)
+        ? []
+        : parseMissingRequiredVars(getErrorMessage(error, ''));
+      throw new Error(missing.length > 0
+        ? `these required variables have no value: ${missing.join(', ')}`
+        : 'Sencho could not render the Compose files');
+    } finally {
+      await fs.promises.rm(layerDir, { recursive: true, force: true });
+    }
+    await captured?.assertInputs(inputs);
+    const fallback = model[PLATFORM_LAYER_KEY];
+    if (typeof fallback !== 'string') throw new Error('the default platform of the project could not be read');
+    return new Map(Object.entries(model.services ?? {})
+      .map(([name, service]) => [name, service?.platform || fallback || null]));
+  }
+
+  /**
    * Re-apply the Mesh override layer when the generation captured Mesh as enabled.
    * Uses live ensureStackOverride (same absolute override path semantics as deploy).
    */
@@ -4920,15 +4990,22 @@ export class ComposeService {
     );
   }
 
-  private async captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
-    const inProject = { args: ['compose', ...args], cwd, nodeId: this.nodeId };
-    const rule = await gitComposeCommand(inProject.args, cwd, this.nodeId);
-    const admission = await prepareComposeAdmission({ cwd, args: inProject.args });
+  private async captureCompose(
+    args: string[],
+    cwd: string,
+    timeoutMs?: number,
+    extraEnv?: Record<string, string>,
+  ): Promise<string> {
+    const env = extraEnv ? { ...process.env, ...extraEnv } : undefined;
+    const inProject = { args: ['compose', ...args], cwd, nodeId: this.nodeId, ...(env ? { env } : {}) };
+    const rule = await gitComposeCommand(inProject.args, cwd, this.nodeId, env);
+    const admission = await prepareComposeAdmission({ cwd, args: inProject.args, ...(env ? { env } : {}) });
     return new Promise((resolve, reject) => {
       const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
         cwd,
         env: {
           ...process.env,
+          ...extraEnv,
           PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         },
       }));

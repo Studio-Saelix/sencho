@@ -129,11 +129,13 @@ describe.skipIf(!hasDocker)('exact prior-image rollback after post-handoff failu
     const { ComposeService } = await import('../../services/ComposeService');
     const rolledBack = await recoverySvc.compensateWithCandidate(
       candidate.id,
-      (overridePath, invocation) => ComposeService.getInstance(nodeId).composeUpWithRecoveryOverride(
+      (overridePath, invocation, overlay, confirmHeldImages) => ComposeService.getInstance(nodeId).composeUpWithRecoveryOverride(
         STACK,
         overridePath,
         undefined,
         invocation,
+        overlay,
+        confirmHeldImages,
       ),
     );
     expect(rolledBack).toBe(true);

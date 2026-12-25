@@ -244,7 +244,7 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
     const compensate = vi.spyOn(StackUpdateRecoveryService.prototype, 'compensateWithCandidateOutcome')
       .mockImplementation(async (_id, composeUp) => {
         order.push('restore permitted');
-        await composeUp('rollback-override-path', null, undefined, async () => undefined);
+        await composeUp('rollback-override-path', null, undefined, async () => { order.push('held images confirmed'); });
         return { rolledBack: true };
       });
     try {
@@ -255,7 +255,7 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
       // eligibility and policy checks, so a refusal costs nothing, and still
       // before the compose up, so the restore's own recovery observation is armed
       // afterwards and survives to verify the rollback.
-      expect(order).toEqual(['restore permitted', 'gates ended', 'compose up']);
+      expect(order).toEqual(['restore permitted', 'held images confirmed', 'gates ended', 'compose up']);
     } finally {
       clearGenerations();
       supersede.mockRestore();

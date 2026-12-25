@@ -1,0 +1,115 @@
+/** What a failure says about the automatic rollback that did not bring the previous version back. */
+import { describe, expect, it } from 'vitest';
+import { describePolicyBlock } from '../helpers/policyGate';
+import {
+  UNCONFIRMED_ROLLBACK_NOTE, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
+} from '../helpers/rollbackNote';
+import { decideEvidenceGate } from '../services/securityEvidence';
+import { NOTHING_TO_ROLL_BACK_TO, PROJECT_NOT_RECORDED, servicesNotInFilesRefusal } from '../services/StackUpdateRecoveryService';
+import type { ScanPolicy } from '../services/DatabaseService';
+import type { PolicyViolation } from '../services/PolicyEnforcement';
+import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
+
+const START = 'The automatic rollback failed';
+const refused = (error: string) => rollbackNote({ code: 'ROLLBACK_PROHIBITED', error }, true);
+
+const policy = { name: 'no "criticals"' } as ScanPolicy;
+const violation = (imageRef: string, over: Partial<PolicyViolation> = {}) => ({
+  imageRef, severity: 'CRITICAL', criticalCount: 1, highCount: 0, kevCount: 0, fixableCount: 0, reasons: ['severity'], scanId: 1, ...over,
+}) as PolicyViolation;
+const unscanned = violation('registry.example.com:5000/team/web@sha256:abc', { reasons: [], error: RAW_ROLLBACK_ERROR });
+const evidence = decideEvidenceGate([], [
+  { source: 'vulnerability_scan', state: 'failed', outcome: 'block', rule: 'security_scan_failure=block', target: 'web:1' },
+  { source: 'scanner_availability', state: 'unavailable', outcome: 'allow', rule: 'security_scanner_unavailable=allow', target: 'node' },
+]);
+
+describe('the note about a failed automatic rollback', () => {
+  it.each([
+    ['a matched image', describePolicyBlock(policy, [violation('web:1')], 'rollback')],
+    ['every input, and an image that could not be scanned',
+      describePolicyBlock(policy, [violation('web:1', { reasons: ['severity', 'kev', 'fixable'] }), violation('api:1'), unscanned], 'rollback')],
+    ['missing evidence', describePolicyBlock(policy, [unscanned], 'rollback', evidence)],
+    ['an image that could not be evaluated', describePolicyBlock(policy, [unscanned], 'rollback')],
+    ['a held image that changed', 'The held image for service "web-1.a" is no longer the one this rollback point captured. Deploy the version you want again.'],
+    ['a held image that could not be read', 'The held image for service "web" could not be checked.'],
+    ['a point that recorded nothing running', NOTHING_TO_ROLL_BACK_TO],
+    ['a point whose files lack a service', servicesNotInFilesRefusal(['web-1.a'])],
+    ['a point whose files lack services', servicesNotInFilesRefusal(['web', 'db_1'])],
+    ['a point whose files lack a service that is not named', servicesNotInFilesRefusal([])],
+    ['a point that does not record its project', PROJECT_NOT_RECORDED],
+  ])('repeats the refusal for %s, and nothing added to it', (_name, message) => {
+    expect(refused(message)).toBe(`${START}: ${message.replace(/\.$/, '')}. It did not restore the previous version.`);
+    for (const text of [`${message}: ${RAW_ROLLBACK_ERROR}`, `${RAW_ROLLBACK_ERROR} ${message}`]) {
+      expect(refused(text)).toBe(`${START}. It did not restore the previous version.`);
+    }
+  });
+
+  describe('of a refusal that names very many images', () => {
+    const images = (count: number, name: string, over: Partial<PolicyViolation> = {}) => Array.from({ length: count }, (_, i) =>
+      violation(`registry.example.com/team/${name}-${i}@sha256:${'a'.repeat(64)}`, over));
+
+    it('keeps the policy and the first images, and counts the others', () => {
+      const note = refused(describePolicyBlock(policy, images(40, 'web'), 'rollback'));
+      expect(note).toContain(`${START}: Policy "no "criticals"" blocked rollback: 40 image(s) matched severity threshold images=[registry.example.com/team/web-0@sha256:`);
+      expect(note).toMatch(/ and \d+ more\]\. It did not restore the previous version\.$/);
+      const named = note.match(/@sha256:/g)?.length ?? 0;
+      expect(named + Number(note.match(/ and (\d+) more/)?.[1])).toBe(40);
+      expect(note.length).toBeLessThan(4200);
+    });
+
+    it('does so for each of its two lists, and quotes nothing of why an image was not scanned', () => {
+      const note = refused(describePolicyBlock(
+        policy, [...images(300, 'web'), ...images(300, 'api', { reasons: [], error: RAW_ROLLBACK_ERROR })], 'rollback',
+      ));
+      expect(note).toMatch(/300 image\(s\) matched .*web-0@.* more\]; 300 image\(s\) could not be evaluated images=\[.*api-0@.* more\]\. It did/);
+      expect(note.length).toBeLessThan(4200);
+      expect(note).not.toContain('S3cretPw');
+    });
+
+    it('still repeats nothing when something was added to it', () => {
+      const message = describePolicyBlock(policy, images(40, 'web'), 'rollback');
+      expect(refused(`${message}: ${RAW_ROLLBACK_ERROR}`)).toBe(`${START}. It did not restore the previous version.`);
+    });
+  });
+
+  it.each(Object.entries(QUOTED_ROLLBACK_CODES))('words %s itself, whatever the message holds', (code, reason) => {
+    const error = Object.assign(new Error(RAW_ROLLBACK_ERROR), { code, failureClass: 'post_mutation' });
+    expect(rollbackErrorNote(error)).toBe(`${START}${reason ? `: ${reason}` : ''}. It may not have started the previous version.`);
+  });
+
+  it.each(['EACCES', undefined, 'ROLLBACK_PROHIBITED', 'constructor'])('says only that it failed for the code %s with an unknown message', (code) => {
+    expect(rollbackNote({ code, error: RAW_ROLLBACK_ERROR }, false)).toBe(`${START}. It may not have started the previous version.`);
+    expect(rollbackNote({ code, error: 'x'.repeat(100_000) }, false)).toBe(`${START}. It may not have started the previous version.`);
+    expect(rollbackErrorNote(RAW_ROLLBACK_ERROR)).not.toContain('S3cretPw');
+  });
+
+  it.each(['NODE_UNREACHABLE', 'RECOVERY_POINT_UNCONFIRMED'])('claims nothing when the restore may have worked (%s)', (code) => {
+    expect(rollbackNote({ code, error: RAW_ROLLBACK_ERROR }, false)).toBe(UNCONFIRMED_ROLLBACK_NOTE);
+  });
+
+  it('is replaced by a newer one, and taken off without touching the failure it was added to', () => {
+    const crash = 'CONTAINER_CRASHED\nExit Code: 1';
+    const notes = [rollbackNote({ code: 'STACK_BUSY' }, true), UNCONFIRMED_ROLLBACK_NOTE, rollbackNote(null, false)];
+    let text: string | null = crash;
+    for (const note of notes) {
+      text = withRollbackNote(text, note);
+      expect(text).toBe(`${crash}\n${note}`);
+      expect(withoutRollbackNote(note)).toBeNull();
+    }
+    expect(withoutRollbackNote(text)).toBe(crash);
+    expect(withoutRollbackNote(null)).toBeNull();
+  });
+
+  it('says that it is the earlier one under a newer failure, once, and not after that failure is gone', () => {
+    const note = rollbackNote({ code: 'STACK_BUSY' }, true);
+    const first = keepRollbackNote('port in use', `crash\n${note}`);
+    expect(first).toBe(`port in use\nEarlier: ${note}`);
+    const second = keepRollbackNote('node busy', first);
+    expect(second).toBe(`node busy\nEarlier: ${note}`);
+    expect(rollbackNoteIn(second)).toBe(`Earlier: ${note}`);
+    expect(withoutRollbackNote(second)).toBe('node busy');
+    expect(keepRollbackNote(null, second)).toBe(note);
+    expect(withRollbackNote(second, UNCONFIRMED_ROLLBACK_NOTE)).toBe(`node busy\n${UNCONFIRMED_ROLLBACK_NOTE}`);
+    expect(rollbackNoteIn('port in use')).toBeNull();
+  });
+});

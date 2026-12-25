@@ -3708,6 +3708,8 @@ export class GitOpsTransitions {
     nodeId: number;
     recoveryRef: string;
     failureClass: 'pre_mutation' | 'post_mutation' | 'partial';
+    /** Why the previous version is not back, for the history and its notification. */
+    reason?: string;
     envelope: EventEnvelope;
   } | {
     applicationId: string;
@@ -3784,7 +3786,14 @@ export class GitOpsTransitions {
           // the settle reasons about.
           this.settleRefusedRollback(args.applicationId, target, args.envelope);
         }
-        return { before, after: { recoveryPhase: 'failed', failureClass: target.failure_class } };
+        return {
+          before,
+          after: {
+            recoveryPhase: 'failed',
+            failureClass: target.failure_class,
+            ...(args.reason ? { recoveryFailureReason: args.reason } : {}),
+          },
+        };
       },
       'failed',
     );

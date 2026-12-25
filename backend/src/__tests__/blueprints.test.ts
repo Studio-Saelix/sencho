@@ -17,6 +17,7 @@ import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { Blueprint, Node } from '../services/DatabaseService';
 import type { ReconcileDecision } from '../services/BlueprintReconciler';
+import type { CompensationComposeUp } from '../services/StackUpdateRecoveryService';
 
 type ReconcilerWithCompute = { computeDecision: (blueprint: Blueprint, allNodes: Node[]) => ReconcileDecision };
 
@@ -657,6 +658,12 @@ describe('BlueprintService per-stack lock', () => {
         failUp(deploySpy, new Error('compose up failed'));
         await expect(apply()).rejects.toThrow(/compose up failed/);
         expect(compensateSpy).toHaveBeenCalledWith('rec-1', expect.any(Function));
+        // The restore's own last check travels to the up, which runs it just before Compose starts.
+        const { ComposeService } = await import('../services/ComposeService');
+        const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride').mockResolvedValue({ mutatedByCompose: true });
+        const confirmHeldImages = async (): Promise<void> => undefined;
+        await (compensateSpy.mock.calls[0][1] as CompensationComposeUp)('/override.yml', null, undefined, confirmHeldImages);
+        expect(up.mock.calls[0][5]).toBe(confirmHeldImages);
     });
 
     it('compensates when the recovery row cannot be marked reconciling', async () => {

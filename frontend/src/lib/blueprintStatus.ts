@@ -76,6 +76,14 @@ export function summarizeFailure(text: string | null): FailureSummary | null {
     return { summary, full: text.trim() === summary ? null : text.trim() };
 }
 
+/** The note about a failed rollback says what happened first, so a long one keeps its start. */
+export function summarizeRollbackNote(note: string | null | undefined): FailureSummary | null {
+    const text = note?.trim();
+    if (!text) return null;
+    if (text.length <= SUMMARY_LIMIT) return { summary: text, full: null };
+    return { summary: `${text.slice(0, SUMMARY_LIMIT - 1)}\u2026`, full: text };
+}
+
 function plural(n: number, word: string): string {
     return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
