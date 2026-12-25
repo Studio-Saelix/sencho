@@ -959,15 +959,16 @@ describe('StackUpdateRecoveryService', () => {
     mockListContainers.mockResolvedValue([]);
 
     vi.useFakeTimers();
-    const promise = StackUpdateRecoveryService.getInstance().compensateWithCandidate(
+    const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(
       'gen-legacy',
       async () => undefined,
-    );
+    ).catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(3100);
-    const ok = await promise;
+    const answer = await result;
     vi.useRealTimers();
 
-    expect(ok).toBe(true);
+    // The point recorded nothing running: the restore completes, but no version came back.
+    expect(answer).toMatchObject({ code: 'NO_PREVIOUS_VERSION' });
     expect(resolveComposeProjectContextForGeneration).not.toHaveBeenCalled();
     expect(resolveComposeProjectContext).toHaveBeenCalled();
     expect(restoreSpy).toHaveBeenCalled();
@@ -1312,12 +1313,13 @@ describe('StackUpdateRecoveryService', () => {
     mockListContainers.mockResolvedValue([]);
 
     vi.useFakeTimers();
-    const promise = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined);
+    const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined)
+      .catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(3100);
-    const ok = await promise;
+    const answer = await result;
     vi.useRealTimers();
 
-    expect(ok).toBe(true);
+    expect(answer).toMatchObject({ code: 'NO_PREVIOUS_VERSION' });
     expect(setSpec).toHaveBeenCalledWith('my-stack', priorSpec);
     expect(markApplied).toHaveBeenCalledWith('my-stack', 'abc1234deadbeef', 'hash-prior');
     expect(setManifest).toHaveBeenCalledWith('my-stack', 3, 'active', 'generations/prior');
@@ -1392,12 +1394,13 @@ describe('StackUpdateRecoveryService', () => {
     vi.mocked(RollbackGenerationStore.commitRestoreTransaction).mockClear();
 
     vi.useFakeTimers();
-    const promise = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined);
+    const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined)
+      .catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(3100);
-    const ok = await promise;
+    const answer = await result;
     vi.useRealTimers();
 
-    expect(ok).toBe(true);
+    expect(answer).toMatchObject({ code: 'NO_PREVIOUS_VERSION' });
     expect(setSpec).toHaveBeenCalledWith('my-stack', null);
     expect(RollbackGenerationStore.commitRestoreTransaction).toHaveBeenCalled();
   });

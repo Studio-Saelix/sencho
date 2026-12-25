@@ -563,9 +563,9 @@ describe('a held image that changes while the policy is being checked', () => {
 });
 
 describe.each(['deploy', 'update'] as const)('the automatic rollback after a failed %s', (operation) => {
-  /** Start a version that crashes; `up` for the previous version is recorded instead of run. */
+  /** Start a version that crashes; `up` for the previous version is recorded instead of run. No `imageId`: nothing ran before. */
   async function failingOperation(
-    imageId: string,
+    imageId: string | null,
     up: typeof m.compose.composeUpWithRecoveryOverride = async () => ({ mutatedByCompose: true }),
   ) {
     const inner = m.compose as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
@@ -580,9 +580,9 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     vi.spyOn(m.docker, 'classifyLegacyOrphansForUpdate').mockResolvedValue({ status: 'none' });
     vi.spyOn(m.compose as unknown as { assertProjectClaimForUp: () => Promise<void> }, 'assertProjectClaimForUp').mockResolvedValue(undefined);
     const upPrevious = vi.spyOn(m.compose, 'composeUpWithRecoveryOverride').mockImplementation(up);
-    local.set(HOLD_WEB, imageId);
+    if (imageId) local.set(HOLD_WEB, imageId);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
-      [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0 },
+      [service('web', imageId ? [replica(imageId, HOLD_WEB)] : [])], { status: 'candidate', phase: 'captured', is_current: 0 },
     ) as never);
     const run = operation === 'deploy' ? m.compose.deployStack(STACK, undefined, true) : m.compose.updateStack(STACK);
     const error = await run.then(() => null, (e: Error) => e);
@@ -593,6 +593,15 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     const { error, upPrevious } = await failingOperation(PASSING);
     expect(error?.message).toContain(CRASH);
     expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: true });
+    expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  it('cleans up but reports no rollback when the stack had nothing running before', async () => {
+    const { error, upPrevious } = await failingOperation(null);
+    expect(error?.message).toContain(CRASH);
+    expect(error?.message).toContain('There was no previous version to bring back');
+    expect(error?.message).not.toContain('The rollback did not run');
+    expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
     expect(upPrevious).toHaveBeenCalledTimes(1);
   });
 
@@ -626,7 +635,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
 
   /** Roll the crashing version out over `imageId`, and return the answer and the row the console lists. */
   async function crashOver(
-    imageId: string,
+    imageId: string | null,
     up: () => Promise<unknown> = async () => ({ mutatedByCompose: true }),
     contentPath: string | null = null,
     earlier: { note: string; refusedBeforeStart?: boolean } | null = null,
@@ -641,12 +650,12 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     writeFileSync(markerFile(), JSON.stringify(marker));
     vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockResolvedValue(undefined);
     vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockResolvedValue(undefined);
-    local.set(HOLD_WEB, imageId);
+    if (imageId) local.set(HOLD_WEB, imageId);
     local.set('web:next', PASSING);
     vi.spyOn(m.recovery, 'getUnstartedCurrent').mockResolvedValue(null as never);
     vi.spyOn(m.recovery, 'markFilesReplaced').mockResolvedValue(undefined);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
-      [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
+      [service('web', imageId ? [replica(imageId, HOLD_WEB)] : [])], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
     ) as never);
     const proto = Object.getPrototypeOf(m.compose) as typeof m.compose;
     vi.spyOn(proto, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, context) => {
@@ -703,6 +712,13 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
   it('says only why the new version failed when the previous one is back', async () => {
     const { outcome, row, upPrevious } = await crashOver(PASSING);
     expect(outcome.error).toMatch(/Check container logs for details\.$/);
+    expect(row?.last_error).toBe(outcome.error);
+    expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that there was no version to bring back when the stack had nothing running before', async () => {
+    const { outcome, row, upPrevious } = await crashOver(null);
+    expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed: the stack had no running containers before, so there was no version to bring back\. It did not restore the previous version\.$/);
     expect(row?.last_error).toBe(outcome.error);
     expect(upPrevious).toHaveBeenCalledTimes(1);
   });

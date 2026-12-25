@@ -90,6 +90,10 @@ export const NOTHING_TO_ROLL_BACK_TO =
   'There is nothing to roll back to: this recovery point recorded no running containers. '
   + 'Nothing was changed; the next deploy or update of the running stack records a new recovery point.';
 
+const NO_PREVIOUS_VERSION =
+  'There was no previous version to bring back: the stack had no running containers before this run. '
+  + 'Its containers were removed.';
+
 export const PROJECT_NOT_RECORDED =
   'This recovery point does not say which Compose project it was taken from, and its files select a project name that differs from the stack name, so Sencho cannot tell whether it holds the previous version. '
   + 'Nothing was changed; the next deploy or update records a new recovery point.';
@@ -1386,7 +1390,7 @@ export class StackUpdateRecoveryService {
    * `needsPreviousVersion` refuses a generation that recorded nothing running:
    * an operator's rollback has no version to bring back then. A failed deploy
    * or update still settles back to it, because nothing running is what it
-   * found.
+   * found; `compensateWithCandidate` then says that no version came back.
    */
   private async compensate(
     generationId: string,
@@ -1758,13 +1762,21 @@ export class StackUpdateRecoveryService {
    * A caller that has to classify the failure uses
    * `compensateWithCandidateOutcome` instead, so it never guesses from an
    * error code what only this service could prove.
+   *
+   * A restore of a generation that recorded nothing running removes what the
+   * failed run started, and then throws `NO_PREVIOUS_VERSION`: no version runs
+   * again, so no caller may report one as restored.
    */
   public async compensateWithCandidate(
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
   ): Promise<boolean> {
+    const nothingRan = recordedNothingRunning(this.get(generationId)?.services_json ?? '');
     const outcome = await this.compensate(generationId, composeUp, policyOptions, false);
+    if (outcome.rolledBack && nothingRan) {
+      throw Object.assign(new Error(NO_PREVIOUS_VERSION), { code: 'NO_PREVIOUS_VERSION' });
+    }
     return outcome.rolledBack;
   }
 

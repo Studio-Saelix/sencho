@@ -4237,7 +4237,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
-                    description: Whether the stack was automatically rolled back.
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "503":
@@ -4560,6 +4560,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "409":

@@ -1881,10 +1881,18 @@ export class BlueprintService {
                             }
                         } catch (compError) {
                             notRestored = rollbackErrorNote(compError);
+                            const cleanedUp = (compError as { code?: unknown } | null)?.code === 'NO_PREVIOUS_VERSION';
+                            // The earlier compose file is back all the same.
+                            if (cleanedUp && tookUpUnstarted) previousComposeContent = null;
                             // A data restore's fence or the project claim
                             // guard refusing the restore is a refusal, not a
                             // failed compensation: nothing was started.
-                            if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
+                            if (cleanedUp) {
+                                console.warn(
+                                    '[BlueprintService] The failed apply of "%s" was cleaned up; the stack had nothing running before',
+                                    sanitizeForLog(stackName),
+                                );
+                            } else if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
                                 console.warn(
                                     isDataRestoreFenceError(compError)
                                         ? '[BlueprintService] Recovery compensation for "%s" was refused by a data restore: %s'

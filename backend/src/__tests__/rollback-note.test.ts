@@ -74,7 +74,9 @@ describe('the note about a failed automatic rollback', () => {
 
   it.each(Object.entries(QUOTED_ROLLBACK_CODES))('words %s itself, whatever the message holds', (code, reason) => {
     const error = Object.assign(new Error(RAW_ROLLBACK_ERROR), { code, failureClass: 'post_mutation' });
-    expect(rollbackErrorNote(error)).toBe(`${START}${reason ? `: ${reason}` : ''}. It may not have started the previous version.`);
+    // There was no version to start then, so nothing about it is in doubt.
+    const ending = code === 'NO_PREVIOUS_VERSION' ? 'It did not restore' : 'It may not have started';
+    expect(rollbackErrorNote(error)).toBe(`${START}${reason ? `: ${reason}` : ''}. ${ending} the previous version.`);
   });
 
   it.each(['EACCES', undefined, 'ROLLBACK_PROHIBITED', 'constructor'])('says only that it failed for the code %s with an unknown message', (code) => {

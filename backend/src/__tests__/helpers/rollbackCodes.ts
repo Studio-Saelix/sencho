@@ -10,6 +10,7 @@ export const QUOTED_ROLLBACK_CODES: Record<string, string> = {
   self_stack_protected: 'the stack is the running Sencho instance',
   GENERATION_CONTENT_MISSING: 'the files of the rollback point are missing or incomplete',
   HELD_IMAGE_MISSING: 'an image held for the rollback is missing',
+  NO_PREVIOUS_VERSION: 'the stack had no running containers before, so there was no version to bring back',
   RECOVERY_PROBE_FAILED: 'the restored containers did not pass the check after the start',
   NO_RECOVERY_POINT: 'the node holds no rollback point for this stack',
   RECOVERY_POINT_MISMATCH: 'the rollback point on the node is for another version',

@@ -220,6 +220,25 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     expect(running(stack).map((c) => [c.project, c.image])).toEqual([[project, imageId(GOOD_V1)]]);
   });
 
+  it('reports no rollback when a deploy over stopped containers crashes, and cleans up', async () => {
+    const stack = `${RUN}dc`;
+    await editorStack(stack, composeText(null, GOOD_V1));
+    await deploy(stack);
+    docker(['kill', running(stack)[0].id]);
+    await save(stack, composeText(null, CRASHING));
+
+    const res = await call('post', `/${stack}/deploy`, {});
+
+    expect(res.status, JSON.stringify(res.body)).toBe(500);
+    expect(res.body.rolledBack).toBe(false);
+    expect(res.body.error).toContain('Container exited after deployment');
+    expect(res.body.error).toContain('There was no previous version to bring back');
+    expect(docker(['ps', '-aq', '--filter', `label=com.docker.compose.project=${stack}`])).toBe('');
+    const rollback = await call('post', `/${stack}/rollback`, {});
+    expect(rollback.status, JSON.stringify(rollback.body)).toBe(409);
+    expect(rollback.body.error).toContain('There is nothing to roll back to');
+  });
+
   it('brings the previous commit of a custom-named Git stack back up', async () => {
     const stack = `${RUN}gt`;
     const project = `${RUN}gt-custom`;

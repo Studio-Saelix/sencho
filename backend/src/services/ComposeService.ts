@@ -224,11 +224,11 @@ export class ComposeRollbackError extends Error {
    */
   public gitopsDeployOperationId?: string;
 
-  /** `rollbackRefusal` is why a guard or the deploy policy refused the rollback; it is part of the message. */
-  constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackRefusal?: string) {
+  /** `rollbackNote` is a sentence on why the rollback brought no version back; it is part of the message. */
+  constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackNote?: string) {
     super(
       getErrorMessage(originalError, 'Compose operation failed')
-      + (rollbackRefusal ? ` The rollback did not run: ${rollbackRefusal}` : ''),
+      + (rollbackNote ? ` ${rollbackNote}` : ''),
     );
     this.name = 'ComposeRollbackError';
     this.rollbackAttempted = rollbackAttempted;
@@ -250,13 +250,18 @@ function isNonFatalCompensationError(error: unknown): boolean {
   return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
 }
 
+/** The rollback cleaned up, but the stack had run nothing before. */
+function isNoPreviousVersionError(error: unknown): error is Error {
+  return error instanceof Error && (error as { code?: string }).code === 'NO_PREVIOUS_VERSION';
+}
+
 function isRollbackProhibitedError(error: unknown): error is Error {
   return error instanceof Error && (error as { code?: string }).code === 'ROLLBACK_PROHIBITED';
 }
 
 async function compensateOrSwallow(
   compensate: () => Promise<boolean>,
-  onRefused?: (message: string) => void,
+  onNotRestored?: (note: string) => void,
 ): Promise<boolean> {
   try {
     return await compensate();
@@ -273,7 +278,11 @@ async function compensateOrSwallow(
       || isDataRestoreFenceError(compError)
       || isRollbackProhibitedError(compError)
     ) {
-      onRefused?.(compError.message);
+      onNotRestored?.(`The rollback did not run: ${compError.message}`);
+      return false;
+    }
+    if (isNoPreviousVersionError(compError)) {
+      onNotRestored?.(compError.message);
       return false;
     }
     if (!isNonFatalCompensationError(compError)) throw compError;
@@ -3238,7 +3247,7 @@ export class ComposeService {
       if (atomic && recoverySvc && handedOff && recoveryId) {
         sendOutput('\n=== Deployment failed - restoring previous runtime from recovery generation ===\n');
         const generationId = recoveryId;
-        let rollbackRefusal: string | undefined;
+        let rollbackNote: string | undefined;
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
@@ -3251,12 +3260,12 @@ export class ComposeService {
               beforeUp,
             ),
           ),
-          (message) => {
-            rollbackRefusal = message;
-            sendOutput(`\n=== Rollback refused: ${message} ===\n`);
+          (note) => {
+            rollbackNote = note;
+            sendOutput(`\n=== ${note} ===\n`);
           },
         );
-        const wrapped = new ComposeRollbackError(deployError, true, rolledBack, rollbackRefusal);
+        const wrapped = new ComposeRollbackError(deployError, true, rolledBack, rollbackNote);
         if (gitopsDeploy) {
           wrapped.gitopsDeployOperationId = gitopsDeploy.gitopsOperationId;
         }
@@ -4444,7 +4453,7 @@ export class ComposeService {
       if (handedOff && recoveryId) {
         sendOutput('\n=== Update failed - restoring previous runtime from recovery generation ===\n');
         const generationId = recoveryId;
-        let rollbackRefusal: string | undefined;
+        let rollbackNote: string | undefined;
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
@@ -4457,12 +4466,12 @@ export class ComposeService {
               beforeUp,
             ),
           ),
-          (message) => {
-            rollbackRefusal = message;
-            sendOutput(`\n=== Rollback refused: ${message} ===\n`);
+          (note) => {
+            rollbackNote = note;
+            sendOutput(`\n=== ${note} ===\n`);
           },
         );
-        const wrapped = new ComposeRollbackError(updateError, true, rolledBack, rollbackRefusal);
+        const wrapped = new ComposeRollbackError(updateError, true, rolledBack, rollbackNote);
         if (gitopsDeploy) {
           wrapped.gitopsDeployOperationId = gitopsDeploy.gitopsOperationId;
         }
