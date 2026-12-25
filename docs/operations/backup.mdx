@@ -48,7 +48,7 @@ docker stop sencho
 tar -C /path/to/sencho-data --exclude=./trivy-cache -czf /path/to/backup/sencho-data-$(date +%Y%m%d).tar.gz .
 
 # Copy compose stacks
-cp -r /opt/compose /path/to/backup/compose-$(date +%Y%m%d)
+cp -a /opt/compose/. /path/to/backup/compose-$(date +%Y%m%d)/
 
 # Restart
 docker start sencho
@@ -99,11 +99,11 @@ This copies the encryption key, backs up the database at 3 AM daily, and deletes
    docker stop sencho
    ```
 
-2. Put the backup in place. Use the commands that match what you backed up.
+2. Put the backup in place. Use the commands that match what you backed up, with the file names of your own backup.
 
    An archive of the whole data directory:
    ```bash
-   mv /path/to/sencho-data /path/to/sencho-data-old
+   mv /path/to/sencho-data /path/to/sencho-data-old-$(date +%Y%m%d%H%M%S)
    mkdir /path/to/sencho-data
    tar -C /path/to/sencho-data -xzf /path/to/backup/sencho-data-20260101.tar.gz
    ```
@@ -119,8 +119,10 @@ This copies the encryption key, backs up the database at 3 AM daily, and deletes
 
 3. Restore your compose directory if needed:
    ```bash
-   cp -r /path/to/backup/compose /opt/compose
+   cp -a /path/to/backup/compose-20260101/. /opt/compose/
    ```
+
+   Keep the `/.` after the backup folder. Without it, the backup is copied into a new folder inside `/opt/compose` and no stack file is replaced. Files that were added after the backup stay in place.
 
 4. Start Sencho:
    ```bash
@@ -152,11 +154,12 @@ Install Docker and Docker Compose on the new machine. Create the same directory 
 
 ### Step 2: Copy data
 
-Transfer your backup files to the new host:
+Stop Sencho on the old host, then copy both directories to the new host. `rsync` must be installed on both hosts. Keep the `/` at the end of each path, so that the contents are copied and not the folder itself:
 
 ```bash
-scp -r /path/to/sencho-data newhost:/path/to/sencho-data
-scp -r /opt/compose newhost:/opt/compose
+docker stop sencho
+rsync -a --exclude=/trivy-cache /path/to/sencho-data/ newhost:/path/to/sencho-data/
+rsync -a /opt/compose/ newhost:/opt/compose/
 ```
 
 ### Step 3: Deploy Sencho on the new host

@@ -300,7 +300,7 @@ cp /path/to/sencho-data/sencho.db /path/to/backup/sencho-pre-upgrade.db
 cp /path/to/sencho-data/encryption.key /path/to/backup/encryption-pre-upgrade.key
 ```
 
-The [upgrade steps](#upgrade-steps) start Sencho again.
+The [upgrade steps](#upgrade-steps) start Sencho again. If you update from the [Node updates](/features/remote-updates) sheet instead, run `docker start sencho` first, because the update needs Sencho running.
 
 To copy the whole data directory instead, leave out the Trivy cache, which can take several gigabytes. See [Simple file copy](/operations/backup#simple-file-copy).
 
