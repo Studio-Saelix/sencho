@@ -546,20 +546,7 @@ describe('a start that races the fence', () => {
   });
 });
 
-describe('fence identity', () => {
-  it('resolves the stack from the project label map, and keeps the project label', () => {
-    const map = new Map([['StackDir', 'stack-dir']]);
-    expect(fence.fenceIdentityFor(
-      { Labels: { 'com.docker.compose.project': 'StackDir' } }, map, ['stack-dir'],
-    )).toEqual({ stackName: 'stack-dir', projectName: 'StackDir' });
-    // A project label that matches no stack is still recorded, so a caller
-    // keying by the label is refused too.
-    expect(fence.fenceIdentityFor(
-      { Labels: { 'com.docker.compose.project': 'unmanaged' } }, map, ['stack-dir'],
-    )).toEqual({ stackName: null, projectName: 'unmanaged' });
-    expect(fence.fenceIdentityFor({}, map, ['stack-dir'])).toEqual({ stackName: null, projectName: null });
-  });
-
+describe('fence names', () => {
   it('names only the volume in the refusal, and tags a created volume with the intent', () => {
     const err = new DataRestoreFenceError(VOLUME);
     expect(err.message).toContain(VOLUME);

@@ -11,6 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 import { container, fakeDocker, scriptedEngine, scriptedHelper } from './__helpers__/overwriteFixture';
+import { stackLabels } from './__helpers__/composeLabels';
 
 const VOLUME = 'app_data';
 /** A stack whose model declares the volume. */
@@ -89,7 +90,7 @@ async function world(use: Use): Promise<World> {
   removeStacks();
   if (use === 'a stack with a container' || use === 'a stack without a container') addStack(STACK);
   const labels: Record<string, string> = use === 'a stack with a container'
-    ? { 'com.docker.compose.project': STACK, 'com.docker.compose.service': 'db' }
+    ? stackLabels(STACK, 'db')
     : {};
   const mounted = use === 'a stack with a container' || use === 'a container started by hand';
   const fake = fakeDocker({

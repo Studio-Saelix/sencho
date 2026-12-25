@@ -356,14 +356,20 @@ export type DependentResolution =
       kind: 'resolved';
       dependents: StorageDependent[];
       /**
-       * The dependents found now: containers mounting the volume, the volume's
-       * own Compose project label, rendered models. The recorded rows are left
-       * out, so an empty list means no stack depends on the volume today.
+       * The dependents found now: the stacks whose own containers mount the
+       * volume, and rendered models. The recorded rows are left out, so an empty
+       * list means no stack depends on the volume today. Without a render, a
+       * recorded declaration stands in for the models that were not read.
        */
       current: StorageDependent[];
       /** True when a container currently mounts the volume, whatever its state. */
       mountedByContainer: boolean;
-      /** A host directory only: the node-wide check applies (see `FsDependentResolution`). */
+      /**
+       * The node-wide check applies. For a volume: a container that carries a
+       * stack's project name without being that stack's own mounts it, or only
+       * `unconfirmedRowsRemain` names a stack. For a host directory, see
+       * `FsDependentResolution`.
+       */
       unownedContainer?: boolean;
     }
   /** A stack's model could not be rendered, so the full set is unknown. */
@@ -396,11 +402,28 @@ export async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (
 }
 
 /**
- * Every stack that depends on a volume.
+ * Whether the recorded rows are all that names a stack, and each of them was
+ * written from a container. Such a row says what a container was taken for when
+ * it was last seen, so with nothing found now to confirm it, it gives its stack
+ * no access of its own. A recorded declaration carries no service name and still
+ * counts. A row of a stack that no longer exists never counts.
+ */
+export function unconfirmedRowsRemain(
+  recorded: readonly StorageDependent[],
+  knownStackNames: readonly string[],
+): boolean {
+  const existing = recorded.filter((row) => knownStackNames.includes(row.stackName));
+  return existing.length > 0 && existing.every((row) => row.serviceName !== null);
+}
+
+/**
+ * Every stack that depends on a volume. A container counts for the stack it
+ * belongs to (see `DockerController.containerOwnershipResolver`), never for one
+ * whose project name it only shares.
  *
  * `render` is false for a listing read, which may not pay for a Compose render
- * per stack; the recorded dependents, the containers and the volume's own label
- * still describe the volume. A mutating route passes `true`, because it is about
+ * per stack; the recorded dependents and the containers still describe the
+ * volume. A mutating route passes `true`, because it is about
  * to change the data and must cover an `external` volume that a stopped stack
  * still owns.
  */
@@ -428,26 +451,28 @@ export async function resolveVolumeDependents(input: {
   // Recorded dependents: the last observation's view, so a stack that dropped the
   // volume recently still appears once more.
   const storageKey = deriveStorageKey(getRecoveryAuthorityId(), input.ownerNodeKey, 'named_volume', input.volumeName);
-  for (const dependent of StorageIdentityStore.getInstance().listDependents(storageKey)) {
+  const recorded = StorageIdentityStore.getInstance().listDependents(storageKey);
+  for (const dependent of recorded) {
     record(dependent.stackName, dependent.serviceName, found);
+    if (!input.render && dependent.serviceName === null && input.knownStackNames.includes(dependent.stackName)) {
+      record(dependent.stackName, null, current);
+    }
   }
 
   // Containers that mount it now.
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
-  const projectToStack = await DockerController.resolveProjectNameMap(
-    [...input.knownStackNames],
-    FileSystemService.getInstance(input.nodeId).getBaseDir(),
-    { nodeId: input.nodeId },
-  );
+  const ownershipOf = await DockerController.getInstance(input.nodeId).containerOwnershipResolver(input.knownStackNames);
   let mountedByContainer = false;
+  let unownedContainer = false;
   for (const container of containers) {
     const mounts = container.Mounts ?? [];
     if (!mounts.some((m) => m.Type === 'volume' && m.Name === input.volumeName)) continue;
     mountedByContainer = true;
-    const project = container.Labels?.['com.docker.compose.project'];
-    if (!project) continue;
-    const stack = projectToStack.get(project) ?? null;
-    if (stack) add(stack, container.Labels?.['com.docker.compose.service'] ?? null);
+    const { owner, claimed } = await ownershipOf(container.Labels);
+    if (owner) add(owner, container.Labels?.['com.docker.compose.service'] ?? null);
+    // The default name of a volume comes from the project name, so this can be
+    // the other project's volume even when a stack declares one of that name.
+    else if (claimed) unownedContainer = true;
   }
 
   // The volume's own Compose project label is deliberately not read here. It
@@ -474,7 +499,8 @@ export async function resolveVolumeDependents(input: {
     }
   }
 
-  const known = { dependents: [...found.values()], current: [...current.values()], mountedByContainer };
+  if (current.size === 0 && unconfirmedRowsRemain(recorded, input.knownStackNames)) unownedContainer = true;
+  const known = { dependents: [...found.values()], current: [...current.values()], mountedByContainer, unownedContainer };
   return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }
 

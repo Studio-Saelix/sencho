@@ -23,6 +23,7 @@ import {
   scriptedHelper,
 } from './__helpers__/overwriteFixture';
 import { HELPER_LABEL_RESTORE_INTENT } from '../services/recovery/restic/helperRunner';
+import { stackLabels } from './__helpers__/composeLabels';
 
 let recoveryDbModule: typeof import('../services/recovery/recoveryDb');
 let identityStore: typeof import('../services/recovery/storageIdentity');
@@ -2322,7 +2323,7 @@ describe('a container that cannot be placed by the time the fence goes up', () =
       containers: [container({
         Id: 'maybe',
         State: 'running',
-        Labels: { 'com.docker.compose.project': STACK, 'com.docker.compose.service': 'app' },
+        Labels: stackLabels(STACK, 'app'),
         Mounts: [{ Type: 'bind', Source: unreadable, RW: true } as never],
       })],
     });

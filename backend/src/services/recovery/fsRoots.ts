@@ -24,7 +24,7 @@ import { HELPER_SOURCE_MOUNT, type RecoveryHelperRunner } from './restic/helperR
 import { StorageIdentityStore } from './storageIdentity';
 import { parseFsTargetPaths, type FsTargetPaths } from './fsTargets';
 import { RECOVERY_WORK_DIR_PREFIX } from './restoreIntents';
-import { mapLimited, RENDER_CONCURRENCY, type DependentResolution, type InUseObservation } from './volumeSources';
+import { mapLimited, RENDER_CONCURRENCY, unconfirmedRowsRemain, type DependentResolution, type InUseObservation } from './volumeSources';
 import type { PointExclusion, StorageDependent } from './types';
 
 /**
@@ -903,9 +903,9 @@ export type FsDependentResolution = DependentResolution & {
   /** Containers that can read the root through a read-only ancestor, for the overwrite preview. */
   observers: string[];
   /**
-   * The caller is held to the node-wide check: a container no known stack owns
-   * depends on the root, or a container or a stack uses a named volume that
-   * cannot be compared with it.
+   * The caller is held to the node-wide check: a container that belongs to no
+   * known stack depends on the root, a container or a stack uses a named volume
+   * that cannot be compared with it, or only `unconfirmedRowsRemain` names a stack.
    */
   unownedContainer: boolean;
   /** Docker did not list the volumes, so any of them could reach the root. */
@@ -990,11 +990,14 @@ export async function resolveFsRootDependents(input: {
     record(stackName, serviceName, found);
     record(stackName, serviceName, current);
   };
-  if (input.storageKey) {
-    for (const dependent of StorageIdentityStore.getInstance().listDependents(input.storageKey)) {
-      record(dependent.stackName, dependent.serviceName, found);
-    }
-  }
+  const recorded = input.storageKey ? StorageIdentityStore.getInstance().listDependents(input.storageKey) : [];
+  for (const dependent of recorded) record(dependent.stackName, dependent.serviceName, found);
+  // A stack that may reach the root is found now as well, without being a current dependent.
+  let possibleDependent = false;
+  const recordPossible = (stackName: string, serviceName: string | null): void => {
+    record(stackName, serviceName, found);
+    possibleDependent = true;
+  };
 
   const ownMounts = input.environment.ownMounts === 'unreadable' ? null : input.environment.ownMounts;
   const self = SelfIdentityService.getInstance();
@@ -1002,11 +1005,7 @@ export async function resolveFsRootDependents(input: {
   // After the containers, so a volume one of them mounts is in the list.
   const volumeBinds = await readVolumeBindSources(input.docker);
   const volumesUnlisted = volumeBinds === 'unreadable';
-  const projectToStack = await DockerController.resolveProjectNameMap(
-    [...input.knownStackNames],
-    FileSystemService.getInstance(input.nodeId).getBaseDir(),
-    { nodeId: input.nodeId },
-  );
+  const ownershipOf = await DockerController.getInstance(input.nodeId).containerOwnershipResolver(input.knownStackNames);
   let mountedByContainer = false;
   let unownedContainer = false;
   const observers: string[] = [];
@@ -1025,14 +1024,11 @@ export async function resolveFsRootDependents(input: {
     // nothing about its stack, so the stack is not recorded for it.
     if (!match.depends && !match.unproven) continue;
     mountedByContainer = true;
-    const project = container.Labels?.['com.docker.compose.project'];
-    // Only a resolved project is ownership evidence. A raw directory-name
-    // fallback can attribute an explicit-named stack's alias to another project.
-    const stack = project ? projectToStack.get(project) ?? null : null;
+    const { owner: stack } = await ownershipOf(container.Labels);
     const service = container.Labels?.['com.docker.compose.service'] ?? null;
     if (match.depends && stack) add(stack, service);
     else if (match.unknownVolume || !stack) unownedContainer = true;
-    else record(stack, service, found);
+    else recordPossible(stack, service);
   }
 
   const stacks = (input.onlyStacks ?? input.knownStackNames).filter((name) => input.knownStackNames.includes(name));
@@ -1058,7 +1054,7 @@ export async function resolveFsRootDependents(input: {
       // A declaration that cannot be proven clear of the root joins the access
       // check as a possible dependent, but is not a current one (see above).
       if (relation === 'unknown') {
-        record(stackName, null, found);
+        recordPossible(stackName, null);
       } else if (dependsOnRoot(relation, candidate.writable)) {
         add(stackName, null);
         break;
@@ -1075,11 +1071,12 @@ export async function resolveFsRootDependents(input: {
         if (match.unknownVolume) {
           unownedContainer = true;
           uncomparedStacks.add(stackName);
-        } else if (match.unproven) record(stackName, null, found);
+        } else if (match.unproven) recordPossible(stackName, null);
       }
     }
   }
 
+  if (current.size === 0 && !possibleDependent && unconfirmedRowsRemain(recorded, input.knownStackNames)) unownedContainer = true;
   const known = {
     dependents: [...found.values()],
     current: [...current.values()],

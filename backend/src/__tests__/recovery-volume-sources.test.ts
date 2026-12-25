@@ -15,6 +15,7 @@ import type Docker from 'dockerode';
 import { errorMessageForLog } from '../utils/safeLog';
 import { FileSystemService } from '../services/FileSystemService';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { stackLabels } from './__helpers__/composeLabels';
 
 const renderResults = new Map<string, { rendered: string | null; stderr: string; timedOut: boolean }>();
 
@@ -51,7 +52,7 @@ function containerFixtures() {
     {
       Id: 'c1',
       State: 'running',
-      Labels: { 'com.docker.compose.project': 'myproject', 'com.docker.compose.service': 'db' },
+      Labels: stackLabels('stack-dir', 'db', 'myproject'),
       Mounts: [{ Type: 'volume', Name: 'shared_data' }],
     },
     {

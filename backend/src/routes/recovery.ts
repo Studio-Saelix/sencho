@@ -69,6 +69,7 @@ import {
   knownStacksFor,
   listVolumeSources,
   resolveVolumeDependents,
+  unconfirmedRowsRemain,
 } from '../services/recovery/volumeSources';
 import { ownerNodeKeyFor } from '../services/recovery/localRepository';
 import { getRecoveryAuthorityId } from '../services/recovery/recoveryDb';
@@ -672,12 +673,12 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
     const authorized = authorizeStorageAccess(
       req,
       'read',
-      resolution.kind === 'unrenderable' ? null : {
+      storageAccessTargetFor({
         storageKey,
-        liveDependents: existingDependents(resolution.dependents, knownStackNames),
-        hasHistoricalPoints: historicalPoints.length > 0,
+        resolution,
         knownStackNames,
-      },
+        hasHistoricalPoints: historicalPoints.length > 0,
+      }),
     ).allowed;
     if (!authorized) {
       roots.push({ kind: 'named_volume', access: 'inaccessible' });
@@ -1657,12 +1658,14 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
   // The stored dependent set, without a Compose render: this is a read of work
   // already recorded, not a decision to change data. A host directory adds the
   // containers that bind it and the cached stack roots that declare it, because
-  // a directory several stacks share has no project label to fall back on.
+  // a directory several stacks share has no project label to fall back on. So
+  // does a volume for which only containers ever named a stack.
   // Recorded rows are added (and stale names filtered) by the authorization.
+  const recorded = StorageIdentityStore.getInstance().listDependents(storage.storageKey);
   const dependents: StorageDependent[] = [];
   const hasHistoricalPoints = RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey).length > 0;
   let nodeWide = false;
-  if (storage.kind === 'bind_root') {
+  if (storage.kind === 'bind_root' || unconfirmedRowsRemain(recorded, knownStackNames)) {
     const resolution = await (await adapterForRequest(req, storage)).dependents(storage, { render: false });
     const target = storageAccessTargetFor({ storageKey: storage.storageKey, resolution, knownStackNames, hasHistoricalPoints });
     if (target?.detached) return authorizeStorageAccess(req, access, target).allowed;
@@ -1677,7 +1680,6 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
   // Detached is decided before the fence can ask for the node-wide check: a
   // container no stack owns does not attach the storage. The stacks the overwrite
   // recorded count like the stored rows, only while they still exist.
-  const recorded = StorageIdentityStore.getInstance().listDependents(storage.storageKey);
   if (!nodeWide && hasHistoricalPoints
     && existingDependents([...recorded, ...dependents, ...fenced], knownStackNames).length === 0) {
     return authorizeNodeWide(req, 'configure');
