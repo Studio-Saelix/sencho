@@ -65,6 +65,7 @@ import {
     type ProjectPlatforms,
 } from './candidateImage';
 import { platformCacheKey } from './gitops/platformNames';
+import { isImageId } from './imageReferenceKind';
 import { buildEffectiveServiceModel, type EffectiveServiceSpec } from './effectiveServiceModel';
 import {
     resolveSecurityEvidencePolicy,
@@ -561,6 +562,12 @@ function invalidPlatformEntry(ref: string, reason: string): CandidatePlanEntry {
     };
 }
 
+/** Why an image given by its ID cannot be judged, with what to do. Neither repeats the ID. */
+const IMAGE_ID_NOT_HELD = 'The image is given by its ID, and this node holds no image with that ID. '
+    + 'An ID cannot be pulled. Load the image on the node, or name it by tag or digest.';
+const IMAGE_ID_OTHER_PLATFORM = 'The image is given by its ID, which does not say which platform variant would run, '
+    + 'and the project names another one than this node starts. Name the image by tag or digest.';
+
 /**
  * The platforms this operation will run its images as, or why they could not be
  * established. A service of `model` that the reading does not hold means the
@@ -609,6 +616,9 @@ async function readProjectPlatforms(
  * Compose names no platform for the container of a `pre_start` hook, so Docker
  * starts the variant it picks from those the node holds. For a hook's image the
  * plan evaluates that one too; after a pull `verifyPulledCandidates` does.
+ *
+ * An image given by its ID is on no registry, so in every mode the one the node
+ * holds is what would run.
  *
  * A service that declares both `image:` and `build:` is not build-only: Compose
  * still tries its image under `always`, a due interval, or a missing local copy,
@@ -717,7 +727,21 @@ async function planCandidates(
     };
     const undeclaredEntries = (ref: string) => (onlyHooksRun(ref) ? hookEntries(ref) : resolvedEntries(ref));
 
+    const imageIdEntries = async (ref: string): Promise<CandidatePlanEntry[]> => {
+        const held = await heldImage(nodeId, ref);
+        if (!held) return [{ kind: 'installed', why: 'not_pulled', unproven: IMAGE_ID_NOT_HELD }];
+        if (onlyHooksRun(ref)) return [{ kind: 'installed', why: 'not_pulled' }];
+        return installedEntries(ref, 'not_pulled').map((entry) => (
+            entry.platform && held.platform && platformCacheKey(entry.platform) !== held.platform
+                ? { ...entry, unproven: IMAGE_ID_OTHER_PLATFORM }
+                : entry));
+    };
+
     for (const ref of imageRefs) {
+        if (isImageId(ref)) {
+            plan.set(ref, await imageIdEntries(ref));
+            continue;
+        }
         if (mode === 'installed') {
             plan.set(ref, installedEntries(ref, 'not_pulled'));
             continue;

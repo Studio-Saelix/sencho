@@ -253,3 +253,16 @@ services:
         expect(BlueprintAnalyzer.wouldDestroyVolumes(before, after)).toBe(false);
     });
 });
+
+describe('BlueprintAnalyzer.extractImageRefs', () => {
+    it('lists each image once, one given by its ID included', () => {
+        const id = `sha256:${'d'.repeat(64)}`;
+        const yaml = `services:
+  a: { image: "nginx:1.27" }
+  b: { image: "${id}" }
+  c: { image: "nginx:1.27" }
+  d: { build: . }
+`;
+        expect(BlueprintAnalyzer.extractImageRefs(yaml)).toEqual(['nginx:1.27', id]);
+    });
+});

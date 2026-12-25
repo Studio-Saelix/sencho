@@ -4975,6 +4975,9 @@ export class ComposeService {
    * interpolation failures surface as a rejected Promise so the gate can
    * block the deploy rather than silently allow it.
    *
+   * Compose prints only images the project names, so a `sha256:` line is an
+   * image given by its ID. It is listed like any other: it runs too.
+   *
    * `overlayDir` is the decrypted copy a deploy from Git runs. The images are
    * then those of that copy, listed with the arguments the deploy uses, and an
    * error of Compose can quote a decrypted value.
@@ -5020,7 +5023,6 @@ export class ComposeService {
     for (const raw of stdout.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
-      if (line.startsWith('sha256:')) continue;
       if (seen.has(line)) continue;
       seen.add(line);
       images.push(line);

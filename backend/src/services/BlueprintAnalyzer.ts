@@ -349,7 +349,7 @@ export class BlueprintAnalyzer {
         const images: string[] = [];
         for (const serviceDef of Object.values(services)) {
             const image = typeof serviceDef?.image === 'string' ? serviceDef.image.trim() : '';
-            if (!image || image.startsWith('sha256:') || seen.has(image)) continue;
+            if (!image || seen.has(image)) continue;
             seen.add(image);
             images.push(image);
         }

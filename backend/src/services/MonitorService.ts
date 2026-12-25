@@ -16,6 +16,7 @@ import SelfUpdateService from './SelfUpdateService';
 import SelfIdentityService from './SelfIdentityService';
 import { RegistryService } from './RegistryService';
 import { parseImageRef } from './registry-api';
+import { isImageId } from './imageReferenceKind';
 import { detectSelfDevBuildUpdate } from './selfDevBuildDetect';
 import { isSenchoDevRepository, isSenchoDevFloatingTag } from '../helpers/selfUpdateCompose';
 
@@ -623,6 +624,7 @@ export class MonitorService {
         for (const ref of db.getDistinctScanImageRefs(nodeId)) {
             const content = ref.startsWith('sha256:') ? ref : ref.split('@')[1];
             if (content && liveContent.has(content)) continue;
+            if (isImageId(ref) && [...liveContent].some((id) => id.startsWith(ref))) continue;
             if (ref.startsWith('stack:')) {
                 if (!reconcileStacks) continue;
                 if (!liveStackSet.has(ref.slice('stack:'.length))) {

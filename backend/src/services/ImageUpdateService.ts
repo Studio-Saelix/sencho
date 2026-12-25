@@ -10,6 +10,7 @@ import { NodeRegistry } from './NodeRegistry';
 import { NotificationService } from './NotificationService';
 import { sanitizeNotificationMessage } from '../utils/notificationMessage';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
+import { isImageId } from './imageReferenceKind';
 import { detectImageUpdate, type ImageUpdateDetectResult, type PreviewImageCheckStatus } from './imageUpdateDetect';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
@@ -198,10 +199,13 @@ export interface ComposeImageParseResult {
  * than swallowing it. `extractServiceImagesFromCompose` keeps the historical
  * empty-list behavior for callers that only need best-effort references; image
  * update checks use this result so an unparseable file cannot look empty-clean.
+ * An image given by its ID is on no registry, so it is left out unless the
+ * caller asks for `imageIds`.
  */
 export function parseComposeServiceImages(
     yamlContent: string,
     envVars: Record<string, string>,
+    { imageIds = false }: { imageIds?: boolean } = {},
 ): ComposeImageParseResult {
     let parsed: unknown;
     try {
@@ -235,7 +239,7 @@ export function parseComposeServiceImages(
         );
 
         ref = ref.trim();
-        if (!ref || ref.includes('${') || ref.startsWith('sha256:')) continue;
+        if (!ref || ref.includes('${') || (!imageIds && isImageId(ref))) continue;
         out.push({ service, image: ref });
     }
     return { images: out, error: null };

@@ -2024,6 +2024,118 @@ describe('the image of a hook', () => {
   });
 });
 
+describe('an image given by its ID', () => {
+  const ID = `sha256:${'d'.repeat(64)}`;
+  const OPTIONS = { bypass: false, actor: 'u' };
+  const spec = (more: Record<string, unknown> = {}) => ({
+    name: 'web', declaredImage: ID, hasBuild: false, pullPolicy: null, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false, ...more,
+  });
+  const project = (services: Array<Record<string, unknown>>, refs: string[], fallback: string | null = null) => {
+    modelWith(services);
+    composeStub.listStackImages.mockResolvedValue(refs);
+    composeStub.projectPlatforms.mockImplementation(async () => projectPlatforms(fallback));
+  };
+  const scanned = () => trivyStub.scanImagePreflight.mock.calls.map(([ref, , , options]) => [ref, options?.platform ?? null]);
+
+  beforeEach(() => {
+    project([spec()], [ID]);
+    candidates.resolve.mockImplementation(async (_nodeId: number, ref: string) => ({
+      kind: 'unresolved', ref, state: 'unsupported', failureClass: 'unsupported_registry', reason: 'no registry holds an image ID',
+    }));
+    candidates.localImageExists.mockResolvedValue(false);
+    dockerStub.inspect.mockResolvedValue({ Id: ID, Os: 'linux', Architecture: 'amd64', RepoDigests: [] });
+  });
+
+  it.each(['compose', 'registry', 'installed'] as const)('is judged as the image the node holds (%s)', async (imageSource) => {
+    const clean = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource });
+    expect(clean).toMatchObject({ ok: true, violations: [], evidence: { records: [{ target: ID, state: 'current', subject: 'installed' }] } });
+    expect(clean.pullServices).toBeUndefined();
+    expect(clean.evaluatedCandidates).toBeUndefined();
+
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'CRITICAL', critical_count: 1 }));
+    const refused = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource });
+    expect(refused.ok).toBe(false);
+    expect(refused.violations).toEqual([expect.objectContaining({ imageRef: ID, reasons: ['severity'] })]);
+    expect(scanned()).toEqual([[ID, null], [ID, null]]);
+    expect(candidates.resolve).not.toHaveBeenCalled();
+  });
+
+  it('is judged whatever the pull policy of its service', async () => {
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'CRITICAL', critical_count: 1 }));
+    for (const pullPolicy of ['always', 'never', 'missing', 'daily']) {
+      project([spec({ pullPolicy })], [ID]);
+      for (const imageSource of ['compose', 'registry'] as const) {
+        expect((await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource })).violations).toHaveLength(1);
+      }
+    }
+    expect(candidates.resolve).not.toHaveBeenCalled();
+  });
+
+  it('is judged for references supplied without a model, and for a source accepted without a person', async () => {
+    const read = { projectPlatforms: async () => projectPlatforms(null) };
+    expect(await enforcePolicyForImageRefs('web', 1, [ID], { ...OPTIONS, ...read, imageSource: 'compose', unattended: true }, undefined, true))
+      .toMatchObject({ ok: true });
+    expect(await evaluateCandidatePolicy('web', 1, [ID], { ...OPTIONS, ...read })).toMatchObject({ status: 'allowed' });
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'CRITICAL', critical_count: 1 }));
+    expect(await enforcePolicyForImageRefs('web', 1, [ID], { ...OPTIONS, ...read, imageSource: 'compose', unattended: true }, undefined, true))
+      .toMatchObject({ ok: false, violations: [{ imageRef: ID }] });
+    expect(await evaluateCandidatePolicy('web', 1, [ID], { ...OPTIONS, ...read })).toMatchObject({ status: 'blocked', violations: [{ imageRef: ID }] });
+  });
+
+  it.each(['compose', 'registry', 'installed'] as const)('is refused with what to do when the node does not hold it (%s)', async (imageSource) => {
+    dockerStub.inspect.mockRejectedValue(Object.assign(new Error('no such image'), { statusCode: 404 }));
+    const result = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource });
+    expect(result.ok).toBe(false);
+    expect(result.violations).toEqual([expect.objectContaining({ imageRef: ID, error: expect.stringContaining('Load the image on the node') })]);
+    expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
+  });
+
+  it('is judged as the platform its service names when the node starts that one', async () => {
+    project([spec({ platform: 'linux/amd64' })], [ID]);
+    expect((await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' })).ok).toBe(true);
+    expect(scanned()).toEqual([[ID, 'linux/amd64']]);
+  });
+
+  it('is refused with what to do when its service names a platform the ID does not say', async () => {
+    project([spec({ platform: 'linux/arm64' })], [ID]);
+    const result = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' });
+    expect(result.violations).toEqual([expect.objectContaining({ platform: 'linux/arm64', error: expect.stringContaining('Name the image by tag or digest') })]);
+    expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
+  });
+
+  it.each(['compose', 'registry', 'installed'] as const)('is judged as the variant the node starts for a hook, whatever the platform of the project (%s)', async (imageSource) => {
+    project([spec({ declaredImage: 'registry.example.com/web:latest', hasBuild: true, platform: 'linux/amd64', hooks: [ID] })], [ID], 'linux/arm64');
+    expect((await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource })).ok).toBe(true);
+    expect(scanned()).toEqual([[ID, null]]);
+  });
+
+  it('honors an accepted finding limited to the ID, and not one limited to a name the image also has', async () => {
+    const finding = { vulnerability_id: 'CVE-2099-0001', pkg_name: 'openssl', severity: 'CRITICAL', fixed_version: null };
+    const accepted = (image_pattern: string) => dbStub.getCveSuppressions.mockReturnValue([
+      { id: 1, cve_id: finding.vulnerability_id, pkg_name: null, image_pattern, expires_at: null, status: 'accepted' },
+    ]);
+    dbStub.getGlobalSettings.mockReturnValue({ deploy_block_honor_suppressions: '1' });
+    dbStub.getAllVulnerabilityDetails.mockReturnValue([finding]);
+    dockerStub.inspect.mockResolvedValue({ Id: ID, Os: 'linux', Architecture: 'amd64', RepoTags: ['web:1'], RepoDigests: [] });
+    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'CRITICAL', critical_count: 1, total_vulnerabilities: 1 }));
+    accepted('web:1');
+    expect((await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' })).ok).toBe(false);
+    accepted(ID);
+    expect((await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' })).ok).toBe(true);
+  });
+
+  it('is not read without a blocking policy or a scanner', async () => {
+    trivyStub.isTrivyAvailable.mockReturnValue(false);
+    expect(await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' })).toMatchObject({ ok: true, trivyMissing: true });
+    trivyStub.isTrivyAvailable.mockReturnValue(true);
+    dbStub.getMatchingPolicy.mockReturnValue(mkPolicy({ block_on_deploy: 0 }));
+    expect((await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' })).ok).toBe(true);
+    expect(composeStub.listStackImages).not.toHaveBeenCalled();
+    expect(dockerStub.inspect).not.toHaveBeenCalled();
+    expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
+  });
+});
+
 describe('installed mode is unchanged', () => {
   it('scans the installed tag with no candidate options and no registry call', async () => {
     const result = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u' });
