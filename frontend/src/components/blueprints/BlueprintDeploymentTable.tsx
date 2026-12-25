@@ -68,44 +68,47 @@ function FailureNote({ failure, tone = 'text-destructive', fullLabel = 'Full out
     );
 }
 
-/** Sencho chose these states and says why in the drift summary. An error on such a row is from before. */
-const EXPLAINED_BY_SUMMARY: ReadonlySet<BlueprintDeploymentStatus> = new Set(['repair_held', 'evict_blocked', 'pending_state_review']);
+/** In these states Sencho waits, and the drift summary says for what. The error is of the last attempt before that. */
+const WAITING: ReadonlySet<BlueprintDeploymentStatus> = new Set(['repair_held', 'evict_blocked', 'pending_state_review']);
 
-/** Why the row reads as it does now, or null when there is nothing to say. */
-function currentReason(dep: BlueprintDeployment, canRecheck: boolean): ReactNode {
+/** Why the row reads as it does now, most current first. Empty when there is nothing to say. */
+function currentReasons(dep: BlueprintDeployment, canRecheck: boolean): ReactNode[] {
     if (dep.status === 'name_conflict') {
-        return (
+        return [
             <span className="break-words">
                 Rename or remove the existing stack{canRecheck ? ', then check again' : ''}.
-            </span>
-        );
+            </span>,
+        ];
     }
     const failure = summarizeFailure(dep.last_error);
-    if (failure && !(dep.drift_summary && EXPLAINED_BY_SUMMARY.has(dep.status))) return <FailureNote failure={failure} />;
-    if (dep.drift_summary) {
-        return <span className="break-words font-mono text-[10px] leading-relaxed">{dep.drift_summary}</span>;
+    const summary = dep.drift_summary
+        ? <span className="break-words font-mono text-[10px] leading-relaxed">{dep.drift_summary}</span>
+        : null;
+    // Never the wait alone: a confirmed deploy or eviction that failed goes back
+    // to waiting, and this row can be the only place that says it failed.
+    if (summary && failure && WAITING.has(dep.status)) {
+        return [summary, <FailureNote failure={{ ...failure, summary: `Last error: ${failure.summary}` }} />];
     }
+    if (failure) return [<FailureNote failure={failure} />];
+    if (summary) return [summary];
     if (dep.status === 'active' && dep.awaitingApply === true) {
-        return <span className="break-words">Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.</span>;
+        return [<span className="break-words">Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.</span>];
     }
-    if (dep.status === 'failed') return <span className="text-muted-foreground">No error output recorded</span>;
-    return null;
+    if (dep.status === 'failed') return [<span className="text-muted-foreground">No error output recorded</span>];
+    return [];
 }
 
-/** The current reason, then what is left to say about a failed automatic rollback. */
+/** The current reasons, then what is left to say about a failed automatic rollback. */
 function DeploymentNotes({ dep, canRecheck }: { dep: BlueprintDeployment; canRecheck: boolean }) {
-    const reason = currentReason(dep, canRecheck);
+    const lines = currentReasons(dep, canRecheck);
     const rollback = summarizeRollbackNote(dep.rollbackNote);
-    if (!rollback) return reason ?? <span className="text-muted-foreground">-</span>;
-    if (!reason) return <FailureNote failure={rollback} fullLabel="Full message" />;
-    return (
-        <>
-            {reason}
-            <div className="mt-1.5 border-t border-hairline pt-1.5">
-                <FailureNote failure={rollback} tone="text-stat-subtitle" fullLabel="Full message" />
-            </div>
-        </>
-    );
+    if (rollback) {
+        lines.push(<FailureNote failure={rollback} tone={lines.length > 0 ? 'text-stat-subtitle' : undefined} fullLabel="Full message" />);
+    }
+    if (lines.length === 0) return <span className="text-muted-foreground">-</span>;
+    return lines.map((line, i) => (
+        <div key={i} className={i > 0 ? 'mt-1.5 border-t border-hairline pt-1.5' : undefined}>{line}</div>
+    ));
 }
 
 export function BlueprintDeploymentTable({

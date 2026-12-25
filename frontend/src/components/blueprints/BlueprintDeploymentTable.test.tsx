@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { BlueprintDeploymentTable, type NameConflictActions } from './BlueprintDeploymentTable';
-import type { BlueprintDeployment } from '@/lib/blueprintsApi';
+import { DEPLOYMENT_STATUS_LABEL, type BlueprintDeployment, type BlueprintDeploymentStatus } from '@/lib/blueprintsApi';
 
 vi.mock('@/context/NodeContext', () => ({
   useNodes: () => ({ nodes: [{ id: 1, name: 'edge-1', status: 'online' }] }),
@@ -123,16 +123,16 @@ describe('what an earlier failed rollback left on the row', () => {
   const none = { drift_summary: null, last_error: null };
   const notesOf = () => screen.getAllByRole('cell')[3];
 
-  // Every status a row can have, and the text that explains it now.
+  // The exact text for the rows an operator meets most.
   const ROWS: Array<[string, Partial<BlueprintDeployment>, string]> = [
     ['a failed deploy', { status: 'failed', drift_summary: null, last_error: PORT }, PORT],
     ['a failed deploy without an error', { ...none, status: 'failed' }, 'No error output recorded'],
     ['drift', { status: 'drifted', drift_summary: 'container "/web" is restarting', last_error: null }, 'container "/web" is restarting'],
     ['a failed repair', { status: 'drifted', drift_summary: 'container "/web" is restarting', last_error: 'the node is busy' }, 'the node is busy'],
     ['a held repair', { status: 'repair_held', drift_summary: HOLD, last_error: null }, HOLD],
-    ['a repair held after one that failed', { status: 'repair_held', drift_summary: HOLD, last_error: PORT }, HOLD],
-    ['a blocked eviction after a failed deploy', { status: 'evict_blocked', drift_summary: 'eviction requires confirmation', last_error: PORT }, 'eviction requires confirmation'],
-    ['a state review after a failed deploy', { status: 'pending_state_review', drift_summary: 'awaits confirmation', last_error: PORT }, 'awaits confirmation'],
+    ['a repair held after one that failed', { status: 'repair_held', drift_summary: HOLD, last_error: PORT }, `${HOLD}Last error: ${PORT}`],
+    ['a blocked eviction after a failed deploy', { status: 'evict_blocked', drift_summary: 'eviction requires confirmation', last_error: PORT }, `eviction requires confirmationLast error: ${PORT}`],
+    ['a state review after a failed deploy', { status: 'pending_state_review', drift_summary: 'awaits confirmation', last_error: PORT }, `awaits confirmationLast error: ${PORT}`],
     ['a name conflict', { ...none, status: 'name_conflict' }, 'Rename or remove the existing stack.'],
     ['a row that waits for an Apply', { ...none, status: 'active', awaitingApply: true }, 'Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.'],
     ['an active row', { ...none, status: 'active' }, ''],
@@ -161,6 +161,53 @@ describe('what an earlier failed rollback left on the row', () => {
     expect(screen.getByText(/^The automatic rollback failed: Policy "p" blocked rollback.*\u2026$/)).toBeInTheDocument();
     expect(screen.getByText('Full message')).toBeInTheDocument();
     expect(screen.getByText(long)).toBeInTheDocument();
+  });
+});
+
+describe('a row never hides a text it has to show', () => {
+  const LOG = 'Container a-1 Starting\nError response from daemon: port is already allocated';
+  const WAIT = 'why Sencho waits, or what drifted';
+  const NOTE = 'Earlier: The automatic rollback failed. It did not restore the previous version.';
+  const STATUSES = Object.keys(DEPLOYMENT_STATUS_LABEL) as BlueprintDeploymentStatus[];
+
+  const errorTexts = (error: string | null) => {
+    if (!error?.trim()) return [];
+    return error === LOG ? ['Error response from daemon: port is already allocated', 'Full output', LOG] : [error];
+  };
+
+  /**
+   * What the row has to say whatever else is on it: the error first, then the
+   * summary, then the hint. The rollback text only ever adds to this.
+   */
+  function leastShown(dep: BlueprintDeployment): string[] {
+    if (dep.status === 'name_conflict') return ['Rename or remove the existing stack.'];
+    if (dep.last_error?.trim()) return errorTexts(dep.last_error);
+    if (dep.drift_summary) return [dep.drift_summary];
+    if (dep.status === 'active' && dep.awaitingApply) return ['Not fully checked until this Blueprint is applied on this node.'];
+    return dep.status === 'failed' ? ['No error output recorded'] : [];
+  }
+
+  it.each(STATUSES)('%s, with every mix of error, summary, rollback text and Apply hint', (status) => {
+    const waits = ['repair_held', 'evict_blocked', 'pending_state_review'].includes(status);
+    for (const last_error of [null, '  ', 'image pull denied', LOG]) {
+      for (const drift_summary of [null, WAIT]) {
+        for (const rollbackNote of [null, NOTE]) {
+          for (const awaitingApply of [false, true]) {
+            const dep = deployment({ status, last_error, drift_summary, rollbackNote, awaitingApply });
+            renderTable([dep]);
+            const shown = screen.getAllByRole('cell')[3].textContent ?? '';
+            const row = JSON.stringify({ last_error, drift_summary, rollbackNote, awaitingApply });
+
+            const wanted = [...(waits && drift_summary ? [drift_summary] : []), ...leastShown(dep), ...(rollbackNote ? [rollbackNote] : [])];
+            for (const text of wanted) expect(shown, row).toContain(text);
+            if (wanted.length === 0) expect(shown, row).toBe('-');
+            if (waits && drift_summary) expect(shown.startsWith(drift_summary), row).toBe(true);
+            if (rollbackNote) expect(shown.endsWith(rollbackNote), row).toBe(true);
+            cleanup();
+          }
+        }
+      }
+    }
   });
 });
 
