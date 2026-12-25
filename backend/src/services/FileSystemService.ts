@@ -513,6 +513,30 @@ interface StackEntryBefore {
   place: string;
   /** A link to nothing, through which a restore may create the file. */
   creatable: boolean;
+  /** The file's permissions, when there was something to read. */
+  mode?: number;
+  /** What the restore left there. Undefined until that is recorded. */
+  left?: StackEntryLeft;
+}
+
+/** Why the undo keeps a file that is not as the restore left it. */
+const CHANGED_DURING_ROLLBACK = 'was changed while the rollback ran';
+
+/** What a restore left of one stack file. */
+interface StackEntryLeft {
+  /** The entry itself, when it was not a link. */
+  entry: LeftContent;
+  /** The file at the place the entry led to before the restore. */
+  atPlace: LeftContent;
+}
+
+/** `bytes` is null when nothing was there. Undefined when it could not be read, so nothing is known to be the restore's. */
+type LeftContent = { bytes: Buffer | null; mode?: number } | undefined;
+
+/** The way back from a restore: `recordRestored` once it has written, `revert` when it must be undone. */
+export interface StackFilesUndo {
+  recordRestored(): Promise<void>;
+  revert(): Promise<void>;
 }
 
 export class FileSystemService {
@@ -2931,24 +2955,32 @@ export class FileSystemService {
 
   /**
    * Capture the current managed stack files (PROTECTED_STACK_FILES, configured
-   * project env files and the files the backup slot would restore) in memory and
-   * return a function that puts them back, faithfully (writing the captured
-   * contents and removing any managed file that did not exist when captured).
+   * project env files and the files the backup slot would restore) in memory,
+   * and return the way back to them.
+   *
+   * Call `recordRestored` as soon as the restore has settled, whether or not it
+   * succeeded. `revert` then changes a file (writes, removes or links it) only
+   * while it still holds exactly what the restore left there. Anything else was
+   * saved, removed or linked by someone since, so it is kept as it is and
+   * reported. Without a record nothing is known to be the restore's, so nothing
+   * is changed.
    *
    * The undo decides file by file. A file that still holds what was captured is
    * left alone, wherever a link takes it, and a link the restore replaced comes
-   * back as a link. A file that is not where it was, because a link appeared or
-   * was changed meanwhile, is left as it is and reported. A write that would
-   * change another stack or leave the compose folder is refused, and one can
-   * fail, but every other file is put back.
+   * back as a link. A write that would change another stack or leave the compose
+   * folder is refused, and one can fail, but every other file is put back.
    * It then throws RestoreUndoIncompleteError naming the files that are not back.
    *
-   * Used by the rollback route to undo a restored backup when the policy gate
-   * blocks before the deploy commits: restoreStackFiles has already overwritten
-   * the on-disk files, so without this a blocked rollback would leave disk holding
-   * the rolled-back configuration while the deployed containers are unchanged.
+   * The caller holds the stack's compose lock from the capture to the record,
+   * and again around `revert`, so a save made in Sencho lands before or after
+   * either one, never between a look at a file and the write that follows.
+   *
+   * Used by the rollback route when the rollback stops before Compose runs:
+   * restoreStackFiles has already overwritten the on-disk files, so without this
+   * disk would hold the rolled-back configuration while the deployed containers
+   * are unchanged.
    */
-  async snapshotStackFiles(stackName: string): Promise<() => Promise<void>> {
+  async snapshotStackFiles(stackName: string): Promise<StackFilesUndo> {
     // The stack folder itself first, so a link there is refused as a link.
     await this.assertRestoreLinksAllowed(stackName, []);
     const before = new Map<string, StackEntryBefore>();
@@ -2967,29 +2999,43 @@ export class FileSystemService {
 
     for (const file of files) before.set(file, await this.stackEntryBefore(stackName, file));
 
-    return async () => {
-      const failures = new Map<string, unknown>();
-      const attempt = async (file: string, step: () => Promise<void>) => {
-        if (failures.has(file)) return;
-        try {
-          await step();
-        } catch (e: unknown) {
-          failures.set(file, e);
+    return {
+      recordRestored: async () => {
+        for (const [file, was] of before) {
+          const target = this.stackEntryPath(stackName, file);
+          was.left = {
+            entry: await this.linkText(target) === undefined ? await this.leftAt(target) : undefined,
+            atPlace: await this.leftAt(was.place),
+          };
         }
-      };
-      // Links first: another file may have been reached through one of them.
-      for (const [file, was] of before) await attempt(file, () => this.putLinkBack(stackName, file, was));
-      // What the restore added goes next: a compose file it created in a shared
-      // folder makes that folder count as a stack until it is gone.
-      for (const [file, was] of before) {
-        if (was.content === undefined) await attempt(file, () => this.removeAddedFile(stackName, file, was));
-      }
-      for (const [file, was] of before) {
-        const { content } = was;
-        if (content !== undefined) await attempt(file, () => this.putContentBack(stackName, file, was, content));
-      }
-      if (failures.size > 0) throw new RestoreUndoIncompleteError(failures);
+      },
+      revert: () => this.putStackFilesBack(stackName, before),
     };
+  }
+
+  /** The `revert` of snapshotStackFiles. */
+  private async putStackFilesBack(stackName: string, before: ReadonlyMap<string, StackEntryBefore>): Promise<void> {
+    const failures = new Map<string, unknown>();
+    const attempt = async (file: string, step: () => Promise<void>) => {
+      if (failures.has(file)) return;
+      try {
+        await step();
+      } catch (e: unknown) {
+        failures.set(file, e);
+      }
+    };
+    // Links first: another file may have been reached through one of them.
+    for (const [file, was] of before) await attempt(file, () => this.putLinkBack(stackName, file, was));
+    // What the restore added goes next: a compose file it created in a shared
+    // folder makes that folder count as a stack until it is gone.
+    for (const [file, was] of before) {
+      if (was.content === undefined) await attempt(file, () => this.removeAddedFile(stackName, file, was));
+    }
+    for (const [file, was] of before) {
+      const { content } = was;
+      if (content !== undefined) await attempt(file, () => this.putContentBack(stackName, file, was, content));
+    }
+    if (failures.size > 0) throw new RestoreUndoIncompleteError(failures);
   }
 
   /** The absolute path of a file named relative to the stack folder, kept inside the compose folder. */
@@ -3018,6 +3064,7 @@ export class FileSystemService {
     };
     try {
       was.content = await fsPromises.readFile(target);
+      was.mode = await this.permissions(target);
     } catch (e: unknown) {
       if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
       was.creatable = was.link !== undefined
@@ -3026,60 +3073,92 @@ export class FileSystemService {
     return was;
   }
 
+  /** What `target` holds now. Never throws: what cannot be read is unknown. */
+  private async leftAt(target: string): Promise<LeftContent> {
+    try {
+      const bytes = await fsPromises.readFile(target);
+      return { bytes, mode: await this.permissions(target) };
+    } catch (e: unknown) {
+      return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? { bytes: null } : undefined;
+    }
+  }
+
+  /** Whether `target` still holds what the restore left there, or is still missing if it left nothing. */
+  private async stillAsLeft(target: string, left: LeftContent): Promise<boolean> {
+    if (left === undefined) return false;
+    return left.bytes === null ? !(await this.leafExists(target)) : this.fileHolds(target, left.bytes);
+  }
+
   /**
    * Make `file` the link it was. The restore can have removed it, or put a plain
-   * file in its place by copying through another link to it; such a file holds
-   * what the backup holds. Anything else there was put there by someone else, so
-   * it is kept and reported.
+   * file in its place by copying through another link to it. Anything else there
+   * was put there by someone else, so it is kept and reported.
    */
   private async putLinkBack(stackName: string, file: string, was: StackEntryBefore): Promise<void> {
     const target = this.stackEntryPath(stackName, file);
-    if (was.link === undefined || await this.linkText(target) === was.link) return;
+    const link = await this.linkText(target);
+    if (was.link === undefined || link === was.link) return;
     await this.assertSameFolder(stackName, file, was);
-    if (await this.leafExists(target)) {
-      if (await this.linkText(target) !== undefined || !(await this.backupSlotHoldsAny(stackName, target))) {
-        throw new RestoreEntryChangedError();
-      }
-      await fsPromises.unlink(target);
-    }
+    if (link !== undefined || !(await this.stillAsLeft(target, was.left?.entry))) throw new RestoreEntryChangedError();
+    if (await this.leafExists(target)) await fsPromises.unlink(target);
     await fsPromises.symlink(was.link, target);
   }
 
-  /** Remove what the restore put where nothing was before. */
+  /**
+   * Remove what the restore put where nothing was before: a file that is as the
+   * restore left it, and that holds what the backup holds, so one that appeared
+   * while the restore ran is not taken for its work.
+   */
   private async removeAddedFile(stackName: string, file: string, was: StackEntryBefore): Promise<void> {
     const target = this.stackEntryPath(stackName, file);
     if (!(await this.leafExists(target))) return;
+    const added = async (at: string, left: LeftContent) => await this.stillAsLeft(at, left)
+      && await this.backupSlotHolds(stackName, file, await fsPromises.readFile(at));
     if (was.link === undefined) {
-      // Removing a link never touches its target, so only the folder matters.
       await this.assertSameFolder(stackName, file, was);
+      if (await this.linkText(target) !== undefined || !(await added(target, was.left?.entry))) {
+        throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
+      }
       await fsPromises.unlink(target);
       return;
     }
     // A link to nothing when captured. The link stays; a file it leads to now
-    // goes only when it is the one the restore made through it: in the place the
-    // link led to then, holding what the backup holds.
+    // goes only when it is the one the restore made through it, in the place the
+    // link led to then.
     if (!(await fsPromises.stat(target).then(() => true, () => false))) return;
     const created = await fsPromises.realpath(target);
     const realBase = await fsPromises.realpath(this.baseDir);
     if (!was.creatable || created !== was.place || !created.startsWith(realBase + path.sep)
-      || !(await this.backupSlotHolds(stackName, file, await fsPromises.readFile(created)))) {
+      || !(await added(created, was.left?.atPlace))) {
       throw new RestoreEntryChangedError('linked to a missing file before, and that file exists now');
     }
     await fsPromises.unlink(created);
   }
 
-  /** Give `file` its content back, unless it still holds it. */
+  /** Give `file` its content and permissions back, unless it still has them. */
   private async putContentBack(stackName: string, file: string, was: StackEntryBefore, content: Buffer): Promise<void> {
     const target = this.stackEntryPath(stackName, file);
     await this.assertSamePlace(stackName, file, was.place);
-    if (await this.fileHolds(target, content)) return;
+    const left = was.left?.atPlace;
+    const held = await this.fileHolds(target, content);
+    if (held) {
+      // Only the permissions can still be the restore's.
+      const mode = await this.permissions(target);
+      if (mode === was.mode || mode !== left?.mode) return;
+    }
     // A shared folder can have become a stack since the capture.
     await this.assertRestoreLinksAllowed(stackName, [file]);
+    if (!held && !(await this.stillAsLeft(was.place, left))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
     // A plain file is opened without following a link put there since the check.
     const { O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = fsConstants;
-    await fsPromises.writeFile(target, content, was.link === undefined
-      ? { flag: O_WRONLY | O_CREAT | O_TRUNC | (O_NOFOLLOW ?? 0) }
-      : {});
+    const flags = O_WRONLY | O_CREAT | O_TRUNC | (was.link === undefined ? O_NOFOLLOW ?? 0 : 0);
+    const opened = await fsPromises.open(target, flags, was.mode);
+    try {
+      await opened.writeFile(content);
+      if (was.mode !== undefined && await this.permissions(target) !== was.mode) await opened.chmod(was.mode);
+    } finally {
+      await opened.close();
+    }
   }
 
   /**
@@ -3112,15 +3191,6 @@ export class FileSystemService {
     }
   }
 
-  /** Whether the file at `target` holds what some file of the backup slot holds. */
-  private async backupSlotHoldsAny(stackName: string, target: string): Promise<boolean> {
-    const content = await fsPromises.readFile(target);
-    for (const file of await this.backupSlotFiles(stackName)) {
-      if (await this.backupSlotHolds(stackName, file, content)) return true;
-    }
-    return false;
-  }
-
   /** Whether there is anything at `target` itself, a link to nothing included. */
   private async leafExists(target: string): Promise<boolean> {
     try {
@@ -3130,6 +3200,11 @@ export class FileSystemService {
       if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
       throw e;
     }
+  }
+
+  /** The permission bits of the file at `target`. */
+  private async permissions(target: string): Promise<number> {
+    return (await fsPromises.stat(target)).mode & 0o7777;
   }
 
   /** Whether `target` can be read and holds exactly `content`. */

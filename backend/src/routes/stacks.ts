@@ -3942,14 +3942,27 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     // instead of landing between the restore and its undo. A fence already
     // held refuses it here, with nothing moved.
     backupFileLease = await fsSvc.admitStackFileWork(stackName, [], [], { backupSlot: true });
-    revertRestore = await fsSvc.snapshotStackFiles(stackName);
-    const deliveryPrepId = getRegistryDeliveryContext()?.envelope.prepId;
-    if (deliveryPrepId) {
-      const { materializePreparedSourceToStack } = await import('../helpers/registryDeliveryMaterialize');
-      await materializePreparedSourceToStack(deliveryPrepId, req.nodeId, stackName);
-    } else {
-      await fsSvc.restoreStackFiles(stackName);
-    }
+    // A save does not wait for the rollback, so an edit can land while the
+    // images are fetched. The record of what the restore left is what lets the
+    // undo tell that edit from its own work. The compose lock makes a save wait
+    // for the restore and its record, and later for the undo, but not for the
+    // deploy between them.
+    await withStackComposeLock(req.nodeId, stackName, async () => {
+      const undo = await fsSvc.snapshotStackFiles(stackName);
+      revertRestore = () => withStackComposeLock(req.nodeId, stackName, () => undo.revert());
+      try {
+        const deliveryPrepId = getRegistryDeliveryContext()?.envelope.prepId;
+        if (deliveryPrepId) {
+          const { materializePreparedSourceToStack } = await import('../helpers/registryDeliveryMaterialize');
+          await materializePreparedSourceToStack(deliveryPrepId, req.nodeId, stackName);
+        } else {
+          await fsSvc.restoreStackFiles(stackName);
+        }
+      } finally {
+        // Also after a restore that stopped part way, so that can be undone.
+        await undo.recordRestored();
+      }
+    });
     if (!(await runPolicyGate(req, res, stackName, req.nodeId, { imageSource: 'compose' }, undoAndDescribe))) return;
     await ComposeService.getInstance(req.nodeId).deployStack(
       stackName,

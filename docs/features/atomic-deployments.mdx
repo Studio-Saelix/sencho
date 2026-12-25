@@ -66,7 +66,7 @@ A rollback follows links when it writes, but it never writes into another stack'
 
 A chain of links counts as the place where it ends. Another stack is any folder directly under your compose directory that holds a `compose.yaml`, `compose.yml`, `docker-compose.yaml`, or `docker-compose.yml`, which is also how the sidebar lists stacks. A shared folder becomes a stack as soon as it holds one of those files, so give a shared Compose file another name, such as `base.yaml`, or share it with `include:`. A stack folder that is itself a link, and a folder whose files are chosen only through `COMPOSE_FILE`, are not listed as stacks, so a rollback treats them like any other folder.
 
-When a file backup has been restored and the rollback then stops before any container changes, for example because of a deploy policy, a missing external network or a required variable that is not set, Sencho puts the previous files back. A link that the restore replaced comes back as a link. If a file cannot be put back, for example because someone replaced it with a link while the rollback ran, Sencho leaves that file as it is, the error message says so, and an alert names the file.
+When a file backup has been restored and the rollback then stops before Compose starts the containers, for example because of a deploy policy, a missing external network, an image that cannot be downloaded or a required variable that is not set, Sencho puts the previous files back. A link that the restore replaced comes back as a link. A file that someone saved, removed or replaced with a link while the rollback ran is kept as it is. When that happens, or when a file cannot be put back for another reason, the error message says so and an alert names the file.
 
 ## Rollback readiness
 
