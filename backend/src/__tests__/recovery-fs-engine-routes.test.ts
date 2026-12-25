@@ -28,12 +28,17 @@ const models = vi.hoisted(() => ({
   /** An external volume the stack's service mounts read-only, by its Docker name. */
   externalVolumeByStack: {} as Record<string, string>,
   volumesByStack: {} as Record<string, string[]>,
+  /** Stacks whose only service is in a profile that is not active, so a plain render leaves its storage out. */
+  inactiveProfile: [] as string[],
+  /** The stack of each render with every profile on. */
+  everyProfileRenders: [] as string[],
 }));
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
-      renderConfig: async (stackName: string) => {
+      renderConfig: async (stackName: string, opts?: { allProfiles?: boolean }) => {
+        if (opts?.allProfiles) models.everyProfileRenders.push(stackName);
         if (stackName === 'broken') return { rendered: null, stderr: 'yaml: line 3: bad', timedOut: false };
         // Compose resolves the stack's own root files, so a stack whose file was
         // removed or left dangling mid-swap does not render. The services list
@@ -51,6 +56,9 @@ vi.mock('../services/ComposeService', () => ({
             }
           });
         if (!readable) return { rendered: null, stderr: 'no compose file', timedOut: false };
+        if (models.inactiveProfile.includes(stackName) && !opts?.allProfiles) {
+          return { rendered: JSON.stringify({ name: stackName, services: {}, networks: {}, volumes: {} }), stderr: '', timedOut: false };
+        }
         const binds = models.byStack[stackName] ?? [];
         const device = models.volumeDeviceByStack[stackName];
         const external = models.externalVolumeByStack[stackName];
@@ -362,6 +370,8 @@ beforeEach(async () => {
   models.externalVolumeByStack = {};
   volumes = [];
   models.volumesByStack = {};
+  models.inactiveProfile = [];
+  models.everyProfileRenders = [];
   daemonView = {};
   nestedMounts = [];
   helperRuns = [];
@@ -4092,6 +4102,8 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     placed?: false;
     /** True when the stack's own model declares the storage. */
     declared?: true;
+    /** True when the service that declares it is in a profile that is not active, and a capture recorded only its container. */
+    inactiveProfile?: true;
     /** True when a saved row says the stack declares the volume, and Sencho has started since. */
     savedDeclaration?: true;
     /** True when another stack on the node has a model that does not render. */
@@ -4138,6 +4150,10 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     'a volume a saved row says a stack declares, and nothing else does': { kind: 'volume', stack: true, mountedBy: [], savedDeclaration: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a volume a saved row says a stack declares, and another project of the same name mounts': { kind: 'volume', stack: true, mountedBy: [OF_ANOTHER_WEB], savedDeclaration: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a volume a saved row and the Compose file say a stack declares': { kind: 'volume', stack: true, mountedBy: [], savedDeclaration: true, declared: true, read: EVERYONE, edit: STACK },
+    'a volume only a service in an inactive profile declares, with the stack on record from a container': { kind: 'volume', stack: true, mountedBy: [], declared: true, inactiveProfile: true, read: EVERYONE, edit: STACK },
+    'a volume only a service in an inactive profile declares and another project of the same name mounts': { kind: 'volume', stack: true, mountedBy: [OF_ANOTHER_WEB], declared: true, inactiveProfile: true, read: EVERYONE, edit: NODE_WIDE },
+    'a directory only a service in an inactive profile declares, with the stack on record from a container': { kind: 'directory', outside: true, stack: true, mountedBy: [], declared: true, inactiveProfile: true, read: EVERYONE, edit: STACK },
+    'a directory only a service in an inactive profile declares and another project of the same name binds': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], declared: true, inactiveProfile: true, read: EVERYONE, edit: NODE_WIDE },
     'a directory another project of the same name binds': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], unrecorded: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory another project of the same name binds, with the stack on record': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory nothing binds now, with the stack on record from a container': { kind: 'directory', outside: true, stack: true, mountedBy: [], read: ADMINISTRATOR, edit: ADMINISTRATOR },
@@ -4174,6 +4190,7 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     }
     if (c.declared && c.kind === 'volume') models.volumesByStack.web = [locator];
     if (c.declared && c.kind === 'directory') models.byStack.web = [{ source: locator, target: '/data' }];
+    if (c.inactiveProfile) models.inactiveProfile = ['web'];
     containers = c.mountedBy.map(({ labels }, index) => ({
       Id: `c${index}`, Names: [`/c${index}`], State: 'running', Labels: labels(),
       Mounts: [c.kind === 'volume' ? { Type: 'volume', Name: locator, RW: true } : { Type: 'bind', Source: locator, RW: true }],
@@ -4190,7 +4207,7 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
       ownerNodeKey, kind: c.kind === 'volume' ? 'named_volume' : 'bind_root', locator, generationToken: 'g1',
       // A capture records a stack that declares the storage without a service, and
       // the stack of a container with one.
-      dependents: c.stack && !c.unrecorded ? [{ stackName: 'web', serviceName: c.declared || c.savedDeclaration ? null : 'app' }] : [],
+      dependents: c.stack && !c.unrecorded ? [{ stackName: 'web', serviceName: (c.declared && !c.inactiveProfile) || c.savedDeclaration ? null : 'app' }] : [],
     });
     if (c.savedDeclaration) {
       recoveryDbModule.recoveryDb().prepare("DELETE FROM system_state WHERE key = 'recovery_volume_declarations_checked'").run();
@@ -4450,6 +4467,39 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_storage_dependents').run();
     expect((await ROUTES['operation read'].send(w, 'editor')).status).toBe(200);
     expect((await ROUTES['operation cancel'].send(w, 'editor')).status).not.toBe(403);
+  });
+
+  it('lists storage only a service in an inactive profile declares, and renders the stack once for all of it', async () => {
+    const outside = path.join(shared, 'web-data');
+    fs.mkdirSync(outside, { recursive: true });
+    stackDir('web');
+    stackDir('other');
+    models.volumesByStack.web = ['web_data', 'web_cache'];
+    models.byStack.web = [{ source: outside, target: '/data' }];
+    models.inactiveProfile = ['web'];
+    volumes = ['web_data', 'web_cache'].map((Name) => ({ Name, Driver: 'local', Labels: {}, Options: null, CreatedAt: '2026-01-01T00:00:00Z' }));
+    const repositoryId = repositories.RecoveryRepositoryStore.getInstance().getActive()!.id;
+    for (const [kind, locator] of [['named_volume', 'web_data'], ['named_volume', 'web_cache'], ['bind_root', outside]] as const) {
+      const storage = identityStore.StorageIdentityStore.getInstance().observe({
+        ownerNodeKey: 'docker-engine:engine-fs', kind, locator, generationToken: 'g1', dependents: [{ stackName: 'web', serviceName: 'app' }],
+      });
+      const operationId = randomUUID();
+      recoveryDbModule.recoveryDb().prepare(`INSERT INTO recovery_operations (id, idempotency_key, kind, storage_id, actor, transport, state, process_epoch, created_at, updated_at)
+        VALUES (?, ?, 'create_point', ?, 'admin', 'local', 'succeeded', 'old', 1, 1)`).run(operationId, randomUUID(), storage.id);
+      const point = points.RecoveryPointStore.getInstance().begin({
+        kind: 'root', storageId: storage.id, expectedGenerationToken: 'g1', repositoryId,
+        trigger: 'manual', actor: 'admin', sourceOperationId: operationId, sourceNodeKey: 'docker-engine:engine-fs', engineId: 'restic',
+      });
+      points.RecoveryPointStore.getInstance().finalize(point.id, {
+        status: 'succeeded',
+        evidence: { snapshotId: 's', capture: { fileCount: 1, byteCount: 1, skippedCount: 0 }, exclusions: [], consistency: 'unknown' },
+      });
+    }
+    const listed = await get('/api/recovery/storage', 'reader');
+    expect(listed.status).toBe(200);
+    expect(listed.body.roots).toHaveLength(3);
+    expect(listed.body.roots.filter((root: { access?: string }) => root.access === 'inaccessible')).toEqual([]);
+    expect(models.everyProfileRenders).toEqual(['web']);
   });
 
   it('keeps refusing to overwrite a directory no stack declares, for an administrator too', async () => {

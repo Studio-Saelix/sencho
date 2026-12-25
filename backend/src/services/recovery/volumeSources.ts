@@ -406,7 +406,9 @@ export async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (
  * written from a container. Such a row says what a container was taken for when
  * it was last seen, so with nothing found now to confirm it, it gives its stack
  * no access of its own. A recorded declaration carries no service name and still
- * counts. A row of a stack that no longer exists never counts.
+ * counts. A row of a stack that no longer exists never counts. Before the rows are
+ * held to be unconfirmed, the resolvers read the models of their stacks with every
+ * profile on, because Compose leaves out what only a disabled profile uses.
  */
 export function unconfirmedRowsRemain(
   recorded: readonly StorageDependent[],
@@ -423,7 +425,7 @@ export function unconfirmedRowsRemain(
  *
  * `render` is false for a listing read, which may not pay for a Compose render
  * per stack; the recorded dependents and the containers still describe the
- * volume. A mutating route passes `true`, because it is about
+ * volume, and only the stacks of rows nothing else confirms are rendered. A mutating route passes `true`, because it is about
  * to change the data and must cover an `external` volume that a stopped stack
  * still owns.
  */
@@ -435,6 +437,8 @@ export async function resolveVolumeDependents(input: {
   /** Inspected labels. Deliberately not evidence of a dependent (see below). */
   volumeLabels: Record<string, string>;
   render: boolean;
+  /** Shares the models read to confirm recorded rows between the volumes of one request. */
+  everyProfile?: EveryProfileModels;
   docker: Pick<Docker, 'listContainers'>;
 }): Promise<DependentResolution> {
   const found = new Map<string, StorageDependent>();
@@ -492,14 +496,18 @@ export async function resolveVolumeDependents(input: {
         unread ??= entry.stackName;
         continue;
       }
-      if (entry.model === null) continue;
-      for (const resource of Object.values(entry.model.volumes)) {
-        if (resource.name === input.volumeName) add(entry.stackName, null);
-      }
+      if (declaresVolume(entry.model, input.volumeName)) add(entry.stackName, null);
     }
   }
 
-  if (current.size === 0 && unconfirmedRowsRemain(recorded, input.knownStackNames)) unownedContainer = true;
+  if (current.size === 0 && unconfirmedRowsRemain(recorded, input.knownStackNames)) {
+    const models = input.everyProfile ?? new Map();
+    await mapLimited(existingStacksOf(recorded, input.knownStackNames), RENDER_CONCURRENCY, async (stackName) => {
+      const model = await everyProfileModel(input.nodeId, stackName, models);
+      if (model !== 'unrenderable' && declaresVolume(model, input.volumeName)) add(stackName, null);
+    });
+    if (current.size === 0) unownedContainer = true;
+  }
   const known = { dependents: [...found.values()], current: [...current.values()], mountedByContainer, unownedContainer };
   return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }
@@ -550,6 +558,28 @@ export async function renderStackModel(
   }
 }
 
+/** One render per stack with every profile on, for the length of one request. */
+export type EveryProfileModels = Map<string, Promise<RenderResult>>;
+
+/** A stack's model with every profile on, read once per `models`. */
+export function everyProfileModel(nodeId: number, stackName: string, models: EveryProfileModels): Promise<RenderResult> {
+  let model = models.get(stackName);
+  if (!model) {
+    model = renderStackModel(nodeId, stackName, { allProfiles: true });
+    models.set(stackName, model);
+  }
+  return model;
+}
+
+function declaresVolume(model: Exclude<RenderResult, 'unrenderable'>, volumeName: string): boolean {
+  return model !== null && Object.values(model.volumes).some((volume) => volume.name === volumeName);
+}
+
+/** The stacks the recorded rows name that still exist, each once. */
+export function existingStacksOf(recorded: readonly StorageDependent[], knownStackNames: readonly string[]): string[] {
+  return [...new Set(recorded.map((row) => row.stackName))].filter((stackName) => knownStackNames.includes(stackName));
+}
+
 /** Set once every saved declaration has been compared with its stack's model. */
 const DECLARATIONS_CHECKED_STATE_KEY = 'recovery_volume_declarations_checked';
 
@@ -575,7 +605,7 @@ export async function checkRecordedVolumeDeclarations(nodeId: number): Promise<n
     const model = models.get(stackName);
     if (!model || model === 'unrenderable') {
       settled = false;
-    } else if (!Object.values(model.volumes).some((volume) => volume.name === volumeName)) {
+    } else if (!declaresVolume(model, volumeName)) {
       store.removeDeclaration(storageKey, stackName);
       removed += 1;
     }

@@ -70,6 +70,7 @@ import {
   listVolumeSources,
   resolveVolumeDependents,
   unconfirmedRowsRemain,
+  type EveryProfileModels,
 } from '../services/recovery/volumeSources';
 import { ownerNodeKeyFor } from '../services/recovery/localRepository';
 import { getRecoveryAuthorityId } from '../services/recovery/recoveryDb';
@@ -642,6 +643,8 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
   // One read per request, shared by the volume loop and the directory listing: a
   // root must not scan the forgotten-point table once per root.
   const retired = RecoveryPointStore.getInstance().retiredPointIds();
+  // Shared the same way: a stack is rendered once, however many entries need it.
+  const everyProfile: EveryProfileModels = new Map();
 
   for (const name of names) {
     let source: Awaited<ReturnType<typeof inspectVolumeSource>>;
@@ -664,8 +667,10 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
       knownStackNames,
       volumeName: name,
       volumeLabels: source.labels,
-      // Listing never renders: a read may not pay for one Compose call per stack.
+      // A read may not pay for one Compose call per stack. Only the stacks of
+      // recorded rows that nothing else confirms are rendered.
       render: false,
+      everyProfile,
       docker,
     });
     const storageKey = deriveStorageKey(getRecoveryAuthorityId(), ownerNodeKey, 'named_volume', name);
@@ -743,6 +748,7 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
     knownStackNames,
     now,
     retired,
+    everyProfile,
   });
   roots.push(...fs.roots);
   coverageInputs.push(...fs.coverageInputs);
@@ -767,6 +773,7 @@ async function listFsRootEntries(req: Request, input: {
   now: number;
   /** Points a retention run already forgot, loaded once by the request. */
   retired: ReadonlySet<string>;
+  everyProfile: EveryProfileModels;
 }): Promise<{ roots: unknown[]; coverageInputs: RootCoverageInput[] }> {
   const roots: unknown[] = [];
   const coverageInputs: RootCoverageInput[] = [];
@@ -778,7 +785,7 @@ async function listFsRootEntries(req: Request, input: {
   const readStacks = (read: 'cached_only' | 'cached_or_render'): Promise<FsRootsByStack> => listFsRootsByStack({
     nodeId: req.nodeId, stackNames: input.knownStackNames, read, environment,
   });
-  // Node-wide, every stack's cached roots are read and none is rendered.
+  // Node-wide, every stack's cached roots are read and none is rendered for them.
   const cachedListings = input.stackName ? undefined : await readStacks('cached_only');
   let fullListings: Promise<FsRootsByStack> | null = null;
 
@@ -809,6 +816,7 @@ async function listFsRootEntries(req: Request, input: {
       render: false,
       onlyStacks,
       listings,
+      everyProfile: input.everyProfile,
       docker: input.docker,
       environment,
     }));
@@ -1659,9 +1667,10 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
   // already recorded, not a decision to change data. A host directory adds the
   // containers that bind it and the cached stack roots that declare it, because
   // a directory several stacks share has no project label to fall back on. So
-  // does a volume for which only containers ever named a stack. When only the
-  // overwrite itself names one, the Compose models are read too: nothing else
-  // on record can confirm it.
+  // does a volume for which only containers ever named a stack: the models of the
+  // recorded stacks are read when no container confirms one. When only the
+  // overwrite itself names a stack, every Compose model is read: nothing else on
+  // record can confirm it.
   // Recorded rows are added (and stale names filtered) by the authorization.
   const recorded = StorageIdentityStore.getInstance().listDependents(storage.storageKey);
   const dependents: StorageDependent[] = [];

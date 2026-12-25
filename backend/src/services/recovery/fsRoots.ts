@@ -24,7 +24,16 @@ import { HELPER_SOURCE_MOUNT, type RecoveryHelperRunner } from './restic/helperR
 import { StorageIdentityStore } from './storageIdentity';
 import { parseFsTargetPaths, type FsTargetPaths } from './fsTargets';
 import { RECOVERY_WORK_DIR_PREFIX } from './restoreIntents';
-import { mapLimited, RENDER_CONCURRENCY, unconfirmedRowsRemain, type DependentResolution, type InUseObservation } from './volumeSources';
+import {
+  everyProfileModel,
+  existingStacksOf,
+  mapLimited,
+  RENDER_CONCURRENCY,
+  unconfirmedRowsRemain,
+  type DependentResolution,
+  type EveryProfileModels,
+  type InUseObservation,
+} from './volumeSources';
 import type { PointExclusion, StorageDependent } from './types';
 
 /**
@@ -925,22 +934,27 @@ export type FsRootsByStack = ReadonlyMap<string, FsRootCandidates | null>;
  * The declared roots of several stacks, at most four at a time: the bound the
  * volume resolution renders under, because a read may shell out to Compose.
  * `cached_only` never renders: a stack with nothing cached is answered with its
- * source directory alone, as one whose model does not render is.
+ * source directory alone, as one whose model does not render is. `every_profile`
+ * renders with every profile on, once per stack for each `everyProfile` given.
  */
 export async function listFsRootsByStack(input: {
   nodeId: number;
   stackNames: readonly string[];
-  read: 'fresh' | 'cached_or_render' | 'cached_only';
+  read: 'fresh' | 'cached_or_render' | 'cached_only' | 'every_profile';
+  everyProfile?: EveryProfileModels;
   environment: FsRootEnvironment;
 }): Promise<FsRootsByStack> {
   const { nodeId, read, environment } = input;
   const service = StackFileRootsService.getInstance(nodeId);
+  const everyProfile = input.everyProfile ?? new Map();
   const entries = await mapLimited(input.stackNames, RENDER_CONCURRENCY, async (stackName): Promise<[string, FsRootCandidates | null]> => {
     try {
-      if (read !== 'cached_only') {
+      if (read === 'fresh' || read === 'cached_or_render') {
         return [stackName, await listStackFsRootCandidates({ nodeId, stackName, fresh: read === 'fresh', environment })];
       }
-      const listing = service.peekFsRoots(stackName) ?? await service.sourceOnlyFsRoots(stackName);
+      const listing = read === 'every_profile'
+        ? await service.fsRootsOf(stackName, await everyProfileModel(nodeId, stackName, everyProfile))
+        : service.peekFsRoots(stackName) ?? await service.sourceOnlyFsRoots(stackName);
       return [stackName, { outcome: listing.outcome, candidates: await candidatesFromListing({ stackName, listing, ...environment }), volumeMounts: listing.volumeMounts }];
     } catch (err) {
       console.warn('[Recovery] Could not list the roots of stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
@@ -964,7 +978,9 @@ const IN_USE_STATES: ReadonlySet<string> = new Set(['running', 'paused', 'restar
  * `onlyStacks` limits the declared-roots pass to the named stacks (a listing
  * for one stack); the recorded rows and the containers are still read.
  * `listings` hands in roots the caller already read (`listFsRootsByStack`), for a
- * request that asks about several directories.
+ * request that asks about several directories, and `everyProfile` shares the
+ * models read to confirm recorded rows. An empty `onlyStacks` means the root
+ * cannot be matched against any stack, so no model confirms a row either.
  *
  * A stack whose binds are not known makes the answer unknown, but its own source
  * directory is known without a render and still counts as its use of the root.
@@ -977,6 +993,7 @@ export async function resolveFsRootDependents(input: {
   render: boolean;
   onlyStacks?: readonly string[];
   listings?: FsRootsByStack;
+  everyProfile?: EveryProfileModels;
   docker: Pick<Docker, 'listContainers' | 'listVolumes'>;
   environment: FsRootEnvironment;
 }): Promise<FsDependentResolution> {
@@ -1039,16 +1056,8 @@ export async function resolveFsRootDependents(input: {
     read: input.render ? 'fresh' : 'cached_or_render',
     environment: input.environment,
   });
-  let unread: string | null = null;
   const uncomparedStacks = new Set<string>();
-  for (const stackName of stacks) {
-    const listed = listings.get(stackName);
-    // Nothing cached, a failed read, or a model that would not render: the
-    // set is unknown. The other stacks are still read, so what is known does
-    // not depend on the order of the stacks. An unrenderable listing still
-    // holds the stack's source directory, which is matched below.
-    if (!listed || listed.outcome === 'unrenderable') unread ??= stackName;
-    if (!listed) continue;
+  const matchDeclared = async (stackName: string, listed: FsRootCandidates): Promise<void> => {
     for (const candidate of listed.candidates) {
       const relation = await relateWithIdentity(candidate.senchoPath, input.root.senchoPath, rootIdentity);
       // A declaration that cannot be proven clear of the root joins the access
@@ -1074,9 +1083,30 @@ export async function resolveFsRootDependents(input: {
         } else if (match.unproven) recordPossible(stackName, null);
       }
     }
+  };
+  let unread: string | null = null;
+  for (const stackName of stacks) {
+    const listed = listings.get(stackName);
+    // Nothing cached, a failed read, or a model that would not render: the
+    // set is unknown. The other stacks are still read, so what is known does
+    // not depend on the order of the stacks. An unrenderable listing still
+    // holds the stack's source directory, which is matched below.
+    if (!listed || listed.outcome === 'unrenderable') unread ??= stackName;
+    if (listed) await matchDeclared(stackName, listed);
   }
 
-  if (current.size === 0 && !possibleDependent && unconfirmedRowsRemain(recorded, input.knownStackNames)) unownedContainer = true;
+  const unconfirmed = (): boolean => current.size === 0 && !possibleDependent && unconfirmedRowsRemain(recorded, input.knownStackNames);
+  if (unconfirmed() && input.onlyStacks?.length !== 0) {
+    const everyProfileListings = await listFsRootsByStack({
+      nodeId: input.nodeId,
+      stackNames: existingStacksOf(recorded, input.knownStackNames),
+      read: 'every_profile',
+      everyProfile: input.everyProfile,
+      environment: input.environment,
+    });
+    for (const [stackName, listed] of everyProfileListings) if (listed) await matchDeclared(stackName, listed);
+  }
+  if (unconfirmed()) unownedContainer = true;
   const known = {
     dependents: [...found.values()],
     current: [...current.values()],
