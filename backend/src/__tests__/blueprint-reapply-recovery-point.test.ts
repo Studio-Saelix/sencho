@@ -810,6 +810,11 @@ const linkGitSource = () => db.upsertGitSource({
   encrypted_ca_bundle: null, auto_apply_on_webhook: false, auto_deploy_on_apply: false,
 } as Parameters<typeof db.upsertGitSource>[0]);
 
+/** An earlier release recorded nothing about Git on a point. */
+const takenByAnEarlierRelease = (columns = 'from_git = NULL') => {
+  db.getDb().prepare(`UPDATE stack_update_recovery_generations SET ${columns} WHERE id = ?`).run(current()!.id);
+};
+
 /** A deploy that fails on a project with a `provider` is undone, and the Rollback after it works, with nothing left out. */
 async function expectHandledAsNotFromGit() {
   const { ComposeService } = await import('../services/ComposeService');
@@ -888,11 +893,38 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
     await applies(apply, 'B', 'A', outside('B'));
     await applies(apply, 'C', 'B');
     await inlineApply('D');
-    db.getDb().prepare('UPDATE stack_update_recovery_generations SET from_git = NULL WHERE id = ?').run(current()!.id);
+    takenByAnEarlierRelease();
     world.up = quotesTheFile;
     const errors = vi.spyOn(console, 'error');
     expect((await rollBack()).status).toBe(500);
     expect(JSON.stringify(errors.mock.calls)).not.toContain(QUOTED);
+  });
+
+  it('leaves out what Compose quotes after a Rollback to a point of an earlier release that names no version', async () => {
+    await applies(apply, 'B', 'A', outside('B'));
+    await backup();
+    takenByAnEarlierRelease('from_git = NULL, gitops_generation_id = NULL');
+    expect((await rollBack()).status).toBe(200);
+    // Nothing says what that point held, so the marker of B decides.
+    expect(await backup()).toMatchObject({ from_git: 1 });
+    await inlineApply('D');
+    world.up = quotesTheFile;
+    const logs = [vi.spyOn(console, 'warn'), vi.spyOn(console, 'error')];
+    const res = await rollBack();
+    expect(res.status).toBe(500);
+    expect(JSON.stringify([res.body, logs.map((log) => log.mock.calls)])).not.toContain(QUOTED);
+  });
+
+  it('is an ordinary one again with the next Inline apply when such a point held an Inline version', async () => {
+    await inlineApply('A');
+    await applies(apply, 'B', null);
+    takenByAnEarlierRelease();
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('A'));
+    expect(await backup()).toMatchObject({ from_git: 1 });
+    await inlineApply('C');
+    expect(await backup()).toMatchObject({ from_git: 0 });
+    await expectHandledAsNotFromGit();
   });
 
   it('is one from Git after such a Rollback once a repair brought the version from Git back', async () => {
@@ -1102,8 +1134,8 @@ describe.each<[string, (version: string, marker: ReturnType<typeof inlineMarker>
   }
 
   it('is judged by its generation when an earlier release took the point', async () => {
-    const { id } = await backup();
-    db.getDb().prepare('UPDATE stack_update_recovery_generations SET from_git = NULL WHERE id = ?').run(id);
+    await backup();
+    takenByAnEarlierRelease();
     world.services = { web: { image: imageOf([]), provider: { type: 'any-program' } } };
     expect((await rollBack()).status).toBe(200);
   });

@@ -955,8 +955,9 @@ export class StackUpdateRecoveryService {
     const db = DatabaseService.getInstance();
     const isApplied = typeof db.getGitSource(stackName)?.last_applied_commit_sha === 'string';
     if (!isApplied && !(marker ? isMarkerFromGit(marker) : isGitGeneration(db.getDb(), known.gitops_generation_id))) return false;
-    // A Rollback to a project from before Git leaves the marker as it was.
-    return !(point?.status === 'restored_current' && await this.hasCapturedComposeFile(point));
+    // A Rollback to a project from before Git leaves the marker as it was. Only a
+    // recorded no outweighs it: a point of an earlier release proves nothing.
+    return !(point?.from_git === 0 && point.status === 'restored_current' && await this.hasCapturedComposeFile(point));
   }
 
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
