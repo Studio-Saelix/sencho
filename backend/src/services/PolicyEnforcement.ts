@@ -680,8 +680,8 @@ async function planCandidates(
     /**
      * The registry image of a reference only hooks run. When the node holds
      * another variant than the project names, Docker keeps starting that one: a
-     * plain `up` then refreshes it, and an update, which pulls the named one,
-     * only replaces it when the tag has moved.
+     * plain `up` then refreshes it. An update pulls the named one, which leaves
+     * the held one in place only when the tag has not moved and the store keeps it.
      */
     const hookEntries = async (ref: string): Promise<CandidatePlanEntry[]> => {
         const named = effectiveServicePlatform(platforms.fallback, nodePlatform);
@@ -690,7 +690,7 @@ async function planCandidates(
             const current = effectiveServicePlatform(held.platform, nodePlatform);
             if (current.ok) {
                 const entry = await resolveEntry(ref, [], current.platform);
-                if (!registryMode || (entry.kind === 'candidate' && held.digests.includes(entry.resolution.indexDigest))) {
+                if (!registryMode || (held.keepsVariant && entry.kind === 'candidate' && held.digests.includes(entry.resolution.indexDigest))) {
                     return [{ ...entry, platform: held.platform }];
                 }
             }

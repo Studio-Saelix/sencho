@@ -45,7 +45,7 @@ vi.mock('../../services/candidateImage', async (importOriginal) => ({
   nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
   localImageExists: async () => true,
   localImagePlatform: async () => 'linux/amd64',
-  heldImage: async () => ({ platform: 'linux/amd64', digests: [DIGEST] }),
+  heldImage: async () => ({ platform: 'linux/amd64', digests: [DIGEST], keepsVariant: true }),
   resolveCandidateImage: async (_nodeId: number, ref: string, platform: { os: string; architecture: string }) => {
     const label = `${platform.os}/${platform.architecture}`;
     resolved.push(`${ref} ${label}`);

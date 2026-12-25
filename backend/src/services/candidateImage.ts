@@ -302,19 +302,26 @@ export async function localImageExists(
 
 /**
  * What the node holds under `ref`: the variant Docker starts when no platform
- * is named, and the registry digests of the image. Null when it holds none. A
- * daemon that does not answer leaves both empty, which proves nothing.
+ * is named, and the registry digests of the image. `keepsVariant` says that a
+ * pull of another variant of the same image leaves this one there: the
+ * containerd image store, which alone reports a descriptor, does, and the older
+ * store replaces it. Null when the node holds none. A daemon that does not
+ * answer leaves all of it empty, which proves nothing.
  */
-export async function heldImage(nodeId: number, ref: string): Promise<{ platform: string | null; digests: string[] } | null> {
+export async function heldImage(
+  nodeId: number,
+  ref: string,
+): Promise<{ platform: string | null; digests: string[]; keepsVariant: boolean } | null> {
   try {
     const info = await DockerController.getInstance(nodeId).getDocker().getImage(ref).inspect();
     const parsed = parseImageRef(ref);
     return {
       platform: imagePlatformLabel(info),
       digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
+      keepsVariant: Boolean((info as { Descriptor?: unknown }).Descriptor),
     };
   } catch (error) {
-    return (error as { statusCode?: number }).statusCode === 404 ? null : { platform: null, digests: [] };
+    return (error as { statusCode?: number }).statusCode === 404 ? null : { platform: null, digests: [], keepsVariant: false };
   }
 }
 

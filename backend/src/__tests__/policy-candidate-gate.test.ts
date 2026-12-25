@@ -1846,6 +1846,8 @@ describe('the image of a hook', () => {
   /** What the node holds under each reference: the variants, and the digest of their index. */
   let node: Map<string, { variants: string[]; index: string }>;
   let refused: string;
+  /** Whether the image store keeps a variant when another one of the same image is pulled. */
+  let keepsVariants: boolean;
 
   /** Docker starts the variant of the node when it holds it, else the one it holds. */
   const started = (ref: string) => {
@@ -1883,12 +1885,13 @@ describe('the image of a hook', () => {
   beforeEach(() => {
     node = new Map();
     refused = NODE;
+    keepsVariants = true;
     dockerStub.inspect.mockImplementation(async () => {
       const ref: string = dockerStub.getImage.mock.lastCall?.[0];
       const held = node.get(ref);
       if (!held) throw Object.assign(new Error('no such image'), { statusCode: 404 });
       const [Os, Architecture] = started(ref).split('/');
-      return { Os, Architecture, RepoDigests: [`${ref.replace(/[:@].*$/, '')}@${held.index}`] };
+      return { Os, Architecture, ...(keepsVariants ? { Descriptor: { digest: held.index } } : {}), RepoDigests: [`${ref.replace(/[:@].*$/, '')}@${held.index}`] };
     });
     candidates.localImageExists.mockImplementation(async (_nodeId: number, ref: string, platform?: { os: string; architecture: string } | null) =>
       (platform ? node.get(ref)?.variants.includes(`${platform.os}/${platform.architecture}`) ?? false : node.has(ref)));
@@ -1930,6 +1933,13 @@ describe('the image of a hook', () => {
     ] as const)('is judged again as the variant the pull leaves (%s, held %s, then %s)', async (imageSource, held, left, outcome) => {
       if (held) node.set(HOOK, { variants: [held], index: NEW_INDEX });
       expect(await operation(imageSource, () => node.set(HOOK, holds(...left)))).toBe(outcome);
+    });
+
+    it('is judged as the variant an update puts in the place of the held one', async () => {
+      keepsVariants = false;
+      node.set(HOOK, holds(NODE));
+      expect(await operation('registry', () => node.set(HOOK, holds(ARM)))).toBe('started');
+      expect(await operation('registry', () => node.set(HOOK, holds(NODE)))).toBe('refused after the pull');
     });
 
     it('is judged the same when it is named by digest', async () => {
