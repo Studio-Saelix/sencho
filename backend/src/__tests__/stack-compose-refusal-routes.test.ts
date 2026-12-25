@@ -80,7 +80,7 @@ beforeEach(async () => {
   mocks.downStack.mockRejectedValue(new ComposeExpansionRefusal(REFUSAL));
   mocks.listBound.mockResolvedValue([]);
   mocks.pruneManagedOnly.mockResolvedValue(undefined);
-  mocks.pruneVolumesForDeletedStack.mockResolvedValue({ removed: 0, remaining: [] });
+  mocks.pruneVolumesForDeletedStack.mockResolvedValue({ removed: 0, remaining: [], kept: [] });
   vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
   vi.spyOn(ComposeService.prototype, 'runDown').mockImplementation(mocks.runDown);
   vi.spyOn(ComposeService.prototype, 'downStack').mockImplementation(mocks.downStack);
@@ -153,6 +153,31 @@ describe('refused stack: operations that need Compose to read it say why', () =>
     expect(dispatchAlert).not.toHaveBeenCalled();
   });
 
+  it('POST /down hands back the containers to confirm, and passes a confirmation on', async () => {
+    const { ComposeProjectClaimError } = await import('../services/ComposeService');
+    const id = 'a'.repeat(64);
+    const confirm = [{ id, name: 'shop-web-1', service: 'web', folder: '/srv/old', oneOff: false }];
+    mocks.runDown.mockRejectedValueOnce(new ComposeProjectClaimError('confirm them', confirm));
+
+    const asked = await request(app).post('/api/stacks/refused/down').set('Cookie', authCookie);
+    expect(asked.status).toBe(409);
+    expect(asked.body).toMatchObject({ error: 'confirm them', code: 'project_claim_conflict', confirmContainers: confirm });
+    expect(mocks.runDown).toHaveBeenLastCalledWith('refused', { removeVolumes: false, confirmContainers: [] }, undefined);
+
+    mocks.runDown.mockResolvedValueOnce(undefined);
+    const done = await request(app).post('/api/stacks/refused/down').set('Cookie', authCookie).send({ confirmContainers: [id] });
+    expect(done.status).toBe(200);
+    expect(mocks.runDown).toHaveBeenLastCalledWith('refused', { removeVolumes: false, confirmContainers: [id] }, undefined);
+  });
+
+  it.each([['a short id', ['abc123']], ['a string', 'a'.repeat(64)], ['a flag', true]])(
+    'POST /down answers 400 when the confirmation is %s', async (_label, confirmContainers) => {
+      const res = await request(app).post('/api/stacks/refused/down').set('Cookie', authCookie).send({ confirmContainers });
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('invalid_confirm_containers');
+      expect(mocks.runDown).not.toHaveBeenCalled();
+    });
+
   it('POST /down?removeVolumes=true carries the refusal too', async () => {
     const res = await request(app).post('/api/stacks/refused/down?removeVolumes=true').set('Cookie', authCookie);
     expect(res.status).toBe(409);
@@ -217,11 +242,13 @@ describe('refused stack: Delete never orphans running containers', () => {
     expect(fs.existsSync(path.join(stackDir('refused'), 'compose.yaml'))).toBe(true);
   });
 
-  it('prunes the volumes of a refused delete once nothing is bound to the stack', async () => {
+  it('passes on the volumes a delete kept when the model could not be read', async () => {
+    mocks.pruneVolumesForDeletedStack.mockResolvedValue({ removed: 0, remaining: [], kept: ['refused_data'] });
     const res = await request(app).delete('/api/stacks/refused?pruneVolumes=true').set('Cookie', authCookie);
 
     expect(res.status).toBe(200);
-    expect(mocks.pruneVolumesForDeletedStack).toHaveBeenCalledWith('refused');
+    expect(res.body).toEqual({ success: true, keptVolumes: ['refused_data'] });
+    expect(mocks.pruneVolumesForDeletedStack).toHaveBeenCalledWith('refused', new Set());
   });
 
   it('returns 409 project_claim_conflict when the teardown project is claimed twice', async () => {

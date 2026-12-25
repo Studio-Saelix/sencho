@@ -18,6 +18,7 @@ import { parseApprovedServiceSpecs } from './approvedServiceSpecs';
 import { GitOpsStore, emptyTargetRow } from './store';
 import { GitOpsTransitions, GitOpsTransitionError } from './transitions';
 import { envelopeFor, recordableApplication, sha256 } from './blueprintProducers';
+import { inlineBlueprintSource } from './generationSource';
 import { resolveAndRecordArtifactSet } from './artifactResolve';
 import { newGitOpsId } from './directApplication';
 import type { Blueprint } from '../DatabaseService';
@@ -598,7 +599,7 @@ export async function freezeInlineRevisionAfterDeploy(args: {
     id: generationId,
     application_id: app.id,
     commit_sha: fingerprint.length >= 40 ? fingerprint.slice(0, 40) : fingerprint.padEnd(40, '0'),
-    repo_url: `inline://blueprint/${args.blueprintId}`,
+    repo_url: inlineBlueprintSource(args.blueprintId),
     configured_ref: intent ? `intent/${intent.id}` : 'inline',
     resolved_ref_kind: null,
     repo_identity_json: JSON.stringify({

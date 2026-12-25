@@ -61,6 +61,24 @@ describe('useOverlayState', () => {
     expect(result.current.deleteTarget).toBeNull();
   });
 
+  it('asks about containers only in the take down dialog that was refused, and forgets them on close', () => {
+    const { result } = renderHook(() => useOverlayState());
+    const target = { name: 'my-stack', nodeId: 1 };
+    const container = { id: 'c1', name: 'web', service: 'web', folder: '/srv/old', oneOff: false };
+    act(() => result.current.openTakeDownDialog(target));
+    act(() => result.current.askTakeDownConfirmation({ name: 'other', nodeId: 1 }, [container]));
+    act(() => result.current.askTakeDownConfirmation({ name: 'my-stack', nodeId: 2 }, [container]));
+    expect(result.current.takeDownTarget).toEqual(target);
+
+    act(() => result.current.askTakeDownConfirmation(target, [container]));
+    expect(result.current.takeDownDialogOpen).toBe(true);
+    expect(result.current.takeDownTarget).toEqual({ ...target, confirmContainers: [container] });
+
+    act(() => result.current.closeTakeDownDialog());
+    act(() => result.current.openTakeDownDialog(target));
+    expect(result.current.takeDownTarget).toEqual(target);
+  });
+
   it('openLogViewer sets open flag and container object', () => {
     const { result } = renderHook(() => useOverlayState());
     act(() => result.current.openLogViewer({ id: 'xyz', name: 'log-container' }));

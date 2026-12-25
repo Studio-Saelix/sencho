@@ -405,6 +405,33 @@ describe('POST /api/templates/deploy refused by the alias-expansion guard', () =
     expect(await FileSystemService.getInstance().getStacks()).not.toContain('refused-template');
     expect(res.body.rolledBack).toBe(true);
   });
+
+  it.each([
+    ['removes the files when the deploy was refused over another project, because nothing was started', true],
+    ['keeps the files when only the take down was refused, because containers may run', false],
+  ])('%s', async (_label, deployRefused) => {
+    const { ComposeProjectClaimError } = await import('../services/ComposeService');
+    const claimed = new ComposeProjectClaimError('The Compose project has a running container (other) from another folder (/srv/other).');
+    mockResolveMissingExternalNetworks.mockResolvedValue({
+      status: 'none_declared', autoCreateEnabled: false, stackName: 'claimed-template', networks: [], declaredExternalCount: 0,
+    });
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(deployRefused ? claimed : new Error('exit code 1'));
+    vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(claimed);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const res = await request(app)
+      .post('/api/templates/deploy')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ stackName: 'claimed-template', template: minimalTemplate });
+
+    expect(res.status).toBe(500);
+    expect(res.body.rolledBack).toBe(deployRefused);
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const stacks = await FileSystemService.getInstance().getStacks();
+    expect(stacks.includes('claimed-template')).toBe(!deployRefused);
+    if (!deployRefused) await FileSystemService.getInstance().deleteStack('claimed-template');
+  });
 });
 
 describe('POST /api/templates/deploy when the template reaches a reserved secret volume', () => {

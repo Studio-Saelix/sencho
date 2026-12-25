@@ -1397,7 +1397,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                         ? `Prune all Docker ${confirmPrune?.target}`
                         : `Prune Sencho-managed ${confirmPrune?.target}`
                 }
-                hint={confirmPrune?.scope === 'all' ? 'AFFECTS external Docker resources' : 'KEEPS external resources'}
+                hint={confirmPrune?.scope === 'all' ? 'AFFECTS external Docker resources' : 'GOES BY project name'}
                 confirmLabel={
                     planLoading
                         ? 'Preparing...'
@@ -1431,8 +1431,8 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                             </>
                         ) : (
                             <>
-                                Removes only unused {confirmPrune?.target} belonging to your Sencho stacks. External Docker resources are{' '}
-                                <span className="font-medium text-stat-value">not affected</span>.
+                                Removes unused {confirmPrune?.target} with the Compose project name of one of your stacks. An external project
+                                with the same name counts too, so check the list.
                             </>
                         )}
                     </p>

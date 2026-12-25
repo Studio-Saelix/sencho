@@ -4,6 +4,7 @@ import os from 'os';
 import { FileSystemService } from '../services/FileSystemService';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { DatabaseService } from '../services/DatabaseService';
+import { compactDatabaseIfRequested } from '../services/databaseCompaction';
 import { LicenseService } from '../services/LicenseService';
 import SelfUpdateService from '../services/SelfUpdateService';
 import { ImageOperationService } from '../services/ImageOperationService';
@@ -284,6 +285,9 @@ export async function startServer(server: Server): Promise<void> {
       'with misleading ENOENT errors under memory pressure.'
     );
   }
+
+  // First, while nothing else uses the database.
+  compactDatabaseIfRequested(DatabaseService.getInstance().getDb());
 
   reconcilePilotComposeDir();
 

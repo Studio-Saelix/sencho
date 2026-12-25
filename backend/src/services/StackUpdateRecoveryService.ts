@@ -64,6 +64,7 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
+import { isGitGeneration } from './gitops/generationSource';
 import { namesMissingImage } from './updateGuard/failureClassifier';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 
@@ -1264,7 +1265,8 @@ export class StackUpdateRecoveryService {
     try {
       // A restored Blueprint rollout has no Git source on this node, so the
       // generation says that the project is from Git.
-      return await runAsGitProject(Boolean(row.gitops_generation_id), row.stack_name, () => (
+      const fromGit = isGitGeneration(DatabaseService.getInstance().getDb(), row.gitops_generation_id);
+      return await runAsGitProject(fromGit, row.stack_name, () => (
         this.compensateUnderFileLease(generationId, row, composeUp, policyOptions)
       ));
     } finally {

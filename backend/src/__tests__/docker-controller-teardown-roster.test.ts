@@ -34,12 +34,17 @@ vi.mock('../services/NodeRegistry', () => ({
   },
 }));
 
+// The Compose files outside a stack folder's own level that earlier deploys recorded.
+const recordedFilesRef = vi.hoisted(() => ({ current: [] as string[] }));
+
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: {
     getInstance: () => ({
       getGitSource: () => undefined,
       getStackProjectEnvFiles: () => [],
       getRecoverySchemaOutcome: () => ({ kind: 'current' }),
+      getStackComposeFiles: () => recordedFilesRef.current,
+      recordStackComposeFile: (_node: number, _stack: string, file: string) => { recordedFilesRef.current.push(file); },
     }),
   },
 }));
@@ -71,6 +76,8 @@ beforeEach(async () => {
   roots.push(root);
   composeDirRef.current = root;
   removedRef.current = [];
+  recordedFilesRef.current = [];
+  mockDocker.listContainers.mockResolvedValue([]);
   mockDocker.listVolumes.mockResolvedValue({ Volumes: [
     { Name: 'shared_data', Labels: { 'com.docker.compose.project': 'shared' } },
   ] });
@@ -98,17 +105,332 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+describe('DockerController - what a stack is deployed from', () => {
+  const at = (...parts: string[]) => path.join(composeDirRef.current, 'copy', ...parts);
+  const container = (workingDir: string, configFiles: string | null, over: Record<string, unknown> = {}) => ({
+    Id: 'c1', State: 'running', Names: ['/shared-web-1'],
+    Labels: {
+      'com.docker.compose.project': 'shared',
+      'com.docker.compose.project.working_dir': workingDir,
+      'com.docker.compose.version': '5.8.1',
+      ...(configFiles === null ? {} : { 'com.docker.compose.project.config_files': configFiles }),
+    },
+    ...over,
+  });
+  const answers = async () => {
+    const controller = DockerController.getInstance(1);
+    return {
+      up: await controller.upProjectClaim('copy', 'shared'),
+      down: await controller.teardownProjectClaim('copy', 'shared', { confirmed: new Set(['c1']) }),
+      delete: await controller.teardownProjectClaim('copy', 'shared', { forDelete: true }),
+      deleteWithVolumes: await controller.teardownProjectClaim('copy', 'shared', { forDelete: true, requireVolumeAttribution: true }),
+    };
+  };
+
+  beforeEach(async () => {
+    await write('copy', 'compose.yaml', COPY);
+    await write('copy', 'nested/compose.yaml', COPY);
+  });
+
+  it.each([
+    ['a folder inside the stack folder', () => container(at('nested'), at('nested', 'compose.yaml')), () => at('nested')],
+    ['a folder inside it that records no Compose file', () => container(at('nested'), null), () => at('nested')],
+    ['a Compose file elsewhere with the stack folder as project directory', () => container(at(), path.join(os.tmpdir(), 'compose.yaml')), () => os.tmpdir()],
+  ])('refuses every action over a container started from %s, whatever its state', async (_label, make, folder) => {
+    for (const State of ['running', 'exited']) {
+      mockDocker.listContainers.mockResolvedValue([{ ...make(), State }]);
+      const reason = `the Compose project has a ${State === 'exited' ? 'stopped' : 'running'} container (shared-web-1) from another folder (${await fs.realpath(folder())})`;
+      for (const [action, answer] of Object.entries(await answers())) {
+        expect(answer, action).toMatchObject({ safe: false, reason });
+        expect(answer, action).not.toHaveProperty('confirm');
+      }
+    }
+  });
+
+  it.each([
+    ['the stack folder', () => container(at(), at('compose.yaml'))],
+    ['the project directory of a Git source', () => container(at('nested'), `${at('compose.yaml')},${at('nested', 'prod.yaml')}`)],
+    ['the stack folder with an override Sencho keeps elsewhere', () => container(at(), `${at('compose.yaml')},/srv/data/override.yaml`)],
+  ])('lets a stack act on its containers started from %s', async (_label, make) => {
+    mockDocker.listContainers.mockResolvedValue([make()]);
+    for (const [action, answer] of Object.entries(await answers())) expect(answer, action).toMatchObject({ safe: true });
+  });
+
+  it('counts the file COMPOSE_FILE selects, and an earlier one a deploy recorded', async () => {
+    await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+    const nested = container(at('nested'), at('nested', 'compose.yaml'));
+    mockDocker.listContainers.mockResolvedValue([nested]);
+    const controller = DockerController.getInstance(1);
+    expect(await controller.upProjectClaim('copy', 'shared')).toEqual({ safe: true });
+    await controller.recordStackComposeFile('copy');
+
+    await write('copy', '.env', 'COMPOSE_FILE=other/compose.yaml\n');
+    await write('copy', 'other/compose.yaml', COPY);
+    for (const [action, answer] of Object.entries(await answers())) expect(answer, action).toMatchObject({ safe: true });
+
+    recordedFilesRef.current = [];
+    expect(await controller.upProjectClaim('copy', 'shared')).toMatchObject({ safe: false });
+  });
+
+  it('counts a selected file by the path through a link in the stack folder, also after the setting changes', async () => {
+    const shared = path.join(composeDirRef.current, 'shared-files');
+    await fs.mkdir(shared);
+    await fs.writeFile(path.join(shared, 'a.yaml'), COPY);
+    await fs.symlink('../shared-files', at('linked'));
+    const own = container(at('linked'), at('linked', 'a.yaml'));
+    const outside = container(shared, path.join(shared, 'a.yaml'));
+    const otherFile = container(at('linked'), at('linked', 'b.yaml'));
+    const otherFolder = container(at('nested'), at('linked', 'a.yaml'));
+    const expectAnswers = async () => {
+      for (const [name, one, safe] of [['own', own, true], ['outside', outside, false], ['other file', otherFile, false], ['other folder', otherFolder, false]] as const) {
+        mockDocker.listContainers.mockResolvedValue([one]);
+        for (const [action, answer] of Object.entries(await answers())) expect(answer, `${name} ${action}`).toMatchObject({ safe });
+      }
+    };
+
+    await write('copy', '.env', 'COMPOSE_FILE=linked/a.yaml\n');
+    await expectAnswers();
+    await DockerController.getInstance(1).recordStackComposeFile('copy');
+    await write('copy', '.env', 'COMPOSE_FILE=compose.yaml\n');
+    await expectAnswers();
+
+    recordedFilesRef.current = [];
+    mockDocker.listContainers.mockResolvedValue([own]);
+    expect(await DockerController.getInstance(1).upProjectClaim('copy', 'shared')).toMatchObject({ safe: false });
+  });
+
+  it('does not count another file in the folder of the selected one', async () => {
+    await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+    mockDocker.listContainers.mockResolvedValue([container(at('nested'), at('nested', 'other.yaml'))]);
+    for (const [action, answer] of Object.entries(await answers())) expect(answer, action).toMatchObject({ safe: false });
+  });
+
+  it('does not count a project that runs from outside the stack folder, whether its file is selected directly or through a link', async () => {
+    const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'selected-outside-')));
+    try {
+      await fs.writeFile(path.join(outside, 'compose.yaml'), COPY);
+      await fs.symlink(outside, at('linked'));
+      await fs.mkdir(at('filelink'));
+      await fs.symlink(path.join(outside, 'compose.yaml'), at('filelink', 'compose.yaml'));
+      mockDocker.listContainers.mockResolvedValue([container(outside, path.join(outside, 'compose.yaml'))]);
+      for (const selected of [path.join(outside, 'compose.yaml'), 'linked/compose.yaml', 'filelink/compose.yaml']) {
+        await write('copy', '.env', `COMPOSE_FILE=${selected}\n`);
+        await DockerController.getInstance(1).recordStackComposeFile('copy');
+        expect(recordedFilesRef.current).toEqual(path.isAbsolute(selected) ? [] : [await fs.realpath(at()) + path.sep + selected]);
+        recordedFilesRef.current.push(path.join(outside, 'compose.yaml'));
+        for (const [action, answer] of Object.entries(await answers())) {
+          expect(answer, `${selected} ${action}`).toMatchObject({ safe: false });
+        }
+        recordedFilesRef.current = [];
+      }
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  describe('with a comma or a space in the paths Compose records', () => {
+    const everyAction = async (one: ReturnType<typeof container>, safe: boolean, name: string) => {
+      mockDocker.listContainers.mockResolvedValue([one]);
+      for (const [action, answer] of Object.entries(await answers())) expect(answer, `${name} ${action}`).toMatchObject({ safe });
+    };
+
+    it.each(['a,b', 'a,', ',a', 'a, b '])('lets a stack act on its containers when a folder above it is named "%s"', async (above) => {
+      composeDirRef.current = path.join(composeDirRef.current, above, 'compose');
+      await write('copy', 'compose.yaml', COPY);
+      await write('copy', 'nested/compose.yaml', COPY);
+      const file = at('compose.yaml');
+      await everyAction(container(at(), file), true, 'plain');
+      await everyAction(container(at(), `${file},${at('override.yaml')}`), true, 'override');
+      await everyAction(container(at(), `${file},/srv/data/override.yaml`), true, 'override elsewhere');
+      await everyAction(container('/srv/project-dir', file), true, 'project directory elsewhere');
+      await everyAction(container(at('nested'), at('nested', 'compose.yaml')), false, 'nested project');
+
+      await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+      await everyAction(container(at('nested'), at('nested', 'compose.yaml')), true, 'selected');
+
+      mockDocker.listContainers.mockResolvedValue([container('/srv/project-dir', file)]);
+      expect(await DockerController.getInstance(1).listContainersBoundToStackDir('copy')).toHaveLength(1);
+    });
+
+    it('counts a selected file with a comma in its name, and no other', async () => {
+      await write('copy', '.env', 'COMPOSE_FILE=nested/a,b.yaml\n');
+      await write('copy', 'nested/a,b.yaml', COPY);
+      await everyAction(container(at('nested'), at('nested', 'a,b.yaml')), true, 'selected');
+      await everyAction(container(at('nested'), `${at('nested', 'a,b.yaml')},${at('nested', 'c.yaml')}`), true, 'selected with another');
+      for (const other of ['a', 'a,c.yaml', 'a,b.yaml ']) await everyAction(container(at('nested'), at('nested', other)), false, other);
+    });
+
+    it.each([
+      ['ext,db', true], ['ext,db', false], ['ext,/db', true], ['ext,/db', false], ['ext.yaml,/db', true], ['ext,-', false],
+    ])('refuses a project in the folder %s of the stack folder (on disk: %s)', async (folder, onDisk) => {
+      if (onDisk) await write('copy', `${folder}/compose.yaml`, COPY);
+      const file = `${at()}/${folder}/compose.yaml`;
+      await everyAction(container(`${at()}/${folder}`, file), false, 'own project directory');
+      await everyAction(container(`${at()}/${folder}`, `${file},${at()}/${folder}/more.yaml`), false, 'two files');
+      await everyAction(container(at(), file), false, 'the stack folder as project directory');
+      await everyAction(container('/srv/project-dir', file), false, 'project directory elsewhere');
+    });
+
+    it('does not take a file for the selected one that differs by a space', async () => {
+      await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+      await everyAction(container(at('nested'), at('nested', 'compose.yaml ')), false, 'space at the end');
+    });
+  });
+
+  // The labels real Compose writes, taken from 1.25.5, 1.29.2, 2.0.1, 2.24.6 and
+  // 5.8.1. v1 writes a relative name against the folder it was run in and does
+  // not record that folder, so one text stands for several ways to start.
+  describe('with the labels each Compose version writes', () => {
+    const V1 = '1.29.2';
+    const V2 = '5.8.1';
+    const outside = () => path.join(path.dirname(composeDirRef.current), path.basename(composeDirRef.current) + '-outside');
+    /** `<S>` is the stack folder and `<E>` a folder on disk outside the stacks folder. */
+    const real = (text: string) => text.replaceAll('<S>', at()).replaceAll('<E>', outside())
+      .replaceAll('<S from E/x/y>', path.relative(path.join(outside(), 'x', 'y'), at()));
+    const answersFor = async (version: string | null, workingDir: string, files: string | null) => {
+      const one = container(real(workingDir), files === null ? null : real(files), { State: 'exited' });
+      const labels: Record<string, string> = one.Labels;
+      if (version === null) delete labels['com.docker.compose.version'];
+      else labels['com.docker.compose.version'] = version;
+      mockDocker.listContainers.mockResolvedValue([one]);
+      const unanswered = await DockerController.getInstance(1).teardownProjectClaim('copy', 'shared');
+      return { ...(await answers()), unanswered };
+    };
+
+    beforeEach(async () => {
+      roots.push(outside());
+      await fs.mkdir(outside());
+      await fs.writeFile(path.join(outside(), 'a.yml'), COPY);
+      await write('copy', 'ext,db/docker-compose.yml', COPY);
+    });
+
+    it.each([
+      [V1, 'an absolute name', '<S>', '<S>/docker-compose.yml'],
+      [V1, 'two absolute names', '<S>', '<S>/docker-compose.yml,<E>/over.yml'],
+      [V2, 'a plain start', '<S>', '<S>/docker-compose.yml'],
+      [V2, 'an override in the stack folder', '<S>', '<S>/docker-compose.yml,<S>/over.yml'],
+      [V2, 'an override elsewhere', '<S>', '<S>/docker-compose.yml,<E>/over.yml'],
+      [V2, 'a file that is gone, with an override elsewhere', '<S>', '<S>/old.yaml,<E>/over.yml'],
+      [V2, 'a project directory elsewhere', '<E>', '<S>/docker-compose.yml'],
+      [V2, 'a name with a space at the end', '<S>', '<S>/docker-compose.yml '],
+      [null, 'one absolute name and no version', '<S>', '<S>/docker-compose.yml'],
+    ])('goes ahead over a container of Compose %s with %s', async (version, _label, workingDir, files) => {
+      const { unanswered, ...rest } = await answersFor(version, workingDir, files);
+      for (const [action, answer] of Object.entries({ ...rest, unanswered })) expect(answer, action).toEqual({ safe: true });
+    });
+
+    it.each([
+      [V1, 'a file elsewhere and one of the stack through ../', '<E>', '<E>/a.yml,<S from E/x/y>/over.yml'],
+      [V1, 'a folder inside the stack folder', '<S>/nested', 'docker-compose.yml'],
+      [V1, 'a folder inside the stack folder, from a folder below it', '<S>/nested', '../docker-compose.yml'],
+      [V1, 'a folder inside the stack folder, from the stack folder', '<S>/nested', 'nested/docker-compose.yml'],
+      [V1, 'a project directory elsewhere', '<E>', 'docker-compose.yml'],
+      [V1, 'an absolute file elsewhere for the stack folder', '<S>', '<E>/a.yml'],
+      [V2, 'a folder inside the stack folder', '<S>/nested', '<S>/nested/docker-compose.yml'],
+      [V2, 'a file elsewhere for the stack folder', '<S>', '<E>/a.yml'],
+      [V2, 'a folder with a comma for the stack folder', '<S>', '<S>/ext,db/docker-compose.yml'],
+    ])('leaves a container of Compose %s alone with %s', async (version, _label, workingDir, files) => {
+      for (const [action, answer] of Object.entries(await answersFor(version, workingDir, files))) {
+        expect(answer, action).toMatchObject({ safe: false });
+        expect(answer, action).not.toHaveProperty('confirm');
+      }
+    });
+
+    it.each([
+      [V1, 'a plain start', '<S>', 'docker-compose.yml'],
+      [V1, 'two files', '<S>', 'docker-compose.yml,over.yml'],
+      [V1, 'a start from a folder below', '<S>', '../docker-compose.yml'],
+      [V1, 'a start from the folder above', '<S>', 'copy/docker-compose.yml'],
+      [V1, 'an absolute and a relative name', '<S>', '<S>/docker-compose.yml,over.yml'],
+      [V1, 'a relative name with a comma', '<S>', 'ext,db/docker-compose.yml'],
+      [V1, 'an absolute name with a comma', '<S>', '<S>/ext,db/docker-compose.yml'],
+      [V1, 'standard input', '<S>', null],
+      [V2, 'standard input', '<S>', '-'],
+      [V2, 'a file and standard input', '<S>', '<S>/docker-compose.yml,-'],
+      [null, 'a comma and no version', '<S>', '<S>/ext,db/docker-compose.yml'],
+    ])('asks about a stopped container of Compose %s with %s', async (version, _label, workingDir, files) => {
+      const { up, down, unanswered, delete: remove, deleteWithVolumes } = await answersFor(version, workingDir, files);
+      const reason = 'the Compose project has a stopped container (shared-web-1) whose labels do not tell which Compose files started it, as with Compose v1 (docker-compose)';
+      for (const answer of [up, unanswered, remove, deleteWithVolumes]) expect(answer).toMatchObject({ safe: false, reason });
+      expect(unanswered.confirm).toEqual([expect.objectContaining({ id: 'c1' })]);
+      expect(down).toEqual({ safe: true, accepted: ['c1'] });
+    });
+
+    it('asks about a container of Compose v1 from the file COMPOSE_FILE selects, now or in an earlier deploy', async () => {
+      await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+      for (const step of ['selected', 'recorded']) {
+        const { up, down, unanswered } = await answersFor(V1, '<S>/nested', 'nested/compose.yaml');
+        expect(up, step).toMatchObject({ safe: false });
+        expect(unanswered.confirm, step).toHaveLength(1);
+        expect(down, step).toEqual({ safe: true, accepted: ['c1'] });
+        await DockerController.getInstance(1).recordStackComposeFile('copy');
+        await write('copy', '.env', 'COMPOSE_FILE=compose.yaml\n');
+      }
+    });
+
+    it.each(['ext', 'ext.yaml'])('leaves a project alone from the folder "%s,/db" of the stack folder that is gone', async (folder) => {
+      const file = `<S>/${folder},/db/compose.yaml`;
+      expect((await answersFor(V2, `<S>/${folder},/db`, file)).up).toMatchObject({ safe: false });
+      if (folder === 'ext') expect((await answersFor(V2, '<S>', file)).up).toMatchObject({ safe: false });
+    });
+
+    it('goes ahead with an override when the stack\'s Compose file has a name of its own', async () => {
+      await write('copy', 'stack', COPY);
+      expect((await answersFor(V2, '<S>', '<S>/stack,<E>/over.yml')).up).toEqual({ safe: true });
+    });
+
+    it.each(['nested/a.yaml ', ' nested/a.yaml'])('goes ahead over a container from the selected file "%s"', async (selected) => {
+      await write('copy', selected, COPY);
+      await write('copy', '.env', `COMPOSE_FILE="${selected}"\n`);
+      const file = `<S>/${selected}`;
+      const { unanswered, ...rest } = await answersFor(V2, path.dirname(file), file);
+      for (const [action, answer] of Object.entries({ ...rest, unanswered })) expect(answer, action).toEqual({ safe: true });
+    });
+  });
+
+  it('records no file for a stack deployed from its own folder', async () => {
+    await DockerController.getInstance(1).recordStackComposeFile('copy');
+    await write('copy', '.env', 'COMPOSE_FILE=compose.yaml\n');
+    await DockerController.getInstance(1).recordStackComposeFile('copy');
+    expect(recordedFilesRef.current).toEqual([]);
+  });
+
+  it('gives a delete the volumes the stack declares or its containers mount, and keeps the others', async () => {
+    const volume = (Name: string) => ({ Name, CreatedAt: new Date().toISOString(), Labels: { 'com.docker.compose.project': 'shared' } });
+    const names = ['shared_data', 'shared_old', 'shared_extdb', 'shared_borrowed'];
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: names.map(volume) });
+    mockDocker.modem.dial.mockImplementation((_opts: unknown, callback: (err: Error | null, data?: unknown) => void) =>
+      callback(null, { Volumes: names.map((Name) => ({ Name, UsageData: { RefCount: 0, Size: 1 } })) }));
+    mockDocker.listContainers.mockResolvedValue([
+      container(at(), at('compose.yaml'), { Mounts: [{ Type: 'volume', Name: 'shared_old' }, { Type: 'volume', Name: 'shared_borrowed' }] }),
+      container('/srv/elsewhere', '/srv/elsewhere/compose.yaml', { Mounts: [{ Type: 'volume', Name: 'shared_extdb' }] }),
+    ]);
+    const controller = DockerController.getInstance(1);
+
+    const own = await controller.stackVolumeNames('copy', [
+      { name: 'shared_data', external: false },
+      { name: 'shared_borrowed', external: true },
+    ]);
+    expect([...own].sort()).toEqual(['shared_data', 'shared_old']);
+
+    mockDocker.listContainers.mockResolvedValue([]);
+    expect(await controller.pruneVolumesForDeletedStack('copy', own))
+      .toEqual({ removed: 2, remaining: [], kept: ['shared_extdb', 'shared_borrowed'] });
+    expect(removedRef.current.sort()).toEqual(['shared_data', 'shared_old']);
+  });
+});
+
 describe('DockerController - fail-closed teardown roster', () => {
   it('keeps a volume when a folder outside the readable roster cannot be read', async () => {
     await write('copy', 'compose.yaml', COPY);
     await write('original', 'compose.yaml', COPY);
     await fs.chmod(path.join(composeDirRef.current, 'original'), 0o000);
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy', new Set(['shared_data']));
 
     expect(result).toEqual({
       removed: 0,
-      remaining: ['shared_data'],
+      remaining: ['shared_data'], kept: [],
       reason: 'unreadable-stack',
       unreadableStack: 'original',
     });
@@ -149,11 +471,11 @@ describe('DockerController - fail-closed teardown roster', () => {
       reason: 'an unreadable stack (original) may claim the Compose project',
     });
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy', new Set(['shared_data']));
 
     expect(result).toEqual({
       removed: 0,
-      remaining: ['shared_data'],
+      remaining: ['shared_data'], kept: [],
       reason: 'unreadable-stack',
       unreadableStack: 'original',
     });
@@ -183,11 +505,11 @@ describe('DockerController - fail-closed teardown roster', () => {
       reason: 'a volume of the Compose project was created before this stack folder and may belong to another stack',
     });
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy', new Set(['shared_data']));
 
     expect(result).toEqual({
       removed: 0,
-      remaining: ['shared_data'],
+      remaining: ['shared_data'], kept: [],
       reason: 'volume-before-stack',
     });
     expect(removedRef.current).toEqual([]);
@@ -203,9 +525,9 @@ describe('DockerController - fail-closed teardown roster', () => {
       },
     ] });
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy', new Set(['shared_data']));
 
-    expect(result).toEqual({ removed: 1, remaining: [] });
+    expect(result).toEqual({ removed: 1, remaining: [], kept: [] });
     expect(removedRef.current).toEqual(['shared_data']);
   });
 
@@ -224,11 +546,11 @@ describe('DockerController - fail-closed teardown roster', () => {
     await write('holder', '.env', 'COMPOSE_FILE=prod.yml\n');
     await write('holder', 'prod.yml', 'name: shared\nservices: [\n');
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy', new Set(['shared_data']));
 
     expect(result).toEqual({
       removed: 0,
-      remaining: ['shared_data'],
+      remaining: ['shared_data'], kept: [],
       reason: 'unreadable-stack',
       unreadableStack: 'holder',
     });
@@ -257,9 +579,9 @@ describe('DockerController - fail-closed teardown roster', () => {
       { Name: 'other_data', Labels: { 'com.docker.compose.project': 'other' } },
     ] });
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy', new Set(['shared_data']));
 
-    expect(result).toEqual({ removed: 1, remaining: [] });
+    expect(result).toEqual({ removed: 1, remaining: [], kept: [] });
     expect(removedRef.current).toEqual(['shared_data']);
   });
 
