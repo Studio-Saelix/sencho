@@ -26,7 +26,7 @@ import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJs
 const { restoreFromContext, project } = vi.hoisted(() => ({
   restoreFromContext: vi.fn(),
   /** What Compose answers for the project files: each service's platform, and the project's default one. */
-  project: { services: {} as Record<string, { platform?: string }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null, images: null as string | null },
+  project: { services: {} as Record<string, { platform?: string; image?: string }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null, images: null as string | null },
 }));
 
 vi.mock('../services/composeProjectContext', async () => {
@@ -40,13 +40,15 @@ vi.mock('../services/composeProjectContext', async () => {
 
 vi.mock('child_process', async () => {
   const actual = await vi.importActual<typeof import('child_process')>('child_process');
+  /** `config --images`: one reference per line, and the name Compose gives the image of a service that names none. */
+  const imageList = () => Object.entries(project.services).map(([name, { image }]) => `${image ?? `app-${name}`}\n`).join('');
   return {
     ...actual,
     spawn: vi.fn((_command: string, args: string[] = []) => {
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
       setImmediate(() => {
         child.stdout.emit('data', Buffer.from(
-          (args.includes('--images') ? project.images : null) ?? project.output ?? JSON.stringify({ services: project.services, 'x-sencho-platform': project.defaultPlatform }),
+          (args.includes('--images') ? project.images ?? imageList() : null) ?? project.output ?? JSON.stringify({ services: project.services, 'x-sencho-platform': project.defaultPlatform }),
         ));
         if (project.fails) child.stderr.emit('data', Buffer.from(project.stderr));
         child.emit('close', project.fails && args.includes('config') ? 1 : 0);
