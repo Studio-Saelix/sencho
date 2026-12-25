@@ -999,6 +999,21 @@ export class StackUpdateRecoveryService {
     return !marker && isGitGeneration(db.getDb(), known.gitops_generation_id);
   }
 
+  /**
+   * The Git source of a stack is about to be removed. The project it applied
+   * stays, and from then on only the record can still tell where it is from.
+   */
+  public async recordDetachedProject(nodeId: number, stackName: string): Promise<void> {
+    const record = readStackVersion(nodeId, stackName);
+    if (!record) return;
+    const proven = await provenVersion(nodeId, stackName).catch((error: unknown) => {
+      this.warnUnbound(stackName, error);
+      return null;
+    });
+    if (!await this.isProjectFromGit(nodeId, stackName, proven, EMPTY_GITOPS_RECOVERY_CAPTURE)) return;
+    writeStackVersion(nodeId, stackName, { ...record, version: { ...record.version, fromGit: true } });
+  }
+
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
     try {
       return captureGitOpsRecoveryBinding(stackName, nodeId);

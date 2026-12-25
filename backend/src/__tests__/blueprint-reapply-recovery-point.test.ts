@@ -1088,6 +1088,46 @@ describe('a stack with a Git source', () => {
   });
   afterEach(() => db.deleteGitSource(STACK));
 
+  /** The stack gets a record from its own Rollback to a project that is not from Git. */
+  const rolledBackBeforeGit = async () => {
+    expect(await backup()).toMatchObject({ from_git: 0 });
+    expect((await rollBack()).status).toBe(200);
+  };
+  const detach = async () => {
+    await recovery.recordDetachedProject(nodeId, STACK);
+    db.deleteGitSource(STACK);
+  };
+
+  it.each([['deployed', byLabel], ['not deployed', async () => undefined]])(
+    'still counts its project as from Git after the source was removed, when it was applied after a Rollback and %s',
+    async (_how, deploy) => {
+      await rolledBackBeforeGit();
+      db.markGitSourceApplied(STACK, 'a'.repeat(40), 'hash');
+      await editFile('compose.yaml', outside('B'));
+      await deploy();
+      await detach();
+      expect(await backup()).toMatchObject({ from_git: 1 });
+    },
+  );
+
+  it('does not count a project as from Git after the source was removed, when a Rollback had brought back the one before Git', async () => {
+    await rolledBackBeforeGit();
+    await backup();
+    db.markGitSourceApplied(STACK, 'a'.repeat(40), 'hash');
+    await editFile('compose.yaml', outside('B'));
+    await byLabel();
+    expect((await rollBack()).status).toBe(200);
+    await detach();
+    expect(await backup()).toMatchObject({ from_git: 0 });
+  });
+
+  it('does not count a project as from Git after a source that was never applied was removed', async () => {
+    await rolledBackBeforeGit();
+    await detach();
+    await editFile('compose.yaml', compose('Z'));
+    expect(await backup()).toMatchObject({ from_git: 0 });
+  });
+
   it('leaves out what Compose quotes in a Rollback to a point taken while the source was applied and named no version', async () => {
     await editFile('compose.yaml', outside('A'));
     db.markGitSourceApplied(STACK, 'a'.repeat(40), 'hash');
