@@ -3072,6 +3072,26 @@ describe.each<[string, Apply]>([
       expect(whatRuns()).toBe('A running');
     });
 
+    it('keeps the service running and an env file that was edited since B was cut short', async () => {
+      await stopDuringUp(apply, 'B', 'A');
+      const point = current()!.id;
+      await editFile('.env', 'MODE=two\n');
+      await fails('B');
+      expect(whatRuns()).toBe('A running');
+      expect(fileText('.env')).toBe('MODE=two\n');
+      expect(current()?.id).toBe(point);
+    });
+
+    it('puts A back when one service runs two images by the time B is sent again and fails', async () => {
+      await stopsBeforeUp(() => apply('B', 'A'));
+      const point = current()!.id;
+      world.containers.push({ id: 'second', image: 'sha256:other', config: 'other', state: 'running', number: '2' });
+      await fails('B');
+      expect(whatRuns()).toBe('A running');
+      expect(fileText('compose.yaml')).toBe(compose('A'));
+      expect(current()?.id).toBe(point);
+    });
+
     it('refuses the repeat and keeps the point when what runs cannot be captured', async () => {
       await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
       const [before, point] = [[...world.containers], current()!.id];
