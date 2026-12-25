@@ -35,14 +35,15 @@ export const VOLUMES_OF_EARLIER_NAME =
   + 'The rollback did not touch the volumes of the earlier name, and the stack does not use them now. '
   + `To use the named ones again, stop the stack's current containers first, because they can hold a port the earlier version needs, then ${PUT_BACK_FILES}.`;
 
-const fingerprintOf = (stackName: string, project: string): string =>
+/** A keyed fingerprint of a project name, as the records keep it. */
+export const projectFingerprint = (stackName: string, project: string): string =>
   secretFingerprint('compose-project', stackName, project);
 
 /** Remember that Sencho is about to deploy the stack as `project`. */
 export function recordDeployedProject(nodeId: number, stackName: string, project: string): void {
   try {
     DatabaseService.getInstance().addDeployedProject(
-      nodeId, stackName, fingerprintOf(stackName, normalizeComposeProjectName(project)),
+      nodeId, stackName, projectFingerprint(stackName, normalizeComposeProjectName(project)),
     );
   } catch (error) {
     console.warn(
@@ -53,9 +54,27 @@ export function recordDeployedProject(nodeId: number, stackName: string, project
   }
 }
 
+/** The fingerprint of the project Sencho deployed the stack under last, or undefined without a record. */
+export function lastDeployedProject(nodeId: number, stackName: string): string | undefined {
+  return DatabaseService.getInstance().getDeployedProjects(nodeId, stackName).at(-1);
+}
+
+/** After a restore that failed: the project behind `fingerprint` is again the one deployed last. */
+export function restoreLastDeployedProject(nodeId: number, stackName: string, fingerprint: string): void {
+  try {
+    DatabaseService.getInstance().addDeployedProject(nodeId, stackName, fingerprint);
+  } catch (error) {
+    console.warn(
+      '[StackUpdateRecovery] Could not put back which Compose project %s was deployed under last: %s',
+      sanitizeForLog(stackName),
+      sanitizeForLog(getErrorMessage(error, 'unknown')),
+    );
+  }
+}
+
 /** The projects that have containers of this stack, for the recovery point to keep. */
 export function projectsAtCapture(stackName: string, own: readonly ProjectMember[]): string {
-  return JSON.stringify([...new Set(own.map((member) => member.project))].map((project) => fingerprintOf(stackName, project)));
+  return JSON.stringify([...new Set(own.map((member) => member.project))].map((project) => projectFingerprint(stackName, project)));
 }
 
 /**
@@ -70,16 +89,16 @@ export function replacementVerdict(
   project: string,
   atCapture: string | null | undefined,
 ): 'replace' | 'keep' | 'unknown' {
-  const last = DatabaseService.getInstance().getDeployedProjects(nodeId, stackName).at(-1);
+  const last = lastDeployedProject(nodeId, stackName);
   if (!last || !atCapture) return 'unknown';
-  const fingerprint = fingerprintOf(stackName, project);
+  const fingerprint = projectFingerprint(stackName, project);
   return last === fingerprint && !(JSON.parse(atCapture) as string[]).includes(fingerprint) ? 'replace' : 'keep';
 }
 
-/** Whether containers of the stack run under another project name than the one it was deployed under last. */
-export function runsUnderAnotherName(nodeId: number, stackName: string, own: readonly ProjectMember[]): boolean {
-  const last = DatabaseService.getInstance().getDeployedProjects(nodeId, stackName).at(-1);
-  return own.some((member) => member.live && fingerprintOf(stackName, member.project) !== last);
+/** The running containers of the stack under another project name than the one it was deployed under last. */
+export function runningUnderAnotherName(nodeId: number, stackName: string, own: readonly ProjectMember[]): ProjectMember[] {
+  const last = lastDeployedProject(nodeId, stackName);
+  return own.filter((member) => member.live && projectFingerprint(stackName, member.project) !== last);
 }
 
 /**
@@ -99,7 +118,7 @@ export async function findEarlierVersion(
 
   const known = new Map<string, { fingerprint: string; order: number }>();
   for (const project of new Set(own.map((member) => member.project))) {
-    const fingerprint = fingerprintOf(stackName, project);
+    const fingerprint = projectFingerprint(stackName, project);
     const order = deployed.indexOf(fingerprint);
     // A stack last deployed before names were recorded ran under its own name,
     // and the deploy removes some of these containers as leftovers of it.
@@ -123,7 +142,7 @@ export async function findEarlierVersion(
   const projects = new Set(own.filter((member) => named.has(member.id)).map((member) => member.project));
   const partly = own.find((member) => member.live && !named.has(member.id) && projects.has(member.project));
   return partly
-    ? { ids: idsOf(partly.project), fingerprint: fingerprintOf(stackName, partly.project) }
+    ? { ids: idsOf(partly.project), fingerprint: projectFingerprint(stackName, partly.project) }
     : { ids: named, fingerprint: null };
 }
 
@@ -162,22 +181,23 @@ export async function earlierVersionLeft(row: StackUpdateRecoveryGenerationRow):
   const earlier = earlierProjectOf(row);
   if (!earlier?.fingerprint) return null;
   const left = (await DockerController.getInstance(row.node_id).listProjectMembers(row.stack_name))
-    .filter((member) => member.own && member.live && fingerprintOf(row.stack_name, member.project) === earlier.fingerprint);
+    .filter((member) => member.own && member.live && projectFingerprint(row.stack_name, member.project) === earlier.fingerprint);
   return left.length > 0 ? { left: left.length, ran: earlier.running } : null;
 }
 
 /**
- * Remove the containers of the version deployed last, under the changed name. It
- * had none when the recovery point was taken, so all of them are the failed
- * run's. Volumes are kept. Answers the ids that could not be removed, or null
- * when the record does not say what was deployed last.
+ * Remove the containers of the version deployed last, under the changed name,
+ * when it had none as the recovery point was taken: then all of them are the
+ * failed run's. Volumes are kept. Answers the ids that could not be removed, or
+ * null when the records do not show that.
  */
 export async function removeRenamedVersion(row: StackUpdateRecoveryGenerationRow): Promise<string[] | null> {
-  const deployed = DatabaseService.getInstance().getDeployedProjects(row.node_id, row.stack_name).at(-1);
+  const deployed = lastDeployedProject(row.node_id, row.stack_name);
   if (!deployed || deployed === earlierProjectOf(row)?.fingerprint) return null;
+  if (!row.projects_at_capture || (JSON.parse(row.projects_at_capture) as string[]).includes(deployed)) return null;
   const docker = DockerController.getInstance(row.node_id);
   const started: ProjectMember[] = (await docker.listProjectMembers(row.stack_name))
-    .filter((member) => member.own && fingerprintOf(row.stack_name, member.project) === deployed);
+    .filter((member) => member.own && projectFingerprint(row.stack_name, member.project) === deployed);
   const results = await docker.removeContainers(started.map((member) => member.id));
   return results.filter((result) => !result.success).map((result) => result.id.slice(0, 12));
 }

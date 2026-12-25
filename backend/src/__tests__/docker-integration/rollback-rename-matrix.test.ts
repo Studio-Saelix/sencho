@@ -1,14 +1,18 @@
 /**
  * Docker-backed: sequences of saves, commits, deploys, stops, copies started by
- * hand and rollbacks around a change of the Compose project name. Two rules hold
- * after every step of every sequence:
+ * hand and rollbacks around a change of the Compose project name. These rules
+ * hold after every step of every sequence:
  *
  * 1. A deploy or rollback stops or removes a container only when it belongs to
  *    the project it runs, when the deploy replaces leftovers named after the
  *    stack, or when a rollback replaces the project that Sencho deployed last
  *    and that had no containers when the recovery point was taken.
  * 2. An answer reports a complete rollback only when every service of the
- *    previous version runs again with the volume it had.
+ *    previous version runs again with the volume it had, and it lists every
+ *    other container of the stack that still runs.
+ * 3. A rollback that fails leaves the containers and the files as they were: what
+ *    ran runs, nothing else does, and nothing is left behind.
+ * 4. A rollback is refused only for one of the reasons in `mustRefuse`.
  *
  * The expected state is worked out from the steps alone, not from what Sencho
  * recorded. Skipped when Docker is unavailable.
@@ -47,30 +51,86 @@ const BUILT = { v1: `${RUN}:v1`, v2: `${RUN}:v2`, crash: `${RUN}:crash` };
 
 type Version = 'v1' | 'v2' | 'crash';
 /** `null` is the stack's own name. */
-type Name = 'a' | 'b' | 'hand' | null;
+type Name = 'a' | 'b' | 'c' | 'hand' | null;
+/** What the web service has besides its volume. */
+type Extra = 'fixed name' | 'port and restart';
 type Step =
   | { save: Name; version: Version }
   | { commit: Name; version: Version; deploy: boolean }
   | { deploy: true }
+  | { update: true }
+  /** Deploys without taking a recovery point. */
+  | { deployByLabel: true }
   | { startByHand: true }
   | { stop: Name }
+  /** Makes the web service crash at its next start under this name. */
+  | { damage: Name }
+  | { repair: Name }
+  /** As if a version of Sencho that kept no record had made every deploy so far. */
+  | { forgetRecords: true }
   | { rollback: true };
 
 const save = (name: Name, version: Version): Step => ({ save: name, version });
 const commit = (name: Name, version: Version, deploy: boolean): Step => ({ commit: name, version, deploy });
 const DEPLOY: Step = { deploy: true };
+const UPDATE: Step = { update: true };
+const LABEL: Step = { deployByLabel: true };
+const FORGET: Step = { forgetRecords: true };
 const HAND: Step = { startByHand: true };
 const ROLLBACK: Step = { rollback: true };
 
 const show = (step: Step): string => {
   if ('save' in step) return `save ${step.save ?? 'own'} ${step.version}`;
   if ('commit' in step) return `commit ${step.commit ?? 'own'} ${step.version}${step.deploy ? ' and deploy' : ''}`;
-  if ('stop' in step) return `stop ${step.stop ?? 'own'}`;
+  for (const verb of ['stop', 'damage', 'repair'] as const) {
+    if (verb in step) return `${verb} ${(step as Record<string, Name>)[verb] ?? 'own'}`;
+  }
   return Object.keys(step)[0];
 };
 
-function sequences(): Array<{ git: boolean; steps: Step[] }> {
-  const all: Array<{ git: boolean; steps: Step[] }> = [];
+interface Sequence {
+  git: boolean;
+  steps: Step[];
+  extra?: Extra;
+}
+
+/** What the plain combinations below do not reach. */
+function specialSequences(): Sequence[] {
+  const all: Sequence[] = [];
+  for (const first of ['a', null] as const) {
+    const renamed = [commit(first, 'v1', true), commit('b', 'v2', true)];
+    const retried: Step[] = [{ damage: first }, ROLLBACK, { repair: first }, ROLLBACK];
+    all.push(
+      { git: true, steps: [...renamed, ...retried] },
+      { git: true, steps: [...renamed, save(first, 'v1'), ROLLBACK] },
+      { git: true, steps: [...renamed, save('c', 'v2'), ROLLBACK] },
+      { git: true, steps: [renamed[0], HAND, renamed[1], ROLLBACK] },
+      { git: true, steps: [...renamed, FORGET, ROLLBACK, { stop: 'b' }, ROLLBACK] },
+      { git: true, extra: 'fixed name', steps: [...renamed, ...retried] },
+      { git: false, steps: [save(first, 'v1'), DEPLOY, DEPLOY, save('b', 'v2'), LABEL, save(first, 'v1'), ROLLBACK] },
+      { git: false, steps: [save(first, 'v1'), DEPLOY, DEPLOY, HAND, save('hand', 'v1'), FORGET, ROLLBACK, { stop: 'hand' }, ROLLBACK] },
+    );
+  }
+  const a = [commit('a', 'v1', true), { stop: 'a' } as Step, commit('b', 'v2', true)];
+  const again: Step[] = [{ damage: 'a' }, ROLLBACK, { repair: 'a' }, ROLLBACK];
+  const edited = [save('a', 'v1'), DEPLOY, save('b', 'v2')];
+  all.push(
+    { git: true, steps: [...a, ...again] },
+    { git: true, extra: 'port and restart', steps: [...a, ...again] },
+    { git: true, extra: 'port and restart', steps: [...a, save('a', 'v1'), ROLLBACK] },
+    { git: true, extra: 'port and restart', steps: [...a, save('c', 'v2'), ROLLBACK] },
+    { git: true, extra: 'fixed name', steps: [commit('a', 'v1', true), commit('b', 'v2', true), save('a', 'v1'), ROLLBACK] },
+    { git: false, steps: [save('a', 'v1'), DEPLOY, DEPLOY, save('b', 'v2'), LABEL, save('c', 'v1'), ROLLBACK] },
+    { git: false, steps: [...edited, UPDATE, ROLLBACK] },
+    { git: false, steps: [save('a', 'v1'), DEPLOY, save('b', 'crash'), UPDATE, ROLLBACK] },
+    { git: false, extra: 'fixed name', steps: [...edited, DEPLOY, ROLLBACK] },
+    { git: false, extra: 'port and restart', steps: [...edited, DEPLOY, ROLLBACK] },
+  );
+  return all;
+}
+
+function sequences(): Sequence[] {
+  const all: Sequence[] = [];
   for (const first of ['a', null] as const) {
     const changes: Step[][] = [
       [save('b', 'v2'), DEPLOY],
@@ -98,7 +158,7 @@ function sequences(): Array<{ git: boolean; steps: Step[] }> {
       }
     }
   }
-  return all;
+  return [...all, ...specialSequences()];
 }
 
 interface Container {
@@ -110,6 +170,20 @@ interface Container {
   /** What the volume of the service holds, for a running container that has one. */
   data: string | null;
 }
+
+interface RecoveryPoint {
+  /** The project its files select. */
+  target: string;
+  /** Every project that had containers of the stack. */
+  projects: Set<string>;
+  previous: Container[];
+  recorded: boolean;
+}
+
+/** Compose recreates a container under the same project and service. */
+const slot = ({ project, service }: Container): string => `${project}/${service}`;
+const PORTS = 20_000 + (process.pid % 20_000);
+const STARTS = '["sh", "-c", "test -f /data/bad && exit 1; exec sleep 3600"]';
 
 describe.skipIf(!hasDocker)('a rollback around a change of the Compose project name', () => {
   let tmpDir: string;
@@ -123,7 +197,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     for (const image of [V1, V2]) await docker('pull', '-q', image);
     const id = await docker('create', V1, 'true');
     for (const [version, image] of Object.entries(BUILT)) {
-      await docker('commit', '--change', `CMD ${version === 'crash' ? '["false"]' : '["sleep", "3600"]'}`, '--change', `LABEL version=${version}`, id, image);
+      await docker('commit', '--change', `CMD ${version === 'crash' ? '["false"]' : STARTS}`, '--change', `LABEL version=${version}`, id, image);
     }
     await docker('rm', id);
   }, 300_000);
@@ -142,10 +216,12 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     private files: Name = null;
     private version: Version = 'v1';
     private readonly deployed: string[] = [];
+    private readonly damaged = new Set<string>();
+    private label: number | null = null;
     /** Taken from the steps when a recovery point is captured. */
-    private point: { projects: Set<string>; previous: Container[] } | null = null;
+    private point: RecoveryPoint | null = null;
 
-    constructor(private readonly name: string, private readonly git: boolean) {}
+    constructor(private readonly name: string, private readonly git: boolean, private readonly port: number, private readonly extra?: Extra) {}
 
     private project(name: Name): string {
       return name === null ? this.name : `${this.name}-${name}`;
@@ -160,11 +236,16 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const service = (key: string, runs: Version) => [
         `  ${key}:`, `    image: ${this.git ? (version === 'v1' ? V1 : V2) : BUILT[runs]}`,
         '    pull_policy: never', '    stop_grace_period: 1s', '    init: true',
-        ...(this.git ? [`    command: ${runs === 'crash' ? '["false"]' : '["sleep", "3600"]'}`] : []),
+        ...(this.git ? [`    command: ${runs === 'crash' ? '["false"]' : STARTS}`] : []),
       ];
+      const extra = {
+        'fixed name': [`    container_name: ${this.name}-web`],
+        'port and restart': [`    ports: ["${this.port}:80"]`, '    restart: unless-stopped'],
+      };
       return [
         ...(name === null ? [] : [`name: ${this.project(name)}`]),
-        'services:', ...service('web', version), '    volumes: ["data:/data"]', ...service('db', version === 'crash' ? 'v2' : version),
+        'services:', ...service('web', version), '    volumes: ["data:/data"]', ...(this.extra ? extra[this.extra] : []),
+        ...service('db', version === 'crash' ? 'v2' : version),
         'volumes:', '  data: {}', '',
       ].join('\n');
     }
@@ -179,16 +260,21 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         project,
         service,
         image: await docker('inspect', '--format', '{{.Image}}', id),
-        running: state === 'running',
+        running: state === 'running' || state === 'restarting',
         data: state === 'running' && service === 'web' ? await this.read(id) : null,
       })));
     }
 
-    /** A busy engine can lose the output of an exec, and neither answer here is empty. */
-    private async read(id: string): Promise<string> {
+    /** A busy engine can lose the output of an exec, and no answer here is empty. Null when the container stopped meanwhile. */
+    private async read(id: string): Promise<string | null> {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const data = await docker('exec', id, 'sh', '-c', 'cat /data/marker 2>/dev/null || echo empty');
-        if (data) return data;
+        try {
+          const data = await docker('exec', id, 'sh', '-c', 'cat /data/marker 2>/dev/null || echo empty');
+          if (data) return data;
+        } catch (error) {
+          if (await docker('inspect', '--format', '{{.State.Status}}', id) === 'running') throw error;
+          return null;
+        }
       }
       throw new Error(`could not read the volume of ${id}`);
     }
@@ -201,14 +287,16 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     }
 
     private capture(before: Container[]): void {
-      const selected = this.project(this.files);
+      const target = this.project(this.files);
       const running = before.filter((c) => c.running);
-      const names = before.some((c) => c.project === selected)
-        ? [selected]
+      const names = before.some((c) => c.project === target)
+        ? [target]
         : [...this.deployed].reverse().filter((project) => running.some((c) => c.project === project)).slice(0, 1);
       this.point = {
+        target,
         projects: new Set(before.map((c) => c.project)),
         previous: running.filter((c) => names.includes(c.project)),
+        recorded: true,
       };
     }
 
@@ -217,13 +305,21 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       this.deployed.push(project);
     }
 
+    /** `answer` may say that the volumes differ, and must when they do. */
     private expectComplete(after: Container[], project: string, answer: string): void {
       const { previous } = this.point!;
+      const otherVolumes = answer.includes('which has its own volumes');
       expect(previous, `nothing ran before: ${answer}`).not.toEqual([]);
       for (const { service, image, data } of previous) {
         const now = after.find((c) => c.running && c.project === project && c.service === service);
-        expect(now && { image: now.image, data: now.data }, `${service} is not back as it was: ${answer}`).toEqual({ image, data });
+        expect(now?.image, `${service} is not back: ${answer}`).toBe(image);
+        if (!otherVolumes) expect(now?.data, `${service} has other data: ${answer}`).toBe(data);
       }
+    }
+
+    private expectListed(running: Container[], answer: string): void {
+      const missing = running.filter(({ id }) => !answer.includes(id.slice(0, 12)));
+      expect(missing, `still runs, and is not listed: ${answer}`).toEqual([]);
     }
 
     private expectKept(before: Container[], after: Container[], mayReplace: (c: Container) => boolean, answer: string): void {
@@ -240,30 +336,120 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const answer = JSON.stringify(body);
       this.remember(project);
       const nameless = !before.some((c) => c.project === project);
-      this.expectKept(before, after, (c) => c.project === project || (nameless && c.project === this.name), answer);
+      this.expectKept(before, after, (c) => c.project === project || (nameless && (c.project === this.name || (this.extra === 'fixed name' && c.service === 'web'))), answer);
       if (body.rolledBack === true) this.expectComplete(after, project, answer);
       await this.mark();
     }
 
+    /** Whether a rollback replaces the project of the current files. */
+    private get replaces(): boolean {
+      const { target, projects, recorded } = this.point!;
+      const current = this.project(this.files);
+      return recorded && current !== target && current === this.deployed.at(-1) && !projects.has(current);
+    }
+
+    /** The only reasons for a refusal: nothing to go back to, the version still runs, or no record of what may be replaced. */
+    private mustRefuse(before: Container[]): boolean {
+      const { target, previous, recorded } = this.point!;
+      const runs = (project: string) => before.some((c) => c.running && c.project === project);
+      const current = this.project(this.files);
+      return previous.length === 0
+        || previous.some(({ project }) => project !== target && runs(project))
+        || (!recorded && current !== target && runs(current));
+    }
+
+    /** Whether the previous version cannot start: its data is damaged, or a container that stays holds its port or name. */
+    private mustFail(before: Container[]): boolean {
+      const { target } = this.point!;
+      const current = this.project(this.files);
+      const inTheWay = before.filter((c) => c.service === 'web' && c.project !== target && !(this.replaces && c.project === current));
+      return this.damaged.has(target)
+        || (this.extra === 'port and restart' && inTheWay.some((c) => c.running))
+        || (this.extra === 'fixed name' && inTheWay.length > 0);
+    }
+
+    private get nameOnDisk(): string {
+      return /^name: (.+)$/m.exec(fs.readFileSync(path.join(this.dir, 'compose.yaml'), 'utf8'))?.[1] ?? this.name;
+    }
+
     private async rollback(before: Container[]): Promise<void> {
       const current = this.project(this.files);
-      const last = this.deployed.at(-1);
+      const { target } = this.point!;
+      const expected = this.mustRefuse(before) ? 409 : this.mustFail(before) ? 500 : 200;
       const res = await call('post', `/${this.name}/rollback`);
       const after = await this.containers();
       const answer = `${res.status} ${JSON.stringify(res.body)}`;
-      if (res.status !== 200) {
-        expect(res.status, answer).toBe(409);
-        expect(after.map(({ id, running }) => [id, running]).sort()).toEqual(before.map(({ id, running }) => [id, running]).sort());
+      expect(res.status, answer).toBe(expected);
+      const others = after.filter((c) => c.running && c.project !== target);
+      if (expected === 409) {
+        const states = (list: Container[]) => list.map(({ id, running }) => [id, running]).sort();
+        expect(states(after), answer).toEqual(states(before));
         return;
       }
-      const restored = /^name: (.+)$/m.exec(fs.readFileSync(path.join(this.dir, 'compose.yaml'), 'utf8'))?.[1] ?? this.name;
-      const replaces = current === last && !this.point!.projects.has(current);
-      this.expectKept(before, after, (c) => c.project === restored || (replaces && c.project === current), answer);
-      if (replaces && current !== restored) expect(after.filter((c) => c.project === current), answer).toEqual([]);
-      if (current !== restored && after.some((c) => c.running && c.project === current)) {
-        expect(res.body.notRestored, answer).toContain('still run');
+      if (expected === 500) {
+        this.expectUndone(before, after, answer);
+        this.expectListed(others.filter((c) => !(this.replaces && c.project === current)), answer);
+        expect(answer.includes('were started again'), answer).toBe(this.replaces && before.some((c) => c.running && c.project === current));
+        return;
       }
-      if (!res.body.notRestored) this.expectComplete(after, restored, answer);
+      expect(this.nameOnDisk).toBe(target);
+      this.expectKept(before, after, (c) => c.project === target || (this.replaces && c.project === current), answer);
+      if (this.replaces) expect(after.filter((c) => c.project === current), answer).toEqual([]);
+      this.expectListed(others, answer);
+      if (others.length > 0) expect(res.body.notRestored, answer).toContain('still run');
+      this.expectComplete(after, target, answer);
+      this.files = (['a', 'b', 'c', 'hand', null] as Name[]).find((name) => this.project(name) === target)!;
+      this.remember(target);
+    }
+
+    private expectUndone(before: Container[], after: Container[], answer: string): void {
+      const { target } = this.point!;
+      const crashes = (c: Container) => this.damaged.has(target) && c.project === target && c.service === 'web';
+      const running = (list: Container[]) => list.filter((c) => c.running && !crashes(c)).map(slot).sort();
+      expect(running(after), `runs after a failed rollback: ${answer}`).toEqual(running(before));
+      expect(after.map(slot).sort(), `exists after a failed rollback: ${answer}`).toEqual(before.map(slot).sort());
+      expect(after.filter((c) => crashes(c) && c.running && !before.some((b) => b.running && slot(b) === slot(c))), answer).toEqual([]);
+      const kept = (list: Container[]) => list.filter((c) => c.project !== target).map(({ id, data }) => [id, data]).sort();
+      expect(kept(after), answer).toEqual(kept(before));
+      expect(this.nameOnDisk).toBe(this.project(this.files));
+    }
+
+    private async deployByLabel(before: Container[]): Promise<void> {
+      const send = (method: 'post' | 'put', url: string, body: object) => request(app)[method](`/api${url}`).set('Cookie', cookie).send(body);
+      if (this.label === null) {
+        const created = await send('post', '/labels', { name: this.name, color: 'teal' });
+        expect(created.status, JSON.stringify(created.body)).toBe(201);
+        this.label = created.body.id as number;
+        expect((await send('put', `/stacks/${this.name}/labels`, { labelIds: [this.label] })).status).toBe(200);
+      }
+      let res = await send('post', `/labels/${this.label}/action`, { action: 'deploy' });
+      // A node runs one action by label at a time, and another sequence can hold it.
+      for (let wait = 0; res.status === 429 && wait < 60; wait += 1) {
+        await new Promise((resolve) => { setTimeout(resolve, 1000); });
+        res = await send('post', `/labels/${this.label}/action`, { action: 'deploy' });
+      }
+      expect(res.body.results, JSON.stringify(res.body)).toEqual([expect.objectContaining({ success: true })]);
+      const project = this.project(this.files);
+      const nameless = !before.some((c) => c.project === project);
+      this.expectKept(before, await this.containers(), (c) => c.project === project || (nameless && c.project === this.name), JSON.stringify(res.body));
+      this.remember(project);
+      await this.mark();
+    }
+
+    private async forgetRecords(): Promise<void> {
+      const { DatabaseService } = await import('../../services/DatabaseService');
+      const db = DatabaseService.getInstance().getDb();
+      db.prepare('DELETE FROM stack_deployed_projects WHERE stack_name = ?').run(this.name);
+      db.prepare('UPDATE stack_update_recovery_generations SET projects_at_capture = NULL WHERE stack_name = ?').run(this.name);
+      this.deployed.length = 0;
+      this.point!.recorded = false;
+    }
+
+    private async setDamage(name: Name, damaged: boolean): Promise<void> {
+      const project = this.project(name);
+      await docker('run', '--rm', '-v', `${project}_data:/data`, V1, ...(damaged ? ['touch', '/data/bad'] : ['rm', '/data/bad']));
+      if (damaged) this.damaged.add(project);
+      else this.damaged.delete(project);
     }
 
     private async applyCommit(step: { commit: Name; version: Version; deploy: boolean }): Promise<void> {
@@ -312,11 +498,15 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         this.version = step.version;
         return;
       }
+      if ('forgetRecords' in step) return this.forgetRecords();
+      if ('damage' in step) return this.setDamage(step.damage, true);
+      if ('repair' in step) return this.setDamage(step.repair, false);
       const before = await this.containers();
-      if ('deploy' in step) {
+      if ('deploy' in step || 'update' in step) {
         this.capture(before);
-        return this.deploy(() => call('post', `/${this.name}/deploy`), before);
+        return this.deploy(() => call('post', `/${this.name}/${'deploy' in step ? 'deploy' : 'update'}`), before);
       }
+      if ('deployByLabel' in step) return this.deployByLabel(before);
       if ('rollback' in step) return this.rollback(before);
       if ('stop' in step) {
         const ids = before.filter((c) => c.running && c.project === this.project(step.stop)).map((c) => c.id);
@@ -346,10 +536,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     }
   }
 
-  it.concurrent.each(sequences().map(({ git, steps }, index) => (
-    [`${git ? 'Git' : 'editor'}: ${steps.map(show).join(', ')}`, steps, index, git] as const
-  )))('%s', async (_title, steps, index, git) => {
-    const stack = new Stack(`${RUN}n${String(index).padStart(2, '0')}`, git);
+  it.concurrent.each(sequences().map(({ git, steps, extra }, index) => (
+    [`${git ? 'Git' : 'editor'}${extra ? ` with a ${extra}` : ''}: ${steps.map(show).join(', ')}`, steps, index, git, extra] as const
+  )))('%s', async (_title, steps, index, git, extra) => {
+    const stack = new Stack(`${RUN}n${String(index).padStart(2, '0')}`, git, PORTS + index, extra);
     try {
       for (const step of steps) await stack.take(step);
     } finally {

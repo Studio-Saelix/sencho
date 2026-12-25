@@ -17,7 +17,7 @@ let earlier: typeof import('../services/recoveryEarlierProject');
 let db: import('../services/DatabaseService').DatabaseService;
 
 const member = (id: string, project: string, over: Partial<ProjectMember> = {}): ProjectMember =>
-  ({ id, name: id, fixedName: false, live: true, project, own: true, ...over });
+  ({ id, name: id, fixedName: false, live: true, project, service: 'web', number: '1', own: true, ...over });
 const ids = async (stack = 'app') => {
   const own = (await docker.listProjectMembers()).filter((m: ProjectMember) => m.own);
   const found = await earlier.findEarlierVersion(1, stack, own);
@@ -119,6 +119,26 @@ describe('replacementVerdict', () => {
 
   it('stores no project name in the recovery point', () => {
     expect(earlier.projectsAtCapture('app', [member('a1', 'secretname')])).not.toContain('secretname');
+  });
+});
+
+describe('removeRenamedVersion', () => {
+  const row = (atCapture: string[] | null) => ({
+    node_id: 1,
+    stack_name: 'app',
+    earlier_project: null,
+    projects_at_capture: atCapture && earlier.projectsAtCapture('app', atCapture.map((name) => member(name, name))),
+  }) as unknown as Parameters<typeof earlier.removeRenamedVersion>[0];
+
+  it('removes the project deployed last only when it had no containers as the point was taken', async () => {
+    for (const name of ['one', 'two']) earlier.recordDeployedProject(1, 'app', name);
+    docker.listProjectMembers.mockResolvedValue([member('a1', 'one'), member('b1', 'two')]);
+    docker.removeContainers.mockResolvedValue([]);
+    expect(await earlier.removeRenamedVersion(row(['one', 'two']))).toBeNull();
+    expect(await earlier.removeRenamedVersion(row(null))).toBeNull();
+    expect(docker.removeContainers).not.toHaveBeenCalled();
+    expect(await earlier.removeRenamedVersion(row(['one']))).toEqual([]);
+    expect(docker.removeContainers).toHaveBeenCalledWith(['b1']);
   });
 });
 

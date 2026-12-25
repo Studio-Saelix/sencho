@@ -13,13 +13,17 @@
  * stack under its name last and it had no containers when the recovery point
  * was taken, so that this deploy started all of them.
  *
+ * A failed rollback leaves the restored project as it found it: a deploy can have
+ * removed only some of its containers, and one that the rollback created or
+ * started would keep the name or port that a replaced container needs again.
+ *
  * Only containers proven to be this stack's own are touched, and never their
  * volumes. A project name can come from a decrypted value, so messages name
  * containers by id only.
  */
 import { ComposeProjectClaimError } from './ComposeService';
 import DockerController, { type ProjectMember } from './DockerController';
-import { recordDeployedProject, replacementVerdict } from './recoveryEarlierProject';
+import { lastDeployedProject, projectFingerprint, replacementVerdict, restoreLastDeployedProject } from './recoveryEarlierProject';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 
@@ -38,21 +42,27 @@ function withoutNames(action: string, member: ProjectMember, error: unknown): Er
 const shortIds = (members: readonly ProjectMember[]): string =>
   members.map((member) => member.id.slice(0, 12)).join(', ');
 
+/** Compose keeps both when it recreates a container. */
+const slotOf = ({ service, number }: ProjectMember): string => `${service}/${number}`;
+
 /** The start of `leftRunningNote`. */
 export const LEFT_RUNNING =
-  'Containers of the stack under the project name that the files had before the rollback still run. '
+  'Containers from this stack\'s folder still run under another project name. '
   + 'Sencho left them alone, because a rollback removes only containers that its last deploy started under a new project name';
 
-/** A stored note repeats this refusal in the shape `helpers/rollbackNote` lists. */
+/** A stored note repeats this refusal in the shapes `helpers/rollbackNote` lists. */
 const REPLACEMENT_NOT_RECORDED =
   'The current files select another Compose project than this recovery point, and containers of this stack run under it. '
   + 'Sencho has no record of whether its last deploy started them, so it cannot tell whether a rollback may replace them';
 
 export class ReplacedProject {
   private aside: Array<ProjectMember & { renamed: boolean }> = [];
-  private leftRunning: ProjectMember[] = [];
   private target: string | null = null;
-  private targetExisted = false;
+  /** The restored project's containers before the start; null when no other project is involved. */
+  private before: ProjectMember[] | null = null;
+  /** Fingerprint of the project Sencho deployed last before this rollback. */
+  private lastDeployed: string | undefined;
+  private stoppedAny = false;
 
   /** `current` is the project the current files select, or null when it could not be read. */
   constructor(
@@ -68,50 +78,24 @@ export class ReplacedProject {
     return DockerController.getInstance(this.nodeId);
   }
 
+  /** Whether running containers were stopped for the restore, even when they run again. */
+  public get changedContainers(): boolean {
+    return this.stoppedAny;
+  }
+
   /** Stop the current version so `target` can start. Refuses before touching anything it cannot prove is this stack's. */
   public async stepAside(target: string): Promise<void> {
-    if (this.current === target) return;
-    const members = await this.docker.listProjectMembers(this.stackName);
-    if (this.current === null) {
-      const strays = members.filter((member) => member.own && member.live && member.project !== target);
-      if (strays.length === 0) return;
-      throw new ComposeProjectClaimError(
-        `Sencho cannot roll back "${this.stackName}" because it could not read which Compose project the current files select, `
-        + `and containers started by this stack run under another project than the previous version (container ids: ${shortIds(strays)}). `
-        + 'Nothing was started or replaced; fix the current files, or stop those containers on the host, then try again.',
-      );
-    }
-    const replaced = members.filter((member) => member.project === this.current);
-    if (replaced.length === 0) return;
-    const running = replaced.filter((member) => member.own && member.live);
-    const verdict = replacementVerdict(this.nodeId, this.stackName, this.current, this.atCapture);
-    if (verdict === 'unknown' && running.length > 0) {
-      throw Object.assign(
-        new Error(`${REPLACEMENT_NOT_RECORDED} (container ids: ${shortIds(running)}). `
-          + 'Nothing was changed. If nobody needs them, remove them on the host, then roll back again.'),
-        { code: 'ROLLBACK_PROHIBITED' },
-      );
-    }
-    if (verdict !== 'replace') {
-      this.leftRunning = running;
-      this.target = target;
-      this.targetExisted = members.some((member) => member.project === target);
-      return;
-    }
-    const unproven = replaced.filter((member) => !member.own && member.live);
-    if (unproven.length > 0) {
-      throw new ComposeProjectClaimError(
-        `Sencho cannot roll back "${this.stackName}" because the Compose project the current files select has running containers `
-        + `it could not confirm belong to this stack (container ids: ${shortIds(unproven)}). `
-        + 'Nothing was started or replaced; if nobody needs those containers, stop them on the host, then try again.',
-      );
-    }
-    const own = replaced.filter((member) => member.own);
-    await this.docker.assertNoDockerEndpointContainers(own.map((member) => member.id), 'stop');
-
     this.target = target;
-    this.targetExisted = members.some((member) => member.project === target);
-    this.aside = own.map((member) => ({ ...member, renamed: false }));
+    this.lastDeployed = lastDeployedProject(this.nodeId, this.stackName);
+    const deployedElsewhere = this.lastDeployed !== undefined
+      && this.lastDeployed !== projectFingerprint(this.stackName, target);
+    if (this.current === target && !deployedElsewhere) return;
+
+    const members = await this.docker.listProjectMembers(this.stackName);
+    const replaced = this.current === target ? [] : await this.toReplace(members, target);
+    this.before = members.filter((member) => member.own && member.project === target);
+    this.aside = replaced.map((member) => ({ ...member, renamed: false }));
+    this.stoppedAny = this.aside.length > 0;
     const stops = await Promise.allSettled(this.aside.map(async (member) => {
       try {
         // A fixed `container_name` would block the previous version from taking it.
@@ -126,6 +110,46 @@ export class ReplacedProject {
     }));
     const failed = stops.find((stop) => stop.status === 'rejected');
     if (failed) throw failed.reason;
+  }
+
+  /** The containers this rollback replaces; none when they are left alone. Throws when it must not go ahead. */
+  private async toReplace(members: readonly ProjectMember[], target: string): Promise<ProjectMember[]> {
+    if (this.current === null) {
+      const strays = members.filter((member) => member.own && member.live && member.project !== target);
+      if (strays.length === 0) return [];
+      throw new ComposeProjectClaimError(
+        `Sencho cannot roll back "${this.stackName}" because it could not read which Compose project the current files select, `
+        + `and containers started by this stack run under another project than the previous version (container ids: ${shortIds(strays)}). `
+        + 'Nothing was started or replaced; fix the current files, or stop those containers on the host, then try again.',
+      );
+    }
+    const selected = members.filter((member) => member.project === this.current);
+    if (selected.length === 0) return [];
+    const running = selected.filter((member) => member.own && member.live);
+    const verdict = replacementVerdict(this.nodeId, this.stackName, this.current, this.atCapture);
+    if (verdict === 'unknown' && running.length > 0) {
+      // A stopped container keeps its name, so one with a fixed name can still be in the way.
+      const step = running.some((member) => member.fixedName)
+        ? 'remove them on the host'
+        : 'stop them, with Stop on the stack or on the host';
+      throw Object.assign(
+        new Error(`${REPLACEMENT_NOT_RECORDED} (container ids: ${shortIds(running)}). `
+          + `Nothing was changed. If nobody needs them, ${step}, then roll back again.`),
+        { code: 'ROLLBACK_PROHIBITED' },
+      );
+    }
+    if (verdict !== 'replace') return [];
+    const unproven = selected.filter((member) => !member.own && member.live);
+    if (unproven.length > 0) {
+      throw new ComposeProjectClaimError(
+        `Sencho cannot roll back "${this.stackName}" because the Compose project the current files select has running containers `
+        + `it could not confirm belong to this stack (container ids: ${shortIds(unproven)}). `
+        + 'Nothing was started or replaced; if nobody needs those containers, stop them on the host, then try again.',
+      );
+    }
+    const own = selected.filter((member) => member.own);
+    await this.docker.assertNoDockerEndpointContainers(own.map((member) => member.id), 'stop');
+    return own;
   }
 
   /** The previous version runs: remove the containers it replaced. Volumes are kept. */
@@ -144,47 +168,87 @@ export class ReplacedProject {
     }
   }
 
-  /** Says that containers were left running beside the restored version, or null when none were. */
-  public leftRunningNote(): string | null {
-    return this.leftRunning.length === 0
-      ? null
-      : `${LEFT_RUNNING} (container ids: ${shortIds(this.leftRunning)}). If nobody needs them, remove them on the host.`;
+  /**
+   * Names the containers of the stack that run beside the restored version, or
+   * null when none do. Without `everyCopy`, only those that the rollback could
+   * have been expected to replace count: they run under the project that the
+   * files selected or that was deployed last, not one someone started by hand.
+   */
+  public async leftRunningNote(everyCopy: boolean): Promise<string | null> {
+    if (this.target === null || (this.before === null && !everyCopy)) return null;
+    try {
+      const aside = new Set(this.aside.map((member) => member.id));
+      const left = (await this.docker.listProjectMembers(this.stackName)).filter((member) => (
+        member.own && member.live && member.project !== this.target && !aside.has(member.id)
+        && (everyCopy || member.project === this.current || projectFingerprint(this.stackName, member.project) === this.lastDeployed)
+      ));
+      return left.length === 0
+        ? null
+        : `${LEFT_RUNNING} (container ids: ${shortIds(left)}). If nobody needs them, stop or remove them on the host.`;
+    } catch (error) {
+      this.report(error);
+      return 'Sencho could not check whether containers from this stack\'s folder still run under another project name.';
+    }
   }
 
   /**
-   * The previous version does not run: remove what the rollback created for it
-   * and start the replaced containers again. Answers what happened, or null
-   * when nothing had been set aside or left running.
+   * The previous version does not run: take away what the rollback started and
+   * start the replaced containers again. Answers what happened and what else
+   * still runs, or null when there is nothing to say.
    */
   public async putBack(): Promise<string | null> {
-    if (this.aside.length === 0 && this.leftRunning.length === 0) return null;
-    if (!this.targetExisted) {
-      try {
-        const created = (await this.docker.listProjectMembers(this.stackName))
-          .filter((member) => member.own && member.project === this.target);
-        await this.docker.removeContainers(created.map((member) => member.id));
-      } catch (error) {
-        this.report(error);
-      }
-    }
-    if (this.aside.length === 0) return this.leftRunningNote();
+    if (this.before === null) return null;
+    await this.undoStart(this.before);
     // The restore was recorded as the last deploy; without this the next
     // rollback would not take these containers for the version to replace.
-    recordDeployedProject(this.nodeId, this.stackName, this.aside[0].project);
+    if (this.lastDeployed) restoreLastDeployedProject(this.nodeId, this.stackName, this.lastDeployed);
     const failed: ProjectMember[] = [];
     for (const member of this.aside) {
       try {
         if (member.renamed) await this.docker.renameContainer(member.id, member.name);
+      } catch (error) {
+        // It runs just as well under the other name.
+        this.report(withoutNames('give the name back to', member, error));
+      }
+      try {
         if (member.live) await this.docker.startContainer(member.id);
       } catch (error) {
         failed.push(member);
         this.report(withoutNames('start again', member, error));
       }
     }
+    const notes = [await this.leftRunningNote(true)];
+    if (failed.length > 0) {
+      notes.unshift(`Some containers that the rollback had stopped could not be started again (container ids: ${shortIds(failed)}).`);
+    } else if (this.aside.some((member) => member.live)) {
+      notes.unshift('The containers that the rollback had stopped were started again.');
+    }
     this.aside = [];
-    return failed.length === 0
-      ? 'The containers that ran before the rollback were started again.'
-      : `Some containers that ran before the rollback could not be started again (container ids: ${shortIds(failed)}).`;
+    return notes.filter(Boolean).join(' ') || null;
+  }
+
+  /**
+   * Leave the restored project as it was `before`: remove what it did not have,
+   * and stop what did not run. One that ran is left alone, recreated or not.
+   */
+  private async undoStart(before: readonly ProjectMember[]): Promise<void> {
+    const had = new Set(before.map(slotOf));
+    const ran = new Set(before.filter((member) => member.live).map(slotOf));
+    try {
+      const now = (await this.docker.listProjectMembers(this.stackName))
+        .filter((member) => member.own && member.project === this.target);
+      const created = now.filter((member) => !had.has(slotOf(member)));
+      if (created.length > 0) await this.docker.removeContainers(created.map((member) => member.id));
+      for (const member of now.filter((one) => one.live && had.has(slotOf(one)) && !ran.has(slotOf(one)))) {
+        try {
+          await this.docker.stopContainer(member.id);
+        } catch (error) {
+          this.report(withoutNames('stop', member, error));
+        }
+      }
+    } catch (error) {
+      this.report(error);
+    }
   }
 
   private report(error: unknown): void {

@@ -238,6 +238,9 @@ export interface ProjectMember {
   live: boolean;
   /** Normalized Compose project; can come from a decrypted value. */
   project: string;
+  service: string;
+  /** Compose's number of the replica. */
+  number: string;
   /** Proven to have been started by the asked stack. */
   own: boolean;
 }
@@ -5403,6 +5406,8 @@ class DockerController {
         fixedName: name !== parts.join('-') && name !== parts.join('_'),
         live: !PRUNEABLE_CONTAINER_STATES.has((c.State ?? '').toLowerCase()),
         project: normalizeComposeProjectName(labels['com.docker.compose.project'] ?? ''),
+        service: labels['com.docker.compose.service'] ?? '',
+        number: labels['com.docker.compose.container-number'] ?? '',
         own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null,
       };
     }));

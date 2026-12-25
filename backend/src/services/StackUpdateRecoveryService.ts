@@ -72,7 +72,7 @@ import {
   recordDeployedProject,
   removeRenamedVersion,
   projectsAtCapture,
-  runsUnderAnotherName,
+  runningUnderAnotherName,
   showsHiddenProject,
   usesOtherVolume,
   VOLUMES_OF_EARLIER_NAME,
@@ -110,10 +110,15 @@ const NO_PREVIOUS_VERSION =
   'There was no previous version to bring back: the stack had no running containers before this run. '
   + 'Its containers were removed.';
 
-const NONE_UNDER_THIS_NAME =
-  'There was no previous version to bring back: the stack had no running containers under this project name before this run. '
-  + 'The containers of this run were removed. '
-  + 'Containers from this stack\'s folder still run under another project name, and Sencho left them alone.';
+/** For a stack that has containers under another project name. `removed` when none of them is this run's. */
+function noneUnderThisName(others: readonly ProjectMember[], removed: boolean): string {
+  return [
+    'There was no previous version to bring back: the stack had no running containers under this project name before this run.',
+    removed ? 'The containers of this run were removed.' : '',
+    'Containers from this stack\'s folder still run under another project name, and Sencho left them alone '
+      + `(container ids: ${others.map((member) => member.id.slice(0, 12)).join(', ')}).`,
+  ].filter(Boolean).join(' ');
+}
 
 export const PROJECT_NOT_RECORDED =
   'This recovery point does not say which Compose project it was taken from, and its files select a project name that differs from the stack name, so Sencho cannot tell whether it holds the previous version. '
@@ -676,8 +681,11 @@ export class StackUpdateRecoveryService {
         filters: { label: [`com.docker.compose.project=${project}`] },
       });
       // Nothing runs under the name the files select: a stack whose name was
-      // just changed still runs the previous one.
-      const own = await this.ownContainers(nodeId, stackName);
+      // just changed still runs the previous one. A capture that cannot look for
+      // it fails, because it would record that nothing was running.
+      const own = inProject.length > 0
+        ? await this.ownContainers(nodeId, stackName)
+        : await this.listOwnContainers(nodeId, stackName);
       const earlier = inProject.length > 0 || own === null ? null : await findEarlierVersion(nodeId, stackName, own);
       const recorded = earlier
         ? (await docker.listContainers({ all: true })).filter((info) => earlier.ids.has(info.Id))
@@ -916,10 +924,15 @@ export class StackUpdateRecoveryService {
     }
   }
 
-  /** The stack's own containers under every project name, or null when they could not be listed. */
+  /** The stack's own containers under every project name. */
+  private async listOwnContainers(nodeId: number, stackName: string): Promise<ProjectMember[]> {
+    return (await DockerController.getInstance(nodeId).listProjectMembers(stackName)).filter((member) => member.own);
+  }
+
+  /** `listOwnContainers`, or null when they could not be listed. */
   private async ownContainers(nodeId: number, stackName: string): Promise<ProjectMember[] | null> {
     try {
-      return (await DockerController.getInstance(nodeId).listProjectMembers(stackName)).filter((member) => member.own);
+      return await this.listOwnContainers(nodeId, stackName);
     } catch (error) {
       console.warn(
         '[StackUpdateRecovery] Could not list the containers of %s under other project names: %s',
@@ -1778,7 +1791,7 @@ export class StackUpdateRecoveryService {
         composeResult?.mutatedByCompose ? 'bound' : 'unbound',
       ) ?? null;
       this.armReservedRecoveryRun(reservation, row);
-      notRestored = [notRestored, replaced.leftRunningNote()].filter(Boolean).join(' ');
+      notRestored = [notRestored, await replaced.leftRunningNote(cause === 'manual')].filter(Boolean).join(' ');
       return { rolledBack: true, ...(notRestored ? { notRestored } : {}) };
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -1831,7 +1844,7 @@ export class StackUpdateRecoveryService {
         || isDataRestoreFenceError(error)
         || code === 'ROLLBACK_PROHIBITED'
         || code === PREVIOUS_VERSION_RUNS)
-        && runtimeNote === null && !revertFailed && filesRevertedClean;
+        && !currentVersion?.changedContainers && !revertFailed && filesRevertedClean;
       if (refusedBeforeAnyMovement) {
         const removedDeployed = (error as { removedDeployedVersion?: unknown }).removedDeployedVersion === true;
         failureClass = removedDeployed ? 'post_mutation' : 'pre_mutation';
@@ -1922,8 +1935,12 @@ export class StackUpdateRecoveryService {
     const outcome = await this.compensate(generationId, composeUp, policyOptions, 'failed_run');
     if (outcome.rolledBack && row && nothingRan) {
       const own = await this.ownContainers(row.node_id, row.stack_name);
-      const others = runsUnderAnotherName(row.node_id, row.stack_name, own ?? []);
-      throw Object.assign(new Error(others ? NONE_UNDER_THIS_NAME : NO_PREVIOUS_VERSION), { code: 'NO_PREVIOUS_VERSION' });
+      const others = runningUnderAnotherName(row.node_id, row.stack_name, own ?? []);
+      throw Object.assign(
+        // `notRestored` then names containers under the name this run used.
+        new Error(others.length > 0 ? noneUnderThisName(others, !outcome.notRestored) : NO_PREVIOUS_VERSION),
+        { code: 'NO_PREVIOUS_VERSION' },
+      );
     }
     if (outcome.rolledBack && outcome.notRestored) {
       throw Object.assign(new Error(outcome.notRestored), { code: 'SERVICES_NOT_RESTORED' });

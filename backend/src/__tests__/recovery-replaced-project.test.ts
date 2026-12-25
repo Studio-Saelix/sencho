@@ -17,20 +17,23 @@ vi.mock('../services/DockerController', () => ({ default: { getInstance: () => d
 vi.mock('../services/ComposeService', () => ({
   ComposeProjectClaimError: class ComposeProjectClaimError extends Error { readonly code = 'project_claim_conflict'; },
 }));
-const deployed = vi.hoisted(() => ({ verdict: 'replace', recorded: [] as string[] }));
+const deployed = vi.hoisted(() => ({ verdict: 'replace', last: undefined as string | undefined, restored: [] as string[] }));
 vi.mock('../services/recoveryEarlierProject', () => ({
   replacementVerdict: () => deployed.verdict,
-  recordDeployedProject: (_node: number, _stack: string, project: string) => { deployed.recorded.push(project); },
+  lastDeployedProject: () => deployed.last,
+  projectFingerprint: (_stack: string, project: string) => project,
+  restoreLastDeployedProject: (_node: number, _stack: string, project: string) => { deployed.restored.push(project); },
 }));
 
 import { incompleteRollbackNote, rollbackNote } from '../helpers/rollbackNote';
 import { LEFT_RUNNING, ReplacedProject } from '../services/recoveryReplacedProject';
 
 const member = (id: string, project: string, over: Record<string, unknown> = {}) =>
-  ({ id, name: `${project}-web-1`, fixedName: false, live: true, project, own: true, ...over });
-const replaced = (current: string | null, verdict: 'replace' | 'keep' | 'unknown' = 'replace') => {
-  deployed.verdict = verdict;
-  deployed.recorded = [];
+  ({ id, name: `${project}-web-1`, fixedName: false, live: true, project, service: 'web', number: '1', own: true, ...over });
+const replaced = (
+  current: string | null, verdict: 'replace' | 'keep' | 'unknown' = 'replace', last: string | undefined = current ?? undefined,
+) => {
+  Object.assign(deployed, { verdict, last, restored: [] });
   return new ReplacedProject(1, 'app', current, 'abc123', '[]');
 };
 
@@ -67,8 +70,10 @@ describe('ReplacedProject', () => {
     ]);
     const project = replaced('one', 'keep');
     await project.stepAside('two');
-    expect(project.leftRunningNote()).toBe(`${LEFT_RUNNING} (container ids: kept-1). If nobody needs them, remove them on the host.`);
-    expect(await project.putBack()).toBe(project.leftRunningNote());
+    const note = `${LEFT_RUNNING} (container ids: kept-1). If nobody needs them, stop or remove them on the host.`;
+    expect(await project.leftRunningNote(false)).toBe(note);
+    expect(await project.putBack()).toBe(note);
+    expect(project.changedContainers).toBe(false);
     await project.remove();
     for (const fn of [docker.stopContainer, docker.renameContainer, docker.removeContainers]) expect(fn).not.toHaveBeenCalled();
   });
@@ -77,7 +82,7 @@ describe('ReplacedProject', () => {
     docker.listProjectMembers.mockResolvedValueOnce([member('kept-1', 'two')]);
     const project = replaced('two', 'keep');
     await project.stepAside('one');
-    docker.listProjectMembers.mockResolvedValueOnce([member('kept-1', 'two'), member('made-1', 'one')]);
+    docker.listProjectMembers.mockResolvedValue([member('kept-1', 'two'), member('made-1', 'one')]);
     expect(await project.putBack()).toContain(LEFT_RUNNING);
     expect(docker.removeContainers.mock.calls).toEqual([[['made-1']]]);
   });
@@ -87,9 +92,15 @@ describe('ReplacedProject', () => {
     const project = replaced('two', 'unknown');
     const refusal = await project.stepAside('one').catch((error: Error) => error) as Error;
     expect(refusal).toMatchObject({ code: 'ROLLBACK_PROHIBITED' });
-    expect(refusal.message).toContain('(container ids: 1a2b3c4d5e6f). Nothing was changed.');
+    expect(refusal.message).toContain('(container ids: 1a2b3c4d5e6f). Nothing was changed. If nobody needs them, stop them, with Stop on the stack or on the host, then');
     expect(await project.putBack()).toBeNull();
     expect(rollbackNote({ code: 'ROLLBACK_PROHIBITED', error: refusal.message }, true)).toContain('Nothing was changed');
+
+    // A stopped container still holds a fixed name that the previous version can need.
+    docker.listProjectMembers.mockResolvedValue([member('1a2b3c4d5e6f', 'two', { fixedName: true })]);
+    const named = await replaced('two', 'unknown').stepAside('one').catch((error: Error) => error) as Error;
+    expect(named.message).toContain('remove them on the host, then roll back again.');
+    expect(rollbackNote({ code: 'ROLLBACK_PROHIBITED', error: named.message }, true)).toContain('Nothing was changed');
 
     docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { live: false })]);
     await expect(replaced('two', 'unknown').stepAside('one')).resolves.toBeUndefined();
@@ -98,7 +109,7 @@ describe('ReplacedProject', () => {
 
   it('says in a stored note that containers were left running', () => {
     expect(incompleteRollbackNote(`${LEFT_RUNNING} (container ids: kept-1).`))
-      .toBe('The rollback is incomplete. Containers of the stack under the project name that the files had before the rollback still run.');
+      .toBe('The rollback is incomplete. Containers from this stack\'s folder still run under another project name.');
   });
 
   it('refuses, by container id only, when a container of the project deployed last may not be this stack\'s', async () => {
@@ -133,13 +144,14 @@ describe('ReplacedProject', () => {
     await project.stepAside('one');
     expect(docker.renameContainer).toHaveBeenCalledWith('new-1', 'two-fixed-replaced-abc123');
 
-    docker.listProjectMembers.mockResolvedValueOnce([member('old-1', 'one'), member('new-1', 'two')]);
-    expect(await project.putBack()).toContain('started again');
+    docker.listProjectMembers.mockResolvedValue([member('old-1', 'one'), member('new-1', 'two')]);
+    expect(await project.putBack()).toBe('The containers that the rollback had stopped were started again.');
     expect(docker.removeContainers).toHaveBeenCalledWith(['old-1']);
     expect(docker.renameContainer).toHaveBeenLastCalledWith('new-1', 'two-fixed');
     expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1']);
     // The next rollback must still know them as the version to replace.
-    expect(deployed.recorded).toEqual(['two']);
+    expect(deployed.restored).toEqual(['two']);
+    expect(project.changedContainers).toBe(true);
   });
 
   it('keeps a previous version that already ran when the rollback fails', async () => {
@@ -149,6 +161,76 @@ describe('ReplacedProject', () => {
     await project.putBack();
     expect(docker.removeContainers).not.toHaveBeenCalled();
     expect(docker.startContainer).toHaveBeenCalledWith('new-1');
+  });
+
+  it('leaves a partly present previous version as it was, before it starts the replaced containers', async () => {
+    const calls: string[] = [];
+    for (const name of ['stopContainer', 'startContainer', 'removeContainers'] as const) {
+      docker[name].mockImplementation(async (id: string | string[]) => { calls.push(`${name} ${id}`); return []; });
+    }
+    docker.listProjectMembers.mockResolvedValueOnce([
+      member('db-old', 'one', { service: 'db' }), member('job-old', 'one', { service: 'job', live: false }), member('new-1', 'two'),
+    ]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    calls.length = 0;
+    docker.listProjectMembers.mockResolvedValue([
+      member('db-new', 'one', { service: 'db' }), member('job-new', 'one', { service: 'job' }),
+      member('web-new', 'one'), member('web-2', 'one', { number: '2', live: false }), member('new-1', 'two'),
+    ]);
+    await project.putBack();
+    expect(calls).toEqual(['removeContainers web-new,web-2', 'stopContainer job-new', 'startContainer new-1']);
+  });
+
+  it('starts a container again even when it cannot have its name back', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { name: 'fixed', fixedName: true })]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.renameContainer.mockRejectedValue(new Error('in use'));
+    expect(await project.putBack()).toContain('were started again');
+    expect(docker.startContainer).toHaveBeenCalledWith('new-1');
+  });
+
+  it('does not claim that crashed containers were started again', async () => {
+    docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { live: false })]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    expect(await project.putBack()).toBeNull();
+    expect(docker.startContainer).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a third name was saved', 'three', 'keep'],
+    ['the name of the previous version was saved back', 'one', 'replace'],
+  ] as const)('names the version deployed last when %s', async (_why, current, verdict) => {
+    docker.listProjectMembers.mockResolvedValue([member('last-1', 'two'), member('hand-1', 'staging'), member('else-1', 'two', { own: false })]);
+    const project = replaced(current, verdict, 'two');
+    await project.stepAside('one');
+    expect(await project.leftRunningNote(false)).toContain('(container ids: last-1)');
+    expect(await project.leftRunningNote(true)).toContain('(container ids: last-1, hand-1)');
+    expect(docker.stopContainer).not.toHaveBeenCalled();
+
+    docker.listProjectMembers.mockResolvedValue([member('last-1', 'two'), member('made-1', 'one', { live: false })]);
+    expect(await project.putBack()).toContain('(container ids: last-1)');
+    expect(docker.removeContainers).toHaveBeenCalledWith(['made-1']);
+    expect(deployed.restored).toEqual(['two']);
+  });
+
+  it('names a copy started by hand only when asked for every copy', async () => {
+    docker.listProjectMembers.mockResolvedValue([member('web-1', 'app'), member('hand-1', 'staging')]);
+    const project = replaced('app');
+    await project.stepAside('app');
+    expect(await project.leftRunningNote(false)).toBeNull();
+    expect(await project.leftRunningNote(true)).toContain('(container ids: hand-1)');
+  });
+
+  it('says so when it cannot look for containers that still run', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const project = replaced('app');
+    await project.stepAside('app');
+    docker.listProjectMembers.mockRejectedValue(new Error('no answer'));
+    expect(await project.leftRunningNote(true)).toContain('could not check whether');
   });
 
   it('keeps a decrypted project name out of Docker errors, on the way in and back', async () => {
