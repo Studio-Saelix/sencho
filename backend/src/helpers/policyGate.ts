@@ -153,7 +153,7 @@ export function isRollbackPolicyBlock(text: string): boolean {
   const images = ` images=\\[(?:${image}(?:, ${image})*)?\\]`;
   const count = '\\d+ image\\(s\\)';
   const input = `(?:${(['severity', 'kev', 'fixable'] as const)
-    .map((reason) => describeReason(reason).replace(/[()]/g, '\\$&')).join('|')})`;
+    .map((reason) => describeReason(reason).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
   const unevaluated = `${count} could not be evaluated`;
   return new RegExp(`^Policy "[^\\n]+?" blocked rollback(?:${[
     `: ${count} matched (?:${input}(?: \\+ ${input})*|scan policy conditions)${images}(?:; ${unevaluated}${images})?`,

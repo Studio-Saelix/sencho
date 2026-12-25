@@ -131,8 +131,8 @@ export function noteRollbackOnDeployment(blueprintId: number | null, nodeId: num
     db.upsertDeployment({ blueprint_id: blueprintId, node_id: nodeId, status: row.status, last_error: text });
   } catch (error) {
     console.error(
-      '[GitOps] Could not update the rollback note of blueprint %d on node %d: %s',
-      blueprintId, nodeId, sanitizeForLog(error instanceof Error ? error.message : String(error)),
+      '[GitOps] Could not update the rollback note of blueprint %s on node %s: %s',
+      sanitizeForLog(blueprintId), sanitizeForLog(nodeId), sanitizeForLog(error instanceof Error ? error.message : String(error)),
     );
   }
 }
@@ -147,8 +147,8 @@ export function clearRollbackNoteForStack(nodeId: number, stackName: string): vo
     if (blueprint) noteRollbackOnDeployment(blueprint.id, nodeId, null);
   } catch (error) {
     console.error(
-      '[GitOps] Could not clear the rollback note of "%s" on node %d: %s',
-      sanitizeForLog(stackName), nodeId, sanitizeForLog(error instanceof Error ? error.message : String(error)),
+      '[GitOps] Could not clear the rollback note of "%s" on node %s: %s',
+      sanitizeForLog(stackName), sanitizeForLog(nodeId), sanitizeForLog(error instanceof Error ? error.message : String(error)),
     );
   }
 }
