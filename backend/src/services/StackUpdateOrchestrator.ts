@@ -325,9 +325,9 @@ export class StackUpdateOrchestrator {
         [...(spec.declaredImage ? [spec.declaredImage] : []), ...(spec.hookImages ?? [])],
         { ...options.policyOptions, imageSource: spec.hasBuild ? 'installed' : 'registry' },
         undefined,
-        // The service update pulls with its own pull policy, so the gate needs
-        // the same per-service model the stack-level paths render.
-        { renderable: true, services },
+        // The service update pulls with its own pull policy, and no other
+        // service starts, so the gate needs the model of this one.
+        { renderable: true, services: [spec] },
       );
       if (!gate.ok) return gate.failure;
       const evaluatedCandidates = gate.candidates;

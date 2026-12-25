@@ -3728,8 +3728,11 @@ export class ComposeService {
     source?: ProjectPlatformSource,
   ): Promise<Map<string, { platform: string | null; hook: boolean }>> {
     const { services } = await this.projectPlatforms(stackName, source);
-    const hookRefs = new Set(services.flatMap(({ hooks }) => hooks));
-    return new Map(services.map(({ name, image, platform }) => [name, { platform, hook: hookRefs.has(image) }]));
+    // A rollback starts every service of a captured project, a restore from the live files only one.
+    return new Map(services.map(({ name, image, platform }) => [name, {
+      platform,
+      hook: services.some((other) => (source || other.name === name) && other.hooks.includes(image)),
+    }]));
   }
 
   /**

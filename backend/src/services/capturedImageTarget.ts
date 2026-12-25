@@ -204,6 +204,7 @@ export async function describeCapturedImage(
     platform: null,
     names,
   };
+  let requested: { platform: string | null; hook: boolean } | undefined;
   try {
     const local = await inspectLocalImage(nodeId, image.imageId);
     if (!local || !coversSeveralPlatforms(local)) return [target];
@@ -211,7 +212,7 @@ export async function describeCapturedImage(
     if (held && held.length <= 1) return [target];
 
     const platforms = await servicePlatforms();
-    const requested = platforms.get(image.serviceName);
+    requested = platforms.get(image.serviceName);
     if (requested === undefined) throw new Error('the service is not in the project being restored');
     // With no platform named, the daemon starts the variant it also reads by default.
     if (!requested.platform) return [target];
@@ -233,7 +234,7 @@ export async function describeCapturedImage(
       ...target,
       unproven: `The platform variant service "${image.serviceName}" would run could not be established: `
         + getErrorMessage(error, 'unknown'),
-    }];
+    }, ...(requested?.hook ? [target] : [])];
   }
 }
 

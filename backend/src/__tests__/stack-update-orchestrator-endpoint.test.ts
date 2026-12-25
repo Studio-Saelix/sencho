@@ -206,6 +206,29 @@ describe('a service with hooks', () => {
     expect(state.updateService).not.toHaveBeenCalled();
   });
 
+  it('asks it about the service that is updated, and about no other', async () => {
+    state.imageGate.mockResolvedValue(refused);
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(state.imageGate.mock.calls[0][6]).toMatchObject({ renderable: true, services: [{ name: 'socket-proxy' }] });
+    expect(state.imageGate.mock.calls[0][6].services).toHaveLength(1);
+  });
+
+  it('asks it about what the node starts for them before a restore when the platform of the service is unreadable', async () => {
+    state.variants = ['linux/amd64', 'linux/386'];
+    state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/unknown', hook: true }]]));
+    state.capturedGate.mockResolvedValue(refused);
+
+    await orch().restore({ ...ctx, recoveryId: 'rec-1' } as never, { policyOptions } as never);
+
+    expect(state.capturedGate.mock.calls[0][2]).toEqual([
+      { ref: 'sha256:held', platform: null, names: ['proxy:1'], unproven: expect.any(String) },
+      { ref: 'sha256:held', platform: null, names: ['proxy:1'] },
+      { ref: 'hook:1', platform: null, names: ['hook:1'] },
+    ]);
+  });
+
   it('asks the policy about what the node starts for them before a restore', async () => {
     state.variants = ['linux/amd64', 'linux/386'];
     state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: true }]]));

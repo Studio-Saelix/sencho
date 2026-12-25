@@ -325,9 +325,10 @@ export class PulledCandidateBlockedError extends Error {
  * image store can hold several children of one index, and it does not record
  * which one Compose will select.
  *
- * A `pre_start` hook is the exception: Compose names no platform for it, so what
- * Docker picks from the images the node holds now is what the hook starts. That
- * variant is evaluated here unless the gate already did.
+ * An image a `pre_start` hook runs is the exception: Compose names no platform
+ * for the hook, so what Docker picks from the images the node holds now is what
+ * the hook starts. That variant, and the variant of each service that runs the
+ * same image, is evaluated here unless the gate decided on exactly that image.
  */
 export async function verifyPulledCandidates(
   stackName: string,
@@ -342,20 +343,25 @@ export async function verifyPulledCandidates(
     // An image that is not on the node after a pull that was supposed to fetch
     // it certainly is not provably the one that was scanned.
     const held = await heldImage(nodeId, ref);
-    const digests = new Set(held?.digests.map((digest) => digest.toLowerCase()));
-    const evaluated = candidates.filter((candidate) => candidate.ref === ref);
-    const moved = evaluated.filter(({ indexDigest, platformDigest }) =>
-      !digests.has(indexDigest.toLowerCase()) && !digests.has(platformDigest.toLowerCase()));
-    // An image only a hook runs has no service, and no variant of its own to check again.
-    const again = moved
-      .filter(({ hookVariant, services }) => !hookVariant || (services ?? []).length > 0)
-      .map(({ platform }) => platform ?? null);
-    const hookCovered = evaluated.every(({ hookVariant }) => !hookVariant)
-      || again.some((platform) => platform === null || platformCacheKey(platform) === held?.platform)
-      || evaluated.some((candidate) => !moved.includes(candidate)
-        && candidate.hookVariant !== undefined && platformCacheKey(candidate.hookVariant) === held?.platform);
-    if (!hookCovered) again.push(null);
-    checks.push(...again.map((platform) => ({ ref, platform })));
+    const digests = new Set([held?.id, ...held?.digests ?? []].map((digest) => digest?.toLowerCase()));
+    const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
+    const ofRef = candidates.filter((candidate) => candidate.ref === ref);
+    const hook = ofRef.find((candidate) => 'variants' in candidate);
+    if (hook) {
+      const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
+      const undecided = hook.variants.filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
+        decided.platform === variantOf(variant) && holds(decided.digests)));
+      // What Docker picks is checked once when a service names that variant.
+      checks.push(...undecided
+        .filter((variant) => variant || !undecided.some((other) => other && variantOf(other) === variantOf(null)))
+        .map((platform) => ({ ref, platform })));
+      continue;
+    }
+    for (const candidate of ofRef) {
+      if ('indexDigest' in candidate && !holds([candidate.indexDigest, candidate.platformDigest])) {
+        checks.push({ ref, platform: candidate.platform ?? null });
+      }
+    }
   }
   if (checks.length === 0) return;
   const checkedRefs = [...new Set(checks.map(({ ref }) => ref))];
@@ -429,13 +435,12 @@ export function evaluatedDeployCandidateVerification(
   const pullServices = [...new Set(
     evaluatedPullServices && evaluatedPullServices.length > 0
       ? evaluatedPullServices
-      : (candidates ?? []).flatMap((candidate) => candidate.services ?? []),
+      : (candidates ?? []).flatMap((candidate) => ('services' in candidate && candidate.services) || []),
   )];
-  const pullRefs = [...new Map(
-    (candidates ?? [])
-      .filter((candidate) => !candidate.services || candidate.services.length === 0)
-      .map(({ ref, platform }) => [ref, { ref, ...(platform ? { platform } : {}) }]),
-  ).values()];
+  const pullRefs = [...new Map((candidates ?? []).flatMap((candidate) => {
+    const pull = 'variants' in candidate ? candidate.pull : candidate.services?.length ? undefined : candidate;
+    return pull ? [[candidate.ref, { ref: candidate.ref, ...(pull.platform ? { platform: pull.platform } : {}) }] as const] : [];
+  })).values()];
   return { pullServices, pullRefs, ...(verifyPulled ? { verifyPulled } : {}) };
 }
 
