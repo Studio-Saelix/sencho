@@ -8,7 +8,7 @@ import SelfIdentityService from '../SelfIdentityService';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
 import { RecoveryError } from './redaction';
 import { deriveStorageKey, isDockerVolumeName, StorageIdentityStore } from './storageIdentity';
-import { getRecoveryAuthorityId } from './recoveryDb';
+import { getRecoveryAuthorityId, recoveryDb } from './recoveryDb';
 import { HELPER_LABEL_REPOSITORY, RecoveryHelperRunner } from './restic/helperRunner';
 import { RECOVERY_RESERVED_PREFIX } from './reservedNames';
 import { RECOVERY_HELPER_PROBE_PATH } from './restic/helperImage';
@@ -548,6 +548,43 @@ export async function renderStackModel(
     console.warn('[Recovery] Could not render stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
     return 'unrenderable';
   }
+}
+
+/** Set once every saved declaration has been compared with its stack's model. */
+const DECLARATIONS_CHECKED_STATE_KEY = 'recovery_volume_declarations_checked';
+
+/**
+ * Compare the saved volume declarations with the stacks' Compose models, once.
+ * Not every version wrote such a row from a model, so a row counts from here on
+ * only when its stack declares the volume, in any profile. A stack that is not
+ * there or does not render proves nothing: its rows stay, and the next start
+ * checks again. Returns how many rows were removed.
+ */
+export async function checkRecordedVolumeDeclarations(nodeId: number): Promise<number> {
+  const db = recoveryDb();
+  if (db.prepare('SELECT 1 FROM system_state WHERE key = ?').get(DECLARATIONS_CHECKED_STATE_KEY)) return 0;
+  const store = StorageIdentityStore.getInstance();
+  const declarations = store.listVolumeDeclarations();
+  const stackNames = [...new Set(declarations.map((row) => row.stackName))];
+  const models = new Map(await mapLimited(stackNames, RENDER_CONCURRENCY, async (stackName) => (
+    [stackName, await renderStackModel(nodeId, stackName, { allProfiles: true })] as const
+  )));
+  let removed = 0;
+  let settled = true;
+  for (const { storageKey, volumeName, stackName } of declarations) {
+    const model = models.get(stackName);
+    if (!model || model === 'unrenderable') {
+      settled = false;
+    } else if (!Object.values(model.volumes).some((volume) => volume.name === volumeName)) {
+      store.removeDeclaration(storageKey, stackName);
+      removed += 1;
+    }
+  }
+  if (settled) {
+    db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)')
+      .run(DECLARATIONS_CHECKED_STATE_KEY, new Date().toISOString());
+  }
+  return removed;
 }
 
 /** Known stack names on a node, for the dependent resolution. */

@@ -4092,6 +4092,8 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     placed?: false;
     /** True when the stack's own model declares the storage. */
     declared?: true;
+    /** True when a saved row says the stack declares the volume, and Sencho has started since. */
+    savedDeclaration?: true;
     /** True when another stack on the node has a model that does not render. */
     besideBroken?: true;
     read: readonly Account[];
@@ -4133,6 +4135,9 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
     'a volume a stack declares and another project of the same name mounts': { kind: 'volume', stack: true, mountedBy: [OF_ANOTHER_WEB], declared: true, read: EVERYONE, edit: NODE_WIDE },
     'a volume a stack and another project of the same name mount': { kind: 'volume', stack: true, mountedBy: [OF_WEB, OF_ANOTHER_WEB], read: EVERYONE, edit: NODE_WIDE },
     'a volume a container from Compose v1 mounts': { kind: 'volume', stack: true, mountedBy: [BY_COMPOSE_V1], read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume a saved row says a stack declares, and nothing else does': { kind: 'volume', stack: true, mountedBy: [], savedDeclaration: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume a saved row says a stack declares, and another project of the same name mounts': { kind: 'volume', stack: true, mountedBy: [OF_ANOTHER_WEB], savedDeclaration: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume a saved row and the Compose file say a stack declares': { kind: 'volume', stack: true, mountedBy: [], savedDeclaration: true, declared: true, read: EVERYONE, edit: STACK },
     'a directory another project of the same name binds': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], unrecorded: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory another project of the same name binds, with the stack on record': { kind: 'directory', outside: true, stack: true, mountedBy: [OF_ANOTHER_WEB], read: ADMINISTRATOR, edit: ADMINISTRATOR },
     'a directory nothing binds now, with the stack on record from a container': { kind: 'directory', outside: true, stack: true, mountedBy: [], read: ADMINISTRATOR, edit: ADMINISTRATOR },
@@ -4185,8 +4190,12 @@ describe('one access rule for a storage, whichever recovery route is asked', () 
       ownerNodeKey, kind: c.kind === 'volume' ? 'named_volume' : 'bind_root', locator, generationToken: 'g1',
       // A capture records a stack that declares the storage without a service, and
       // the stack of a container with one.
-      dependents: c.stack && !c.unrecorded ? [{ stackName: 'web', serviceName: c.declared ? null : 'app' }] : [],
+      dependents: c.stack && !c.unrecorded ? [{ stackName: 'web', serviceName: c.declared || c.savedDeclaration ? null : 'app' }] : [],
     });
+    if (c.savedDeclaration) {
+      recoveryDbModule.recoveryDb().prepare("DELETE FROM system_state WHERE key = 'recovery_volume_declarations_checked'").run();
+      await service().runBootSequence();
+    }
     const repositoryId = repositories.RecoveryRepositoryStore.getInstance().getActive()!.id;
     const operationId = randomUUID();
     recoveryDbModule.recoveryDb().prepare(`INSERT INTO recovery_operations (id, idempotency_key, kind, storage_id, actor, transport, state, error_class, process_epoch, created_at, updated_at)

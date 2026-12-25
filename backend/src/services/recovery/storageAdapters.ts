@@ -67,8 +67,9 @@ function requiresNodeWideCheck(resolution: DependentResolution): boolean {
  * history and the storage listing ask this, and so do the read and the
  * cancel of a directory's operation. Those two decide a volume's operation from
  * the stacks recorded as declaring it and the ones its overwrite stopped, without
- * Docker, and ask this only when a container is all that ever named a stack
- * (`authorizeOperation` in the recovery routes).
+ * Docker, and ask this only when no stack is recorded as declaring it: a
+ * container, or the overwrite alone, is all that names one (`authorizeOperation`
+ * in the recovery routes).
  *
  * A storage with points that no stack is found using now is detached, and that
  * is asked before the node-wide check: a container no stack owns, a directory

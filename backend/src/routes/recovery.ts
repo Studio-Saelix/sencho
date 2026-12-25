@@ -1659,24 +1659,31 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
   // already recorded, not a decision to change data. A host directory adds the
   // containers that bind it and the cached stack roots that declare it, because
   // a directory several stacks share has no project label to fall back on. So
-  // does a volume for which only containers ever named a stack.
+  // does a volume for which only containers ever named a stack. When only the
+  // overwrite itself names one, the Compose models are read too: nothing else
+  // on record can confirm it.
   // Recorded rows are added (and stale names filtered) by the authorization.
   const recorded = StorageIdentityStore.getInstance().listDependents(storage.storageKey);
   const dependents: StorageDependent[] = [];
   const hasHistoricalPoints = RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey).length > 0;
-  let nodeWide = false;
-  if (storage.kind === 'bind_root' || unconfirmedRowsRemain(recorded, knownStackNames)) {
-    const resolution = await (await adapterForRequest(req, storage)).dependents(storage, { render: false });
-    const target = storageAccessTargetFor({ storageKey: storage.storageKey, resolution, knownStackNames, hasHistoricalPoints });
-    if (target?.detached) return authorizeStorageAccess(req, access, target).allowed;
-    if (target === null) nodeWide = true;
-    else dependents.push(...target.liveDependents);
-  }
   const intent = operation.kind === 'restore' ? RestoreIntentStore.getInstance().getByOperation(operation.id) : null;
   const scope = intent && intent.targetMode === 'staged_overwrite'
     ? overwriteIntentScope(intent, RestoreFenceStore.getInstance())
     : null;
   const fenced: StorageDependent[] = (scope?.stacks ?? []).map((stackName) => ({ stackName, serviceName: null }));
+  const onlyFenced = storage.kind === 'named_volume' && fenced.length > 0
+    && existingDependents(recorded, knownStackNames).length === 0;
+  let nodeWide = false;
+  if (storage.kind === 'bind_root' || onlyFenced || unconfirmedRowsRemain(recorded, knownStackNames)) {
+    const resolution = await (await adapterForRequest(req, storage)).dependents(storage, { render: onlyFenced });
+    const target = storageAccessTargetFor({ storageKey: storage.storageKey, resolution, knownStackNames, hasHistoricalPoints });
+    if (target?.detached) return authorizeStorageAccess(req, access, target).allowed;
+    if (onlyFenced && resolution.current.length === 0) {
+      return authorizeNodeWide(req, hasHistoricalPoints ? 'configure' : access);
+    }
+    if (target === null) nodeWide = true;
+    else dependents.push(...target.liveDependents);
+  }
   // Detached is decided before the fence can ask for the node-wide check: a
   // container no stack owns does not attach the storage. The stacks the overwrite
   // recorded count like the stored rows, only while they still exist.
