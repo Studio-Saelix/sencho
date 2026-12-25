@@ -41,8 +41,9 @@ const hasDocker = (() => {
   }
 })();
 const RUN = `rnm${process.pid.toString(36)}`;
-const V1 = 'busybox:1.36.1';
-const V2 = 'busybox:1.36.0';
+/** From a mirror: applying a commit asks the registry, and Docker Hub allows an address 100 requests an hour. */
+const V1 = 'mirror.gcr.io/library/busybox:1.36.1';
+const V2 = 'mirror.gcr.io/library/busybox:1.36.0';
 /**
  * What a version runs is in its image: a deploy after a save captures the saved
  * files, so a command in them would not come back.
@@ -111,14 +112,16 @@ function specialSequences(): Sequence[] {
       { git: false, steps: [save(first, 'v1'), DEPLOY, DEPLOY, HAND, save('hand', 'v1'), FORGET, ROLLBACK, { stop: 'hand' }, ROLLBACK] },
     );
   }
-  const a = [commit('a', 'v1', true), { stop: 'a' } as Step, commit('b', 'v2', true)];
+  const a: Step[] = [commit('a', 'v1', true), commit('b', 'v2', true), { stop: 'a' }];
+  // The commit cannot start `b` while `a` holds the port; the second deploy keeps its recovery point.
+  const port = [...a, LABEL];
   const again: Step[] = [{ damage: 'a' }, ROLLBACK, { repair: 'a' }, ROLLBACK];
   const edited = [save('a', 'v1'), DEPLOY, save('b', 'v2')];
   all.push(
     { git: true, extra: 'restart policy', steps: [...a, ...again] },
-    { git: true, extra: 'port and restart', steps: [...a, ...again] },
-    { git: true, extra: 'port and restart', steps: [...a, save('a', 'v1'), ROLLBACK] },
-    { git: true, extra: 'port and restart', steps: [...a, save('c', 'v2'), ROLLBACK] },
+    { git: true, extra: 'port and restart', steps: [...port, ...again] },
+    { git: true, extra: 'port and restart', steps: [...port, save('a', 'v1'), ROLLBACK] },
+    { git: true, extra: 'port and restart', steps: [...port, save('c', 'v2'), ROLLBACK] },
     { git: true, extra: 'fixed name', steps: [commit('a', 'v1', true), commit('b', 'v2', true), save('a', 'v1'), ROLLBACK] },
     { git: false, steps: [save('a', 'v1'), DEPLOY, DEPLOY, save('b', 'v2'), LABEL, save('c', 'v1'), ROLLBACK] },
     { git: false, steps: [...edited, UPDATE, ROLLBACK] },
@@ -335,6 +338,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const { body } = await request();
       const after = await this.containers();
       const answer = JSON.stringify(body);
+      expect(body.registryPreflightBlocked, `the registry did not answer: ${answer}`).toBeUndefined();
       this.remember(project);
       const nameless = !before.some((c) => c.project === project);
       this.expectKept(before, after, (c) => c.project === project || (nameless && (c.project === this.name || (this.extra === 'fixed name' && c.service === 'web'))), answer);
