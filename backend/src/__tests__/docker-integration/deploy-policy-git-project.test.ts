@@ -251,6 +251,9 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     const rows = store.getDb().prepare('SELECT image_ref FROM vulnerability_scans WHERE stack_context = ?').all(stack);
     expect(rows).toEqual([{ image_ref: `(image of service web in stack ${stack})` }]);
     expect(store.getLatestScanByDigestForNode(DIGEST, nodeId, 'vuln', 'linux/amd64')?.image_ref ?? '').not.toContain('(');
+    expect(Object.keys(store.getImageScanSummaries(nodeId)).join()).not.toContain('(');
+    // The cleanup finds the image by the digest the row keeps.
+    expect(store.getScanDigests(nodeId, `(image of service web in stack ${stack})`)).toEqual([DIGEST]);
   });
 
   it('honors a suppression made from the scan stored under a service name', async () => {
