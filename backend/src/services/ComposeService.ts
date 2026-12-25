@@ -3631,8 +3631,9 @@ export class ComposeService {
    * content, and callers record and show the message. For a captured project
    * from Git it names none, because Compose reads the copy without the rules a
    * stack from Git has, and a file outside the repository can name them. For a
-   * decrypted copy or a prepared invocation it names none either, and a platform
-   * that is not a known name is a failure that does not repeat it.
+   * decrypted copy or a prepared invocation it names none either. For those and
+   * for every project from Git, a platform that is not a known name is a failure
+   * that does not repeat it.
    */
   public async projectPlatforms(stackName: string, source?: ProjectPlatformSource): Promise<ProjectPlatforms> {
     const captured = source && 'project' in source ? source.project : undefined;
@@ -3643,6 +3644,7 @@ export class ComposeService {
     const invocation = source && 'project' in source && source.invocation
       ? { ...source.invocation, meshEnabled: false }
       : null;
+    const fromGit = await isGitProject(stackName, this.nodeId);
     let model: {
       name?: string;
       services?: Record<string, { platform?: string; image?: string } | null>;
@@ -3676,7 +3678,7 @@ export class ComposeService {
       if (prepared) await assertComposeInputsWithinExpansionLimits({ cwd: dir, invocation: args });
       model = JSON.parse(await this.captureCompose(args, dir, 20_000, env ?? undefined));
     } catch (error) {
-      const missing = overlayDir || prepared || (captured && await isGitProject(stackName, this.nodeId))
+      const missing = overlayDir || prepared || (captured && fromGit)
         ? []
         : parseMissingRequiredVars(getErrorMessage(error, ''));
       throw new Error(missing.length > 0
@@ -3689,7 +3691,7 @@ export class ComposeService {
     const fallback = model[PLATFORM_LAYER_KEY];
     if (typeof fallback !== 'string') throw new Error('the default platform of the project could not be read');
     const services = Object.entries(model.services ?? {});
-    if ((overlayDir || prepared)
+    if ((overlayDir || prepared || fromGit)
       && [fallback, ...services.map(([, service]) => service?.platform)].some((value) => value && !isKnownPlatform(value))) {
       throw new Error('the project names a platform Sencho does not know');
     }

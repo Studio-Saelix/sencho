@@ -214,6 +214,20 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       }
     });
 
+    it.each(['the stack folder', 'a rollback point'])('is not repeated when a project from Git in %s names no known platform', async (where) => {
+      const { DatabaseService } = await import('../../services/DatabaseService');
+      const compose = await composeService();
+      write('compose.yaml', web('platform: ${VALUE}'));
+      write('.env', 'VALUE=other-text\n');
+      const project = { dir: path.join(base, stack), assertInputs: async () => undefined };
+      const read = () => compose.projectPlatforms(stack, where === 'a rollback point' ? { project: project as never, invocation: null } : undefined);
+      expect((await read()).services[0].platform).toBe('other-text');
+      vi.spyOn(DatabaseService.getInstance(), 'getGitSource').mockReturnValue({} as never);
+      await expect(read()).rejects.toThrow(/^the project names a platform Sencho does not know$/);
+      write('.env', 'VALUE=linux/arm64\n');
+      expect((await read()).services[0].platform).toBe('linux/arm64');
+    });
+
     it('is read for new content with the files the stack folder keeps', async () => {
       const compose = await composeService();
       const read = async () => (await compose.projectPlatformsForContent(stack, web())).services;
