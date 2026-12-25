@@ -676,7 +676,11 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
         if (sendIfDockerEndpointProtected(res, error)) return;
         if (sendIfSecretVolumeProtected(res, error)) return;
         console.error('[Blueprints] apply-local error:', sanitizeForLog(getErrorMessage(error, 'apply failed')));
-        res.status(500).json({ error: getErrorMessage(error, 'Blueprint apply failed') });
+        res.status(500).json({
+            error: getErrorMessage(error, 'Blueprint apply failed'),
+            // Tells the hub that the automatic rollback of this apply worked.
+            ...(BlueprintService.restoredPreviousVersion(error) ? { previousVersionRestored: true } : {}),
+        });
     }
 });
 

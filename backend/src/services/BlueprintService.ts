@@ -395,6 +395,7 @@ export class BlueprintService {
             },
             auditPath: `/api/blueprints/${blueprint.id}/enforce-reapply`,
             digestPins,
+            driftRepair: true,
         });
     }
 
@@ -416,6 +417,9 @@ export class BlueprintService {
      * generation that state belongs to, because a remote node cannot resolve a
      * hub-owned GitOps application itself. Both travel to the remote in the
      * apply-local request so the capture happens where the files are.
+     *
+     * `driftRepair` deploys again the version the node already has, so a note
+     * about its failed automatic rollback stays true and stays on the row.
      */
     async deployAuthorizedMaterialization(args: {
         blueprint: Blueprint;
@@ -427,6 +431,7 @@ export class BlueprintService {
         digestPins?: DigestPinsMap;
         captureRecovery?: boolean;
         recoveryBinding?: GitOpsRecoveryCapture;
+        driftRepair?: boolean;
     }): Promise<DeployOutcome> {
         const manageLock = !args.lockHeld;
         if (manageLock && !this.acquireLock(args.blueprint.id, args.node.id)) {
@@ -476,7 +481,7 @@ export class BlueprintService {
                 last_drift_at: null,
                 drift_summary: null,
                 last_error: null,
-            });
+            }, args.driftRepair !== true);
             await freezeInlineRevisionAfterDeploy({
                 blueprintId: args.blueprint.id,
                 nodeId: args.node.id,
@@ -492,7 +497,8 @@ export class BlueprintService {
             const message = refusal
                 ? appendRegistryDeliveryCode(BlueprintService.formatError(err), refusal.code)
                 : BlueprintService.formatError(err);
-            this.setStatus(args.blueprint.id, args.node.id, 'failed', 'deploy_fail', { last_error: message });
+            this.setStatus(args.blueprint.id, args.node.id, 'failed', 'deploy_fail', { last_error: message },
+                BlueprintService.restoredPreviousVersion(err));
             return { status: 'failed', error: message, code: refusal?.code };
         } finally {
             if (manageLock) {
@@ -599,7 +605,10 @@ export class BlueprintService {
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {
-            throw new Error(`blueprint apply: HTTP ${res.status} ${BlueprintService.extractApiError(res.data)}`);
+            const error = new Error(`blueprint apply: HTTP ${res.status} ${BlueprintService.extractApiError(res.data)}`);
+            throw BlueprintService.restoredPreviousVersion(res.data)
+                ? Object.assign(error, { previousVersionRestored: true })
+                : error;
         }
     }
 
@@ -622,12 +631,13 @@ export class BlueprintService {
             drift_summary: string | null;
             last_error: string | null;
         }> = {},
+        endsRollbackNote = false,
     ): BlueprintDeployment {
         return commitBlueprintDeploymentCause(cause, blueprintId, nodeId, {
             status,
             last_checked_at: Date.now(),
             ...extras,
-        }, null);
+        }, null, endsRollbackNote);
     }
 
     /**
@@ -940,7 +950,7 @@ export class BlueprintService {
                 last_drift_at: null,
                 drift_summary: null,
                 last_error: null,
-            });
+            }, true);
             await freezeInlineRevisionAfterDeploy({
                 blueprintId: blueprint.id,
                 nodeId: node.id,
@@ -1854,6 +1864,7 @@ export class BlueprintService {
                                         );
                                 },
                             );
+                            if (recovered && err instanceof Error) Object.assign(err, { previousVersionRestored: true });
                             // The compose file this apply found is not the
                             // one a taken-up point has just put back.
                             if (recovered && tookUpUnstarted) previousComposeContent = null;
@@ -2173,6 +2184,11 @@ export class BlueprintService {
         }
         if (err instanceof Error) return err.message;
         return String(err);
+    }
+
+    /** Whether a failed apply, or a node's answer to one, says its automatic rollback worked. */
+    static restoredPreviousVersion(failure: unknown): boolean {
+        return (failure as { previousVersionRestored?: unknown } | null | undefined)?.previousVersionRestored === true;
     }
 
     static extractApiError(body: unknown): string {

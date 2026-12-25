@@ -13,6 +13,8 @@ import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import { emptyTargetRow, GitOpsStore } from '../services/gitops/store';
+import { noteRollbackOnDeployment } from '../services/gitops/blueprintDeploymentProducers';
+import { rollbackNote } from '../helpers/rollbackNote';
 import { blankInlineApplication } from '../services/gitops/blueprintProducers';
 import { resolveRuntimeRepairBinding } from '../services/gitops/runtimeRepairBinding';
 import { projectApplication } from '../services/gitops/derive';
@@ -1748,5 +1750,87 @@ describe('the Inline content path', () => {
       expect.anything(),
       expect.anything(),
     );
+  });
+});
+
+describe('the note about a failed automatic rollback outlives the drift around it', () => {
+  const NOTE = rollbackNote({ code: 'STACK_BUSY' }, true);
+  const health = (kind: 'running' | 'not_running') => vi
+    .spyOn(BlueprintService.getInstance() as unknown as { containerHealth: () => Promise<unknown> }, 'containerHealth')
+    .mockResolvedValue(kind === 'running' ? { kind } : { kind, detail: 'container "/web" is restarting' });
+
+  async function seedNoted(mode: 'observe' | 'suggest' | 'enforce', lastError: string | null = null) {
+    const node = seedNode();
+    const blueprint = seedBlueprint(node, mode);
+    const seeded = await seedDeployedGitManaged({ blueprint, node, compose: COMPOSE });
+    DatabaseService.getInstance().upsertDeployment({
+      blueprint_id: blueprint.id, node_id: node.id, status: 'active',
+      applied_revision: blueprint.revision, last_deployed_at: Date.now(), last_error: lastError,
+    });
+    noteRollbackOnDeployment(blueprint.id, node.id, NOTE);
+    stubMatchedRuntime(blueprint, seeded.generationId, seeded.artifactSetId, seeded.rolloutGenerationId);
+    const { NotificationService } = await import('../services/NotificationService');
+    const alert = vi.spyOn(NotificationService.getInstance(), 'dispatchAlert').mockResolvedValue({ persisted: true });
+    return { node, blueprint, alert, row: () => deploymentOf(blueprint, node) };
+  }
+
+  it.each(['observe', 'suggest'] as const)('in %s, while the version restarts and once it runs again', async (mode) => {
+    const { node, blueprint, row } = await seedNoted(mode);
+    health('not_running');
+    await tick(blueprint, node);
+    expect(row()).toMatchObject({ status: 'drifted', last_error: NOTE });
+    health('running');
+    await tick(blueprint, node);
+    expect(row()).toMatchObject({ status: 'active', drift_summary: null, last_error: NOTE });
+  });
+
+  it('in Enforce, when the repair is refused, which is reported once and without the note', async () => {
+    const { node, blueprint, alert, row } = await seedNoted('enforce');
+    vi.spyOn(BlueprintService.getInstance(), 'reapplyAuthorizedMaterialization')
+      .mockResolvedValue({ status: 'failed', error: 'the node is busy' });
+    health('not_running');
+    await tick(blueprint, node);
+    await tick(blueprint, node);
+    expect(row()).toMatchObject({ status: 'drifted', last_error: `the node is busy\n${NOTE}` });
+    expect(alert.mock.calls.map((call) => call[2])).toEqual([expect.stringMatching(/failed: the node is busy$/)]);
+    health('running');
+    await tick(blueprint, node);
+    expect(row()).toMatchObject({ status: 'active', last_error: NOTE });
+  });
+
+  it('in Enforce, when the repair starts the same version again', async () => {
+    const { node, blueprint, row } = await seedNoted('enforce');
+    const apply = vi.spyOn(BlueprintService.getInstance(), 'applyLocalUnderLock').mockResolvedValue({ ran: true });
+    health('not_running');
+    await tick(blueprint, node);
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(row()).toMatchObject({ status: 'active', last_error: NOTE });
+    health('running');
+    await tick(blueprint, node);
+    expect(row()).toMatchObject({ status: 'active', last_error: NOTE });
+  });
+
+  it('in Enforce, when the repair fails in the deploy, which is reported without the note', async () => {
+    const { node, blueprint, alert, row } = await seedNoted('enforce');
+    vi.spyOn(BlueprintService.getInstance(), 'applyLocalUnderLock').mockRejectedValue(new Error('port is already allocated'));
+    health('not_running');
+    await tick(blueprint, node);
+    expect(row()).toMatchObject({ status: 'failed', last_error: `port is already allocated\n${NOTE}` });
+    expect(alert.mock.calls.map((call) => call[2])).toEqual([expect.stringMatching(/failed: port is already allocated$/)]);
+  });
+
+  it('when a name conflict is found and cleared, and when an eviction is reversed', async () => {
+    const { node, blueprint, row } = await seedNoted('observe', 'A stack with this name exists.');
+    const db = DatabaseService.getInstance();
+    const key = { blueprint_id: blueprint.id, node_id: node.id };
+    db.upsertDeployment({ ...key, status: 'name_conflict' });
+    vi.spyOn(BlueprintService.getInstance() as unknown as { hasNameConflict: () => Promise<boolean> }, 'hasNameConflict')
+      .mockResolvedValue(false);
+    await BlueprintService.getInstance().recheckNameConflict(blueprint, node);
+    expect(row()).toMatchObject({ status: 'pending', last_error: NOTE });
+    db.upsertDeployment({ ...key, status: 'evict_blocked' });
+    const { applyClearReversedEvict } = await import('../services/blueprintPreviewProjection');
+    applyClearReversedEvict(blueprint.id, node.id);
+    expect(row()).toMatchObject({ status: 'active', last_error: NOTE });
   });
 });

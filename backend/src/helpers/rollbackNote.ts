@@ -109,3 +109,10 @@ export function withRollbackNote(text: string | null, note: string): string {
   const rest = withoutRollbackNote(text);
   return rest ? `${rest}\n${note}` : note;
 }
+
+/** `text` with the note `previous` ends with, unless `text` has one of its own. */
+export function keepRollbackNote(text: string | null, previous: string | null | undefined): string | null {
+  if (text && NOTE_LINE.test(text)) return text;
+  const note = previous?.match(NOTE_LINE)?.[0].trim();
+  return note ? withRollbackNote(text, note) : text;
+}

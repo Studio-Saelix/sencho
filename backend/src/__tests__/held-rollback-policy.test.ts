@@ -628,6 +628,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     imageId: string,
     up: () => Promise<unknown> = async () => ({ mutatedByCompose: true }),
     contentPath: string | null = null,
+    earlier: { note: string; refusedBeforeStart?: boolean } | null = null,
   ) {
     const { BlueprintService } = await import('../services/BlueprintService');
     const { FileSystemService } = await import('../services/FileSystemService');
@@ -648,11 +649,14 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     ) as never);
     const proto = Object.getPrototypeOf(m.compose) as typeof m.compose;
     vi.spyOn(proto, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, context) => {
-      context?.beforeUp?.();
+      if (!earlier?.refusedBeforeStart) context?.beforeUp?.();
       throw new Error(CRASHED);
     });
     const upPrevious = vi.spyOn(proto, 'composeUpWithRecoveryOverride').mockImplementation(up as never);
     const target = where === 'this node' ? nodeId : await proxyNode();
+    if (earlier) {
+      m.db.upsertDeployment({ blueprint_id: blueprint.id, node_id: target, status: 'active', last_error: earlier.note });
+    }
     const outcome = await BlueprintService.getInstance().deployAuthorizedMaterialization({
       blueprint, node: m.db.getNode(target)!, composeContent: 'services:\n  web:\n    image: web:next\n',
       marker, auditPath: '/api/blueprints/1/rollout/app-1', captureRecovery: true,
@@ -700,6 +704,28 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     expect(outcome.error).toMatch(/Check container logs for details\.$/);
     expect(row?.last_error).toBe(outcome.error);
     expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  describe('over the note of an earlier rollback that failed', () => {
+    const note = 'The automatic rollback failed: another operation was running on the stack. It did not restore the previous version.';
+
+    it('keeps it when the deploy was refused before it started anything', async () => {
+      const { outcome, row } = await crashOver(PASSING, undefined, null, { note, refusedBeforeStart: true });
+      expect(outcome.error).not.toContain('automatic rollback');
+      expect(row?.last_error).toBe(`${outcome.error}\n${note}`);
+    });
+
+    it('replaces it when the rollback of this deploy fails too', async () => {
+      const { outcome, row } = await crashOver(BLOCKED, undefined, null, { note });
+      expect(outcome.error).toContain('Policy "no-criticals" blocked rollback');
+      expect(row?.last_error).toBe(outcome.error);
+    });
+
+    it('drops it when the rollback of this deploy works', async () => {
+      const { outcome, row } = await crashOver(PASSING, undefined, null, { note });
+      expect(outcome.error).toMatch(/Check container logs for details\.$/);
+      expect(row?.last_error).toBe(outcome.error);
+    });
   });
 
   it('quotes nothing of a rollback that Compose failed, and does not claim to know what runs', async () => {

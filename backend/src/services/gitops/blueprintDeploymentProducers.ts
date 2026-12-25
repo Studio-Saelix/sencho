@@ -23,7 +23,7 @@ import { newGitOpsId } from './directApplication';
 import type { Blueprint } from '../DatabaseService';
 import type { GitOpsGenerationRow, GitOpsIntentRevisionRow } from './types';
 import { sanitizeForLog } from '../../utils/safeLog';
-import { withRollbackNote, withoutRollbackNote } from '../../helpers/rollbackNote';
+import { keepRollbackNote, withRollbackNote, withoutRollbackNote } from '../../helpers/rollbackNote';
 
 /** Why a deployment row moved. */
 export type BlueprintDeploymentCause =
@@ -78,6 +78,11 @@ type DeploymentFields = Omit<Parameters<DatabaseService['upsertDeployment']>[0],
  * The write happens either way. Recording is skipped when the effective status
  * did not move, so a reconciler tick that re-asserts a state it already
  * reported does not append a second event describing the same fact.
+ *
+ * `last_error` is the text of this cause alone. The note about an automatic
+ * rollback that failed stays under it, because a drift that clears or an
+ * attempt that fails puts no version back. `endsRollbackNote` is for the causes
+ * that do: a new version was deployed, or the previous one was restored.
  */
 export function commitBlueprintDeploymentCause(
   cause: BlueprintDeploymentCause,
@@ -85,12 +90,20 @@ export function commitBlueprintDeploymentCause(
   nodeId: number,
   fields: DeploymentFields,
   actor: string | null,
+  endsRollbackNote = false,
 ): BlueprintDeployment {
   const db = DatabaseService.getInstance();
 
   return db.getDb().transaction(() => {
     const previous = db.getDeployment(blueprintId, nodeId);
-    const deployment = db.upsertDeployment({ blueprint_id: blueprintId, node_id: nodeId, ...fields });
+    const deployment = db.upsertDeployment({
+      blueprint_id: blueprintId,
+      node_id: nodeId,
+      ...fields,
+      ...(fields.last_error !== undefined && !endsRollbackNote
+        ? { last_error: keepRollbackNote(fields.last_error, previous?.last_error) }
+        : {}),
+    });
     const statusMoved = previous?.status !== deployment.status;
 
     try {

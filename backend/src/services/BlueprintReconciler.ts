@@ -9,6 +9,7 @@ import { BlueprintAnalyzer } from './BlueprintAnalyzer';
 import { NodeLabelService } from './NodeLabelService';
 import { NotificationService } from './NotificationService';
 import { sanitizeForLog } from '../utils/safeLog';
+import { withoutRollbackNote } from '../helpers/rollbackNote';
 import {
     type ConfirmableActionRef,
     type PreviewAction,
@@ -1508,9 +1509,12 @@ export class BlueprintReconciler {
         // gets and it has to name the directory in the way. When the row is
         // still `correcting` nothing was written, so the row's `last_error` is
         // the *previous* failure and the outcome is the only honest source.
+        // A note about an earlier automatic rollback stays on the row and is no
+        // part of this failure, so it is neither reported nor compared.
+        const rowError = withoutRollbackNote(row?.last_error ?? null);
         const message = stranded
             ? outcome.error ?? 'unknown error'
-            : row?.last_error ?? outcome.error ?? 'unknown error';
+            : rowError ?? outcome.error ?? 'unknown error';
         if (stranded) {
             // Neither `last_drift_at` nor `last_error` is restamped by a
             // deferral. The timestamp answers when this drift episode began, and
@@ -1526,13 +1530,13 @@ export class BlueprintReconciler {
             }, null);
         }
         const nowStatus = stranded ? 'drifted' : row?.status;
-        const nowError = stranded && !deferred ? message : row?.last_error;
+        const nowError = stranded ? message : rowError;
         if (deferred) return null;
         // A row that converged while the repair was in flight has no drift left
         // for this failure to be about, so reporting it would page the operator
         // over a target that is already healthy.
         if (nowStatus === 'active') return null;
-        const isNew = nowStatus !== before?.status || nowError !== before?.last_error;
+        const isNew = nowStatus !== before?.status || nowError !== withoutRollbackNote(before?.last_error ?? null);
         return isNew ? message : null;
     }
 
@@ -1684,7 +1688,8 @@ export class BlueprintReconciler {
             // Cleared with the drift, like the deploy acknowledgement clears it.
             // Left behind, it would keep naming a failure that has since been
             // repaired, and a failure that recurs after this would be read as one
-            // already reported.
+            // already reported. The note about a failed automatic rollback is not
+            // about the drift, so the write below keeps it.
             last_error: null,
         }, null);
     }
