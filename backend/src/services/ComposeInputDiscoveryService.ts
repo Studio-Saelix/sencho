@@ -345,6 +345,7 @@ export class ComposeInputDiscoveryService {
         submodules: string[],
         contextInputs: DeclaredInput[],
         dockerfileInputs: DeclaredInput[],
+        dockerfileServices: ReadonlySet<string>,
         refusals: RefusalInfo[],
     ): Promise<{ plans: ContextCopyPlan[]; entries: ComposeInputEntry[] }> {
         const { bounds, syncEnv } = params;
@@ -417,13 +418,20 @@ export class ComposeInputDiscoveryService {
             }
             // Docker's ignore selection: the context-root .dockerignore applies
             // by default; a Dockerfile-specific ignore file named
-            // `<DockerfileName>.dockerignore` next to the dockerfile takes
-            // precedence when present, and the root one is then not consulted.
-            // The one that applies must be usable: a context planned without
-            // it would hold files the author excludes.
+            // `<DockerfileName>.dockerignore` next to the dockerfile, in the
+            // context or not, takes precedence when present, and the root one
+            // is then not consulted. The one that applies must be usable: a
+            // context planned without it would hold files the author excludes.
             const inContextRoot = (rel: string): string => (sourceRoot ? `${sourceRoot}/${rel}` : rel);
             const ignoreRels = [inContextRoot('.dockerignore')];
-            if (dockerfileRel !== null && !dockerfileOutsideContext) ignoreRels.unshift(`${dockerfileRel}.dockerignore`);
+            let ignoredFor = dockerfileRel;
+            // Docker looks for these two names when no file of the project
+            // says which Dockerfile the service has.
+            if (isPrimaryContext && !dockerfileServices.has(input.service ?? '')) {
+                const names = ['Dockerfile', 'dockerfile'].map(inContextRoot);
+                ignoredFor = names.find((rel) => tree.lookup(rel, { followLast: true }).kind !== 'missing') ?? names[0];
+            }
+            if (ignoredFor !== null) ignoreRels.unshift(`${ignoredFor}.dockerignore`);
             let matcher: DockerIgnoreMatcher | null = null;
             let dockerignoreRel: string | null = null;
             let ignoreRefusal: RefusalInfo | null = null;
@@ -455,14 +463,15 @@ export class ComposeInputDiscoveryService {
             // than materialize a context that silently lacks it. A submodule
             // excluded by the context's dockerignore is excluded by the
             // author's build too, so it is not a refusal.
-            const owner = submoduleOwner(sourceRoot, submodules);
+            // Folder links are followed first: a submodule is named by its own path.
+            const contextPath = contextDir.path;
+            const owner = submoduleOwner(contextPath, submodules);
             if (owner !== undefined) {
                 refusals.push(this.refusal(sourceRoot, 'submodule', `Build context ${sourceRoot} is inside Git submodule ${owner}; submodule contents are not fetched`, true));
                 continue;
             }
             const submoduleInContext = submodules.find((s) => {
-                if (s === sourceRoot) return false;
-                const rel = sourceRoot ? (s.startsWith(`${sourceRoot}/`) ? s.slice(sourceRoot.length + 1) : null) : s;
+                const rel = contextPath ? (s.startsWith(`${contextPath}/`) ? s.slice(contextPath.length + 1) : null) : s;
                 if (rel === null) return false;
                 // The walk prunes a directory subtree when any ancestor (or
                 // the directory itself) matches; mirror that for the submodule
@@ -492,25 +501,34 @@ export class ComposeInputDiscoveryService {
                     refusals.push(this.refusal(dockerfileRel, 'out-of-bounds', `Dockerfile ${dockerfileRel} cannot be reproduced in the stack layout`, true));
                     continue;
                 }
-                const dfClassified = await this.classifyPath(tree, dockerfileRel!, bounds);
-                if (!dfClassified.ok) {
-                    refusals.push(dfClassified.refusal);
+                // Its own ignore file goes with it, so a build on the node picks the same one.
+                const besideDockerfile = dockerignoreRel === `${dockerfileRel}.dockerignore` ? ['', '.dockerignore'] : [''];
+                let outsideRefusal: RefusalInfo | null = null;
+                for (const suffix of besideDockerfile) {
+                    const classified = await this.classifyPath(tree, `${dockerfileRel}${suffix}`, bounds);
+                    if (!classified.ok) {
+                        outsideRefusal = classified.refusal;
+                        break;
+                    }
+                    entries.push({
+                        sourcePath: `${dockerfileRel}${suffix}`,
+                        materializedPath: `${dfMaterialized}${suffix}`,
+                        role: 'dockerfile',
+                        dependencyKind: 'dockerfile',
+                        ownership: 'managed',
+                        provenance: 'fetch',
+                        sensitivity: 'medium',
+                        contentSha256: classified.contentSha256,
+                        sizeBytes: classified.sizeBytes,
+                        state: 'present',
+                        deletionAuthority: 'sencho',
+                        note: `${suffix ? 'Ignore file of a Dockerfile' : 'Dockerfile'} outside the build context; materialized at its stack-relative path`,
+                    });
+                }
+                if (outsideRefusal) {
+                    refusals.push(outsideRefusal);
                     continue;
                 }
-                entries.push({
-                    sourcePath: dockerfileRel,
-                    materializedPath: dfMaterialized,
-                    role: 'dockerfile',
-                    dependencyKind: 'dockerfile',
-                    ownership: 'managed',
-                    provenance: 'fetch',
-                    sensitivity: 'medium',
-                    contentSha256: dfClassified.contentSha256,
-                    sizeBytes: dfClassified.sizeBytes,
-                    state: 'present',
-                    deletionAuthority: 'sencho',
-                    note: 'Dockerfile outside the build context; materialized at its stack-relative path',
-                });
             }
 
             // Walk the context subtree: filtered bytes, ignored count, LFS and
@@ -728,9 +746,12 @@ export class ComposeInputDiscoveryService {
         if (parsed.dynamic.some(({ kind }) => kind === 'include' || kind === 'extends')) {
             return refused('An include or extends path holds a variable; write the path out');
         }
-        for (const { kind, sourcePath, baseDir, fromFile } of parsed.inputs) {
-            if (kind === 'include-env' && sourcePath !== null && !tree.keeps(sourcePath)) {
-                return refused(`include env_file in ${fromFile} is not a file of the repository`);
+        for (const input of parsed.inputs) {
+            const { kind, sourcePath, baseDir, fromFile } = input;
+            // The .env directly in the stack folder is the stack's own, whatever it links to.
+            const isEnv = kind === 'include-env' || (kind === 'interpolation-env' && sourcePath !== '.env');
+            if (isEnv && sourcePath !== null && !tree.keeps(sourcePath)) {
+                return refused(`${declarationLabel(input)} is not a file of the repository`);
             }
             if (kind !== 'include' && kind !== 'extends') continue;
             if (sourcePath !== null && isUrl(sourcePath)) return refused(`An ${kind} path in ${fromFile} is a URL; remote files are not fetched`);
@@ -977,7 +998,8 @@ export class ComposeInputDiscoveryService {
             // Submodule containment check. An OPTIONAL env_file inside a
             // submodule is absent at deploy time and compose skips it, so it
             // is recorded as unmanaged like any other missing optional file.
-            const inSubmodule = submoduleOwner(sourcePath, submodules) ?? null;
+            const located = tree.lookup(sourcePath, { followLast: false });
+            const inSubmodule = submoduleOwner('path' in located ? located.path : sourcePath, submodules) ?? null;
             if (inSubmodule !== null) {
                 if (input.required === false) {
                     inputs.push(this.optionalEnvUnmanaged(input, sourcePath, 'Optional env file inside a Git submodule; compose skips it at deploy time'));
@@ -1105,7 +1127,7 @@ export class ComposeInputDiscoveryService {
         // Build contexts.
         const contextInputs = parsed.inputs.filter((i) => (i.kind === 'build-context' || i.kind === 'build-additional-context') && i.baseDir !== 'host');
         const dockerfileInputs = parsed.inputs.filter((i) => i.kind === 'dockerfile' && i.baseDir !== 'host');
-        const { plans, entries: contextEntries } = await this.planBuildContexts(params, tree, submodules, contextInputs, dockerfileInputs, refusals);
+        const { plans, entries: contextEntries } = await this.planBuildContexts(params, tree, submodules, contextInputs, dockerfileInputs, parsed.dockerfileServices, refusals);
         inputs.push(...contextEntries);
 
         // Sync env entry (stack-root .env) is recorded by the caller (it knows

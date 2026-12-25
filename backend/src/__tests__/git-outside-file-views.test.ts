@@ -664,6 +664,81 @@ describe('the views of a stack that names files outside the repository', () => {
         expect(logged.join('\n')).not.toMatch(OUTSIDE_TEXT);
     });
 
+    describe('the env editor', () => {
+        const LINKED = compose(['env_file: [ shared/app.env, ./own.env ]']);
+        const models = { labels: {}, ownLabels: {}, environment: { OWN_FILE: '1' }, ownEnvironment: { OWN_FILE: '1' } };
+        const beside = (name: string) => path.join(process.env.COMPOSE_DIR!, `shared-of-${name}`);
+        /** A stack with an env_file and its .env behind links to a folder next to it. */
+        const putLinked = (content = LINKED) => async (name: string) => {
+            await write(name, content, models);
+            await fsp.mkdir(beside(name));
+            await fsp.writeFile(path.join(beside(name), 'app.env'), 'BESIDE=1\n');
+            await fsp.writeFile(path.join(beside(name), 'project.env'), 'PROJECT=1\n');
+            await fsp.symlink(beside(name), path.join(stackDir(name), 'shared'));
+            await fsp.symlink(path.join(beside(name), 'project.env'), path.join(stackDir(name), '.env'));
+        };
+        const send = (method: 'get' | 'put', route: string) => request(app)[method](route)
+            .set('Authorization', `Bearer ${signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`);
+        const envFiles = async (name: string) => ((await send('get', `/api/stacks/${name}/envs`)).body as { envFiles: string[] }).envFiles;
+        const secrets = async () => (await import('../services/SecretsService')).SecretsService.getInstance();
+
+        it('offers the files of the stack folder, and its .env wherever it leads', async () => {
+            const name = await gitStack(putLinked());
+            const [linked, own, dotenv] = ['shared/app.env', 'own.env', '.env'].map((file) => path.join(stackDir(name), file));
+            const route = `/api/stacks/${name}/env`;
+            expect(await envFiles(name)).toEqual([own, dotenv]);
+            expect((await send('get', route)).text).toBe('OWN_FILE=1\n');
+            expect((await send('get', route).query({ file: dotenv })).text).toBe('PROJECT=1\n');
+
+            expect((await send('get', route).query({ file: linked })).status).toBe(400);
+            expect((await send('put', route).query({ file: linked }).send({ content: 'NEW=1\n' })).status).toBe(400);
+            expect((await send('put', route).send({ content: 'NEW=1\n' })).status).toBe(200);
+            expect(await fsp.readFile(own, 'utf8')).toBe('NEW=1\n');
+            expect(await fsp.readFile(linked, 'utf8')).toBe('BESIDE=1\n');
+        });
+
+        it('starts a new .env when the only env file is not one of the stack', async () => {
+            const name = await gitStack(async (stackName) => {
+                await putLinked(compose(['env_file: shared/app.env']))(stackName);
+                await fsp.rm(path.join(stackDir(stackName), '.env'));
+            });
+            const res = await send('get', `/api/stacks/${name}/env`);
+            expect([res.status, res.text, res.headers['x-env-exists']]).toEqual([200, '', 'false']);
+        });
+
+        /** Push a secret to an env file of the stack, as the preview showed it. */
+        async function push(stackName: string, envFileBasename: string): Promise<string> {
+            const service = await secrets();
+            const { id } = service.create({ name: `push-${stackName}-${envFileBasename}`, kv: { PUSHED: '1' }, user: TEST_USERNAME });
+            const selector = { type: 'nodes' as const, ids: [nodeId] };
+            const plan = await service.previewPushDiff(id, selector, stackName, envFileBasename);
+            const { results } = await service.executePush(id, {
+                selector, stackName, envFileBasename, expectedVersion: plan.version, user: TEST_USERNAME,
+                expectedTargets: plan.targets.map((target) => ({ nodeId: target.nodeId, fingerprint: target.fingerprint })),
+            });
+            return results[0].status;
+        }
+
+        it('gives the same files to an import and a push of secrets', async () => {
+            const name = await gitStack(putLinked());
+            expect((await (await secrets()).readImportOverlay(nodeId, name, 'own.env')).kv).toEqual({ OWN_FILE: '1' });
+            await expect((await secrets()).readImportOverlay(nodeId, name, 'app.env')).rejects.toThrow("env file 'app.env' not found");
+            expect(await push(name, 'own.env')).toBe('ok');
+            expect(await push(name, 'app.env')).toBe('failed');
+            expect(await fsp.readFile(path.join(stackDir(name), 'own.env'), 'utf8')).toContain('PUSHED');
+            expect(await fsp.readFile(path.join(beside(name), 'app.env'), 'utf8')).toBe('BESIDE=1\n');
+        });
+
+        it('keeps offering a linked file for a stack that is not from Git', async () => {
+            const name = await localStack(putLinked());
+            expect(await envFiles(name)).toEqual(['shared/app.env', 'own.env', '.env'].map((file) => path.join(stackDir(name), file)));
+            expect((await send('get', `/api/stacks/${name}/env`)).text).toBe('BESIDE=1\n');
+            expect((await (await secrets()).readImportOverlay(nodeId, name, 'app.env')).kv).toEqual({ BESIDE: '1' });
+            expect(await push(name, 'app.env')).toBe('ok');
+            expect(await fsp.readFile(path.join(beside(name), 'app.env'), 'utf8')).toContain('PUSHED');
+        });
+    });
+
     it('takes a file as one of the stack when the compose folder is a link', async () => {
         const { NodeRegistry } = await import('../services/NodeRegistry');
         const stackName = await gitStack(writeNaming);

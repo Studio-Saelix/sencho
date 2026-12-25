@@ -28,8 +28,6 @@ import { parseUnsetEnvVars, parseMissingRequiredVars, readEnvFileKeys } from '..
 import { classifyUnsetEnvVars } from '../helpers/unsetEnvClassification';
 import { isLikelySecretKey } from '../helpers/secretClassification';
 import type { OutsideServiceFile } from '../helpers/outsideServiceFiles';
-import { isGitProject } from '../helpers/gitComposeOutput';
-import { staysInFolder } from '../helpers/repoTree';
 
 export type EnvSource = 'compose-inline' | 'env-file' | 'dotenv' | 'process-env' | 'compose-ref';
 export type EnvItemStatus = 'present' | 'missing' | 'unused' | 'duplicate' | 'unpersisted';
@@ -136,19 +134,10 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
 
   for (const ref of sources.interpolationRefs) names.add(ref.name);
 
-  // `.env` is the stack's own file, whatever it links to.
-  const fromGit = await isGitProject(stackName, nodeId);
-  const composeDir = path.resolve(sources.baseDir);
-  const stackDir = path.resolve(sources.stackDir);
-  // The inline containment check is the CodeQL path-injection barrier for the lookup.
-  const linkedOutside = new Set(sources.envFiles.filter(({ resolvedPath, isInterpolationSource }) => fromGit
-    && resolvedPath !== null && !isInterpolationSource
-    && !(stackDir.startsWith(composeDir + path.sep) && staysInFolder(stackDir, path.relative(stackDir, resolvedPath)))));
-
   // Env-file provenance: each physical file contributes ONE source label and ONE
   // location, so the project `.env` doubling as `env_file: .env` is not a duplicate.
   for (const file of sources.envFiles) {
-    if (!file.resolvedPath || file.existence !== 'present' || linkedOutside.has(file)) continue;
+    if (!file.resolvedPath || file.existence !== 'present' || file.linkedOutside) continue;
     const { keys, unverifiable } = await readEnvFileKeys(file.resolvedPath, sources.baseDir);
     if (unverifiable) {
       // The existence probe said present, but the key read failed (a permission
@@ -244,7 +233,7 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
     isInterpolationSource: f.isInterpolationSource,
     isInjectionSource: f.isInjectionSource,
     declaringServices: f.declaringServices,
-    ...(linkedOutside.has(f) ? { outsideRepository: true as const } : {}),
+    ...(f.linkedOutside ? { outsideRepository: true as const } : {}),
   }));
   for (const { path: file, service } of outsideEnvFiles) {
     const named = envFiles.find(({ rawPaths }) => rawPaths.some((raw) => path.resolve(sources.stackDir, raw) === file));

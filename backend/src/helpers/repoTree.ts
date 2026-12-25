@@ -26,18 +26,21 @@ const READ_MODE = 0o600;
 export interface RepoEntry {
     kind: 'found';
     abs: string;
+    /** `abs` relative to the root, with `/` between its parts; empty for the root. */
+    path: string;
     stat: fs.Stats;
 }
 
 /**
  * Why a path names no usable entry of the tree. Only `missing` means there is
- * nothing at the path. `link` is the path's own last component being a link
- * when links were not to be followed there, `outside` is a path or link that
- * leads out of the tree, `git-meta` is `.git` or anything below it, and
- * `unreadable` is every lookup that could not be finished: a link loop, a path
- * that goes through a file, or an error of the filesystem.
+ * nothing at the path; it carries the link-free path that was looked for.
+ * `link` is the path's own last component being a link when links were not to
+ * be followed there, `outside` is a path or link that leads out of the tree,
+ * `git-meta` is `.git` or anything below it, and `unreadable` is every lookup
+ * that could not be finished: a link loop, a path that goes through a file, or
+ * an error of the filesystem.
  */
-export type RepoLookup = RepoEntry | { kind: 'missing' | 'link' | 'outside' | 'git-meta' | 'unreadable' };
+export type RepoLookup = RepoEntry | { kind: 'missing'; path: string } | { kind: 'link' | 'outside' | 'git-meta' | 'unreadable' };
 
 function linkSegments(target: string): string[] {
     return target.split(path.sep === '\\' ? /[\\/]/ : '/').filter((seg) => seg !== '' && seg !== '.');
@@ -78,6 +81,7 @@ export class RepoTree {
         if (!this.contains(relPath)) return { kind: 'outside' };
         const pending = path.relative(this.declaredRoot, path.resolve(this.declaredRoot, relPath)).split(path.sep).filter(Boolean);
         let current = this.root;
+        let next = current;
         let links = 0;
         try {
             while (pending.length > 0) {
@@ -88,7 +92,7 @@ export class RepoTree {
                     continue;
                 }
                 if (segment.toLowerCase() === '.git') return { kind: 'git-meta' };
-                const next = path.join(current, segment);
+                next = path.join(current, segment);
                 if (!fs.lstatSync(next).isSymbolicLink()) {
                     current = next;
                     continue;
@@ -100,12 +104,16 @@ export class RepoTree {
                 if (path.isAbsolute(target)) return { kind: 'outside' };
                 pending.unshift(...linkSegments(target));
             }
-            return { kind: 'found', abs: current, stat: fs.lstatSync(current) };
+            return { kind: 'found', abs: current, path: this.relative(current), stat: fs.lstatSync(current) };
         } catch (e) {
-            if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing' };
+            if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing', path: this.relative(path.join(next, ...pending)) };
             logFailure('look up a path', e);
             return { kind: 'unreadable' };
         }
+    }
+
+    private relative(abs: string): string {
+        return path.relative(this.root, abs).split(path.sep).join('/');
     }
 
     /** Whether a path leads to an entry of the tree, or to nothing. */

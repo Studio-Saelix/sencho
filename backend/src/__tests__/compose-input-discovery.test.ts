@@ -1286,6 +1286,60 @@ describe.skipIf(process.platform === 'win32')('inputs that are present but canno
         expect(linked.buildContexts[0].files.map((f) => f.path).sort()).toEqual(['Dockerfile', 'b.txt']);
     });
 
+    const contextFiles = (result: Awaited<ReturnType<typeof discover>>) => result.buildContexts[0].files.map((f) => f.path).sort();
+    const ignoring = (ignored: string) => `${ignored}\n*.dockerignore\n.dockerignore\nDockerfile\ndockerfile\n`;
+    const APP = { 'web/a.log': 'a\n', 'web/b.txt': 'b\n', 'web/.dockerignore': ignoring('*.txt') };
+
+    it.each([
+        ['Dockerfile', 'Dockerfile.dockerignore', ['b.txt']],
+        ['dockerfile', 'dockerfile.dockerignore', ['b.txt']],
+        ['dockerfile', 'Dockerfile.dockerignore', ['a.log']],
+    ])('finds the ignore file of a Dockerfile that no key names: %s with %s', async (dockerfile, ignoreFile, files) => {
+        const result = await discover({
+            'compose.yaml': 'services:\n  web:\n    build: web\n', ...APP,
+            [`web/${dockerfile}`]: 'FROM scratch\n', [`web/${ignoreFile}`]: ignoring('*.log'),
+        });
+        expect(result.refusals).toEqual([]);
+        expect(contextFiles(result)).toEqual(files);
+    });
+
+    it.each([
+        ['an inline Dockerfile', 'services:\n  web:\n    build:\n      context: web\n      dockerfile_inline: FROM scratch\n'],
+        ['a Dockerfile of the host', 'services:\n  web:\n    build:\n      context: web\n      dockerfile: /opt/build/Dockerfile\n'],
+        ['an additional context', 'services:\n  web:\n    image: nginx\n    build:\n      context: other\n      additional_contexts:\n        web: web\n'],
+    ])('uses the root ignore file for %s', async (_name, compose) => {
+        const result = await discover({ 'compose.yaml': compose, ...APP, 'web/Dockerfile.dockerignore': ignoring('*.log'), 'other/Dockerfile': 'FROM scratch\n' });
+        expect(result.refusals).toEqual([]);
+        expect(result.buildContexts.find((context) => context.repoPath === 'web')?.files.map((f) => f.path)).toEqual(['a.log']);
+    });
+
+    it('takes the ignore file next to a Dockerfile outside the context, and stages it', async () => {
+        const files = { 'compose.yaml': 'services:\n  web:\n    build:\n      context: web\n      dockerfile: ../shared/Dockerfile\n', ...APP, 'shared/Dockerfile': 'FROM scratch\n' };
+        const staged = (result: Awaited<ReturnType<typeof discover>>) => result.inputs
+            .filter((i) => i.dependencyKind === 'dockerfile' && i.ownership === 'managed').map((i) => i.materializedPath);
+        const own = await discover({ ...files, 'shared/Dockerfile.dockerignore': ignoring('*.log') });
+        expect(own.refusals).toEqual([]);
+        expect(contextFiles(own)).toEqual(['b.txt']);
+        expect(staged(own)).toEqual(['shared/Dockerfile', 'shared/Dockerfile.dockerignore']);
+        const inContext = await discover({ ...files, 'web/Dockerfile.dockerignore': ignoring('*.log') });
+        expect(contextFiles(inContext)).toEqual(['a.log']);
+        expect(staged(inContext)).toEqual(['shared/Dockerfile']);
+    });
+
+    describe('with a submodule behind a folder link', () => {
+        const files = { '.gitmodules': '[submodule "sub"]\n\tpath = real/app/sub\n', 'real/app/Dockerfile': 'FROM scratch\n', 'real/app/sub/.keep': '' };
+        const reasons = async (service: string) =>
+            (await discover({ ...files, 'compose.yaml': `services:\n  web:\n    image: nginx\n    ${service}\n` }, { alias: 'real' })).refusals.map((r) => `${r.kind}: ${r.reason}`);
+
+        it.each([
+            ['a build context in it', 'build: alias/app/sub', 'Build context alias/app/sub is inside Git submodule real/app/sub'],
+            ['a build context that holds it', 'build: alias/app', 'Build context alias/app contains Git submodule real/app/sub'],
+            ['an env_file in it', 'env_file: alias/app/sub/web.env', 'alias/app/sub/web.env is inside Git submodule real/app/sub'],
+        ])('refuses %s', async (_name, service, reason) => {
+            expect(await reasons(service)).toEqual([`submodule: ${reason}; submodule contents are not fetched`]);
+        });
+    });
+
     it.each(['a folder', 'a file'])('refuses a context when %s in it cannot be read', async (what) => {
         if (what === 'a folder') {
             const list = RepoTree.prototype.list;

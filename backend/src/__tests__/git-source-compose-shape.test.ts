@@ -317,6 +317,40 @@ describe('Git source compose file shape', () => {
                 expect((await check()).refusal).toBe(message);
             });
 
+            describe('and the .env that Compose reads by itself', () => {
+                const beside = () => path.join(`${dir}-beside`, 'app.env');
+                const included = `include: [ own/part.yaml ]\n${WEB}`;
+
+                it('takes one of an included project that stays in the folder', async () => {
+                    await fsp.symlink('app.env', path.join(dir, 'own/.env'));
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), included);
+                    expect((await check()).refusal).toBeNull();
+                });
+
+                it('does not take one of an included project that leads out of it', async () => {
+                    const refusal = 'project .env of an include in compose.yaml is not a file of the repository';
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), `include:\n  - path: own/part.yaml\n    project_directory: beside\n${WEB}`);
+                    expect((await check()).refusal).toBe(refusal);
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), included);
+                    expect((await check()).refusal).toBeNull();
+                    await fsp.symlink(beside(), path.join(dir, 'own/.env'));
+                    expect((await check()).refusal).toBe(refusal);
+                });
+
+                it('does not take one of the project directory that leads out of it', async () => {
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), WEB);
+                    await fsp.symlink(beside(), path.join(dir, 'own/.env'));
+                    expect((await ComposeInputDiscoveryService.getInstance().checkStagedProject(dir, ['compose.yaml'], 'own')).refusal)
+                        .toBe('project .env is not a file of the repository');
+                });
+
+                it('takes the one of the stack itself, wherever it leads', async () => {
+                    await fsp.writeFile(path.join(dir, 'compose.yaml'), included);
+                    await fsp.symlink(beside(), path.join(dir, '.env'));
+                    expect((await check()).refusal).toBeNull();
+                });
+            });
+
             it('does not read an override file that leads out of it', async () => {
                 await fsp.symlink(`${dir}-beside/part.yaml`, path.join(dir, 'compose.override.yaml'));
                 expect((await check()).refusal).toBe('Compose path compose.override.yaml goes through a symbolic link that leaves the repository');

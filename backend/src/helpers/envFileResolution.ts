@@ -19,6 +19,8 @@ import { isPathWithinBase, isValidRelativeStackPath } from '../utils/validation'
 import { parseInterpolationRefs, type InterpolationRef } from './envVarParse';
 import { isDataRestoreFenceError } from './dataRestoreFenceError';
 import { linkSpellings } from './linkSpellings';
+import { isGitProject } from './gitComposeOutput';
+import { staysInFolder } from './repoTree';
 
 const MAX_COMPOSE_PARSE_BYTES = 1_048_576; // 1 MiB, matches the routes/stacks.ts bound
 const ROOT_COMPOSE_CANDIDATES = ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
@@ -50,6 +52,8 @@ export interface PhysicalEnvFile {
   isInjectionSource: boolean;
   /** Services that declared this file via `env_file:`. */
   declaringServices: string[];
+  /** In a stack from Git, a link leads this file out of the stack folder. */
+  linkedOutside?: true;
 }
 
 export interface StackEnvSources {
@@ -70,6 +74,23 @@ export interface StackEnvSources {
 export interface EnvFileEntry {
   rawPath: string;
   required: boolean;
+}
+
+/**
+ * Mark the env files of a stack from Git that a link leads out of its folder.
+ * `.env` and the project env files are the stack's own, whatever they link to:
+ * the operator picks them, not the repository.
+ */
+async function markLinkedOutside(nodeId: number, stackName: string, baseDir: string, envFiles: Iterable<PhysicalEnvFile>): Promise<void> {
+  if (!await isGitProject(stackName, nodeId)) return;
+  const composeDir = path.resolve(baseDir);
+  const stackDir = path.resolve(composeDir, stackName);
+  for (const file of envFiles) {
+    if (file.resolvedPath === null || file.isInterpolationSource) continue;
+    const relPath = path.relative(stackDir, file.resolvedPath);
+    // The inline containment check is the CodeQL path-injection barrier for the lookup.
+    if (relPath !== '.env' && !(stackDir.startsWith(composeDir + path.sep) && staysInFolder(stackDir, relPath))) file.linkedOutside = true;
+  }
 }
 
 /** Normalize a service `env_file:` field (string, array of strings, or long-form objects). */
@@ -311,6 +332,8 @@ export async function resolveStackEnvSources(nodeId: number, stackName: string):
       }
     }
   }
+
+  await markLinkedOutside(nodeId, stackName, baseDir, byPath.values());
 
   return {
     stackDir,

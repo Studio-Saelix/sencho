@@ -404,7 +404,7 @@ export async function requireStackExists(
 }
 
 export interface StackEnvFileState {
-  /** Present env files the editor can edit: injection sources first, deduped. */
+  /** Present env files of the stack that the editor can edit: injection sources first, deduped. */
   existing: string[];
   /**
    * The interpolation source Compose reads: the first configured project env
@@ -419,7 +419,7 @@ export interface StackEnvFileState {
 // validation live in resolveStackEnvSources so every consumer agrees.
 export async function resolveStackEnvFileState(nodeId: number, stackName: string): Promise<StackEnvFileState> {
   const sources = await resolveStackEnvSources(nodeId, stackName);
-  const present = sources.envFiles.filter(f => f.existence === 'present' && f.resolvedPath);
+  const present = sources.envFiles.filter(f => f.existence === 'present' && f.resolvedPath && !f.linkedOutside);
   const injection = present.filter(f => f.isInjectionSource).map(f => f.resolvedPath as string);
   const interpolation = present.filter(f => f.isInterpolationSource && !f.isInjectionSource).map(f => f.resolvedPath as string);
   // Dedup: interpolation sources may also appear as injection sources.
