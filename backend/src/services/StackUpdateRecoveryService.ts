@@ -51,7 +51,6 @@ import {
     isPointFromGit,
     type GitOpsRecoveryCapture,
 } from './gitops/recoveryCapture';
-import { isGitGeneration } from './gitops/generationSource';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
 import type { GitSourceManifestState } from '../types/gitProjectManifest';
@@ -71,6 +70,7 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
+import { isGitGeneration } from './gitops/generationSource';
 import { namesMissingImage } from './updateGuard/failureClassifier';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import { unfinishedStackError, unsettledServicesError } from '../helpers/uncertainBackupError';

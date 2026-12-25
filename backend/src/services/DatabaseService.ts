@@ -31,6 +31,7 @@ import type { DismissalMode } from './findingDismissals/types';
 import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
 import { applyApiTokenNodeAdministrationColumn } from './apiTokenNodeAdministration';
 import { stackVersionOf, type StackVersion } from './gitops/stackVersion';
+import { removeStoredGitStackMessages } from './gitStackMessages';
 
 export type { SnapshotFileReadResult } from '../helpers/snapshotFileDecrypt';
 export type { RollbackOperationKind } from '../types/rollbackGeneration';
@@ -1941,6 +1942,7 @@ export class DatabaseService {
         this.migrateCommunitySupportPromptIdentity();
         this.migrateEncryptNotificationChannelUrls();
         applyApiTokenNodeAdministrationColumn(this.db);
+        removeStoredGitStackMessages(this.db, dataDir);
 
         // Reset the cache once at end of constructor in case any migration
         // populated it via getGlobalSettings() and a subsequent migration
