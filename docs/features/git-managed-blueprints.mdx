@@ -147,7 +147,7 @@ A rollout can bring a node the version it already runs, because you authorized t
 
 If such a rollout fails, Sencho puts back what ran just before it, and the previous version stays available. The one state it cannot put back is a service whose containers run two different images, which an earlier operation can leave when it is cut short. The failure then says that nothing was put back.
 
-If a rollout is cut short on the node, the recovery generation of the version before it stays when you send the same version again. It also stays when a rollout fails and the automatic restore of the previous version fails too, unless one of these applies, in which case the next rollout captures what is on the node:
+If a rollout is cut short on the node, the recovery generation of the version before it stays when you send the same version again. A new version with the same Compose file counts as the same version here, for example when only the image behind a tag such as `latest` changed. **Rollback** then goes back past both of them. The recovery generation also stays when a rollout fails and the automatic restore of the previous version fails too, unless one of these applies, in which case the next rollout captures what is on the node:
 
 - A container of the stack runs again, and it has another image or a file of the project was edited.
 - The rollout that failed came after another version that was cut short.
