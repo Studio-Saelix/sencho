@@ -239,7 +239,7 @@ sudo rm -rf /path/to/your/compose/dir/stack-name
 
 ## Sign-in says "Sencho's disk is full"
 
-**Symptom:** Signing in with a correct password, with your identity provider or with a two-factor code fails with `Sencho's disk is full, so it cannot sign you in or save account changes.` Creating the first account, changing your password, and turning two-factor on or off can fail with the same message.
+**Symptom:** Signing in with a correct password, with your identity provider or with a two-factor code fails with `Sencho's disk is full, so it cannot sign you in or save account changes.` Creating the first account, changing your password, and turning two-factor on or off can fail with the same message. Signing out can fail too, with `Sencho's disk is full, so it cannot sign you out.`, and you stay signed in until it succeeds.
 
 **Cause:** Sencho records every sign-in so that signing out can end it. The disk that holds Sencho's data folder (the volume you mounted to `/app/data`) has no space left, so the record cannot be saved and no one new is signed in.
 

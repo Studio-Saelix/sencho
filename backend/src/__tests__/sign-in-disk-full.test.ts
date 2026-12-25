@@ -2,7 +2,8 @@
  * Every way of getting a session writes a session record first. When the disk
  * is full that write fails, the sign-in is refused, and the answer says so.
  * A refused attempt leaves nothing behind: no cookie, no account, no used-up
- * code, no changed password.
+ * code, no changed password. Signing out writes the record too, and says the
+ * same when it cannot.
  *
  * The failure is raised inside SQLite, on the session write itself, so each
  * test goes through the public route and the real transaction.
@@ -55,7 +56,7 @@ function fillDisk(code = 'SQLITE_FULL'): void {
 }
 
 function freeSpace(): void {
-  db.getDb().exec('DROP TRIGGER IF EXISTS refuse_session_insert; DROP TRIGGER IF EXISTS refuse_session_extend;');
+  db.getDb().exec('DROP TRIGGER IF EXISTS refuse_session_end; DROP TRIGGER IF EXISTS refuse_session_insert; DROP TRIGGER IF EXISTS refuse_session_extend;');
 }
 
 /** Let every write of the next transaction through, then fail it as a full disk does at commit. */
@@ -304,6 +305,47 @@ describe('changes that renew the current session', () => {
     const res = await request(app).get('/api/auth/check').set('Authorization', `Bearer ${token}`);
     expect(res.status).toBe(200);
     expect(issuedCookies(res)).toEqual([]);
+  });
+});
+
+describe('signing out', () => {
+  const SIGN_OUT_FULL = 'Sencho\'s disk is full, so it cannot sign you out. '
+    + 'Free up space on the disk that holds Sencho\'s data, then try again.';
+  const signOut = (cookie: string) => request(app).post('/api/auth/logout').set('Cookie', cookie);
+
+  function refuseEnding(): void {
+    db.getDb().exec('CREATE TEMP TRIGGER refuse_session_end BEFORE UPDATE OF revoked_at ON user_sessions BEGIN SELECT refuse_write(); END;');
+  }
+
+  it('says the disk is full, keeps the session, and ends it once there is space', async () => {
+    failureCode = 'SQLITE_FULL';
+    const cookie = issuedCookies(await login(TEST_USERNAME, TEST_PASSWORD))[0].split(';')[0];
+    const check = () => request(app).get('/api/auth/check').set('Cookie', cookie);
+
+    refuseEnding();
+    const res = await signOut(cookie);
+    expect(res.status).toBe(507);
+    expect(res.body).toEqual({ error: SIGN_OUT_FULL });
+    expect(res.headers['set-cookie']).toBeUndefined();
+    expect((await check()).status).toBe(200);
+
+    freeSpace();
+    expect((await signOut(cookie)).status).toBe(200);
+    expect((await check()).status).toBe(401);
+  });
+
+  it('says the same when a two-factor challenge cannot be cancelled', async () => {
+    failureCode = 'SQLITE_FULL';
+    const { secret } = await seedMfaUser('full-cancel', 'full-cancel-pass');
+    const cookie = await startChallenge('full-cancel', 'full-cancel-pass');
+    refuseEnding();
+    const res = await signOut(cookie);
+    expect(res.status).toBe(507);
+    expect(res.body).toEqual({ error: SIGN_OUT_FULL });
+    expect(res.headers['set-cookie']).toBeUndefined();
+
+    freeSpace();
+    expect((await submitCode(cookie, await authenticator.generate({ secret }))).status).toBe(200);
   });
 });
 

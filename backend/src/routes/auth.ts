@@ -24,7 +24,7 @@ import {
   MIN_PASSWORD_LENGTH,
 } from '../helpers/constants';
 import { isSecureRequest } from '../helpers/cookies';
-import { sendSignInError } from '../helpers/diskFull';
+import { sendSignInError, sendSignOutError } from '../helpers/diskFull';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { getAuthenticationMode, isLocalLoginEnabled } from '../helpers/authenticationMode';
@@ -280,14 +280,15 @@ function auditSignOut(req: Request, session: UserSession): void {
 
 // Answers 200 with the same body and clears both cookies whatever was
 // presented: a missing, expired or foreign token simply ends nothing. Only a
-// failure to end a presented session answers 500 and keeps the cookies, so the
-// client knows the session is still live and can retry.
+// failure to end a presented session answers 500 (507 when the disk is full)
+// and keeps the cookies, so the client knows the session is still live and can
+// retry.
 authRouter.post('/logout', (req: Request, res: Response): void => {
   try {
     endPresentedSessions(req);
   } catch (error) {
     console.error('[Auth] Failed to end the session on sign out:', getErrorMessage(error, 'unknown'));
-    res.status(500).json({ error: 'Failed to sign out. Try again.' });
+    sendSignOutError(res, error, 'Failed to sign out. Try again.');
     return;
   }
   res.clearCookie(COOKIE_NAME, {
