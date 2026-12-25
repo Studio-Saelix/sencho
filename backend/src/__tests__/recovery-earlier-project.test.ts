@@ -19,7 +19,8 @@ let db: import('../services/DatabaseService').DatabaseService;
 const member = (id: string, project: string, over: Partial<ProjectMember> = {}): ProjectMember =>
   ({ id, name: id, fixedName: false, live: true, project, own: true, ...over });
 const ids = async (stack = 'app') => {
-  const found = await earlier.findEarlierVersion(1, stack);
+  const own = (await docker.listProjectMembers()).filter((m: ProjectMember) => m.own);
+  const found = await earlier.findEarlierVersion(1, stack, own);
   return found && [...found.ids];
 };
 
@@ -62,6 +63,15 @@ describe('findEarlierVersion', () => {
     expect(await ids()).toEqual(['a1', 'a2']);
   });
 
+  it('takes all of a project when only some of its containers hold a name of the stack', async () => {
+    docker.getLegacyOrphanContainersByStack.mockResolvedValue([{ Id: 'w1' }]);
+    docker.listProjectMembers.mockResolvedValue([member('w1', 'old'), member('d1', 'old'), member('s1', 'staging')]);
+    expect(await earlier.findEarlierVersion(1, 'app', await docker.listProjectMembers())).toMatchObject({ fingerprint: expect.any(String) });
+    expect(await ids()).toEqual(['w1', 'd1']);
+    docker.listProjectMembers.mockResolvedValue([member('w1', 'old'), member('s1', 'staging')]);
+    expect(await earlier.findEarlierVersion(1, 'app', await docker.listProjectMembers())).toEqual({ ids: new Set(['w1']), fingerprint: null });
+  });
+
   it('forgets the names with the stack, and stores none of them', () => {
     earlier.recordDeployedProject(1, 'app', 'secretname');
     expect(db.getDeployedProjects(1, 'app')).toHaveLength(1);
@@ -71,14 +81,56 @@ describe('findEarlierVersion', () => {
   });
 });
 
-describe('usesProjectVolume', () => {
+describe('usesOtherVolume', () => {
+  const named = new Set(['app-data', 'app_data']);
   it.each([
-    ['one named after the project', { Type: 'volume', Name: 'app_data' }, true],
+    ['one the files name', { Type: 'volume', Name: 'app-data' }, false],
+    ['one the files do not name', { Type: 'volume', Name: 'old-data' }, true],
     ['an anonymous one', { Type: 'volume', Name: 'a'.repeat(64) }, true],
-    ['one with a name of its own', { Type: 'volume', Name: 'shared' }, false],
     ['a folder of the host', { Type: 'bind', Name: undefined }, false],
   ])('%s', (_what, mount, expected) => {
-    expect(earlier.usesProjectVolume([mount], 'app')).toBe(expected);
+    expect(earlier.usesOtherVolume([mount], named)).toBe(expected);
+  });
+
+  it('assumes another volume when the files could not be read', () => {
+    expect(earlier.usesOtherVolume([{ Type: 'volume', Name: 'app-data' }], null)).toBe(true);
+    expect(earlier.usesOtherVolume([], null)).toBe(false);
+  });
+});
+
+describe('replacementVerdict', () => {
+  const verdict = (project: string, atCapture: string[] | null) => earlier.replacementVerdict(
+    1, 'app', project, atCapture && earlier.projectsAtCapture('app', atCapture.map((name) => member(name, name))),
+  );
+
+  it('replaces only the project deployed last that had no containers when the point was taken', () => {
+    for (const name of ['one', 'two']) earlier.recordDeployedProject(1, 'app', name);
+    expect(verdict('two', ['one'])).toBe('replace');
+    expect(verdict('two', ['one', 'two'])).toBe('keep');
+    expect(verdict('one', ['two'])).toBe('keep');
+    expect(verdict('staging', [])).toBe('keep');
+  });
+
+  it('does not know without either record', () => {
+    expect(verdict('two', ['one'])).toBe('unknown');
+    earlier.recordDeployedProject(1, 'app', 'two');
+    expect(verdict('two', null)).toBe('unknown');
+  });
+
+  it('stores no project name in the recovery point', () => {
+    expect(earlier.projectsAtCapture('app', [member('a1', 'secretname')])).not.toContain('secretname');
+  });
+});
+
+describe('showsHiddenProject', () => {
+  it.each([
+    ['the image Compose built', 'secretname-web', 'secretname', true],
+    ['its digest', 'secretname-web@sha256:abc', 'secretname', true],
+    ['another image', 'nginx:1.27', 'secretname', false],
+    ['a name the files show', 'app-web', 'app', false],
+    ['no image name', null, 'secretname', false],
+  ])('%s', (_what, name, project, expected) => {
+    expect(earlier.showsHiddenProject(name, project, new Set(['app']))).toBe(expected);
   });
 });
 

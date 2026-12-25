@@ -741,7 +741,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
 
   it('says that there was no version to bring back when the stack had nothing running before', async () => {
     const { outcome, row, upPrevious } = await crashOver(null);
-    expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed: the stack had no running containers before, so there was no version to bring back\. It did not restore the previous version\.$/);
+    expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed: the stack had no running containers under its project name before, so there was no version to bring back\. It did not restore the previous version\.$/);
     expect(row?.last_error).toBe(outcome.error);
     expect(upPrevious).toHaveBeenCalledTimes(1);
   });

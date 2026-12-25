@@ -23,7 +23,7 @@ interface EarlierProject {
   fingerprint: string | null;
   /** How many of its containers ran. */
   running: number;
-  /** One of them used a volume that Compose keeps per project name. */
+  /** One of them used a volume that the captured files do not name, so a restore starts without it. */
   ownVolumes: boolean;
 }
 
@@ -33,7 +33,7 @@ const PUT_BACK_FILES = 'put the earlier Compose files back and deploy';
 export const VOLUMES_OF_EARLIER_NAME =
   'The previous version runs under the changed project name, which has its own volumes. '
   + 'The rollback did not touch the volumes of the earlier name, and the stack does not use them now. '
-  + `To use them again, ${PUT_BACK_FILES}.`;
+  + `To use the named ones again, stop the stack's current containers first, because they can hold a port the earlier version needs, then ${PUT_BACK_FILES}.`;
 
 const fingerprintOf = (stackName: string, project: string): string =>
   secretFingerprint('compose-project', stackName, project);
@@ -53,6 +53,35 @@ export function recordDeployedProject(nodeId: number, stackName: string, project
   }
 }
 
+/** The projects that have containers of this stack, for the recovery point to keep. */
+export function projectsAtCapture(stackName: string, own: readonly ProjectMember[]): string {
+  return JSON.stringify([...new Set(own.map((member) => member.project))].map((project) => fingerprintOf(stackName, project)));
+}
+
+/**
+ * Whether a rollback may replace the containers under `project`, which the
+ * current files select: only when Sencho deployed the stack under it last, and
+ * the recovery point recorded that it had no containers then. `unknown` when
+ * one of the two was never recorded.
+ */
+export function replacementVerdict(
+  nodeId: number,
+  stackName: string,
+  project: string,
+  atCapture: string | null | undefined,
+): 'replace' | 'keep' | 'unknown' {
+  const last = DatabaseService.getInstance().getDeployedProjects(nodeId, stackName).at(-1);
+  if (!last || !atCapture) return 'unknown';
+  const fingerprint = fingerprintOf(stackName, project);
+  return last === fingerprint && !(JSON.parse(atCapture) as string[]).includes(fingerprint) ? 'replace' : 'keep';
+}
+
+/** Whether containers of the stack run under another project name than the one it was deployed under last. */
+export function runsUnderAnotherName(nodeId: number, stackName: string, own: readonly ProjectMember[]): boolean {
+  const last = DatabaseService.getInstance().getDeployedProjects(nodeId, stackName).at(-1);
+  return own.some((member) => member.live && fingerprintOf(stackName, member.project) !== last);
+}
+
 /**
  * The containers of the version before a rename, for a stack that has none under
  * the name its files select. Several earlier names can have some left: one that
@@ -61,13 +90,13 @@ export function recordDeployedProject(nodeId: number, stackName: string, project
 export async function findEarlierVersion(
   nodeId: number,
   stackName: string,
+  own: readonly ProjectMember[],
 ): Promise<{ ids: ReadonlySet<string>; fingerprint: string | null } | null> {
   const controller = DockerController.getInstance(nodeId);
   const named = new Set((await controller.getLegacyOrphanContainersByStack(stackName)).map(({ Id }) => Id));
   const deployed = DatabaseService.getInstance().getDeployedProjects(nodeId, stackName);
   if (named.size === 0 && deployed.length === 0) return null;
 
-  const own = (await controller.listProjectMembers(stackName)).filter((member) => member.own);
   const known = new Map<string, { fingerprint: string; order: number }>();
   for (const project of new Set(own.map((member) => member.project))) {
     const fingerprint = fingerprintOf(stackName, project);
@@ -78,25 +107,45 @@ export async function findEarlierVersion(
       && own.some((member) => member.project === project && named.has(member.id));
     if (order >= 0 || isStackName) known.set(project, { fingerprint, order });
   }
+  const idsOf = (project: string) => new Set(own.filter((member) => member.project === project).map((member) => member.id));
   const [latest] = own
     .filter((member) => known.has(member.project))
     .sort((a, b) => Number(b.live) - Number(a.live) || known.get(b.project)!.order - known.get(a.project)!.order);
   if (latest) {
     return {
-      ids: new Set(own.filter((member) => member.project === latest.project).map((member) => member.id)),
+      ids: idsOf(latest.project),
       fingerprint: known.get(latest.project)!.fingerprint,
     };
   }
-  return named.size > 0 ? { ids: named, fingerprint: null } : null;
+  if (named.size === 0) return null;
+  // The deploy removes only the containers that hold a name of the stack. When
+  // more of the same project run, those stay up, so the version is not gone.
+  const projects = new Set(own.filter((member) => named.has(member.id)).map((member) => member.project));
+  const partly = own.find((member) => member.live && !named.has(member.id) && projects.has(member.project));
+  return partly
+    ? { ids: idsOf(partly.project), fingerprint: fingerprintOf(stackName, partly.project) }
+    : { ids: named, fingerprint: null };
 }
 
-/** Whether a container keeps data in a volume that another project name would not reuse. */
-export function usesProjectVolume(
+/**
+ * Whether a container keeps data in a volume that the current files do not name,
+ * so the previous version would start without it. An anonymous volume is never
+ * named by them. `named` is null when the files could not be read for it.
+ */
+export function usesOtherVolume(
   mounts: ReadonlyArray<{ Type?: string; Name?: string }> | undefined,
-  project: string | undefined,
+  named: ReadonlySet<string> | null,
 ): boolean {
-  return (mounts ?? []).some(({ Type, Name = '' }) => Type === 'volume'
-    && ((!!project && Name.startsWith(`${project}_`)) || /^[0-9a-f]{64}$/.test(Name)));
+  return (mounts ?? []).some(({ Type, Name }) => Type === 'volume' && !(Name && named?.has(Name)));
+}
+
+/**
+ * Whether a name of a captured image shows a Compose project name that must not
+ * be stored: Compose names the image it builds after the project. A name that
+ * the files or the stack name show in clear text is not one.
+ */
+export function showsHiddenProject(name: string | null, project: string | undefined, shown: ReadonlySet<string>): boolean {
+  return !!name && !!project && !shown.has(normalizeComposeProjectName(project)) && name.includes(project);
 }
 
 export function earlierProjectOf(row: Pick<StackUpdateRecoveryGenerationRow, 'earlier_project'>): EarlierProject | null {

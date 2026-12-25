@@ -7,12 +7,19 @@
  * it. This stops the renamed version just before that `up`, removes it once the
  * previous version is proven to run, and starts it again when it is not.
  *
+ * The files on disk do not prove which project that version is: a save or an
+ * applied commit can name one that still runs an earlier version, or a copy
+ * someone started by hand. A project is replaced only when Sencho deployed the
+ * stack under its name last and it had no containers when the recovery point
+ * was taken, so that this deploy started all of them.
+ *
  * Only containers proven to be this stack's own are touched, and never their
  * volumes. A project name can come from a decrypted value, so messages name
  * containers by id only.
  */
 import { ComposeProjectClaimError } from './ComposeService';
 import DockerController, { type ProjectMember } from './DockerController';
+import { recordDeployedProject, replacementVerdict } from './recoveryEarlierProject';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 
@@ -31,8 +38,19 @@ function withoutNames(action: string, member: ProjectMember, error: unknown): Er
 const shortIds = (members: readonly ProjectMember[]): string =>
   members.map((member) => member.id.slice(0, 12)).join(', ');
 
+/** The start of `leftRunningNote`. */
+export const LEFT_RUNNING =
+  'Containers of the stack under the project name that the files had before the rollback still run. '
+  + 'Sencho left them alone, because a rollback removes only containers that its last deploy started under a new project name';
+
+/** A stored note repeats this refusal in the shape `helpers/rollbackNote` lists. */
+const REPLACEMENT_NOT_RECORDED =
+  'The current files select another Compose project than this recovery point, and containers of this stack run under it. '
+  + 'Sencho has no record of whether its last deploy started them, so it cannot tell whether a rollback may replace them';
+
 export class ReplacedProject {
   private aside: Array<ProjectMember & { renamed: boolean }> = [];
+  private leftRunning: ProjectMember[] = [];
   private target: string | null = null;
   private targetExisted = false;
 
@@ -42,6 +60,8 @@ export class ReplacedProject {
     private readonly stackName: string,
     private readonly current: string | null,
     private readonly suffix: string,
+    /** What the recovery point recorded about the projects that had containers of the stack. */
+    private readonly atCapture: string | null | undefined,
   ) {}
 
   private get docker(): DockerController {
@@ -63,6 +83,21 @@ export class ReplacedProject {
     }
     const replaced = members.filter((member) => member.project === this.current);
     if (replaced.length === 0) return;
+    const running = replaced.filter((member) => member.own && member.live);
+    const verdict = replacementVerdict(this.nodeId, this.stackName, this.current, this.atCapture);
+    if (verdict === 'unknown' && running.length > 0) {
+      throw Object.assign(
+        new Error(`${REPLACEMENT_NOT_RECORDED} (container ids: ${shortIds(running)}). `
+          + 'Nothing was changed. If nobody needs them, remove them on the host, then roll back again.'),
+        { code: 'ROLLBACK_PROHIBITED' },
+      );
+    }
+    if (verdict !== 'replace') {
+      this.leftRunning = running;
+      this.target = target;
+      this.targetExisted = members.some((member) => member.project === target);
+      return;
+    }
     const unproven = replaced.filter((member) => !member.own && member.live);
     if (unproven.length > 0) {
       throw new ComposeProjectClaimError(
@@ -109,13 +144,20 @@ export class ReplacedProject {
     }
   }
 
+  /** Says that containers were left running beside the restored version, or null when none were. */
+  public leftRunningNote(): string | null {
+    return this.leftRunning.length === 0
+      ? null
+      : `${LEFT_RUNNING} (container ids: ${shortIds(this.leftRunning)}). If nobody needs them, remove them on the host.`;
+  }
+
   /**
    * The previous version does not run: remove what the rollback created for it
    * and start the replaced containers again. Answers what happened, or null
-   * when nothing had been set aside.
+   * when nothing had been set aside or left running.
    */
   public async putBack(): Promise<string | null> {
-    if (this.aside.length === 0) return null;
+    if (this.aside.length === 0 && this.leftRunning.length === 0) return null;
     if (!this.targetExisted) {
       try {
         const created = (await this.docker.listProjectMembers(this.stackName))
@@ -125,6 +167,10 @@ export class ReplacedProject {
         this.report(error);
       }
     }
+    if (this.aside.length === 0) return this.leftRunningNote();
+    // The restore was recorded as the last deploy; without this the next
+    // rollback would not take these containers for the version to replace.
+    recordDeployedProject(this.nodeId, this.stackName, this.aside[0].project);
     const failed: ProjectMember[] = [];
     for (const member of this.aside) {
       try {

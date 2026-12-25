@@ -1011,6 +1011,24 @@ export class ComposeService {
   }
 
   /**
+   * The names of the volumes the stack's current files use, or null when they do
+   * not render. With `overlayDir` they can hold a secret, as the project name can.
+   */
+  public async readVolumeNames(stackName: string, overlayDir?: string): Promise<ReadonlySet<string> | null> {
+    const prefix = overlayDir ? await this.authoredComposeArgs(stackName, [], overlayDir, true) : undefined;
+    try {
+      const { rendered } = await this.sharedRender(stackName, overlayDir, prefix)();
+      if (rendered === null) return null;
+      const { volumes } = JSON.parse(rendered) as { volumes?: Record<string, { name?: string } | null> };
+      return new Set(Object.values(volumes ?? {}).flatMap((volume) => volume?.name ?? []));
+    } catch {
+      // The error can quote a decrypted value, so its text is not logged.
+      console.warn('[ComposeService] Could not read the volumes of "%s"', sanitizeForLog(stackName));
+      return null;
+    }
+  }
+
+  /**
    * The claim check of a deploy. The live files of an overlay deploy hold
    * ciphertext, so a name they do not give is not looked for in their render:
    * the check of what its own up would run decides. Answers the project the up

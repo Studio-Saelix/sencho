@@ -478,6 +478,8 @@ export interface StackUpdateRecoveryGenerationRow {
     gitops_source_acceptance_ref?: string | null;
     /** JSON on the earlier project name the captured containers ran under; null when the files selected it. */
     earlier_project?: string | null;
+    /** JSON list of keyed fingerprints of the projects that had containers of the stack; null when not recorded. */
+    projects_at_capture?: string | null;
 }
 
 /** Durable cleanup tombstone for stack/node deletion artifact sweep. */
@@ -4306,6 +4308,7 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_artifact_set_id', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_source_acceptance_ref', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'earlier_project', 'TEXT');
+        this.tryAddColumn('stack_update_recovery_generations', 'projects_at_capture', 'TEXT');
     }
 
     private migrateGitOpsPauseOrigin(): void {
@@ -6844,8 +6847,8 @@ stmt.run('gitops_schema_version', '1');
                 operation_kind, override_path, services_json, health_gate_id, gate_retain_until,
                 artifact_expires_at, operation_lease_expires_at, created_at, updated_at,
                 created_by, artifacts_retired, gitops_generation_id, gitops_artifact_set_id,
-                gitops_source_acceptance_ref, earlier_project
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                gitops_source_acceptance_ref, earlier_project, projects_at_capture
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             row.id, row.node_id, row.stack_name, row.status, row.phase, row.is_current,
             row.backup_slot_id, row.content_path ?? null, row.operation_kind ?? null,
@@ -6855,6 +6858,7 @@ stmt.run('gitops_schema_version', '1');
             row.gitops_generation_id ?? null, row.gitops_artifact_set_id ?? null,
             row.gitops_source_acceptance_ref ?? null,
             row.earlier_project ?? null,
+            row.projects_at_capture ?? null,
         );
     }
 

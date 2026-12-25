@@ -140,14 +140,21 @@ async function heldVariants(nodeId: number, imageId: string): Promise<string[] |
 }
 
 /** The reference a registry serves this multi-platform image under, or the ID when none is known. */
-function registryRef(image: LocalImage, imageId: string, repoDigest: string | null | undefined, names: string[]): string {
+function registryRef(image: LocalImage, captured: CapturedImageIdentity, names: string[]): string {
+  const { imageId, repoDigest, serviceName } = captured;
   // The ID is the index digest, so a name only says where to look for it. The
   // one the image ran as is where it came from; the node may also hold it under
   // a name that exists nowhere else.
   const parsed = names.length > 0 ? parseImageRef(names[0]) : null;
   if (parsed) return `${parsed.registry}/${parsed.repo}@${imageId}`;
-  return [repoDigest, ...(image.RepoDigests ?? [])]
-    .find((digest) => digest && !isSenchoRollbackHoldRef(digest) && digest.endsWith(`@${imageId}`)) ?? imageId;
+  // No registry serves a name Compose made for a build, and it can hold a
+  // project name that came from a decrypted value.
+  const madeByCompose = (digest: string): boolean => {
+    const [repository] = digest.split('@');
+    return !repository.includes('/') && (repository.endsWith(`-${serviceName}`) || repository.endsWith(`_${serviceName}`));
+  };
+  return [repoDigest, ...(image.RepoDigests ?? [])].find((digest) => digest
+    && !isSenchoRollbackHoldRef(digest) && !madeByCompose(digest) && digest.endsWith(`@${imageId}`)) ?? imageId;
 }
 
 interface CapturedImageIdentity {
@@ -222,7 +229,7 @@ export async function describeCapturedImage(
     if (held && !held.includes(wanted)) throw new Error(`this node does not hold its ${wanted} variant`);
     return {
       ...target,
-      ref: registryRef(local, image.imageId, image.repoDigest, names),
+      ref: registryRef(local, image, names),
       platform: wanted,
     };
   } catch (error) {

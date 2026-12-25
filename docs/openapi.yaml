@@ -4587,7 +4587,7 @@ paths:
                     properties:
                       notRestored:
                         type: string
-                        description: Present when the previous version is back without something it had, such as a service that is not in the restored files or the volumes of an earlier Compose project name. `message` ends with the same text.
+                        description: Present when the previous version is back without something it had, such as a service that is not in the restored files or the volumes of an earlier Compose project name, and when containers under another project name of the stack were left running. `message` ends with the same text.
               example:
                 message: 'Stack rolled back: compose and env files restored.'
         "403":

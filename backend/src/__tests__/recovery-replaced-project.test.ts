@@ -17,12 +17,22 @@ vi.mock('../services/DockerController', () => ({ default: { getInstance: () => d
 vi.mock('../services/ComposeService', () => ({
   ComposeProjectClaimError: class ComposeProjectClaimError extends Error { readonly code = 'project_claim_conflict'; },
 }));
+const deployed = vi.hoisted(() => ({ verdict: 'replace', recorded: [] as string[] }));
+vi.mock('../services/recoveryEarlierProject', () => ({
+  replacementVerdict: () => deployed.verdict,
+  recordDeployedProject: (_node: number, _stack: string, project: string) => { deployed.recorded.push(project); },
+}));
 
-import { ReplacedProject } from '../services/recoveryReplacedProject';
+import { incompleteRollbackNote, rollbackNote } from '../helpers/rollbackNote';
+import { LEFT_RUNNING, ReplacedProject } from '../services/recoveryReplacedProject';
 
 const member = (id: string, project: string, over: Record<string, unknown> = {}) =>
   ({ id, name: `${project}-web-1`, fixedName: false, live: true, project, own: true, ...over });
-const replaced = (current: string | null) => new ReplacedProject(1, 'app', current, 'abc123');
+const replaced = (current: string | null, verdict: 'replace' | 'keep' | 'unknown' = 'replace') => {
+  deployed.verdict = verdict;
+  deployed.recorded = [];
+  return new ReplacedProject(1, 'app', current, 'abc123', '[]');
+};
 
 describe('ReplacedProject', () => {
   beforeEach(() => {
@@ -40,7 +50,7 @@ describe('ReplacedProject', () => {
     expect(docker.removeContainers).not.toHaveBeenCalled();
   });
 
-  it('stops, then removes, only the current project of this stack', async () => {
+  it('stops, then removes, only the project this stack was deployed under last', async () => {
     docker.listProjectMembers.mockResolvedValue([
       member('new-1', 'two'), member('other-1', 'staging'), member('else-1', 'elsewhere', { own: false }),
     ]);
@@ -51,7 +61,47 @@ describe('ReplacedProject', () => {
     expect(docker.removeContainers).toHaveBeenCalledWith(['new-1']);
   });
 
-  it('refuses, by container id only, when a container of the current project may not be this stack\'s', async () => {
+  it('leaves a project running that the last deploy did not start, and says so', async () => {
+    docker.listProjectMembers.mockResolvedValue([
+      member('new-1', 'two'), member('kept-1', 'one'), member('kept-2', 'one', { live: false }), member('else-1', 'one', { own: false }),
+    ]);
+    const project = replaced('one', 'keep');
+    await project.stepAside('two');
+    expect(project.leftRunningNote()).toBe(`${LEFT_RUNNING} (container ids: kept-1). If nobody needs them, remove them on the host.`);
+    expect(await project.putBack()).toBe(project.leftRunningNote());
+    await project.remove();
+    for (const fn of [docker.stopContainer, docker.renameContainer, docker.removeContainers]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it('removes what a failed rollback created beside a project it left running', async () => {
+    docker.listProjectMembers.mockResolvedValueOnce([member('kept-1', 'two')]);
+    const project = replaced('two', 'keep');
+    await project.stepAside('one');
+    docker.listProjectMembers.mockResolvedValueOnce([member('kept-1', 'two'), member('made-1', 'one')]);
+    expect(await project.putBack()).toContain(LEFT_RUNNING);
+    expect(docker.removeContainers.mock.calls).toEqual([[['made-1']]]);
+  });
+
+  it('refuses when nothing says whether the last deploy started the running containers', async () => {
+    docker.listProjectMembers.mockResolvedValue([member('1a2b3c4d5e6f', 'two'), member('b'.repeat(12), 'two', { live: false })]);
+    const project = replaced('two', 'unknown');
+    const refusal = await project.stepAside('one').catch((error: Error) => error) as Error;
+    expect(refusal).toMatchObject({ code: 'ROLLBACK_PROHIBITED' });
+    expect(refusal.message).toContain('(container ids: 1a2b3c4d5e6f). Nothing was changed.');
+    expect(await project.putBack()).toBeNull();
+    expect(rollbackNote({ code: 'ROLLBACK_PROHIBITED', error: refusal.message }, true)).toContain('Nothing was changed');
+
+    docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { live: false })]);
+    await expect(replaced('two', 'unknown').stepAside('one')).resolves.toBeUndefined();
+    expect(docker.stopContainer).not.toHaveBeenCalled();
+  });
+
+  it('says in a stored note that containers were left running', () => {
+    expect(incompleteRollbackNote(`${LEFT_RUNNING} (container ids: kept-1).`))
+      .toBe('The rollback is incomplete. Containers of the stack under the project name that the files had before the rollback still run.');
+  });
+
+  it('refuses, by container id only, when a container of the project deployed last may not be this stack\'s', async () => {
     docker.listProjectMembers.mockResolvedValue([member('new-1', 'secretname'), member('foreign-1', 'secretname', { own: false })]);
     const refusal = await replaced('secretname').stepAside('one').catch((error: Error) => error);
     expect(refusal).toMatchObject({ code: 'project_claim_conflict' });
@@ -88,6 +138,8 @@ describe('ReplacedProject', () => {
     expect(docker.removeContainers).toHaveBeenCalledWith(['old-1']);
     expect(docker.renameContainer).toHaveBeenLastCalledWith('new-1', 'two-fixed');
     expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1']);
+    // The next rollback must still know them as the version to replace.
+    expect(deployed.recorded).toEqual(['two']);
   });
 
   it('keeps a previous version that already ran when the rollback fails', async () => {

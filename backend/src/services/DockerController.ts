@@ -6053,7 +6053,8 @@ class DockerController {
         await container.remove({ force: true });
         results.push({ id, success: true });
       } catch (error: any) {
-        console.error('Failed to remove container %s:', sanitizeForLog(id), sanitizeForLog(error.message));
+        // Docker's own text can name the container, and so a project name from a decrypted value.
+        console.error('Failed to remove container %s (status %s)', sanitizeForLog(id), sanitizeForLog(String(error.statusCode ?? 'unknown')));
         results.push({
           id,
           success: false,
