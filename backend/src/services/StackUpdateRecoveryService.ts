@@ -539,17 +539,36 @@ export class StackUpdateRecoveryService {
 
   /**
    * Whether a point `getUnfinishedCurrent` returned is still what undoes the
-   * next apply: the same containers run as before the unfinished one, and no
-   * file but the compose file changed since. A capture taken now would pair the containers there
-   * are with a compose file they were not made from.
+   * next apply, and not a capture taken now. That one would pair containers with
+   * a compose file they were not made from, unless the file on disk is the one
+   * the point holds: then every container from before has to run still, because
+   * someone can have stopped one.
    */
   public async holdsWhatIsThere(point: StackUpdateRecoveryGenerationRow): Promise<boolean> {
     const { node_id: nodeId, stack_name: stackName } = point;
     const held = await this.containersBeforeUnfinished(point, readStackVersion(nodeId, stackName));
-    const running = (await listStackContainers(nodeId, stackName)).filter(({ isRunning }) => isRunning).map(({ id }) => id);
-    return held !== null
-      && isDeepStrictEqual(running.sort(), Object.keys(held).filter((id) => held[id]).sort())
-      && !await this.hasFilesChangedSinceCapture(point.id);
+    if (!held) return false;
+    const running = (await listStackContainers(nodeId, stackName)).filter(({ isRunning }) => isRunning);
+    const isFileOfPoint = await RollbackGenerationStore.composeFileSha256(nodeId, stackName)
+      === await RollbackGenerationStore.capturedComposeSha256(nodeId, stackName, point.id);
+    const isStillHeld = isFileOfPoint
+      ? isDeepStrictEqual(running.map(({ id }) => id).sort(), Object.keys(held).filter((id) => held[id]).sort())
+      : !this.wasStartedSince(point, held, running);
+    return isStillHeld && !await this.hasFilesChangedSinceCapture(point.id);
+  }
+
+  /**
+   * Whether a container that was started since the unfinished apply counts, when
+   * the compose file on disk is not the point's. Before Compose had started it
+   * does not while one from before still runs: a capture would pair that one
+   * with a file it was not made from, and leave out a service the file lacks.
+   */
+  private wasStartedSince(
+    point: StackUpdateRecoveryGenerationRow, held: Record<string, boolean>, containers: StackContainer[],
+  ): boolean {
+    const running = containers.filter(({ isRunning }) => isRunning);
+    return running.some(({ id }) => !held[id])
+      && (point.phase !== 'handoff_committed' || !running.some(({ id }) => held[id]));
   }
 
   /** Whether the stack has something the point does not hold, and that not the unfinished apply but someone else brought. */
@@ -565,16 +584,17 @@ export class StackUpdateRecoveryService {
     // so what someone changed since is not lost with the earlier point.
     if (compose.onDisk === compose.given) return false;
     const containers = await listStackContainers(nodeId, stackName);
-    if (containers.some(({ id, isRunning }) => isRunning && held[id] === false)) return true;
-
     const onDisk = sha256(compose.onDisk);
     const isFileOfPoint = onDisk === await RollbackGenerationStore.capturedComposeSha256(nodeId, stackName, point.id);
+    if (!isFileOfPoint && this.wasStartedSince(point, held, containers)) return true;
+    if (isFileOfPoint && containers.some(({ id, isRunning }) => isRunning && held[id] === false)) return true;
+
     const added = containers.filter(({ id }) => !(id in held));
-    if (added.length > 0) {
+    if (isFileOfPoint && added.length > 0) {
       // The unfinished version is sent again after its automatic restore failed
       // too: what is there is what that restore left. It can be down, or have
       // recovered since. Anything else that runs is someone's.
-      if (!isFileOfPoint || sha256(compose.given) !== record?.next?.composeSha256) return true;
+      if (sha256(compose.given) !== record?.next?.composeSha256) return true;
       const running = runningImages(added);
       if (running.length === 0) return false;
       const captured = capturedRunningImages(point);
@@ -654,7 +674,7 @@ export class StackUpdateRecoveryService {
       version: { ...version, fromGit: version.fromGit || next?.fromGit === true },
       containers,
       // While an earlier apply has not finished, what ran before it stays noted.
-      held: next && (pointId === null || pointId === held?.point) ? held : this.pointHoldingWhatRuns(nodeId, stackName, pointId, version, now),
+      held: next && (pointId === null || pointId === held?.point) ? held : await this.pointHoldingWhatRuns(nodeId, stackName, pointId, version, now),
       next: {
         generationId: applied.generationId ?? null,
         artifactSetId: applied.artifactSetId ?? null,
@@ -667,15 +687,20 @@ export class StackUpdateRecoveryService {
 
   /**
    * The point that holds what runs before an apply changes it. One the apply
-   * takes, or takes up from an earlier release that noted nothing, does. For an
-   * apply without one it is the current point, if that names the version there
-   * is and the same images ran then. An edit made since is for the next apply
-   * to judge.
+   * takes does. So does one it takes up from an earlier release that noted
+   * nothing, with the containers of that capture: some can have stopped since.
+   * For an apply without one it is the current point, if that names the version
+   * there is and the same images ran then. An edit made since is for the next
+   * apply to judge.
    */
-  private pointHoldingWhatRuns(
+  private async pointHoldingWhatRuns(
     nodeId: number, stackName: string, pointId: string | null, version: VersionFile, now: StackContainer[],
-  ): HeldPoint | undefined {
-    if (pointId !== null) return heldBy(pointId, now);
+  ): Promise<HeldPoint | undefined> {
+    if (pointId !== null) {
+      const takenUp = this.get(pointId);
+      const before = takenUp && await this.containersBeforeUnfinished(takenUp, readStackVersion(nodeId, stackName));
+      return before ? { point: pointId, containers: before } : heldBy(pointId, now);
+    }
     const point = this.getCurrent(nodeId, stackName);
     return point?.gitops_generation_id && point.gitops_generation_id === version.generationId
       && hasSameImages(point, now)
