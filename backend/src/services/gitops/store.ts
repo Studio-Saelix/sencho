@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { DatabaseService, type HealthGateRunRow, type StackGitSource } from '../DatabaseService';
 import type { GitOpsHistoryCursor, GitOpsHistoryStage } from './history';
+import { TARGET_OPERATION_STAGE_SQL } from './schema';
 import {
   decodeSourceConfirmation,
   encodeSourceConfirmation,
@@ -833,21 +834,17 @@ export class GitOpsStore {
    * have finished with the target on its applied generation. The target row
    * cannot say so on its own: an acknowledgement of a request that had been
    * replaced, and a placement that was severed and revived, both clear the
-   * operation and leave the pointer of the version before it. False when the
-   * history holds none of these any more: then nothing shows how it ended.
+   * operation and leave the pointer of the version before it. Null when the
+   * history holds none of these: an earlier release pruned them with the rest.
    */
-  lastTargetOperationFinished(applicationId: string, nodeId: number): boolean {
+  lastTargetOperationFinished(applicationId: string, nodeId: number): boolean | null {
     const last = this.db().prepare(
       `SELECT stage, after_json FROM gitops_history
-       WHERE application_id = ? AND node_id = ? AND stage IN (
-         'blueprint_deploy_started', 'blueprint_deploy_failed', 'blueprint_ack_recorded',
-         'blueprint_withdraw_started', 'blueprint_withdraw_failed', 'blueprint_withdrawn',
-         'target_tombstoned', 'operation_interrupted', 'rollback_completed', 'recovery_succeeded'
-       )
+       WHERE application_id = ? AND node_id = ? AND ${TARGET_OPERATION_STAGE_SQL}
        ORDER BY created_at DESC, rowid DESC
        LIMIT 1`,
     ).get(applicationId, nodeId) as Pick<GitOpsHistoryRow, 'stage' | 'after_json'> | undefined;
-    if (!last) return false;
+    if (!last) return null;
     if (last.stage === 'rollback_completed') return true;
     if (last.stage !== 'blueprint_ack_recorded' && last.stage !== 'recovery_succeeded') return false;
     const after = decodeGitOpsJson(last.after_json ?? '{}');

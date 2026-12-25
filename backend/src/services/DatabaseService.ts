@@ -24,7 +24,7 @@ import { sanitizeReasonText } from '../helpers/remoteReply';
 import type { GitSourceManifestState } from '../types/gitProjectManifest';
 import type { RollbackOperationKind } from '../types/rollbackGeneration';
 import { collectImageIds, parseServicesJsonStrict } from './recoveryServicesJson';
-import { GITOPS_DUE_INDEX_SQL, GITOPS_SCHEMA_SQL } from './gitops/schema';
+import { GITOPS_DUE_INDEX_SQL, GITOPS_SCHEMA_SQL, TARGET_OPERATION_STAGE_SQL } from './gitops/schema';
 import { applyRecoverySchema, type RecoverySchemaOutcome } from './recovery/schema';
 import { PLACEMENT_POLICY_REASONS } from './gitops/placementPolicy';
 import type { DismissalMode } from './findingDismissals/types';
@@ -189,6 +189,12 @@ export const GITOPS_PRUNE_CHUNK_ROWS = 5000;
 // reservation survives past the window only when it is still that application's
 // newest row, which is the quiet-application case. Keeping every unsettled row
 // would retain attempts the store documents as staying unsettled forever.
+//
+// The newest row that says how the last operation of an active target ended is
+// kept as well, one per target. A rollback reads it to tell a node that still
+// runs the selected version from one that may not. Without it, a node that has
+// been quiet for longer than the window would be restored for no reason.
+// idx_gitops_history_target_operation serves the newer-row probe.
 const GITOPS_HISTORY_PRUNEABLE = `created_at < ?
   AND (
     -- The application is retired, so no projection reads its history.
@@ -197,12 +203,33 @@ const GITOPS_HISTORY_PRUNEABLE = `created_at < ?
       WHERE application.id = gitops_history.application_id
         AND application.lifecycle_status IN ('active','creating')
     )
-    -- Or this row is not the newest one, for any application.
-    OR EXISTS (
-      SELECT 1 FROM gitops_history newer
-      WHERE newer.application_id = gitops_history.application_id
-        AND (newer.created_at > gitops_history.created_at
-             OR (newer.created_at = gitops_history.created_at AND newer.rowid > gitops_history.rowid))
+    -- Or this row is neither the newest one of its application, nor the last
+    -- operation of an active target.
+    OR (
+      EXISTS (
+        SELECT 1 FROM gitops_history newer
+        WHERE newer.application_id = gitops_history.application_id
+          AND (newer.created_at > gitops_history.created_at
+               OR (newer.created_at = gitops_history.created_at AND newer.rowid > gitops_history.rowid))
+      )
+      AND NOT (
+        ${TARGET_OPERATION_STAGE_SQL}
+        AND EXISTS (
+          SELECT 1 FROM gitops_target_current target
+          WHERE target.application_id = gitops_history.application_id
+            AND target.node_id = gitops_history.node_id
+            AND target.target_status = 'active'
+        )
+        AND NOT EXISTS (
+          -- The stage named below is the one of the later row: the innermost table wins.
+          SELECT 1 FROM gitops_history later
+          WHERE ${TARGET_OPERATION_STAGE_SQL}
+            AND later.application_id = gitops_history.application_id
+            AND later.node_id = gitops_history.node_id
+            AND (later.created_at > gitops_history.created_at
+                 OR (later.created_at = gitops_history.created_at AND later.rowid > gitops_history.rowid))
+        )
+      )
     )
   )`;
 

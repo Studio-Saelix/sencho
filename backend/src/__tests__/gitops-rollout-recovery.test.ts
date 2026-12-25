@@ -212,16 +212,21 @@ describe('resolveRollbackTargets', () => {
     app: GitOpsApplicationRow,
     nodeId: number,
     row: Partial<GitOpsTargetCurrentRow> = {},
-    last: { stage: Parameters<typeof insertHistory>[1]['stage']; proven: boolean } = { stage: 'blueprint_ack_recorded', proven: true },
+    last: { stage: Parameters<typeof insertHistory>[1]['stage']; proven: boolean; at?: number } = { stage: 'blueprint_ack_recorded', proven: true },
   ): void {
     const store = GitOpsStore.getInstance();
     store.upsertTarget({ ...store.getTarget(app.id, nodeId)!, applied_generation_id: 'gen-restore', ...row });
     insertHistory(DatabaseService.getInstance().getDb(), {
       application: store.getApplication(app.id)!, nodeId, dedupeTarget: `node:${nodeId}`, operationId: `op-${nodeId}-${last.stage}`,
       stage: last.stage, outcome: 'committed', trigger: 'test', actor: 'tester',
-      before: {}, after: { proven: last.proven }, commitSha: null, at: Date.now(),
+      before: {}, after: { proven: last.proven }, commitSha: null, at: last.at ?? Date.now(),
     });
   }
+
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const historyOf = (app: GitOpsApplicationRow, nodeId: number) => DatabaseService.getInstance().getDb()
+    .prepare('SELECT stage FROM gitops_history WHERE application_id = ? AND node_id = ? ORDER BY created_at, rowid')
+    .pluck().all(app.id, nodeId);
 
   it('skips targets already running the selected generation', () => {
     const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
@@ -308,13 +313,46 @@ describe('resolveRollbackTargets', () => {
       .toEqual({ ok: true, nodeIds: [1], skipped: [] });
   });
 
-  it('does not take a target as current when nothing records how its last deploy ended', () => {
-    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
-    seedRolloutGeneration(app, [1]);
+  it('still skips a node that never left the selected version once its history is past the window', () => {
+    const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1, 2]);
+    const past = (days: number) => ({ proven: true, at: Date.now() - days * DAY_MS });
+    for (const nodeId of [1, 2]) {
+      finishedOn(app, nodeId, {}, { stage: 'blueprint_deploy_started', ...past(41) });
+      finishedOn(app, nodeId, {}, { stage: 'blueprint_ack_recorded', ...past(40) });
+    }
+    // Only the first node was sent the next version, and that was stopped.
+    finishedOn(app, 1, {}, { stage: 'blueprint_deploy_failed', proven: true });
+
+    DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
+
+    expect(historyOf(app, 1)).toEqual(['blueprint_deploy_failed']);
+    expect(historyOf(app, 2)).toEqual(['blueprint_ack_recorded']);
+    expect(resolveRollbackTargets(GitOpsStore.getInstance().getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore'))
+      .toMatchObject({ ok: true, nodeIds: [1], skipped: [{ nodeId: 2, code: 'TARGET_ALREADY_CURRENT' }] });
+  });
+
+  it('keeps no history past the window for a node that is no longer a target', () => {
+    const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
+    finishedOn(app, 2, { target_status: 'tombstoned' }, { stage: 'target_tombstoned', proven: true, at: Date.now() - 40 * DAY_MS });
+    finishedOn(app, 1);
+    DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
+    expect(historyOf(app, 2)).toEqual([]);
+  });
+
+  // An earlier release pruned these rows too, so after an update they can be missing.
+  it('goes by the target itself when its history was already pruned', () => {
+    const { app } = seedApplication({ nodeIds: [1, 2, 3], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1, 2, 3]);
     const store = GitOpsStore.getInstance();
-    store.upsertTarget({ ...store.getTarget(app.id, 1)!, applied_generation_id: 'gen-restore' });
-    expect(resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'target', nodeId: 1 }, 'gen-restore'))
-      .toEqual({ ok: true, nodeIds: [1], skipped: [] });
+    const states: Array<Partial<GitOpsTargetCurrentRow>> = [
+      {}, { failure_stage: 'blueprint_deploy' }, { interruption_stage: 'blueprint_deploy_started' },
+    ];
+    states.forEach((state, i) => {
+      store.upsertTarget({ ...store.getTarget(app.id, i + 1)!, applied_generation_id: 'gen-restore', ...state });
+    });
+    expect(resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore'))
+      .toMatchObject({ ok: true, nodeIds: [2, 3], skipped: [{ nodeId: 1, code: 'TARGET_ALREADY_CURRENT' }] });
   });
 
   it('returns no candidates for a Direct application or one with no rollout history', () => {
