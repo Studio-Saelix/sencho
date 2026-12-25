@@ -53,7 +53,7 @@ type Version = 'v1' | 'v2' | 'crash';
 /** `null` is the stack's own name. */
 type Name = 'a' | 'b' | 'c' | 'hand' | null;
 /** What the web service has besides its volume. */
-type Extra = 'fixed name' | 'port and restart';
+type Extra = 'fixed name' | 'restart policy' | 'port and restart';
 type Step =
   | { save: Name; version: Version }
   | { commit: Name; version: Version; deploy: boolean }
@@ -115,7 +115,7 @@ function specialSequences(): Sequence[] {
   const again: Step[] = [{ damage: 'a' }, ROLLBACK, { repair: 'a' }, ROLLBACK];
   const edited = [save('a', 'v1'), DEPLOY, save('b', 'v2')];
   all.push(
-    { git: true, steps: [...a, ...again] },
+    { git: true, extra: 'restart policy', steps: [...a, ...again] },
     { git: true, extra: 'port and restart', steps: [...a, ...again] },
     { git: true, extra: 'port and restart', steps: [...a, save('a', 'v1'), ROLLBACK] },
     { git: true, extra: 'port and restart', steps: [...a, save('c', 'v2'), ROLLBACK] },
@@ -240,6 +240,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       ];
       const extra = {
         'fixed name': [`    container_name: ${this.name}-web`],
+        'restart policy': ['    restart: unless-stopped'],
         'port and restart': [`    ports: ["${this.port}:80"]`, '    restart: unless-stopped'],
       };
       return [
