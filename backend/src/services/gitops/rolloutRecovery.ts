@@ -115,6 +115,18 @@ export function restoreFailureMutated(outcome: {
   return !PRE_MUTATION_REFUSAL_CODES.has(outcome.code);
 }
 
+/**
+ * Whether a failure without a code came from a gateway or tunnel in front of the
+ * node, so that the restore may have run behind it. 520 to 530 are Cloudflare's,
+ * 524 its timeout. A node words every failure of its own in `error`, so any other
+ * server error without one is not the node's either.
+ */
+function answeredInFrontOfNode(status: number, body: { error?: unknown; failureClass?: unknown } | null): boolean {
+  if (parseRestoreFailureClass(body?.failureClass)) return false;
+  return status === 408 || (status >= 502 && status <= 504) || (status >= 520 && status <= 530)
+    || (status >= 500 && typeof body?.error !== 'string');
+}
+
 /** Validate a failure classification that crossed a process boundary. */
 export function parseRestoreFailureClass(
   value: unknown,
@@ -514,9 +526,7 @@ async function restoreRemote(args: {
     const code = typeof body?.code === 'string' && body.code.length > 0
       ? body.code
       : res.status === 403 ? 'PERMISSION_DENIED'
-        // A gateway or tunnel between the two answered, not the node, so the
-        // restore may still have run.
-        : res.status >= 502 && res.status <= 504 ? 'NODE_UNREACHABLE' : 'ROLLBACK_FAILED';
+        : answeredInFrontOfNode(res.status, body) ? 'NODE_UNREACHABLE' : 'ROLLBACK_FAILED';
     const message = typeof body?.error === 'string' && body.error.length > 0
       ? body.error
       : `The node answered HTTP ${res.status} to the restore request.`;

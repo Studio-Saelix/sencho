@@ -38,6 +38,34 @@ describe('the note about a failed automatic rollback', () => {
     }
   });
 
+  describe('of a refusal that names very many images', () => {
+    const images = (count: number, name: string, over: Partial<PolicyViolation> = {}) => Array.from({ length: count }, (_, i) =>
+      violation(`registry.example.com/team/${name}-${i}@sha256:${'a'.repeat(64)}`, over));
+
+    it('keeps the policy and the first images, and counts the others', () => {
+      const note = refused(describePolicyBlock(policy, images(40, 'web'), 'rollback'));
+      expect(note).toContain(`${START}: Policy "no "criticals"" blocked rollback: 40 image(s) matched severity threshold images=[registry.example.com/team/web-0@sha256:`);
+      expect(note).toMatch(/ and \d+ more\]\. It did not restore the previous version\.$/);
+      const named = note.match(/@sha256:/g)?.length ?? 0;
+      expect(named + Number(note.match(/ and (\d+) more/)?.[1])).toBe(40);
+      expect(note.length).toBeLessThan(4200);
+    });
+
+    it('does so for each of its two lists, and quotes nothing of why an image was not scanned', () => {
+      const note = refused(describePolicyBlock(
+        policy, [...images(300, 'web'), ...images(300, 'api', { reasons: [], error: RAW_ROLLBACK_ERROR })], 'rollback',
+      ));
+      expect(note).toMatch(/300 image\(s\) matched .*web-0@.* more\]; 300 image\(s\) could not be evaluated images=\[.*api-0@.* more\]\. It did/);
+      expect(note.length).toBeLessThan(4200);
+      expect(note).not.toContain('S3cretPw');
+    });
+
+    it('still repeats nothing when something was added to it', () => {
+      const message = describePolicyBlock(policy, images(40, 'web'), 'rollback');
+      expect(refused(`${message}: ${RAW_ROLLBACK_ERROR}`)).toBe(`${START}. It did not restore the previous version.`);
+    });
+  });
+
   it.each(Object.entries(QUOTED_ROLLBACK_CODES))('words %s itself, whatever the message holds', (code, reason) => {
     const error = Object.assign(new Error(RAW_ROLLBACK_ERROR), { code, failureClass: 'post_mutation' });
     expect(rollbackErrorNote(error)).toBe(`${START}${reason ? `: ${reason}` : ''}. It may not have started the previous version.`);

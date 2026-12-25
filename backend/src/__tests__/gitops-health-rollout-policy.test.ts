@@ -2022,8 +2022,11 @@ describe('retry, stop, and rollback', () => {
       expect(row()?.last_error).toBe('The automatic rollback failed: the node did not allow it. It did not restore the previous version.');
     });
 
-    it.each([
-      ['a gateway answers instead of the node', 504, '<html>upstream hunter2-S3cretPw</html>'],
+    it.each<[string, number, unknown]>([
+      ...[408, 500, 502, 503, 504, 520, 524, 530].map((status): [string, number, unknown] => [
+        `a gateway answers ${status} instead of the node`, status, '<html>upstream hunter2-S3cretPw</html>',
+      ]),
+      ['a gateway answers its timeout as JSON', 524, { status: 524, error: 'timeout hunter2-S3cretPw' }],
       ['the node confirms another version', 200, { gitopsGenerationId: 'other' }],
     ])('claims nothing about the rollback when %s', async (_name, status, data) => {
       const { fixture, row, notice } = await deployed();
@@ -2031,6 +2034,16 @@ describe('retry, stop, and rollback', () => {
       await decide(fixture, 'failed', spyExecutor(), 'rollback');
       expect(row()?.last_error).toBe(UNCONFIRMED);
       expect(await notice()).toEqual([{ message: expect.stringContaining(UNCONFIRMED) }]);
+    });
+
+    it.each([
+      ['without a code', 500, { error: RAW_ROLLBACK_ERROR }, 'It may not have started the previous version.'],
+      ['with its own class', 503, { error: RAW_ROLLBACK_ERROR, failureClass: 'pre_mutation' }, 'It did not restore the previous version.'],
+    ])('says that the rollback failed when the node itself reports it %s', async (_name, status, data, outcome) => {
+      const { fixture, row } = await deployed();
+      await proxyAnswers(fixture, status, data);
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(`The automatic rollback failed. ${outcome}`);
     });
 
     it('claims nothing about a rollback that worked and could not be recorded', async () => {

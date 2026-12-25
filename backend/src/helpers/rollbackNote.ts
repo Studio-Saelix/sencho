@@ -53,14 +53,31 @@ const PROHIBITED_MESSAGES: readonly RegExp[] = [
   /^The held image for service "[\w.-]+" is no longer the one this rollback point captured\. Deploy the version you want again$/,
 ];
 
-/** No refusal is longer; text a node sends beyond this is not looked at. */
-const MAX_MESSAGE = 4000;
+/** Text beyond this is not looked at: some 900 images named by digest. */
+const MAX_MESSAGE = 100_000;
+/** What is stored and notified. A longer refusal names fewer images. */
+const MAX_REASON = 4000;
+const MAX_IMAGE_LIST = 1500;
+
+/** Keep the first images of each list, at least one, and count the others. */
+function shortenImageLists(text: string): string {
+  return text.replace(/images=\[([^\]]+)\]/g, (_list, names: string) => {
+    const images = names.split(', ');
+    let kept = 1;
+    let length = images[0].length;
+    while (kept < images.length && (length += images[kept].length + 2) <= MAX_IMAGE_LIST) kept += 1;
+    const rest = images.length - kept;
+    return `images=[${images.slice(0, kept).join(', ')}${rest > 0 ? ` and ${rest} more` : ''}]`;
+  });
+}
 
 function reasonFor(code: unknown, message: string): string | null {
   if (code !== 'ROLLBACK_PROHIBITED') return FIXED_REASONS.get(code) ?? null;
   if (message.length > MAX_MESSAGE) return null;
   const text = message.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
-  return isRollbackPolicyBlock(text) || PROHIBITED_MESSAGES.some((shape) => shape.test(text)) ? text : null;
+  if (!isRollbackPolicyBlock(text) && !PROHIBITED_MESSAGES.some((shape) => shape.test(text))) return null;
+  const reason = text.length > MAX_REASON ? shortenImageLists(text) : text;
+  return reason.length > MAX_REASON ? null : reason;
 }
 
 /**
