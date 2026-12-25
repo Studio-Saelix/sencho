@@ -655,11 +655,18 @@ async function planCandidates(
     const nodePlatform = await nodePlatformFor(nodeId);
     const registryMode = mode === 'registry';
 
+    // `compose pull` of a service also pulls the images of its hooks, which
+    // fails for one named by a local image ID. A deploy pulls the own image of
+    // such a service by reference instead.
+    const pulledByReference = new Set(registryMode ? [] : services
+        ?.filter((spec) => spec.hookImages?.some((image) => /^(sha256:)?[a-f0-9]{64}$/.test(image)))
+        .map((spec) => spec.name));
     const resolveEntry = async (
         ref: string,
-        serviceNames: string[] = [],
+        users: string[] = [],
         platform: { os: string; architecture: string } | null = nodePlatform,
     ): Promise<CandidatePlanEntry> => {
+        const serviceNames = users.filter((name) => !pulledByReference.has(name));
         const resolution = await resolveCandidateImage(nodeId, ref, platform);
         if (resolution.kind === 'candidate') {
             for (const name of serviceNames) pullServices.add(name);
@@ -982,7 +989,7 @@ async function planCandidates(
                 // The pull will not happen, so nothing replaces the tag: the
                 // non-pulling siblings still run their old local child.
                 await addInstalledEntries(group, notPulling);
-                for (const spec of pulling) unresolvedServices.add(spec.name);
+                for (const { name } of pulling) if (!pulledByReference.has(name)) unresolvedServices.add(name);
             }
             entries.push(withPlatform.kind === 'unresolved'
                 ? {

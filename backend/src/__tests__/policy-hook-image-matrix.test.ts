@@ -371,6 +371,15 @@ describe('single cases', () => {
     expect((await run(operation)).outcome).toBe('refused after the pull');
   });
 
+  it('deploys a service whose hook names a local image ID', async () => {
+    services = [{ name: 'web', image: WEB, policy: '', hook: OLD }];
+    node = new Map([[OLD, { index: OLD, variants: [NODE] }]]);
+    expect((await run('deploy')).outcome).toBe('started');
+    node.delete(WEB);
+    refused.add(`${OLD} ${NODE}`);
+    expect((await run('deploy')).outcome).toBe('refused before the pull');
+  });
+
   it.each([[true], [false]])('updates one service whatever the variant only another one runs (keeps variants: %s)', async (keeps) => {
     keepsVariants = keeps;
     services[1].platform = OTHER;
