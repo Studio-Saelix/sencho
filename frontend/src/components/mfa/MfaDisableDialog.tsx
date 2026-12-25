@@ -13,6 +13,7 @@ import {
 } from '@/lib/mfa';
 import { OtpDigitField } from '@/components/auth/OtpDigitField';
 import { ErrorRail } from '@/components/auth/ErrorRail';
+import { hitTarget } from '@/lib/hit-target';
 
 interface MfaDisableDialogProps {
   open: boolean;
@@ -160,7 +161,7 @@ export function MfaDisableDialog({ open, onOpenChange, onDisabled }: MfaDisableD
         <button
           type="button"
           onClick={handleToggleBackup}
-          className="self-start font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle transition-colors hover:text-brand"
+          className={hitTarget('grow', 'self-start font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle transition-colors hover:text-brand')}
         >
           {useBackup ? '[ Use authenticator ]' : '[ Use backup code ]'}
         </button>

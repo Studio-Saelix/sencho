@@ -25,6 +25,7 @@ import { StackOpLockService } from '../StackOpLockService';
 import { ComposeService } from '../ComposeService';
 import { FileSystemService } from '../FileSystemService';
 import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../../helpers/dataRestoreFenceError';
+import { runAsGitProject } from '../../helpers/gitComposeOutput';
 import { sanitizeForLog } from '../../utils/safeLog';
 import { safeAxiosTransport } from '../../utils/outboundTarget';
 import { formatScopedStackActionsHeader } from '../../helpers/stackRouteAuth';
@@ -354,8 +355,9 @@ function restoreLocal(args: {
           // file set is asked at the up's own argv, once it is restored.
           await FileSystemService.getInstance(args.nodeId)
             .refuseIfComposeFenced(args.stackName, { pinsComposeFiles: true });
-          endpointRefusal = await ComposeService.getInstance(args.nodeId)
-            .evaluateDockerEndpoint(args.stackName, { kind: 'update' });
+          endpointRefusal = await runAsGitProject(true, args.stackName, () => (
+            ComposeService.getInstance(args.nodeId).evaluateDockerEndpoint(args.stackName, { kind: 'update' })
+          ));
           // A compose file a data restore is swapping does not render: the
           // fence answers, as it does on the node rollback route a hub reaches.
           if (endpointRefusal?.renderFailed) {

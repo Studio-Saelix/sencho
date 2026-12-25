@@ -7,7 +7,7 @@
  * plan until the preflight runs again.
  */
 import { test, expect, type Page, type Route } from '@playwright/test';
-import { loginToShell, mockExperimentalFlag, waitForPermissionsReady } from './helpers';
+import { loginAs, loginToShell, mockExperimentalFlag, waitForPermissionsReady } from './helpers';
 import type { FleetNode } from '../frontend/src/components/FleetView/types';
 
 const NODE: FleetNode = {
@@ -331,4 +331,39 @@ test.describe('Node bootstrap wizard', () => {
     await expect(page.getByTestId('bootstrap-run-answer')).toContainText('The hub checks it for readiness once its tunnel is up.');
     expect(executeBody).toMatchObject({ planDigest: plan.digest, host: 'server.example.com', targetName: 'media-server' });
   });
+});
+
+test.describe('Node bootstrap wizard on a phone', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  for (const [trust, consent] of [
+    ['unknown', /I trust this host key/],
+    ['changed', /I understand this replaces the pinned key/],
+  ] as const) {
+    test(`the ${trust} host key consent answers a tap on 44px`, async ({ page }) => {
+      await mockExperimentalFlag(page);
+      await loginAs(page);
+      await mockBootstrap(page);
+      await page.route('**/api/nodes/bootstrap/host-key*', (route: Route) => route.fulfill({
+        json: {
+          host: 'server.example.com', port: 22, address: '192.168.1.50', algorithm: 'ssh-ed25519', fingerprint: 'SHA256:abc',
+          knownHostsLine: 'server.example.com ssh-ed25519 AAAA', trust, pinnedFingerprint: trust === 'changed' ? 'SHA256:old' : null,
+        },
+      }));
+      await page.goto('/nodes/local/settings/nodes');
+      await waitForPermissionsReady(page);
+      await page.getByRole('button', { name: /bootstrap new linux server/i }).tap();
+      await fillConnection(page);
+      await page.getByRole('button', { name: 'Check host key' }).tap();
+
+      const box = page.getByRole('checkbox', { name: consent });
+      const label = page.locator('label').filter({ has: box });
+      await label.scrollIntoViewIfNeeded();
+      const bounds = (await label.boundingBox())!;
+      expect(bounds.height).toBeGreaterThanOrEqual(44);
+      // The last pixel row of the label still ticks the box.
+      await page.touchscreen.tap(bounds.x + bounds.width / 2, bounds.y + bounds.height - 1);
+      await expect(box).toBeChecked();
+    });
+  }
 });

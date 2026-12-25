@@ -1,7 +1,7 @@
 /**
  * Docker-backed: a rollback must bring back the previous version whatever
- * Compose project name the stack's files select, or fail and leave what runs
- * alone. Every step goes through the public routes against a real engine.
+ * Compose project name the stack's files select and however its services were
+ * renamed, or fail, say why, and leave what runs alone. Every step goes through the public routes against a real engine.
  * Skipped when Docker is unavailable.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -176,17 +176,17 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     expect(res.body.deployed).toBe(true);
   }
 
-  async function applyCommit(stack: string, files: Record<string, string>): Promise<void> {
+  async function applyCommit(stack: string, files: Record<string, string>, deployNow = true): Promise<void> {
     const commitSha = gitRepo!.commit(files);
     const pull = await call('post', `/${stack}/git-source/pull`, {});
     expect(pull.status, JSON.stringify(pull.body)).toBe(200);
     const res = await call('post', `/${stack}/git-source/apply`, {
       commitSha,
       planFingerprint: pull.body.planFingerprint ?? pull.body.plan?.fingerprint,
-      deploy: true,
+      deploy: deployNow,
     });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.deployed, JSON.stringify(res.body)).toBe(true);
+    expect(res.body.deployed, JSON.stringify(res.body)).toBe(deployNow);
   }
 
   it('brings the previous version of an editor stack back up under its own project name', async () => {
@@ -300,7 +300,7 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
 
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
-    expect(res.body.error).toContain('recorded no running containers');
+    expect(res.body.error).toContain('There is nothing to roll back to');
     expect(running(stack).map((c) => c.id)).toEqual(before);
   });
 
@@ -324,6 +324,116 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     expect(res.status, JSON.stringify(res.body)).toBe(409);
     expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
     expect(running(stack).map((c) => c.id)).toEqual(before);
+  });
+
+  describe('when a service was renamed', () => {
+    /** One service per name, each running `image`. */
+    const services = (image: string, ...names: string[]) => [
+      'services:',
+      ...names.flatMap((name) => composeText(null, image, [STAY_UP]).split('\n').slice(1, -1)
+        .map((line) => (line === '  web:' ? `  ${name}:` : line))),
+      '',
+    ].join('\n');
+    const names = (stack: string) => running(stack).map((c) => c.service).sort();
+
+    it('refuses to roll back right after the first deploy of a new stack', async () => {
+      const stack = `${RUN}fd`;
+      await editorStack(stack, services(GOOD_V1, 'web'));
+      await deploy(stack);
+      const before = running(stack).map((c) => c.id);
+      expect(before).toHaveLength(1);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(running(stack).map((c) => c.id)).toEqual(before);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toContain('There is nothing to roll back to');
+    });
+
+    it.each([
+      ['the only service', ['web'], ['site']],
+      ['one service of two', ['web', 'worker'], ['site', 'worker']],
+    ])('refuses and names it when a save renamed %s, and leaves the stack running', async (_which, first, second) => {
+      const stack = `${RUN}rs${second.length}`;
+      await editorStack(stack, services(GOOD_V1, ...first));
+      await deploy(stack);
+      await save(stack, services(GOOD_V2, ...second));
+      await deploy(stack);
+      const before = running(stack).map((c) => c.id).sort();
+      expect(names(stack)).toEqual(second);
+
+      const readiness = await call('get', `/${stack}/rollback-readiness`);
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(running(stack).map((c) => c.id).sort()).toEqual(before);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      expect(res.body.error).toContain('cannot bring back the previous version');
+      expect(res.body.error).toContain('"web"');
+      expect(readiness.body.overall).toBe('not_ready');
+      expect(fs.readFileSync(path.join(process.env.COMPOSE_DIR!, stack, 'compose.yaml'), 'utf8')).toContain('site:');
+    });
+
+    it('does not report a rollback when the deploy that renamed it crashes', async () => {
+      const stack = `${RUN}rc`;
+      await editorStack(stack, services(GOOD_V1, 'web'));
+      await deploy(stack);
+      await save(stack, services(CRASHING, 'site').replace(STAY_UP, '    command: ["false"]'));
+
+      const res = await call('post', `/${stack}/deploy`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack).toBe(false);
+      expect(res.body.error).toContain('Container exited after deployment');
+      expect(res.body.error).toContain('cannot bring back the previous version');
+    });
+
+    it('brings the previous commit of a Git stack back up under the old service name', async () => {
+      const stack = `${RUN}rg`;
+      await gitStack(stack, { 'compose.yaml': services(BASE_IMAGE, 'web') }, false);
+      await applyCommit(stack, { 'compose.yaml': services(NEXT_IMAGE, 'site') });
+      expect(names(stack)).toEqual(['site']);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(running(stack).map((c) => [c.service, c.image])).toEqual([['web', imageId(BASE_IMAGE)]]);
+    });
+
+    it('refuses without the service name when a Git commit was applied first and deployed later', async () => {
+      const stack = `${RUN}rl`;
+      await gitStack(stack, { 'compose.yaml': services(BASE_IMAGE, 'web') }, false);
+      await applyCommit(stack, { 'compose.yaml': services(NEXT_IMAGE, 'site') }, false);
+      await deploy(stack);
+      const before = running(stack).map((c) => c.id);
+      expect(names(stack)).toEqual(['site']);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(running(stack).map((c) => c.id)).toEqual(before);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toContain('cannot bring back the previous version');
+      // The name can come from a file outside the repository.
+      expect(res.body.error).not.toContain('"web"');
+    });
+
+    it('still rolls back while a service behind a profile that is off runs', async () => {
+      const stack = `${RUN}pf`;
+      const withTool = (image: string) => services(image, 'web', 'tool').replace('  tool:\n', '  tool:\n    profiles: ["tools"]\n');
+      await editorStack(stack, withTool(GOOD_V1));
+      await deploy(stack);
+      const dir = path.join(process.env.COMPOSE_DIR!, stack);
+      docker(['compose', '--project-directory', dir, '-f', path.join(dir, 'compose.yaml'), '--profile', 'tools', 'up', '-d', 'tool']);
+      await save(stack, withTool(GOOD_V2));
+      await deploy(stack);
+      expect(names(stack)).toEqual(['tool', 'web']);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(running(stack).filter((c) => c.service === 'web').map((c) => c.image)).toEqual([imageId(GOOD_V1)]);
+      expect(names(stack)).toEqual(['tool', 'web']);
+    });
   });
 
   describe('when a commit renamed the project and its previous containers are gone', () => {
@@ -364,6 +474,35 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
       expect(res.body).toMatchObject({ code: 'project_claim_conflict', failureClass: 'pre_mutation' });
       expect(running(`${stack}-two`).map((c) => c.id)).toEqual(before);
       expect(running(`${stack}-one`).map((c) => c.id)).toEqual(foreign);
+    });
+
+    it('refuses for a container of the old project whose labels do not show its files, and rolls back once it is removed as told', async () => {
+      const stack = `${RUN}v1`;
+      const before = await renamedStack(stack);
+      const leftover = docker([
+        'run', '-d', '--init', '--name', `${stack}-one-left`,
+        '--label', `com.docker.compose.project=${stack}-one`,
+        '--label', 'com.docker.compose.service=web',
+        '--label', 'com.docker.compose.oneoff=False',
+        '--label', `com.docker.compose.project.working_dir=${path.join(process.env.COMPOSE_DIR!, stack)}`,
+        '--label', 'com.docker.compose.project.config_files=compose.yaml',
+        BASE_IMAGE, 'sleep', '3600',
+      ]);
+
+      const refused = await call('post', `/${stack}/rollback`, {});
+
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.error).toContain(leftover.slice(0, 12));
+      expect(refused.body.error).toContain('docker rm -f <container id>');
+      // A take down acts on the current project and would not reach it.
+      expect(refused.body.error).not.toContain('take it down');
+      expect(running(`${stack}-two`).map((c) => c.id)).toEqual(before);
+      docker(['rm', '-f', leftover.slice(0, 12)]);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(running(stack).map((c) => [c.project, c.image])).toEqual([[`${stack}-one`, imageId(BASE_IMAGE)]]);
     });
   });
 

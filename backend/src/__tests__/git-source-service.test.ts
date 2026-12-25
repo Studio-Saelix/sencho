@@ -170,7 +170,10 @@ afterAll(() => {
     cleanupTestDb(tmpDir);
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+    // The rollback capture is mocked, and so is the check that runs before it.
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockReset().mockResolvedValue(undefined);
     mockResolveRef.mockReset();
     mockFetchAtCommit.mockReset();
     mockVerifyFastForward.mockReset();
@@ -579,7 +582,7 @@ describe('GitSourceService.validateCompose (YAML pre-check)', () => {
             }).validateCandidate.bind(instance);
             const r = await validate('my-stack', 'candidate', ['compose.yaml'], null, false, candidateDir);
             expect(r.ok).toBe(false);
-            expect(r.error).toContain('nested YAML aliases');
+            expect(r.error).toMatch(/bomb\.yaml.*alias count/);
             expect(runSpy).not.toHaveBeenCalled();
         } finally {
             runSpy.mockRestore();
@@ -8771,6 +8774,26 @@ describe('GitSourceService.apply', () => {
             }
         });
 
+        it('does not resume the deploy of a project that Compose does not accept', async () => {
+            const stackName = 'retry-deploy-outside-file';
+            const { svc, deploySpy, promoteSpy } = await appliedWithFailedDeploy(stackName, 't6t6t6t6t6t6t6t6t6t6t6t6t6t6t6t6t6t6t6t6');
+            const { ComposeService } = await import('../services/ComposeService');
+            const { UNREADABLE_PROJECT } = await import('../helpers/gitComposeOutput');
+            vi.mocked(ComposeService.prototype.validateExactComposeInvocation).mockRejectedValue(new Error(UNREADABLE_PROJECT));
+            const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+            try {
+                const result = await svc.retry(stackName, { actor: 'tester' });
+
+                expect(deploySpy).not.toHaveBeenCalled();
+                expect(result.reason).toMatch(/^The source applied, but the deploy failed: Docker Compose did not accept this project\./);
+            } finally {
+                errorSpy.mockRestore();
+                promoteSpy.mockRestore();
+                deploySpy.mockRestore();
+            }
+        });
+
         it('resumes only the deploy when the applied generation\'s deploy failed, without fetching, promoting, or re-binding', async () => {
             const sha = 't8t8t8t8t8t8t8t8t8t8t8t8t8t8t8t8t8t8t8t8';
             const { svc, applicationId, nodeId, generationId, promoteSpy, deploySpy } =
@@ -11697,16 +11720,18 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             expect(apply.deployError).toBeUndefined();
             // The execution boundary received a decrypted project: Compose ran
             // from the overlay, and the env file it would read there is plaintext.
-            expect(executed).toHaveLength(1);
-            const call = executed[0];
-            expect(call.cwd.startsWith(path.resolve(gitSecretsAreaBase()) + path.sep)).toBe(true);
-            expect(call.args[0]).toBe('compose');
-            expect(call.args).toContain('up');
-            // No --env-file is authored for this single-file stack, so Compose
-            // reads the project-directory `.env` that `call.env` captured.
-            expect(call.args).not.toContain('--env-file');
-            expect(call.env).toContain('PORT=8080');
-            expect(call.env).not.toContain('ENC[AES256_GCM');
+            // That holds for the up that fetches the images and for the one after it.
+            expect(executed.map((call) => call.args.includes('--no-start'))).toEqual([true, false]);
+            for (const call of executed) {
+                expect(call.cwd.startsWith(path.resolve(gitSecretsAreaBase()) + path.sep)).toBe(true);
+                expect(call.args[0]).toBe('compose');
+                expect(call.args).toContain('up');
+                // No --env-file is authored for this single-file stack, so Compose
+                // reads the project-directory `.env` that `call.env` captured.
+                expect(call.args).not.toContain('--env-file');
+                expect(call.env).toContain('PORT=8080');
+                expect(call.env).not.toContain('ENC[AES256_GCM');
+            }
             await expectStoredEnvCiphertext(stackName);
             // Neither the validation overlay nor the deploy overlay survived.
             expect(await overlayEntries(stackName)).toEqual([]);
@@ -11747,9 +11772,11 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             // Reaching the execution boundary at all is the gate passing on the
             // decrypted model, because Compose is never asked to render the
             // ciphertext for it.
-            expect(executed).toHaveLength(1);
-            expect(executed[0].env).toContain('PORT=8080');
-            expect(executed[0].env).not.toContain('ENC[AES256_GCM');
+            expect(executed.map((call) => call.args.includes('--no-start'))).toEqual([true, false]);
+            for (const call of executed) {
+                expect(call.env).toContain('PORT=8080');
+                expect(call.env).not.toContain('ENC[AES256_GCM');
+            }
             await expectStoredEnvCiphertext(stackName);
             expect(await overlayEntries(stackName)).toEqual([]);
         } finally {
@@ -11808,7 +11835,7 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             expect(apply.deployError).toBeUndefined();
             expect(created).toEqual(['sencho_audit_bridge']);
             expect(created.some((name) => name.includes('ENC['))).toBe(false);
-            expect(executed).toHaveLength(1);
+            expect(executed.map((call) => call.args.includes('--no-start'))).toEqual([true, false]);
             await expectStoredEnvCiphertext(stackName);
             expect(await overlayEntries(stackName)).toEqual([]);
         } finally {
@@ -12142,6 +12169,49 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
         } finally {
             promoteSpy.mockRestore();
             runSpy.mockRestore();
+            await cleanupStackDir(stackName);
+        }
+    });
+
+    it.each<{ name: string; values: Record<string, string>; stagedReason: string | null; error: string }>([
+        {
+            name: 'shows a COMPOSE_FILE refusal',
+            values: { COMPOSE_FILE: 's3cret.yaml' },
+            stagedReason: null,
+            error: '.env sets COMPOSE_FILE; remove it and list the compose files in the Git source',
+        },
+        {
+            name: 'withholds a refusal that comes from the compose files and says to pull again',
+            values: { PORT: '8080' },
+            stagedReason: 'a parser reason',
+            error: 'Compose validation failed. The diagnostic was withheld because this candidate includes decrypted secret files. Pull the source again to see the reason.',
+        },
+    ])('$name when the source has encrypted inputs', async ({ values, stagedReason, error }) => {
+        const stackName = `sync-env-sops-refusal-${stagedReason === null}`;
+        const { ComposeInputDiscoveryService } = await import('../services/ComposeInputDiscoveryService');
+        const stagedSpy = vi.spyOn(ComposeInputDiscoveryService.getInstance(), 'checkStagedProject').mockResolvedValue({ refusal: stagedReason, fileKeys: [], hostFileKeys: [], runInputs: [] });
+        try {
+            const { svc } = await stageSopsSyncEnv(
+                stackName,
+                (stagedReason === null ? 'abce' : 'abcf').repeat(10),
+                'services:\n  web:\n    image: nginx\n',
+                values,
+            );
+            const pull = await svc.pull(stackName);
+            expect(pull.validation).toEqual({ ok: false, error });
+            expect(await overlayEntries(stackName)).toEqual([]);
+        } finally {
+            stagedSpy.mockRestore();
+            await cleanupStackDir(stackName);
+        }
+    });
+
+    it('shows why a compose file is refused on a new pull of a source with encrypted inputs', async () => {
+        const stackName = 'sync-env-sops-refusal-reason';
+        try {
+            const { svc } = await stageSopsSyncEnv(stackName, 'abde'.repeat(10), 'include: [true]\nservices:\n  web:\n    image: nginx\n', { PORT: '8080' });
+            await expect(svc.pull(stackName)).rejects.toThrow(/Include entry in compose\.yaml must be text or a mapping/);
+        } finally {
             await cleanupStackDir(stackName);
         }
     });

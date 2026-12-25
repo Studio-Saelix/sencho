@@ -65,7 +65,7 @@ The **ENV FILES** section lists every `env_file:` entry the stack declares, plus
 | **missing** | The file is declared in an `env_file:` entry but was not found. Compose will refuse to start the stack until the file is created or the declaration is removed. |
 | **unverifiable** | The path is absolute or points outside the compose directory. Sencho cannot confirm whether it exists from the hub. The file may work at runtime; use [Compose Doctor](/features/compose-doctor) for a pre-deploy check. |
 
-Each row also names the services that declare the file.
+Each row also names the services that declare the file. For a stack from Git, the variables of an `env_file` outside the repository are not in the inventory, and the row of the file says so.
 
 ## Project environment file
 

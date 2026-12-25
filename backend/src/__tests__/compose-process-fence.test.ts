@@ -315,7 +315,10 @@ describe('a Compose process is admitted by the files it opens, and held until it
 
     it('refuses a verified deploy whose up became fenced during the verification pull: no orphan removed, no up, no GitOps record', async () => {
       const svc = ComposeService.getInstance(NODE);
+      const realExecute = (svc as unknown as { execute: (...a: unknown[]) => Promise<void> }).execute.bind(svc);
       const { execute } = stubPreliminaries(svc);
+      // Only the pull is stubbed: the run that prepares the images asks for its own admission.
+      execute.mockImplementation(async (...args: unknown[]) => ((args[1] as string[]).includes('pull') ? undefined : realExecute(...args)));
       const begin = vi.spyOn(svc as unknown as { beginGitOpsDeploy: () => null }, 'beginGitOpsDeploy');
       const orphans = vi.spyOn(DockerController.prototype, 'getLegacyOrphanContainersByStack').mockResolvedValue([{ Id: 'old' }]);
       const removed = vi.spyOn(DockerController.prototype, 'removeContainers').mockResolvedValue([]);
@@ -326,8 +329,10 @@ describe('a Compose process is admitted by the files it opens, and held until it
         verifyPulled: async () => { holdFence(); },
       }));
       expect(isDataRestoreFenceError(error), String(error)).toBe(true);
-      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledTimes(2);
       expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['pull', 'web']));
+      expect(execute.mock.calls[1][1]).toEqual(expect.arrayContaining(['up', '--no-start']));
+      expect(spawned).toHaveLength(0);
       expect(orphans).not.toHaveBeenCalled();
       expect(removed).not.toHaveBeenCalled();
       expect(begin).not.toHaveBeenCalled();
@@ -346,10 +351,11 @@ describe('a Compose process is admitted by the files it opens, and held until it
       vi.spyOn(svc as unknown as { retireStaleServiceRecoveries: () => Promise<void> }, 'retireStaleServiceRecoveries').mockResolvedValue(undefined);
       vi.useFakeTimers({ toFake: ['setTimeout'] });
       const deployed = svc.deployStack('app', undefined, false);
-      await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
+      expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['up', '--no-start']));
       // The up ran under the lease admitted before the orphan check.
-      expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['up', '-d']));
-      expect(execute.mock.calls[0][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
+      expect(execute.mock.calls[1][1]).toEqual(expect.arrayContaining(['up', '-d']));
+      expect(execute.mock.calls[1][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
       vi.runAllTimers();
       vi.useRealTimers();
       await deployed;
@@ -380,6 +386,44 @@ describe('a Compose process is admitted by the files it opens, and held until it
       expect(removed).not.toHaveBeenCalled();
       expect(abandon).toHaveBeenCalledWith('gen-1');
       expect(execute.mock.calls.every((call: unknown[]) => !(call[1] as string[]).includes('up'))).toBe(true);
+      expect(fsWorkInFlightCountForTests()).toBe(0);
+    });
+  });
+
+  describe('a take down admits its down before it removes the containers the operator confirmed', () => {
+    function stubTakeDown(svc: ComposeService, atClaim: () => void) {
+      const inner = svc as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      vi.spyOn(inner, 'assertDockerEndpointSafe').mockResolvedValue(undefined);
+      vi.spyOn(inner, 'assertNoHookVolumeCleanup').mockResolvedValue(undefined);
+      vi.spyOn(inner, 'assertStackActionProjectClaimSafe').mockImplementation(async () => { atClaim(); return ['old']; });
+      vi.spyOn(inner, 'supersedeGatesForContainerOp').mockResolvedValue(undefined);
+      return {
+        execute: vi.spyOn(inner, 'execute').mockResolvedValue(undefined),
+        removed: vi.spyOn(DockerController.prototype, 'removeConfirmedContainers').mockResolvedValue(undefined),
+      };
+    }
+
+    it('removes none of them when a restore takes one of its files during the claim check', async () => {
+      const svc = ComposeService.getInstance(NODE);
+      const { execute, removed } = stubTakeDown(svc, () => holdFence());
+      const error = await refusal(svc.runDown('app', { confirmContainers: ['old'] }));
+      expect(isDataRestoreFenceError(error), String(error)).toBe(true);
+      expect(removed).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(fsWorkInFlightCountForTests()).toBe(0);
+    });
+
+    it('holds the lease from the removal through the down, and releases it after', async () => {
+      const svc = ComposeService.getInstance(NODE);
+      const { execute, removed } = stubTakeDown(svc, () => undefined);
+      removed.mockImplementation(async () => {
+        holdFence();
+        await expect(waitForFsWorkOn(fences[0], 20)).resolves.toBe(false);
+      });
+      await svc.runDown('app', { confirmContainers: ['old'] });
+      expect(removed).toHaveBeenCalledWith(['old']);
+      expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['down']));
+      expect(execute.mock.calls[0][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
       expect(fsWorkInFlightCountForTests()).toBe(0);
     });
   });

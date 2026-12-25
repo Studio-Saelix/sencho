@@ -8,6 +8,7 @@ import {
   isSelfStackProtectedResponse,
   parseStackActionError,
   parseStackOpInProgress,
+  parseTakeDownConfirmation,
   parseUpdateSuccessBody,
   postStackUpdate,
   stackOpInProgressMessage,
@@ -2235,7 +2236,7 @@ export function useStackActions(options: UseStackActionsOptions) {
       } else if (action === 'update') {
         await runStackAction(existingFile, 'update', 'update', 'running', 'Stack updated successfully!', true, opNodeId);
       } else if (action === 'rollback') {
-        await rollbackStack(true, opNodeId);
+        await runRollback(existingFile, true, opNodeId);
       } else {
         stackListState.setStackAction(existingFile, 'deploy');
         try {
@@ -2252,11 +2253,17 @@ export function useStackActions(options: UseStackActionsOptions) {
     }
   };
 
-  const rollbackStack = async (ignorePolicy = false, opNodeId: number | null = activeNode?.id ?? null) => {
+  // The click handler for the open stack, so it takes no arguments. runRollback
+  // names its target, so a confirmed retry acts on the stack and node the
+  // operator was asked about.
+  const rollbackStack = async () => {
     if (!hydrationReady()) return;
-    if (!stackListState.selectedFile || stackListState.isStackBusy(stackListState.selectedFile))
-      return;
-    const stackFile = stackListState.selectedFile;
+    if (!stackListState.selectedFile) return;
+    await runRollback(stackListState.selectedFile, false, activeNode?.id ?? null);
+  };
+
+  const runRollback = async (stackFile: string, ignorePolicy: boolean, opNodeId: number | null) => {
+    if (stackListState.isStackBusy(stackFile)) return;
     if (openSelfStackProtectedIfNeeded(stackFile)) return;
     const stackName = stackFile.replace(/\.(yml|yaml)$/, '');
     const startedAt = Date.now();
@@ -2294,15 +2301,21 @@ export function useStackActions(options: UseStackActionsOptions) {
       stackListState.recordActionSuccess(stackFile);
       // The rollback already succeeded; a failure of the cosmetic refetches below
       // (containers redeployed by the rollback, restored compose content, backup
-      // info) must not be mis-recorded as a rollback failure.
+      // info) must not be mis-recorded as a rollback failure. The editor buffers
+      // belong to the open stack, so they are left alone once another one is open.
+      const stillOpen = () =>
+        selectedFileRef.current === stackFile && (activeNodeIdRef.current ?? null) === opNodeId;
       try {
         await refreshSelectedContainers(stackName, stackFile);
-        const contentRes = await apiFetch(`/stacks/${stackFile}`);
+        if (!stillOpen()) return;
+        const contentRes = await apiFetch(`/stacks/${stackFile}`, { nodeId: opNodeId });
         const text = await contentRes.text();
+        if (!stillOpen()) return;
         editorState.setContent(text || '');
         editorState.setOriginalContent(text || '');
-        const backupRes = await apiFetch(`/stacks/${stackFile}/backup`);
-        if (backupRes.ok) editorState.setBackupInfo(await backupRes.json());
+        const backupRes = await apiFetch(`/stacks/${stackFile}/backup`, { nodeId: opNodeId });
+        const backupInfo = backupRes.ok ? await backupRes.json() : null;
+        if (backupInfo && stillOpen()) editorState.setBackupInfo(backupInfo);
       } catch (refetchError) {
         console.error('Post-rollback refetch failed:', refetchError);
       }
@@ -2878,7 +2891,12 @@ export function useStackActions(options: UseStackActionsOptions) {
         }
         throw parseStackActionError(errText, 'Failed to delete stack', response.status);
       }
-      toast.success('Stack deleted successfully!');
+      const { keptVolumes } = await response.json().catch(() => ({})) as { keptVolumes?: string[] };
+      if (keptVolumes?.length) {
+        toast.warning(`Stack deleted. Volumes kept because they may belong to another project: ${keptVolumes.join(', ')}`);
+      } else {
+        toast.success('Stack deleted successfully!');
+      }
       overlayState.closeDeleteDialog();
       const selected = stackListState.selectedFile;
       const nodeId = activeNode?.id;
@@ -2943,7 +2961,12 @@ export function useStackActions(options: UseStackActionsOptions) {
           const url = removeVolumes
             ? `/stacks/${stackToTakeDown}/down?removeVolumes=true`
             : `/stacks/${stackToTakeDown}/down`;
-          const response = await apiFetch(url, withDeploySession(ds, { method: 'POST', nodeId: opNodeId }));
+          const response = await apiFetch(url, withDeploySession(ds, {
+            method: 'POST',
+            nodeId: opNodeId,
+            body: takeDownTarget.confirmContainers
+              && JSON.stringify({ confirmContainers: takeDownTarget.confirmContainers.map((container) => container.id) }),
+          }));
           if (!response.ok) {
             const errText = await response.text();
             if (response.status === 409) {
@@ -2953,12 +2976,19 @@ export function useStackActions(options: UseStackActionsOptions) {
                 toast.error(message);
                 return { ok: false as const, errorMessage: message };
               }
+              const toConfirm = parseTakeDownConfirmation(errText);
+              if (toConfirm) {
+                overlayState.askTakeDownConfirmation(takeDownTarget, toConfirm);
+                return { ok: false as const, errorMessage: 'Nothing was taken down. Confirm the listed containers first.' };
+              }
             }
             if (openProtectedRefusal(errText, response.status, stackFile, opNodeId)) {
               overlayState.closeTakeDownDialog();
               return { ok: false as const, errorMessage: 'Protected stack' };
             }
             const actionError = parseStackActionError(errText, 'Take down failed', response.status);
+            // The open dialog covers the progress output, so say why here too.
+            toast.error(actionError.message);
             recordActionFailureFor(stackFile, stackToTakeDown, 'down', startedAt, actionError.message, false, actionError.failure);
             await refreshSelectedContainers(stackToTakeDown, stackFile);
             return { ok: false as const, errorMessage: actionError.message };

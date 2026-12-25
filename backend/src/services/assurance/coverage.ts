@@ -37,6 +37,8 @@ export function hasEvidence(ctx: PreflightContext, requirement: EvidenceRequirem
       return ctx.model !== null;
     case 'env-context':
       return ctx.envContextAvailable;
+    case 'env-file-variables':
+      return ctx.envFileVariablesChecked;
     case 'node-state':
       return ctx.nodeStateAvailable;
     case 'exposure-context':
@@ -77,10 +79,12 @@ export function runAssuranceRules(ctx: PreflightContext): AssuranceRun {
     const missing = missingEvidence(rule, ctx);
     if (missing.length > 0) {
       skipped.push({ ruleId: rule.id, missing, affectsVerdict: rule.affectsVerdict });
-      continue;
+      if (missing.some(requirement => requirement !== 'env-file-variables')) continue;
+      // What the rule finds in the compose files still counts.
+    } else {
+      evaluated++;
     }
     findings.push(...runner.run(ctx));
-    evaluated++;
   }
 
   return {
@@ -99,6 +103,7 @@ export const REQUIREMENT_LABEL: Record<EvidenceRequirement, string> = {
   source: 'compose file unreadable',
   'effective-model': 'rendered model unavailable',
   'env-context': 'env files unreadable',
+  'env-file-variables': 'variables in env and label files left out',
   'node-state': 'node state unavailable',
   'exposure-context': 'exposure settings unreadable',
   'compose-version': 'Compose version unknown',
@@ -136,6 +141,18 @@ export function describeCoverageGaps(coverage: AssuranceCoverage | null | undefi
   }))];
   const count = `${skipped.length} check${skipped.length === 1 ? '' : 's'} could not run`;
   return reasons.length > 0 ? `${count}: ${reasons.join(', ')}` : count;
+}
+
+/**
+ * Whether another run can close the gap. The variables in the env and label
+ * files of a project from Git are left out of every run.
+ */
+export function canCloseCoverageGap(coverage: AssuranceCoverage): boolean {
+  const entries: readonly AssuranceCoverageSkip[] = Array.isArray(coverage.skipped) ? coverage.skipped : [];
+  const skipped = entries.filter(entry => entry?.affectsVerdict === true);
+  return !(skipped.length > 0 && skipped.every(entry => (
+    Array.isArray(entry.missing) && entry.missing.length === 1 && entry.missing[0] === 'env-file-variables'
+  )));
 }
 
 /** Coverage for a run stored before coverage existed, or from an older node. */

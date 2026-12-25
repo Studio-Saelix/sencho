@@ -21,6 +21,7 @@ import { apiFetch } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
 import { cardActionLabel } from '@/lib/a11yLabels';
+import { hitTarget } from '@/lib/hit-target';
 
 type GitProviderKind = 'github' | 'gitlab' | 'gitea' | 'forgejo' | 'bitbucket_cloud';
 type GitProviderEventScope = 'configured_ref' | 'configured_ref_and_prs';
@@ -514,7 +515,7 @@ export function GitProviderHooksCard({ stackName, canEdit, nodeId }: GitProvider
               <button
                 type="button"
                 onClick={() => setExpandedDeliveries(isExpanded ? null : endpoint.id)}
-                className="flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors"
+                className={hitTarget('grow', 'flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors')}
               >
                 <History className="w-3 h-3" />
                 Recent deliveries

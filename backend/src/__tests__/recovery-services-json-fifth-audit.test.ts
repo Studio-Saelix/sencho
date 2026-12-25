@@ -4,6 +4,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   parseServicesJsonStrict,
+  recordedNothingRunning,
+  recordedServicesNotInFiles,
   scrapeRollbackTagsLenient,
   type StackRecoveryServiceCapture,
 } from '../services/recoveryServicesJson';
@@ -66,5 +68,14 @@ describe('parseServicesJsonStrict', () => {
       ...validService(),
       scale: -1,
     }])).ok).toBe(false);
+  });
+
+  it('keeps which services ran without being in the captured files', () => {
+    const json = JSON.stringify([
+      validService({ serviceName: 'site', scale: 0, replicas: [] }),
+      validService({ serviceName: 'web', referenceKind: 'none', declaredImageRef: null, replicas: [], notInFiles: true }),
+    ]);
+    expect(recordedServicesNotInFiles(json)).toEqual(['web']);
+    expect(recordedNothingRunning(json)).toBe(false);
   });
 });

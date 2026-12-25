@@ -1842,7 +1842,7 @@ async function readSwapStatus(
 
 async function releaseAfterCommit(ctx: OverwriteRunContext, state: PipelineState): Promise<boolean> {
   try {
-    await releaseRestoreFence(state.intent.id, ctx.deps.docker, { restart: true });
+    await releaseRestoreFence(state.intent.id, ctx.deps.docker, { restart: true, nodeId: ctx.deps.nodeId });
     return true;
   } catch (err) {
     console.warn(
@@ -1987,7 +1987,7 @@ async function releaseFence(deps: OverwriteDeps, intentId: string, restart: bool
   if (!intent) return false;
   if (intent.fenceState === 'none' || intent.fenceState === 'released') return true;
   try {
-    await releaseRestoreFence(intentId, deps.docker, { restart });
+    await releaseRestoreFence(intentId, deps.docker, { restart, nodeId: deps.nodeId });
     return true;
   } catch (err) {
     console.warn('[Recovery] Could not release the restore fence on intent %s:', sanitizeForLog(intentId), errorMessageForLog(err));

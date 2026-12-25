@@ -6,6 +6,7 @@ import { apiFetch } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import { scanBannerFingerprint, useStackDismiss } from '@/hooks/useStackDismiss';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 type ScanOutcome = 'ok' | 'partial' | 'failed' | 'skipped';
 
@@ -167,7 +168,7 @@ export function ScanStatusBanner({ stackName, nodeId, quiet = false, onShownChan
       )}
       <button
         type="button"
-        className={cn('shrink-0 ml-2 p-0.5 rounded transition-colors', quiet ? 'hover:bg-muted/40' : 'hover:bg-warning/10')}
+        className={hitTarget('extend', cn('shrink-0 ml-2 p-0.5 rounded transition-colors', quiet ? 'hover:bg-muted/40' : 'hover:bg-warning/10'))}
         onClick={dismiss}
         aria-label="Dismiss"
       >

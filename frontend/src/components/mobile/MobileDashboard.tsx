@@ -19,6 +19,7 @@ import { parseHostUsage } from '@/lib/hostUsage';
 import { formatBytes } from '@/lib/utils';
 import { Bar, Kicker, Masthead, MSparkline, StateDot, type Tone } from './mobile-ui';
 import { NodeSwitcher } from '@/components/NodeSwitcher';
+import { hitTarget } from '@/lib/hit-target';
 
 interface MobileDashboardProps {
   notifications: NotificationItem[];
@@ -168,7 +169,7 @@ export function MobileDashboard({ notifications, headerActions, onNavigateToStac
         <button
           type="button"
           onClick={health.retry}
-          className="font-mono text-[12px] text-brand underline-offset-2 hover:underline"
+          className={hitTarget('grow', 'font-mono text-[12px] text-brand underline-offset-2 hover:underline')}
         >
           Retry
         </button>
@@ -224,7 +225,7 @@ export function MobileDashboard({ notifications, headerActions, onNavigateToStac
           <button
             type="button"
             onClick={() => setExpanded((value) => !value)}
-            className="px-2.5 py-2 text-left font-mono text-[12px] text-brand underline-offset-2 hover:underline"
+            className={hitTarget('grow', 'px-2.5 py-2 text-left font-mono text-[12px] text-brand underline-offset-2 hover:underline')}
           >
             {expanded ? 'Show less' : `Show all ${healthRows.length} stacks`}
           </button>

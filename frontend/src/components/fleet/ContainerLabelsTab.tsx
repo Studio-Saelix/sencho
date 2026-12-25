@@ -11,6 +11,7 @@ import { LabelBehaviorStatus } from '@/components/stack/LabelBehaviorBadge';
 import { useAuth } from '@/context/AuthContext';
 import { useFleetContainerLabels, type LabelsNodeRef } from './useFleetContainerLabels';
 import {
+  LABELS_LEFT_OUT_COPY,
   LABEL_DISAMBIGUATION_COPY,
   SOURCE_LABELS,
   SOURCE_FACET_LABELS,
@@ -310,9 +311,9 @@ export function ContainerLabelsTab({ onNavigateToNode, nodes, nodesLoading = fal
                                   </TableCell>
                                 </TableRow>
                               ))}
-                              {c.labels.length === 0 && (
+                              {(c.labels.length === 0 || c.labelsLeftOut) && (
                                 <TableRow>
-                                  <TableCell colSpan={3} className="text-xs text-stat-subtitle py-3">No labels on this container.</TableCell>
+                                  <TableCell colSpan={3} className="text-xs text-stat-subtitle py-3">{c.labelsLeftOut ? LABELS_LEFT_OUT_COPY : 'No labels on this container.'}</TableCell>
                                 </TableRow>
                               )}
                             </TableBody>

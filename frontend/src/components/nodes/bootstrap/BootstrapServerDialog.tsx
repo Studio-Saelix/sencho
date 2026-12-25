@@ -297,7 +297,7 @@ function DialogBody({ wizard, run }: { wizard: UseNodeBootstrap; run: UseBootstr
                   )}
                   <p className="mt-1 break-all font-mono text-[10px] text-stat-subtitle">Observed: {hostKey.fingerprint}</p>
                   <HostKeyCompare algorithm={hostKey.algorithm} knownHostsLine={hostKey.knownHostsLine} />
-                  <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs text-muted-foreground max-md:min-h-[44px]">
                     <input
                       type="checkbox"
                       className="mt-0.5"

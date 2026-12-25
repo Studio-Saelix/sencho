@@ -361,7 +361,7 @@ function ModePill({ active, label, onClick }: { active: boolean; label: string; 
       onClick={onClick}
       aria-pressed={active}
       className={cn(
-        'px-3 py-1 font-mono text-[10px] uppercase tracking-[0.18em] transition-colors',
+        'px-3 py-1 font-mono text-[10px] uppercase tracking-[0.18em] transition-colors max-md:min-h-11',
         active ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-stat-value',
       )}
     >

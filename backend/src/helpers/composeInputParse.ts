@@ -52,7 +52,10 @@ import type {
     InputDependencyKind,
     InputRole,
     ParsedDeclaredInputs,
+    RunInput,
 } from '../types/gitProjectManifest';
+import { namesNoOtherBuildInput, namesOutsideProfile, PRE_START_FILE_KEYS } from './composeRunKeys';
+import { composeShapeError, foldLineBreaks, isBlankYaml, repositoryFileError, repositoryPathError, SEPARATOR_ERROR, withoutSeparators } from './composeFileShape';
 
 // Refuse to parse anything beyond this bound so a malformed (or adversarial)
 // compose file cannot exhaust heap while walking the project. Mirrors the cap
@@ -82,8 +85,8 @@ export const MAX_COMPOSE_ALIAS_COUNT = 10_000;
 type MergeWalkRole = 'root' | 'service' | 'build' | 'include' | 'resource' | 'extends' | 'env-file' | 'volume';
 
 const MERGE_HIDDEN_DECLARATION_KEYS: Record<MergeWalkRole, ReadonlySet<string>> = {
-    root: new Set(['services', 'include', 'configs', 'secrets']),
-    service: new Set(['env_file', 'label_file', 'build', 'volumes', 'extends']),
+    root: new Set(['services', 'jobs', 'include', 'configs', 'secrets']),
+    service: new Set(['env_file', 'label_file', 'build', 'volumes', 'extends', 'provider']),
     build: new Set(['context', 'dockerfile', 'additional_contexts', 'secrets']),
     include: new Set(['path', 'env_file', 'project_directory']),
     resource: new Set(['file']),
@@ -91,6 +94,9 @@ const MERGE_HIDDEN_DECLARATION_KEYS: Record<MergeWalkRole, ReadonlySet<string>> 
     'env-file': new Set(['path']),
     volume: new Set(['source', 'type']),
 };
+
+// Declared only in a Git source; rollback capture reads neither.
+const STRICT_ONLY_KEYS: ReadonlySet<string> = new Set(['jobs', 'provider']);
 
 // Emitted-declaration bound. Alias resolution shares the anchor's value, but
 // the walk re-reads it for every reference, so a file at the alias budget can
@@ -116,6 +122,13 @@ const MAX_PARSE_ERRORS = 100;
 // Include/extends recursion bound; deeper graphs are refused as unsupported.
 const MAX_INCLUDE_DEPTH = 16;
 
+// Compose files and Compose text walked per project, a file counted again for
+// each project directory it is read under. The same bounds as the expansion
+// guard, which refuses a larger project before Compose runs. They apply to a
+// Git source only.
+const MAX_WALKED_FILES = 512;
+const MAX_WALKED_CHARS = 8 * 1024 * 1024;
+
 export interface ParseOptions {
     /** Repo-relative project root (today's context_dir); null = repo root. */
     projectRoot: string | null;
@@ -129,6 +142,8 @@ export interface ParseOptions {
      * recorded as an outside input. Authored rollback capture sets this because
      * it accepts a partial generation. Git materialization leaves it unset: a
      * project it cannot enumerate completely must not be materialized.
+     *
+     * Unset also applies the shape rules of a Git source (composeFileShape.ts).
      */
     reportUnenumerable?: boolean;
 }
@@ -139,10 +154,31 @@ const NOT_FOLLOWED: Readonly<{ source: null; materialized: null }> = { source: n
 const DYNAMIC_PATH_NOTE = 'Path contains a variable; resolved by Compose at deploy time, not enumerated.';
 
 interface ComposeRefs {
+    /** The files come from a Git source: its shape rules and read limits apply. */
+    strict: boolean;
     inputs: DeclaredInput[];
     dynamic: DynamicInput[];
     parseErrors: string[];
     capReached: boolean;
+    walkedChars: number;
+    /** Set once the project reaches a read limit; no further file is read. */
+    walkStopped: boolean;
+    /** What the project opens outside itself only while Compose runs a command. */
+    runInputs: Set<RunInput>;
+    /** The runtime base of the main project, for paths that Compose never resolves from an included file. */
+    mainProjectBase: string | null;
+    /** The build folders and Dockerfiles of each service, across all files. */
+    buildPaths: Map<string, BuildPaths>;
+    /** Set once a service extends another, so a build can combine two services. */
+    hasExtends: boolean;
+    /** The `pre_start` lists that were read, because an anchor can give one to many services. */
+    readHooks: WeakSet<object>;
+}
+
+/** One service's build folders, by their place in the stack folder, and its Dockerfiles as they are written. */
+interface BuildPaths {
+    contexts: Set<string>;
+    dockerfiles: Set<string>;
 }
 
 /**
@@ -157,11 +193,18 @@ interface FileContext {
     runtimeProjectBase: string | null;
 }
 
+function isMapping(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /** True when the path contains a Compose `$VAR` / `${VAR}` interpolation form. */
 export function isDynamicPath(p: string): boolean {
     if (p.includes('${')) return true;
     return /\$[A-Za-z_][A-Za-z0-9_]*/.test(p);
 }
+
+// A Compose variable name; case is ignored.
+const COMPOSE_VARIABLE = /\$[_a-z]/iu;
 
 /** Absolute (POSIX, Windows drive/UNC, drive-relative, root-relative) or home-relative host path. */
 export function isHostAbsolutePath(p: string): boolean {
@@ -483,7 +526,7 @@ export function listComposeServiceNames(content: string): string[] {
  * the same anchor can be reached as a service, a build, an env_file entry and
  * so on, and each role protects different keys.
  */
-function findMergeHiddenDeclaration(node: unknown, rootRole: MergeWalkRole): string | null {
+function findMergeHiddenDeclaration(node: unknown, rootRole: MergeWalkRole, strict: boolean): string | null {
     const seen = new WeakMap<object, Set<MergeWalkRole>>();
     const budget = { remaining: MAX_MERGE_KEY_SCANS };
     const stack: Array<{ node: unknown; role: MergeWalkRole }> = [{ node, role: rootRole }];
@@ -511,7 +554,7 @@ function findMergeHiddenDeclaration(node: unknown, rootRole: MergeWalkRole): str
             const merged = inheritedMergeKeys(record, budget);
             if (merged === null) return MERGE_KEY_SCAN_EXCEEDED;
             for (const key of merged) {
-                if (declared.has(key)) return key;
+                if (declared.has(key) && (strict || !STRICT_ONLY_KEYS.has(key))) return key;
             }
         }
 
@@ -532,10 +575,11 @@ function findMergeHiddenDeclaration(node: unknown, rootRole: MergeWalkRole): str
             }
             if (record.include !== undefined) stack.push({ node: record.include, role: 'include' });
             for (const [key, childRole] of [
+                ['jobs', 'service'],
                 ['configs', 'resource'],
                 ['secrets', 'resource'],
             ] as const) {
-                const resources = record[key];
+                const resources = key === 'jobs' && !strict ? undefined : record[key];
                 if (!resources || typeof resources !== 'object' || Array.isArray(resources)) continue;
                 const resourceMap = resources as Record<string, unknown>;
                 if (resourceMap['<<'] !== undefined) {
@@ -579,6 +623,11 @@ function pushParseError(refs: ComposeRefs, message: string): void {
     refs.parseErrors.push(message);
 }
 
+/** Record why a Git source's file is not accepted. Rollback capture has no such rule. */
+function pushShapeError(refs: ComposeRefs, message: string): void {
+    if (refs.strict) pushParseError(refs, message);
+}
+
 /**
  * True once the shared declaration list reaches its finite budget. The error is
  * emitted once and names the file whose walk reached the bound, so both callers
@@ -609,7 +658,7 @@ function emitInput(
     required = true,
 ): void {
     if (atDeclaredInputCap(refs, fromFile)) return;
-    if (rawPath !== null && isDynamicPath(rawPath)) {
+    if (rawPath !== null && (isDynamicPath(rawPath) || (refs.strict && COMPOSE_VARIABLE.test(rawPath)))) {
         refs.dynamic.push({ sourcePath: rawPath, kind, note: DYNAMIC_PATH_NOTE });
         return;
     }
@@ -632,7 +681,10 @@ function emitProjectRelative(
     service: string | null = null,
     required = true,
 ): void {
-    if (isHostAbsolutePath(raw)) {
+    // Compose on Linux reads a backslash as part of a name, and the two paths
+    // resolved below read it as a separator, so such a path is a host path.
+    const readByCompose = kind === 'env_file' || kind === 'label_file';
+    if (isHostAbsolutePath(raw) || (refs.strict && readByCompose && raw.includes('\\'))) {
         emitInput(refs, raw, raw, null, kind, role, fromFile, 'host', service, required);
         return;
     }
@@ -651,14 +703,28 @@ function asString(value: unknown): string | undefined {
     return undefined;
 }
 
-/** Normalize a string-or-list-of-strings value into its string items. */
-function asStringList(value: unknown): string[] {
-    if (typeof value === 'string') return [value];
-    if (typeof value === 'number') return [String(value)];
-    if (Array.isArray(value)) {
-        return value.map(asString).filter((p): p is string => p !== undefined);
+/**
+ * The text of a declared path, or undefined when the key is absent or null.
+ * A Git source with any other value is refused, so its inventory is complete.
+ */
+function pathText(refs: ComposeRefs, value: unknown, what: string, fromFile: string): string | undefined {
+    const text = asString(value);
+    if (text === undefined && value !== undefined && value !== null) {
+        pushShapeError(refs, `${what} in ${fromFile} must be text`);
     }
-    return [];
+    return text;
+}
+
+/** `pathText` for a key where rollback capture reads a number as no path. */
+function stringText(refs: ComposeRefs, value: unknown, what: string, fromFile: string): string | undefined {
+    return refs.strict || typeof value === 'string' ? pathText(refs, value, what, fromFile) : undefined;
+}
+
+/** The paths of a string-or-list-of-strings value, each read by `pathText`. */
+function pathTextList(refs: ComposeRefs, value: unknown, what: string, fromFile: string): string[] {
+    return (Array.isArray(value) ? value : [value])
+        .map((item) => pathText(refs, item, what, fromFile))
+        .filter((item): item is string => item !== undefined);
 }
 
 /** Normalize an env_file entry (string, list item, or map {path, required}) to its path and optionality. */
@@ -676,14 +742,13 @@ function envFilePath(value: unknown): { path: string; required: boolean } | unde
 
 
 /** Normalize a configs/secrets entry to a file path, or null for external/env forms. */
-function resourceFilePath(value: unknown): string | null {
+function resourceFilePath(refs: ComposeRefs, value: unknown, what: string, fromFile: string): string | null {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
         const record = value as Record<string, unknown>;
         if (record.external === true) return null; // docker supplies it; only an explicit true applies
         if ('env' in record || 'environment' in record) return null; // env-injected
-        const f = record.file;
-        if (f !== undefined) return asString(f) ?? null;
-        return null; // plain {} or name-only reference
+        // Undefined for a plain {} or a name-only reference.
+        return pathText(refs, record.file, what, fromFile) ?? null;
     }
     return null;
 }
@@ -718,37 +783,95 @@ function collectBindMounts(volumes: unknown, fromFile: string, refs: ComposeRefs
             if (src !== null) emitBindSource(src);
             continue;
         }
-        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-            const record = entry as Record<string, unknown>;
-            if (record.type === 'bind' && typeof record.source === 'string') {
-                emitBindSource(record.source);
-            }
+        if (!isMapping(entry)) {
+            pathText(refs, entry, 'volumes entry', fromFile);
+            continue;
         }
+        const type = stringText(refs, entry.type, 'volume type', fromFile);
+        const source = stringText(refs, entry.source, 'volume source', fromFile);
+        if (type === 'bind' && source !== undefined) emitBindSource(source);
     }
 }
 
+/** The schemes of a build folder that is fetched or is an image. Another one, such as `oci-layout://`, can name a folder of the host. */
+const FETCHED = /^(?:https?|git|ssh|docker-image):\/\//;
+/** A text that can be more than a path: a URL, an image, a service or a repository. */
+const NAMED = /:|^git@|^github\.com\//;
+
+/**
+ * Where in the stack folder the file or folder is that Compose opens while it
+ * runs a command, or null when it can be outside. What is fetched has no place
+ * and counts as the stack folder itself.
+ *
+ * A plain relative path starts in `base`, and is outside once it climbs above
+ * the stack folder. A URL or a name is also a path when the repository holds a
+ * folder of that name, so no prefix makes up for a `..` in it. A variable can
+ * hold any path, and Compose on Linux reads a backslash as part of a name.
+ * `roots` are the absolute forms of the stack folder, where they are known.
+ */
+export function placeInStack(text: string, base: string | null = null, roots: readonly string[] = []): string | null {
+    const root = roots.find((dir) => text === dir || text.startsWith(`${dir}/`));
+    const rest = root === undefined ? text : `.${text.slice(root.length)}`;
+    if (/[$\\]/.test(rest) || isHostAbsolutePath(rest)) return null;
+    if (NAMED.test(rest)) return rest.includes('..') || (rest.includes('://') && !FETCHED.test(rest)) ? null : '';
+    const placed = resolveWithinBase(root === undefined ? base : null, rest);
+    return placed === '.' ? '' : placed?.replace(/\/$/, '') ?? null;
+}
+
+/** Note what a build can read outside the stack folder. The builder prints lines of it. */
+function noteBuildInputs(build: Record<string, unknown>, service: string, refs: ComposeRefs, ctx: FileContext): void {
+    const context = placeInStack(asString(build.context) ?? '.', ctx.runtimeProjectBase);
+    const merged = [build, ...mergeSourceMaps(build['<<'])];
+    if (context === null || !merged.every(namesNoOtherBuildInput)) refs.runInputs.add('build');
+
+    const paths = refs.buildPaths.get(service) ?? { contexts: new Set(), dockerfiles: new Set() };
+    refs.buildPaths.set(service, paths);
+    paths.contexts.add(context ?? '');
+    const dockerfile = asString(build.dockerfile);
+    if (dockerfile !== undefined) paths.dockerfiles.add(dockerfile);
+}
+
+/**
+ * Whether a Dockerfile can be outside the stack folder. It starts in the build
+ * folder, which can come from another file of the project, or from the service
+ * that this one extends.
+ */
+function hasOutsideDockerfile({ buildPaths, hasExtends }: ComposeRefs): boolean {
+    const services = [...buildPaths.values()];
+    const groups: BuildPaths[] = hasExtends
+        ? [{
+            contexts: new Set(services.flatMap(({ contexts }) => [...contexts])),
+            dockerfiles: new Set(services.flatMap(({ dockerfiles }) => [...dockerfiles])),
+        }]
+        : services;
+    return groups.some(({ contexts, dockerfiles }) => {
+        // The folder with the fewest levels is the first one a path climbs out of.
+        const levels = (folder: string): number => (folder === '' ? 0 : folder.split('/').length);
+        const shallowest = [...contexts].reduce((a, b) => (levels(b) < levels(a) ? b : a), [...contexts][0] ?? '');
+        return [...dockerfiles].some((dockerfile) => placeInStack(dockerfile, shallowest) === null);
+    });
+}
+
 /** Collect build declarations (context, dockerfile, secrets, additional contexts). */
-function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: FileContext, service: string | null): void {
-    if (typeof build === 'string') {
-        emitProjectRelative(refs, build, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
+function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: FileContext, service: string): void {
+    if (!isMapping(build)) {
+        const shortContext = stringText(refs, build, 'build', fromFile);
+        if (shortContext !== undefined) {
+            emitProjectRelative(refs, shortContext, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
+            noteBuildInputs({ context: shortContext }, service, refs, ctx);
+        }
         return;
     }
-    if (!build || typeof build !== 'object' || Array.isArray(build)) return;
-    const record = build as Record<string, unknown>;
-    if (typeof record.context === 'string') {
-        emitProjectRelative(refs, record.context, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
-    } else {
-        // An omitted context defaults to the declaring file's project
-        // directory (compose spec); resolved by emitProjectRelative.
-        emitProjectRelative(refs, '.', 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
-    }
-    if (typeof record.dockerfile === 'string') {
-        if (isHostAbsolutePath(record.dockerfile)) {
-            emitInput(refs, record.dockerfile, record.dockerfile, null, 'dockerfile', 'dockerfile', fromFile, 'host', service);
-        } else {
-            // Dockerfile is relative to the context; the classifier rebases it.
-            emitInput(refs, record.dockerfile, record.dockerfile, null, 'dockerfile', 'dockerfile', fromFile, 'compose-file-dir', service);
-        }
+    const record = build;
+    // An omitted context defaults to the declaring file's project directory
+    // (compose spec); resolved by emitProjectRelative.
+    const context = stringText(refs, record.context, 'build.context', fromFile) ?? '.';
+    emitProjectRelative(refs, context, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
+    const dockerfile = stringText(refs, record.dockerfile, 'build.dockerfile', fromFile);
+    if (dockerfile !== undefined) {
+        // A relative Dockerfile is relative to the context; the classifier rebases it.
+        const baseDir = isHostAbsolutePath(dockerfile) ? 'host' : 'compose-file-dir';
+        emitInput(refs, dockerfile, dockerfile, null, 'dockerfile', 'dockerfile', fromFile, baseDir, service);
     }
     if (record.secrets && Array.isArray(record.secrets)) {
         // Long syntax carries only source/target/uid/gid/mode; `source` names
@@ -770,15 +893,16 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
         additional = Object.entries(record.additional_contexts as Record<string, unknown>);
     } else if (Array.isArray(record.additional_contexts)) {
         for (const item of record.additional_contexts) {
-            const text = asString(item);
+            const text = pathText(refs, item, 'build.additional_contexts', fromFile);
             if (text !== undefined) {
                 const eq = text.indexOf('=');
                 if (eq > 0) additional.push([text.slice(0, eq), text.slice(eq + 1)]);
             }
         }
     }
+    noteBuildInputs(build, service, refs, ctx);
     for (const [, value] of additional) {
-        const p = asString(value);
+        const p = pathText(refs, value, 'build.additional_contexts', fromFile);
         if (p === undefined) continue;
         if (isUrl(p) || p.startsWith('service:')) {
             emitInput(refs, p, p, null, 'build-additional-context', 'build-additional-context', fromFile, 'host', service);
@@ -786,6 +910,16 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
             emitProjectRelative(refs, p, 'build-additional-context', 'build-additional-context', fromFile, ctx, 'compose-file-dir', service);
         }
     }
+}
+
+/** The first key in the `pre_start` entries of a service that names a file. A list that services share is read once. */
+function preStartFileKey(definitions: Array<Record<string, unknown>>, refs: ComposeRefs): string | undefined {
+    const hooks = definitions.flatMap(({ pre_start: entries }) => {
+        if (typeof entries !== 'object' || entries === null || refs.readHooks.has(entries)) return [];
+        refs.readHooks.add(entries);
+        return mergeSourceMaps(entries);
+    });
+    return PRE_START_FILE_KEYS.find((key) => hooks.some((hook) => hook[key] !== undefined && hook[key] !== null));
 }
 
 /** Walk one service definition for file-backed inputs. */
@@ -810,15 +944,54 @@ function walkService(serviceName: string, service: unknown, fromFile: string, re
         }
     }
 
-    for (const labelFile of asStringList(record.label_file)) {
+    for (const labelFile of pathTextList(refs, record.label_file, 'label_file', fromFile)) {
         emitProjectRelative(refs, labelFile, 'label_file', 'label-file', fromFile, ctx, 'compose-file-dir');
     }
 
     if (record.build !== undefined) collectBuild(record.build, fromFile, refs, ctx, serviceName);
     collectBindMounts(record.volumes, fromFile, refs, ctx);
+    if (record.extends !== undefined) refs.hasExtends = true;
+    // Compose reads the path of a profile from the main project directory, also when an included or extended file names it.
+    const isInside = (profile: string): boolean => placeInStack(profile, refs.mainProjectBase) !== null;
+    const definitions = [record, ...mergeSourceMaps(record['<<'])];
+    if (definitions.some((source) => namesOutsideProfile(source.security_opt, isInside))) refs.runInputs.add('seccomp');
+    if (record.provider !== undefined && record.provider !== null) {
+        pushShapeError(refs, `Service "${serviceName}" in ${fromFile} uses "provider", which makes Docker Compose run a program on the host; a stack from Git cannot use it, so remove it`);
+    }
+    const hookKey = preStartFileKey(definitions, refs);
+    if (hookKey !== undefined) {
+        pushShapeError(refs, `Service "${serviceName}" in ${fromFile} sets "${hookKey}" in "pre_start", where a stack from Git cannot use it; set it on the service instead`);
+    }
 
     // Per-service configs/secrets references are keys into the top-level
     // maps, which the top-level walk emits; nothing to record here.
+}
+
+/** A refused path for a message. A URL or a path with `@` can carry a user name or token, so it is left out. */
+function shownPath(raw: string): string {
+    return raw.includes('@') || isUrl(raw) ? '' : ` ${raw}`;
+}
+
+/**
+ * Emit an include `env_file` of a Git source, which names a file inside the
+ * project. The message leaves the path out, as for every env file.
+ */
+function emitIncludeEnv(
+    refs: ComposeRefs,
+    raw: string,
+    fromFile: string,
+    ctx: FileContext,
+): { source: string | null; materialized: string | null } {
+    const source = isHostAbsolutePath(raw) ? null : resolveWithinBase(ctx.projectBase, raw);
+    const materialized = isHostAbsolutePath(raw) ? null : resolveWithinBase(ctx.runtimeProjectBase, raw);
+    const isOutside = source === null || materialized === null;
+    const error = repositoryFileError(raw) ?? (isOutside ? 'is outside the project; use a file inside it' : null);
+    if (error !== null) {
+        pushParseError(refs, `include env_file in ${fromFile} ${error}`);
+        return NOT_FOLLOWED;
+    }
+    emitInput(refs, raw, source, materialized, 'include-env', 'env', fromFile, 'repo-root');
+    return { source, materialized };
 }
 
 /**
@@ -835,6 +1008,16 @@ function emitFileRelative(
     ctx: FileContext,
     baseDir: DeclaredInput['baseDir'] = 'repo-root',
 ): { source: string | null; materialized: string | null } {
+    if (refs.strict && kind === 'include-env') return emitIncludeEnv(refs, raw, fromFile, ctx);
+    const isRemoteOrHost = isHostAbsolutePath(raw) || isUrl(raw);
+    const checksPath = refs.strict && (!isRemoteOrHost || raw.includes('$'));
+    const pathError = checksPath ? repositoryFileError(raw) : null;
+    if (pathError !== null) {
+        pushParseError(refs, `${kind} path${shownPath(raw)} in ${fromFile} ${pathError}`);
+        // Listed as dynamic too, unless the entry would repeat a path the message leaves out.
+        if (isDynamicPath(raw) && shownPath(raw) !== '') emitInput(refs, raw, raw, null, kind, role, fromFile, baseDir);
+        return NOT_FOLLOWED;
+    }
     if (isHostAbsolutePath(raw)) {
         emitInput(refs, raw, raw, null, kind, role, fromFile, 'host');
         return { source: null, materialized: null };
@@ -877,20 +1060,51 @@ function parseFile(
         pushParseError(refs, `Include/extends cycle detected at ${normalized}`);
         return;
     }
-    if (visited.has(normalized)) {
+    const visitKey = visitKeyOf(refs, ctx);
+    if (visited.has(visitKey)) {
         return; // shared base file, not a cycle
+    }
+    refs.walkedChars += content.length;
+    if (refs.strict && (visited.size + stack.size >= MAX_WALKED_FILES || refs.walkedChars > MAX_WALKED_CHARS)) {
+        refs.walkStopped = true;
+        pushParseError(
+            refs,
+            `Cannot enumerate compose file ${normalized}: the project reads more than ${MAX_WALKED_FILES} compose files or ${MAX_WALKED_CHARS / (1024 * 1024)} MiB of compose text`,
+        );
+        return;
     }
     stack.add(normalized);
     try {
         parseFileInner(ctx, content, opts, refs, visited, stack, depth);
     } finally {
         stack.delete(normalized);
-        visited.add(normalized);
+        visited.add(visitKey);
     }
+}
+
+/**
+ * Identity of one read of a file: once per project directory for a Git source,
+ * once in all for rollback capture.
+ */
+function visitKeyOf(refs: ComposeRefs, ctx: FileContext): string {
+    if (!refs.strict) return normalizeRepoPath(ctx.repoPath);
+    return [normalizeRepoPath(ctx.repoPath), ctx.projectBase ?? '', ctx.runtimeProjectBase ?? ''].join('\0');
 }
 
 function normalizeRepoPath(p: string): string {
     return path.posix.normalize(p.replace(/\\/g, '/')).replace(/^\/+/, '');
+}
+
+/** True when a file parses once its line separators are replaced. */
+function parsesWithoutSeparators(content: string): boolean {
+    const text = withoutSeparators(content);
+    if (text === null) return false;
+    try {
+        parseComposeDocument(foldLineBreaks(text));
+        return true;
+    } catch {
+        return false; // the file has another error, which the caller reports
+    }
 }
 
 function parseFileInner(
@@ -912,17 +1126,31 @@ function parseFileInner(
         return;
     }
 
-    let doc: unknown;
+    const text = refs.strict ? foldLineBreaks(content) : content;
+    let root: unknown;
     try {
-        doc = parseComposeYaml(content);
+        const document = parseComposeDocument(text);
+        const shapeError = refs.strict ? composeShapeError(document, content) : null;
+        if (shapeError !== null) {
+            pushParseError(refs, `Compose file ${normalized} ${shapeError}`);
+            return;
+        }
+        root = document.toJS({ maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
     } catch (e) {
+        if (refs.strict && parsesWithoutSeparators(content)) {
+            pushParseError(refs, `Compose file ${normalized} ${SEPARATOR_ERROR}`);
+            return;
+        }
         pushParseError(refs, `Cannot parse compose file ${normalized}: ${e instanceof Error ? e.message : String(e)}`);
         return;
     }
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return;
-
-    const root = doc as Record<string, unknown>;
-    const hiddenMerge = findMergeHiddenDeclaration(root, 'root');
+    // An override or included file may be empty or hold only comments.
+    if (refs.strict && isBlankYaml(text)) return;
+    if (!isMapping(root)) {
+        pushShapeError(refs, `Compose file ${normalized} must contain a YAML mapping at its top level`);
+        return;
+    }
+    const hiddenMerge = findMergeHiddenDeclaration(root, 'root', refs.strict);
     if (hiddenMerge === MERGE_KEY_SCAN_EXCEEDED) {
         pushParseError(
             refs,
@@ -945,35 +1173,34 @@ function parseFileInner(
         for (const item of items) {
             if (typeof item === 'string') {
                 processIncludeEntry(refs, [item], undefined, normalized, ctx, opts, visited, stack, depth);
-            } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-                const map = item as Record<string, unknown>;
+            } else if (isMapping(item)) {
                 // path accepts a string or a list of strings (merged in order).
-                const paths = asStringList(map.path);
+                const paths = pathTextList(refs, item.path, 'include path', normalized);
                 if (paths.length === 0) {
                     pushParseError(refs, `Include entry in ${normalized} has no resolvable path`);
                     continue;
                 }
-                processIncludeEntry(refs, paths, map, normalized, ctx, opts, visited, stack, depth);
+                processIncludeEntry(refs, paths, item, normalized, ctx, opts, visited, stack, depth);
+            } else if (item !== null && item !== undefined) {
+                pushShapeError(refs, `Include entry in ${normalized} must be text or a mapping`);
             }
         }
     }
 
     // Per-file service walk (keeps declaring-file provenance for relative refs).
-    if (root.services && typeof root.services === 'object' && !Array.isArray(root.services)) {
-        for (const [serviceName, service] of Object.entries(root.services as Record<string, unknown>)) {
-            walkService(serviceName, service, normalized, refs, ctx);
+    // A job is declared like a service.
+    for (const section of refs.strict ? ['services', 'jobs'] as const : ['services'] as const) {
+        const definitions = root[section];
+        if (!isMapping(definitions)) continue;
+        for (const [name, service] of Object.entries(definitions)) {
+            walkService(section === 'jobs' ? `job ${name}` : name, service, normalized, refs, ctx);
             // extends.file recursion after recording the declaration.
-            if (service && typeof service === 'object' && !Array.isArray(service)) {
-                const ext = (service as Record<string, unknown>).extends;
-                if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
-                    const fileTarget = asString((ext as Record<string, unknown>).file);
-                    if (fileTarget !== undefined) {
-                        const resolved = emitFileRelative(refs, fileTarget, 'extends', 'compose-additional', normalized, ctx);
-                        const followed = opts.reportUnenumerable && isDynamicPath(fileTarget) ? NOT_FOLLOWED : resolved;
-                        readAndRecurse(followed, ctx, opts, refs, visited, stack, depth, 'extends.file target');
-                    }
-                }
-            }
+            if (!isMapping(service) || !isMapping(service.extends)) continue;
+            const fileTarget = pathText(refs, service.extends.file, 'extends.file', normalized);
+            if (fileTarget === undefined) continue;
+            const resolved = emitFileRelative(refs, fileTarget, 'extends', 'compose-additional', normalized, ctx);
+            const followed = opts.reportUnenumerable && isDynamicPath(fileTarget) ? NOT_FOLLOWED : resolved;
+            readAndRecurse(followed, ctx, opts, refs, visited, stack, depth, 'extends.file target');
         }
     }
 
@@ -985,7 +1212,7 @@ function parseFileInner(
         const resources = root[key];
         if (!resources || typeof resources !== 'object' || Array.isArray(resources)) continue;
         for (const def of Object.values(resources as Record<string, unknown>)) {
-            const file = resourceFilePath(def);
+            const file = resourceFilePath(refs, def, `${kind} file`, normalized);
             if (file !== null) {
                 emitProjectRelative(refs, file, kind, role, normalized, ctx, 'compose-file-dir');
             } else if (def !== null && def !== undefined) {
@@ -1024,17 +1251,25 @@ function processIncludeEntry(
     // against the current level's project base (compose-go include env), so it
     // does not depend on where the included project lives.
     const emitIncludeEnvFiles = (): void => {
-        for (const env of asStringList(map?.env_file)) {
+        for (const env of pathTextList(refs, map?.env_file, 'include env_file', fromFile)) {
             emitFileRelative(refs, env, 'include-env', 'env', fromFile, ctx);
         }
     };
     // interpolation: false disables interpolation for the included project,
-    // so its default .env is never probed.
-    const interpolate = map?.interpolation !== false;
-    const projectDir = asString(map?.project_directory);
+    // so its default .env is never probed. A Git source always lists it.
+    const interpolate = refs.strict || map?.interpolation !== false;
+    const projectDirText = pathText(refs, map?.project_directory, 'include project_directory', fromFile);
+    // An empty project_directory counts as not set.
+    const projectDir = refs.strict ? projectDirText || undefined : projectDirText;
     let childProjectBase: string | null;
     let childRuntimeProjectBase: string | null;
     if (projectDir !== undefined) {
+        const isHostPath = refs.strict && isHostAbsolutePath(projectDir);
+        const pathError = refs.strict && !isHostPath ? repositoryPathError(projectDir) : null;
+        if (pathError !== null) {
+            pushParseError(refs, `Include project_directory${shownPath(projectDir)} in ${fromFile} ${pathError}`);
+            return;
+        }
         if (opts.reportUnenumerable && isDynamicPath(projectDir)) {
             if (!atDeclaredInputCap(refs, fromFile)) {
                 refs.dynamic.push({ sourcePath: projectDir, kind: 'include', note: DYNAMIC_PATH_NOTE });
@@ -1042,11 +1277,11 @@ function processIncludeEntry(
             emitIncludeEnvFiles();
             return;
         }
-        childProjectBase = resolveWithinBase(ctx.projectBase, projectDir);
-        childRuntimeProjectBase = resolveWithinBase(ctx.runtimeProjectBase, projectDir);
+        childProjectBase = isHostPath ? null : resolveWithinBase(ctx.projectBase, projectDir);
+        childRuntimeProjectBase = isHostPath ? null : resolveWithinBase(ctx.runtimeProjectBase, projectDir);
         if (childProjectBase === null || childRuntimeProjectBase === null) {
             if (!opts.reportUnenumerable) {
-                pushParseError(refs, `Include project_directory ${projectDir} in ${fromFile} escapes its base`);
+                pushParseError(refs, `Include project_directory${shownPath(projectDir)} in ${fromFile} escapes its base`);
             } else {
                 if (first?.source != null) {
                     // The main included file was followed (it is inside the base) but its
@@ -1101,18 +1336,26 @@ function readAndRecurse(
 ): void {
     // Host/URL/escape paths emit with both sides null; the classifier decides.
     if (resolved.source === null || resolved.materialized === null) return;
+    // A null base in the override is the project root for a Git source.
+    const childBase = (base: 'projectBase' | 'runtimeProjectBase', file: string): string | null =>
+        childOverride && (refs.strict || childOverride[base] !== null) ? childOverride[base] : dirOf(file);
+    const childCtx: FileContext = {
+        repoPath: resolved.source,
+        runtimePath: resolved.materialized,
+        projectBase: childBase('projectBase', resolved.source),
+        runtimeProjectBase: childBase('runtimeProjectBase', resolved.materialized),
+    };
+    if (refs.walkStopped) return;
+    // Already read and not part of a cycle: nothing new to declare.
+    if (visited.has(visitKeyOf(refs, childCtx)) && !stack.has(normalizeRepoPath(resolved.source))) return;
     const nested = opts.read(resolved.source);
     if (nested === null) {
+        if (refs.strict) visited.add(visitKeyOf(refs, childCtx)); // one failed read and one error per file
         pushParseError(refs, `${errorLabel} ${resolved.source} is unreadable`);
         return;
     }
     parseFile(
-        {
-            repoPath: resolved.source,
-            runtimePath: resolved.materialized,
-            projectBase: childOverride?.projectBase ?? dirOf(resolved.source),
-            runtimeProjectBase: childOverride?.runtimeProjectBase ?? dirOf(resolved.materialized),
-        },
+        childCtx,
         nested,
         opts,
         refs,
@@ -1126,7 +1369,7 @@ export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
 ): ParsedDeclaredInputs {
-    const refs: ComposeRefs = { inputs: [], dynamic: [], parseErrors: [], capReached: false };
+    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false, readHooks: new WeakSet() };
     const visited = new Set<string>();
     const stack = new Set<string>();
     // Merged (-f) files share the TOP project's bases: the context dir, or
@@ -1134,7 +1377,7 @@ export function parseDeclaredInputs(
     // root at runtime, so its runtime path is '' while additional files keep
     // their repository paths.
     const orderedProjectBase = opts.projectRoot ?? dirOf(orderedContents[0]?.path ?? '');
-    const orderedRuntimeProjectBase = opts.projectRoot ?? null;
+    const orderedRuntimeProjectBase = refs.mainProjectBase;
     for (const [index, file] of orderedContents.entries()) {
         parseFile(
             {
@@ -1158,5 +1401,6 @@ export function parseDeclaredInputs(
     const interpPath = interpRoot ? `${interpRoot}/.env` : '.env';
     emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', '<project>', 'project-root');
 
-    return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors };
+    if (hasOutsideDockerfile(refs)) refs.runInputs.add('build');
+    return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors, runInputs: [...refs.runInputs] };
 }

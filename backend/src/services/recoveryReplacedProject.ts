@@ -67,7 +67,7 @@ export class ReplacedProject {
       throw new ComposeProjectClaimError(
         `Sencho cannot roll back "${this.stackName}" because the Compose project the current files select has running containers `
         + `it could not confirm belong to this stack (container ids: ${shortIds(unproven)}). `
-        + 'Nothing was started or replaced; stop those containers on the host, or change the project name (name: or COMPOSE_PROJECT_NAME), then try again.',
+        + 'Nothing was started or replaced; if nobody needs those containers, stop them on the host, then try again.',
       );
     }
     const own = replaced.filter((member) => member.own);

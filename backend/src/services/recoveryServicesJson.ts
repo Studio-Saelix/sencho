@@ -21,6 +21,12 @@ export interface StackRecoveryServiceCapture {
   declaredImageRef: string | null;
   referenceKind: ImageReferenceKind;
   replicas: StackRecoveryReplicaCapture[];
+  /**
+   * True for a service that ran at capture but that the captured files do not
+   * declare, such as the old name of a renamed service. `scale` is how many ran.
+   * It has no replicas: nothing is held for it, because the files cannot start it.
+   */
+  notInFiles?: true;
 }
 
 export type ParsedServicesJson =
@@ -94,6 +100,7 @@ function parseServiceCapture(raw: unknown): StackRecoveryServiceCapture | null {
     declaredImageRef: asNullableString(s.declaredImageRef),
     referenceKind: s.referenceKind as ImageReferenceKind,
     replicas,
+    ...(s.notInFiles === true ? { notInFiles: true } : {}),
   };
 }
 
@@ -178,4 +185,9 @@ export function scrapeRollbackTagsLenient(raw: string): string[] {
 export function recordedNothingRunning(servicesJson: string): boolean {
   const parsed = parseServicesJsonStrict(servicesJson);
   return parsed.ok && parsed.services.every((service) => service.scale === 0);
+}
+
+/** The services that ran at capture and that the captured files cannot bring back. */
+export function recordedServicesNotInFiles(servicesJson: string): string[] {
+  return parseServicesJson(servicesJson).filter((service) => service.notInFiles).map((service) => service.serviceName);
 }

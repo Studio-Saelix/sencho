@@ -5,7 +5,7 @@ import path from 'path';
 import type Docker from 'dockerode';
 import { parse as parseYaml } from 'yaml';
 import WebSocket from 'ws';
-import DockerController from './DockerController';
+import DockerController, { type TakeDownConfirmation } from './DockerController';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
 import { MeshService } from './MeshService';
@@ -30,7 +30,7 @@ import {
 import { deriveStackExposure } from './preflight/exposure';
 import { assertPolicyAllows, type UpdatePolicyResult } from './updatePolicy';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
-import { normalizeComposeProjectName, readComposeProjectIdentity, type ComposeIdentity } from './composeIdentity';
+import { normalizeComposeProjectName, readComposeProjectIdentity } from './composeIdentity';
 
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
@@ -45,10 +45,23 @@ import {
 } from '../utils/authoredComposeArgs';
 import {
   assertComposeInputsWithinExpansionLimits,
+  composeFileVariable,
   ComposeExpansionRefusal,
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
+import {
+  forgetUnread,
+  gitComposeCommand,
+  hidesPulls,
+  LEFT_OUT_STREAM,
+  LeftOutComposeError,
+  leftOutMessage,
+  leftOutReason,
+  noteUnreadProject,
+  refuseProvider,
+  shownComposeFailure,
+} from '../helpers/gitComposeOutput';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { randomUUID } from 'crypto';
 import { GitOpsStore } from './gitops/store';
@@ -164,10 +177,18 @@ export class ComposeDownFailedError extends Error {
   }
 }
 
+export const PROJECT_CLAIM_CONFLICT_CODE = 'project_claim_conflict' as const;
+
+/** The ids an operator needs to check or remove the containers a refusal is about. */
+function containerIdsNote(ids?: readonly string[]): string {
+  return ids ? ` (container ids: ${ids.join(', ')})` : '';
+}
+
 /** A stack action refused because its Compose project is claimed by another stack. */
 export class ComposeProjectClaimError extends Error {
-  readonly code = 'project_claim_conflict' as const;
-  constructor(message: string) {
+  readonly code = PROJECT_CLAIM_CONFLICT_CODE;
+  /** `confirmContainers`: a take down runs once the operator confirms these. */
+  constructor(message: string, readonly confirmContainers?: TakeDownConfirmation[]) {
     super(message);
     this.name = 'ComposeProjectClaimError';
   }
@@ -222,6 +243,10 @@ function isNonFatalCompensationError(error: unknown): boolean {
   return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
 }
 
+function isRollbackProhibitedError(error: unknown): error is Error {
+  return error instanceof Error && (error as { code?: string }).code === 'ROLLBACK_PROHIBITED';
+}
+
 async function compensateOrSwallow(
   compensate: () => Promise<boolean>,
   onRefused?: (message: string) => void,
@@ -231,11 +256,14 @@ async function compensateOrSwallow(
   } catch (compError) {
     // The Docker endpoint guard, the project claim guard, or a data restore's
     // fence on a compose file the recovery up names, refused that up before
-    // Compose ran: the failed operation's own error is what the caller must
-    // see, with the reason the rollback did not happen.
+    // Compose ran, or the recovery service prohibited the rollback (policy,
+    // integrity, no previous version it can bring back): the failed operation's
+    // own error is what the caller must see, with the reason the rollback did
+    // not happen.
     if (
       compError instanceof DockerEndpointProtectedError
       || compError instanceof ComposeProjectClaimError
+      || isRollbackProhibitedError(compError)
       || isDataRestoreFenceError(compError)
     ) {
       onRefused?.(compError.message);
@@ -276,13 +304,17 @@ function renderErrorLine(stderr: string): string {
 }
 
 /** What `renderConfig` answers for one render. */
-type RenderOutcome = {
+export type RenderOutcome = {
   rendered: string | null;
   stderr: string;
   code: number | null;
   timedOut: boolean;
   withheld?: boolean;
   refusal?: string;
+  /** A service env file is not on disk. Told apart here, because `stderr` can hold Sencho's words. */
+  missingEnvFile?: boolean;
+  /** `stderr` holds no warnings: the project is from Git and names an env or label file. */
+  warningsLeftOut?: boolean;
 };
 
 /**
@@ -291,6 +323,22 @@ type RenderOutcome = {
  * adding a guard to an entry point costs no second render.
  */
 export type SharedRender = () => Promise<RenderOutcome>;
+
+/**
+ * A service that only an image step has. Its volume does not exist, so an `up`
+ * with this file stops where Compose looks for external volumes: after every
+ * image is fetched or built, and before any container is touched. Older Compose
+ * versions (5.1, not the 5.8 Sencho ships) prepare the networks before that. It
+ * is a volume because on a Swarm node Compose goes on when a network is missing.
+ */
+function imageStepOverride(marker: string): string {
+  return JSON.stringify({
+    services: {
+      [marker]: { image: `sencho.invalid/${marker}`, pull_policy: 'never', network_mode: 'none', volumes: [`${marker}:/${marker}`] },
+    },
+    volumes: { [marker]: { name: marker, external: true } },
+  });
+}
 
 /**
  * True when the only reason a render failed is a service `env_file` that is not
@@ -847,24 +895,44 @@ export class ComposeService {
   }
 
   /**
-   * Refuse an `up` that would replace another stack's running container. The
+   * Refuse an `up` that would replace another stack's container. The
    * project is the one Compose resolves from the authored invocation, and the
    * containers it belongs to are identified by the project plus working-dir and
-   * config-file labels, never by the authored name alone. An identity Sencho
-   * cannot establish is left to the Docker endpoint guard, which already refused
-   * the operation before this ran. Answers the project it checked, or null when
-   * it could not establish one.
+   * config-file labels, never by the authored name alone. A name Sencho cannot
+   * work out from the files is read from the render, and an `up` with neither is
+   * refused: Compose would still choose a project. Answers the project it
+   * checked, spelled as the container label is.
    */
-  private async assertUpProjectClaimSafe(stackName: string): Promise<string | null> {
-    let identity: ComposeIdentity;
+  public async assertUpProjectClaimSafe(
+    stackName: string,
+    render: SharedRender = this.sharedRender(stackName),
+  ): Promise<string> {
+    const project = await this.claimedProjectName(stackName, render);
+    if (!project) throw this.unreadableProjectRefusal(stackName);
+    await this.assertProjectClaimForUp(stackName, project);
+    return normalizeComposeProjectName(project);
+  }
+
+  /** The project the stack's live files select, or null when Sencho cannot work it out. */
+  private async authoredProjectName(stackName: string): Promise<string | null> {
     try {
-      identity = await readComposeProjectIdentity(stackName, this.nodeId);
+      const identity = await readComposeProjectIdentity(stackName, this.nodeId);
+      return identity.unknown ? null : identity.project;
     } catch {
       return null;
     }
-    if (identity.unknown || !identity.project) return null;
-    await this.assertProjectClaimForUp(stackName, identity.project);
-    return identity.project;
+  }
+
+  /** The project the stack's live files select, or else the one Compose renders. */
+  private async claimedProjectName(stackName: string, render: SharedRender): Promise<string | null> {
+    return await this.authoredProjectName(stackName) ?? this.renderedProjectName(stackName, render);
+  }
+
+  private unreadableProjectRefusal(stackName: string): ComposeProjectClaimError {
+    return new ComposeProjectClaimError(
+      `Sencho cannot run this operation on "${stackName}" because it could not read which Compose project these files select. `
+      + 'Nothing was started or replaced; check that the files render, then try again.',
+    );
   }
 
   /**
@@ -873,26 +941,20 @@ export class ComposeService {
    * values, so an encrypted name counts. `overlayDir` marks a render of
    * decrypted files: when that one cannot be read the up is refused, because
    * the live files cannot stand in for decrypted ones. Without an overlay the
-   * live files decide then. Answers the project it checked, or null when neither
-   * could be read.
+   * live files decide then. Answers the project it checked. `rollback` words the
+   * refusal for a recovery up, see `upProjectClaim`.
    */
   private async assertRenderedUpProjectClaimSafe(
     stackName: string,
     render: SharedRender,
     overlayDir?: string,
-  ): Promise<string | null> {
-    const project = await this.renderedProjectName(stackName, render);
-    if (!project) {
-      if (overlayDir !== undefined) {
-        throw new ComposeProjectClaimError(
-          `Sencho cannot run this operation on "${stackName}" because it could not read which Compose project these files select. `
-          + 'Nothing was started or replaced; check that the files render, then try again.',
-        );
-      }
-      return this.assertUpProjectClaimSafe(stackName);
-    }
+    rollback = false,
+  ): Promise<string> {
+    const project = await this.renderedProjectName(stackName, render)
+      ?? (overlayDir === undefined ? normalizeComposeProjectName(await this.authoredProjectName(stackName) ?? '') : '');
+    if (!project) throw this.unreadableProjectRefusal(stackName);
     const hideDetails = overlayDir !== undefined && !(await this.isPublicProjectName(stackName, project));
-    await this.assertProjectClaimForUp(stackName, project, hideDetails);
+    await this.assertProjectClaimForUp(stackName, project, { hideDetails, rollback });
     return project;
   }
 
@@ -906,7 +968,7 @@ export class ComposeService {
     stackName: string,
     overlayDir: string,
     pinsComposeFiles: boolean,
-  ): Promise<string | null> {
+  ): Promise<string> {
     const prefix = await this.authoredComposeArgs(stackName, [], overlayDir, true);
     // A digest-pinned up also names the root file and override.
     if (pinsComposeFiles) await this.ensureExplicitComposeFiles(stackName, prefix, true);
@@ -929,15 +991,74 @@ export class ComposeService {
     return identity.unknown ? null : identity.project;
   }
 
+  /**
+   * The claim check of a deploy. The live files of an overlay deploy hold
+   * ciphertext, so a name they do not give is not looked for in their render:
+   * the check of what its own up would run decides. Answers the project the up
+   * acts on.
+   */
+  private async assertDeployProjectClaimSafe(
+    stackName: string,
+    ctx: DeployInvocationContext | undefined,
+    render?: SharedRender,
+  ): Promise<string> {
+    if (!ctx?.overlayDir) return this.assertUpProjectClaimSafe(stackName, render);
+    const authored = await this.authoredProjectName(stackName);
+    if (authored) await this.assertProjectClaimForUp(stackName, authored);
+    return this.assertOverlayUpProjectClaimSafe(
+      stackName,
+      ctx.overlayDir,
+      Object.keys(ctx.digestPins ?? {}).length > 0,
+    );
+  }
+
+  /**
+   * Fetch and build what an `up` would, as a step of its own, so the claim check
+   * that follows runs after the slow part. Compose decides what that is: the step
+   * is the same `up` with `imageStepOverride` as one more file. Returns the flags
+   * that keep the real `up` from fetching or building anything itself.
+   */
+  private async acquireImagesForUp(
+    stackName: string,
+    upArgs: readonly string[],
+    stackDir: string,
+    ws: WebSocket | undefined,
+    env: Record<string, string | undefined>,
+  ): Promise<string[]> {
+    const upAt = upArgs.lastIndexOf('up');
+    const prefix = upArgs.slice(0, upAt);
+    const pullFlags = upArgs.includes('--pull', upAt) ? ['--pull', 'never'] : [];
+    const marker = `sencho-image-step-${randomUUID()}`;
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), DIGEST_PIN_TEMP_PREFIX));
+    try {
+      const file = path.join(dir, 'image-step.json');
+      await fs.promises.writeFile(file, imageStepOverride(marker), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      // A `-f` list cannot stand in for COMPOSE_FILE: Compose then leaves out the
+      // `.env` of the stack when the first file is elsewhere.
+      const selected = prefix.includes('-f') ? null
+        : await composeFileVariable({ cwd: stackDir, invocation: prefix, env: (name) => env[name] });
+      if (!selected) {
+        await this.ensureExplicitComposeFiles(stackName, prefix, true);
+        prefix.push('-f', file);
+      }
+      await this.execute(
+        'docker', [...prefix, 'up', '--no-start', '--no-recreate', ...pullFlags], stackDir, ws, true,
+        selected ? { ...env, COMPOSE_FILE: `${selected.files}${selected.separator}${file}`, COMPOSE_PATH_SEPARATOR: selected.separator } : env,
+        getComposeStallTimeoutMs(), undefined, undefined,
+        // With `COMPOSE_PROGRESS=json` the message is in a JSON string, with its quotes escaped.
+        new RegExp(`external volume \\\\?"${marker}\\\\?" not found`),
+      );
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return [...(pullFlags.length > 0 ? [] : ['--pull', 'never']), '--no-build'];
+  }
+
   /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
   private async isPublicProjectName(stackName: string, project: string): Promise<boolean> {
     if (project === normalizeComposeProjectName(stackName)) return true;
-    try {
-      const identity = await readComposeProjectIdentity(stackName, this.nodeId);
-      return !!identity.project && normalizeComposeProjectName(identity.project) === project;
-    } catch {
-      return false;
-    }
+    const authored = await this.authoredProjectName(stackName);
+    return !!authored && normalizeComposeProjectName(authored) === project;
   }
 
   /** The normalized project name a render of the invocation pins, or null when it cannot be read. */
@@ -975,18 +1096,22 @@ export class ComposeService {
    * reason and remedy quote the name, or folders and containers named after it,
    * and this message is logged and stored, so neither is repeated.
    */
-  private async assertProjectClaimForUp(stackName: string, project: string, hideDetails = false): Promise<void> {
-    const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, project);
+  private async assertProjectClaimForUp(
+    stackName: string,
+    project: string,
+    { hideDetails = false, rollback = false }: { hideDetails?: boolean; rollback?: boolean } = {},
+  ): Promise<void> {
+    const docker = DockerController.getInstance(this.nodeId);
+    const claim = await (rollback ? docker.upProjectClaim(stackName, project, { rollback }) : docker.upProjectClaim(stackName, project));
     if (!claim.safe) {
-      const ids = claim.decryptContainerIds ? ` (container ids: ${claim.decryptContainerIds.join(', ')})` : '';
       // A decrypt folder refusal names no project or folder path, so its cause
       // can be told even when the name has to stay hidden. Only a missing
       // record is cleared by removing containers.
       if (hideDetails && claim.decryptFolder === 'unrecorded') {
         throw new ComposeProjectClaimError(
-          `Sencho cannot run this operation on "${stackName}" because ${claim.reason}${ids}. `
+          `Sencho cannot run this operation on "${stackName}" because ${claim.reason}${containerIdsNote(claim.containerIds)}. `
           + `Nothing was started or replaced; check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}", `
-          + 'and if they are this stack\'s own, remove them on the host with `docker rm -f <container id>` (named volumes are kept), '
+          + 'and if they are this stack\'s own, remove them on the host with `docker rm -f <container id>` (named volumes are kept; data inside the containers and in anonymous volumes is lost), '
           + 'because Stop and Take down cannot reach a project name that comes from an encrypted value, then try again. '
           + 'The name is not shown for that reason.',
         );
@@ -1006,10 +1131,11 @@ export class ComposeService {
         );
       }
       throw new ComposeProjectClaimError(
-        `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}${ids}. `
+        `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. `
         + `Nothing was started or replaced; ${claim.remedy ?? 'fix that'}, then try again.`,
       );
     }
+    await DockerController.getInstance(this.nodeId).recordStackComposeFile(stackName);
   }
 
   /**
@@ -1019,23 +1145,21 @@ export class ComposeService {
    * containers wherever they run. The check resolves the project from the same
    * authored invocation Compose uses and applies the teardown claim rule.
    *
-   * A stack whose identity cannot be read is refused rather than guessed: an
+   * A stack whose project neither the files nor the render give is refused: an
    * unknown project cannot be shown to exclude another stack's containers.
    * `requireVolumeAttribution` adds the volume-bearing rule for a take down
    * that removes volumes, so the refusal happens before anything is stopped.
+   * `confirmed` is the operator's answer for a take down (see
+   * `teardownProjectClaim`); the confirmed containers of the project are returned.
    */
   public async assertStackActionProjectClaimSafe(
     stackName: string,
     action: 'take down' | 'restart' | 'stop',
-    options: { requireVolumeAttribution?: boolean } = {},
-  ): Promise<void> {
-    let identity: ComposeIdentity;
-    try {
-      identity = await readComposeProjectIdentity(stackName, this.nodeId);
-    } catch {
-      identity = { project: null, unknown: true };
-    }
-    if (identity.unknown || !identity.project) {
+    options: { requireVolumeAttribution?: boolean; confirmed?: ReadonlySet<string> } = {},
+    render: SharedRender = this.sharedRender(stackName),
+  ): Promise<string[]> {
+    const project = await this.claimedProjectName(stackName, render);
+    if (!project) {
       throw new ComposeProjectClaimError(
         `Sencho cannot ${action} "${stackName}" because its Compose identity could not be read. `
         + 'Nothing was stopped; fix the stack\'s Compose file and .env, then try again.',
@@ -1043,16 +1167,38 @@ export class ComposeService {
     }
     const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
       stackName,
-      identity.project,
+      project,
       options,
     );
     if (!claim.safe) {
       const nextStep = claim.remedy ?? 'fix the cause';
       throw new ComposeProjectClaimError(
-        `Sencho cannot ${action} "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
+        `Sencho cannot ${action} "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. `
         + `Nothing was stopped; ${nextStep}, then try again.`,
+        claim.confirm,
       );
     }
+    return claim.accepted ?? [];
+  }
+
+  /**
+   * The volumes a delete with volumes may remove, read before the take down (see
+   * `DockerController.stackVolumeNames`). Every profile counts, because the take
+   * down reaches only the active ones. A model that cannot be read gives none:
+   * the cleanup then keeps what it cannot show is the stack's.
+   */
+  public async stackVolumeNames(stackName: string): Promise<ReadonlySet<string>> {
+    for (const opts of [{ allProfiles: true }, undefined]) {
+      try {
+        const { rendered } = await this.renderConfig(stackName, opts);
+        if (rendered === null) continue;
+        const model = parseEffectiveModel(JSON.parse(rendered), stackName);
+        return await DockerController.getInstance(this.nodeId).stackVolumeNames(stackName, Object.values(model.volumes));
+      } catch (error) {
+        console.warn('[ComposeService] Could not read the volumes of %s before its delete:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      }
+    }
+    return new Set();
   }
 
   /**
@@ -1346,7 +1492,9 @@ export class ComposeService {
       // A file the render names is under a data restore's fence: that is the
       // answer, not a hash the guard could not compute.
       if (isDataRestoreFenceError(error)) throw error;
-      console.warn('[ComposeService] config hash for %s/%s unavailable:', sanitizeForLog(stackName), sanitizeForLog(service), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      // A decrypt overlay holds plaintext secrets, which Compose can quote.
+      const reason = stackDirOverride ? WITHHELD_DECRYPTED_COMPOSE_OUTPUT : getErrorMessage(error, 'unknown');
+      console.warn('[ComposeService] config hash for %s/%s unavailable:', sanitizeForLog(stackName), sanitizeForLog(service), sanitizeForLog(reason));
       return null;
     }
   }
@@ -1461,6 +1609,8 @@ export class ComposeService {
     }
     const args = await this.authoredComposeArgs(stackName, ['config', '--quiet']);
     await this.execute('docker', args, stackDir, undefined, true);
+    // Each caller goes on to replace the files or the containers.
+    await noteUnreadProject(stackName, { args, cwd: stackDir, nodeId: this.nodeId });
   }
 
   private resolveStackDir(stackName: string, ctx?: DeployInvocationContext): string {
@@ -1731,6 +1881,11 @@ export class ComposeService {
      * when the child exits.
      */
     admitted?: FsWorkLeaseLike,
+    /**
+     * The failure this command is meant to end with. A non-zero exit after it
+     * counts as success, and its line is not shown.
+     */
+    expectedFailure?: RegExp,
   ): Promise<void> {
     const deliveryAbortSignal = getRegistryDeliveryContext()?.abortSignal;
     const effectiveAbortSignal = abortSignal ?? deliveryAbortSignal;
@@ -1742,6 +1897,14 @@ export class ComposeService {
     if (effectiveAbortSignal?.aborted) {
       throw new Error('OPERATION_ABORTED: client disconnected');
     }
+
+    const inProject = { args, cwd, nodeId: this.nodeId, ...(env ? { env } : {}) };
+    const rule = await gitComposeCommand(command === 'docker' ? args : [], cwd, this.nodeId, env);
+    const spawnArgs = rule.fileKeys.length > 0 ? rule.spawnArgs : args;
+    // The output goes to the progress stream as it comes, so whether it can be
+    // shown is known before the command starts. The command runs either way: not
+    // every action reads the files that Compose does not accept.
+    const leaveOut = withholdOutput ? null : await leftOutReason(inProject, rule);
 
     // The files this command opens are matched against a data restore's
     // directory fences here, whatever its caller asked earlier, and admitted
@@ -1758,7 +1921,7 @@ export class ComposeService {
     }
     const lease: FsWorkLeaseLike | null = ready ? ready.admit() : null;
     const run = new Promise<void>((resolve, reject) => {
-      const child = spawn(command, args, {
+      const child = spawn(command, spawnArgs, {
         cwd,
         env: env ?? {
           ...process.env,
@@ -1767,6 +1930,8 @@ export class ComposeService {
       });
 
       let errorLog = '';
+      let outputTail = '';
+      let endedAsExpected = false;
       let settled = false;
       let exited = false;
       let pendingTerminationError: Error | null = null;
@@ -1786,7 +1951,7 @@ export class ComposeService {
       const sendWithheldNotice = () => {
         if (withheldNoticeSent) return;
         withheldNoticeSent = true;
-        sendOutput(WITHHELD_DECRYPTED_COMPOSE_STREAM);
+        sendOutput(leaveOut ? LEFT_OUT_STREAM[leaveOut] : WITHHELD_DECRYPTED_COMPOSE_STREAM);
       };
 
       const terminateChild = (error: Error) => {
@@ -1873,11 +2038,19 @@ export class ComposeService {
       }
 
       const onData = (data: Buffer) => {
-        const text = data.toString();
-        if (withholdOutput) {
+        let text = data.toString();
+        // Before anything below withholds or changes the output.
+        if (expectedFailure) {
+          outputTail = (outputTail + text).slice(-4096);
+          endedAsExpected ||= expectedFailure.test(outputTail);
+          text = text.split('\n').filter((line) => !expectedFailure.test(line)).join('\n');
+        }
+        if (withholdOutput || leaveOut) {
           // Compose echoes interpolated values back, so the chunk is dropped
           // rather than filtered; the stall backstop still counts it as output.
           sendWithheldNotice();
+          // Read once the command has failed, for the kind of failure only.
+          if (leaveOut) errorLog += text;
         } else {
           errorLog += text;
           sendOutput(text);
@@ -1891,14 +2064,27 @@ export class ComposeService {
       child.on('close', (code: number | null) => {
         exited = true;
         finish(() => {
+          if (endedAsExpected && !pendingTerminationError) {
+            resolve();
+            return;
+          }
           sendOutput(`Command exited with code ${code}\n`);
           if (pendingTerminationError) {
             if (throwOnError) reject(pendingTerminationError);
             else resolve();
             return;
           }
-          if (code === 0) resolve();
-          else if (throwOnError) reject(new Error(
+          if (code === 0) {
+            // An image step replaces no container, however it ends.
+            if (rule.replaces && !expectedFailure) this.forgetReplacedContainers(rule.replaces);
+            resolve();
+          } else if (throwOnError && leaveOut) {
+            void leftOutMessage(inProject, rule, leaveOut).then((text) => {
+              const message = redactSensitiveText(text);
+              sendOutput(`${message}\n`);
+              reject(new LeftOutComposeError(message, errorLog));
+            });
+          } else if (throwOnError) reject(new Error(
             withholdOutput
               ? WITHHELD_DECRYPTED_COMPOSE_OUTPUT
               : redactSensitiveText(errorLog.trim()) || `Command failed with code ${code}`,
@@ -1930,6 +2116,15 @@ export class ComposeService {
     // the lease is released then too (release is idempotent).
     run.catch(() => lease?.release());
     return run;
+  }
+
+  /** The output of the next commands can be shown again. The command that ends this has worked, whatever happens here. */
+  private forgetReplacedContainers(stackName: string): void {
+    try {
+      forgetUnread(stackName, this.nodeId);
+    } catch (error) {
+      console.error('[ComposeService] Could not note that the containers of %s were replaced: %s', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+    }
   }
 
   private async withRegistryAuth<T>(
@@ -2097,6 +2292,8 @@ export class ComposeService {
       await this.assertStackActionProjectClaimSafe(
         stackName,
         action === 'down' ? 'take down' : action,
+        {},
+        render,
       );
     }
     // Before the command, not after: compose stops containers one at a time
@@ -2112,8 +2309,16 @@ export class ComposeService {
     await this.execute('docker', args, stackDir, ws);
   }
 
-  /** Interactive compose down (Take down UI / POST /down). Plain `down` by default. */
-  async runDown(stackName: string, options?: { removeVolumes?: boolean }, ws?: WebSocket): Promise<void> {
+  /**
+   * Interactive compose down (Take down UI / POST /down). Plain `down` by default.
+   * `confirmContainers` names, by full id, the stopped containers the operator
+   * confirmed as this stack's own although nothing ties them to it.
+   */
+  async runDown(
+    stackName: string,
+    options?: { removeVolumes?: boolean; confirmContainers?: readonly string[] },
+    ws?: WebSocket,
+  ): Promise<void> {
     // Hold the compose-file lock from before the guard render until the child
     // exits: a Sencho compose save cannot then change the authored model the
     // guard checked and the command loads.
@@ -2140,11 +2345,26 @@ export class ComposeService {
       // folders declare would stop the other folder's containers, so refuse
       // before anything is stopped. A volume-bearing take down also applies the
       // volume attribution rule here, not after the containers are gone.
-      await this.assertStackActionProjectClaimSafe(stackName, 'take down', {
+      const confirmed = await this.assertStackActionProjectClaimSafe(stackName, 'take down', {
         requireVolumeAttribution: options?.removeVolumes === true,
-      });
+        confirmed: new Set(options?.confirmContainers ?? []),
+      }, render);
+      // A `provider` in a stack from Git refuses the down. Asked here, so nothing
+      // is removed first and no data restore can hide the project from the check.
+      await gitComposeCommand(composeArgs, stackDir, this.nodeId);
       await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
-      await this.execute('docker', composeArgs, stackDir, ws);
+      // Admitted before the removal, so a data restore refuses the take down
+      // with every container still there.
+      const lease = await admitComposeProcess({ cwd: stackDir, args: composeArgs });
+      try {
+        // By id and before the down: a plain `down` leaves one-off containers and
+        // services the file no longer declares, and the next deploy would be
+        // refused for them again.
+        if (confirmed.length > 0) await DockerController.getInstance(this.nodeId).removeConfirmedContainers(confirmed);
+        await this.execute('docker', composeArgs, stackDir, ws, undefined, undefined, undefined, undefined, lease);
+      } finally {
+        lease.release();
+      }
     });
   }
 
@@ -2730,18 +2950,9 @@ export class ComposeService {
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
     // An `up` matches containers by project label, so a project another folder
     // also claims would have its container replaced by this one. Refuse before
-    // any network, image, or container is touched. The live files of an overlay
-    // deploy hold ciphertext, so it also checks what its own up would run.
-    // The crash check after the up looks for the containers under this project.
-    let project = await this.assertUpProjectClaimSafe(stackName);
-    if (ctx?.overlayDir) {
-      project = await this.assertOverlayUpProjectClaimSafe(
-        stackName,
-        ctx.overlayDir,
-        Object.keys(ctx.digestPins ?? {}).length > 0,
-      );
-    }
-    project ??= await this.renderedProjectName(stackName, render) ?? normalizeComposeProjectName(stackName);
+    // any network, image, or container is touched. The crash check after the up
+    // looks for the containers under this project.
+    const project = await this.assertDeployProjectClaimSafe(stackName, ctx, render);
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -2854,14 +3065,20 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
+            const hidesRefs = verification.pullRefs.length > 0 && await hidesPulls(stackName, this.nodeId);
             for (const ref of verification.pullRefs) {
-              sendOutput(`=== Pulling ${ref} ===\n`);
+              sendOutput(hidesRefs ? '=== Pulling an image ===\n' : `=== Pulling ${ref} ===\n`);
               await this.execute(
                 'docker', ['pull', ref], stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
             if (verification.verifyPulled) await verification.verifyPulled();
           }
+          // The images the up would still pull or build itself are fetched
+          // here, so the claim check below runs after the slow part and not
+          // before it.
+          sendOutput('=== Preparing images ===\n');
+          args.push(...await this.acquireImagesForUp(stackName, args, stackDir, ws, env));
           // The up's own files are admitted against a data restore's directory
           // fences here, after the pulls and the verification and before the
           // first irreversible step (orphan removal, retiring the gates), and
@@ -2884,6 +3101,10 @@ export class ComposeService {
             if (isDataRestoreFenceError(e)) throw e;
             console.warn('Failed to look up legacy containers for %s: %s', sanitizeForLog(stackName), errorMessageForLog(e));
           }
+          // A project can have started under this name while the images were
+          // pulled or built, so the claim is checked again before the first
+          // step that changes anything.
+          await this.assertDeployProjectClaimSafe(stackName, ctx);
           // Nothing has been refused past this point: the previous rollback point
           // is superseded here and not earlier, once the deploy is committed to
           // running.
@@ -3270,9 +3491,9 @@ export class ComposeService {
    * `beforeUp` runs once every guard has passed and the up's files are
    * admitted, just before Compose is spawned; a refused up never runs it, and a
    * Compose failure after it does not undo it. It is told the Compose project
-   * the up acts on (null when it cannot be read, a secret when it comes from an
-   * overlay) and can refuse the up by throwing. A project another folder claims
-   * refuses the up with `ComposeProjectClaimError`.
+   * the up acts on (a secret when it comes from an overlay) and can refuse the
+   * up by throwing. A project another folder claims refuses the up with
+   * `ComposeProjectClaimError`.
    */
   async composeUpWithRecoveryOverride(
     stackName: string,
@@ -3280,7 +3501,7 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
-    beforeUp?: (project: string | null) => void | Promise<void>,
+    beforeUp?: (project: string) => void | Promise<void>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
@@ -3343,7 +3564,7 @@ export class ComposeService {
       // folder also claims would lose its containers here. Refuse before the up
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
-      const project = await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir);
+      const project = await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir, true);
       // Every check above can refuse, and so can the admission; the caller's
       // step for a restore that is going ahead runs only once none did.
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
@@ -3905,9 +4126,7 @@ export class ComposeService {
     // a same-named project running from another folder would be replaced while
     // this stack's images are pulled. Refuse before the capture and the pulls.
     // The crash check after the up looks for the containers under this project.
-    const project = await this.assertUpProjectClaimSafe(stackName)
-      ?? await this.renderedProjectName(stackName, render)
-      ?? normalizeComposeProjectName(stackName);
+    const project = await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const debug = isDebugEnabled();
@@ -4014,6 +4233,11 @@ export class ComposeService {
         recoveryId = null;
         throw new Error(`Legacy orphan classification failed: ${classified.error}`);
       }
+
+      // A project can have started under this name while the images were built
+      // and pulled, so the claim is checked again before the handoff. A refusal
+      // abandons the candidate and keeps the previous rollback point.
+      await this.assertUpProjectClaimSafe(stackName);
 
       if (!recoverySvc.handoff(candidate.id, this.nodeId, stackName)) {
         await recoverySvc.abandon(candidate.id);
@@ -4289,6 +4513,9 @@ export class ComposeService {
     // The up names one service with --no-deps --force-recreate, so Compose
     // visits only that service and purges its retained hook containers.
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
+    // The up replaces the containers of this service under the project name,
+    // whichever folder started them.
+    await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -4306,6 +4533,8 @@ export class ComposeService {
       // The policy was evaluated before the pull, so it is confirmed once more
       // against a fresh render immediately before the container is recreated.
       if (beforeUp) await beforeUp();
+      // A project can also have started under this name in the meantime.
+      await this.assertUpProjectClaimSafe(stackName);
       // The pull or build this update needs already ran above. A `pull_policy:
       // always` service would otherwise fetch again here, after the gate checked
       // the image that pull or build produced.
@@ -4338,6 +4567,9 @@ export class ComposeService {
     // The up names one service with --no-deps --force-recreate, so Compose
     // visits only that service and purges its retained hook containers.
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
+    // The up replaces the containers of this service under the project name,
+    // whichever folder started them.
+    await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -4467,6 +4699,19 @@ export class ComposeService {
     }
   }
 
+  /** Refuse a stack deletion's or rollback's `down` for a project that is not this stack's alone. */
+  private async assertDownStackProjectClaimSafe(stackName: string, project: string, removeVolumes: boolean): Promise<void> {
+    const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
+      stackName,
+      project,
+      { requireVolumeAttribution: removeVolumes, forDelete: true },
+    );
+    if (claim.safe) return;
+    throw new ComposeProjectClaimError(
+      `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. Nothing was stopped; ${claim.remedy ?? 'fix the cause'}, then try again.`,
+    );
+  }
+
   /**
    * Take a stack down. The guard, the protected-name checks, and the command all
    * read one rendered model: the canonical model is written to a private staging
@@ -4492,7 +4737,7 @@ export class ComposeService {
         // safe for a teardown that keeps volumes, never for one that removes
         // them, so a volume-removing teardown still refuses.
         if (options?.removeVolumes) return first;
-        if (first.rendered !== null || first.refusal !== undefined || !isMissingEnvFileRender(first.stderr)) {
+        if (first.rendered !== null || first.refusal !== undefined || !first.missingEnvFile) {
           return first;
         }
         const retry = await renderWithoutEnvFiles();
@@ -4541,6 +4786,11 @@ export class ComposeService {
         // The template rollback's explicit opt-out: a stack this request just
         // created and Compose rejects has no runtime to snapshot.
         const stackPath = path.join(this.baseDir, stackName);
+        // Compose loads less for a `down` than for a render, so it can still run,
+        // on whatever carries the project name.
+        const project = await this.authoredProjectName(stackName) ?? await this.downProjectName(stackName);
+        if (!project) throw this.teardownSnapshotRefusal(stackName, 'Its Compose project could not be read.');
+        await this.assertDownStackProjectClaimSafe(stackName, normalizeComposeProjectName(project), false);
         try {
           const composeArgs = await this.authoredComposeArgs(stackName, ['down', '--remove-orphans']);
           await this.supersedeGatesForContainerOp(stackName, 'the stack was torn down during the observation');
@@ -4560,20 +4810,11 @@ export class ComposeService {
         throw this.teardownSnapshotRefusal(stackName, 'The model could not be rendered.');
       }
       const project = this.verifiedTeardownProject(stackName, result.rendered);
+      await refuseProvider(stackName, this.nodeId, result.rendered);
       // A project name claimed twice would make Compose stop the project's
       // containers wherever they run, including a copied stack's live original.
       // Refuse before anything is stopped.
-      const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
-        stackName,
-        project,
-        { requireVolumeAttribution: options?.removeVolumes === true, countOwnDecryptFolders: true },
-      );
-      if (!claim.safe) {
-        const nextStep = claim.remedy ?? 'fix the cause';
-        throw new ComposeProjectClaimError(
-          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; ${nextStep}, then try again.`,
-        );
-      }
+      await this.assertDownStackProjectClaimSafe(stackName, project, options?.removeVolumes === true);
       const snapshot = await this.materializeTeardownSnapshot(result.rendered);
       try {
         const args = ['compose', '-f', snapshot.file, '-p', project, 'down'];
@@ -4680,9 +4921,11 @@ export class ComposeService {
   }
 
   private async captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
-    const admission = await prepareComposeAdmission({ cwd, args: ['compose', ...args] });
+    const inProject = { args: ['compose', ...args], cwd, nodeId: this.nodeId };
+    const rule = await gitComposeCommand(inProject.args, cwd, this.nodeId);
+    const admission = await prepareComposeAdmission({ cwd, args: inProject.args });
     return new Promise((resolve, reject) => {
-      const child = spawnUnderLease(admission, () => spawn('docker', ['compose', ...args], {
+      const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
         cwd,
         env: {
           ...process.env,
@@ -4721,7 +4964,10 @@ export class ComposeService {
       });
       child.on('close', (code) => {
         if (code === 0) finish(null);
-        else finish(new Error(stderr.trim() || `docker compose ${args.join(' ')} failed with code ${code}`));
+        else {
+          void shownComposeFailure(inProject, rule, stderr.trim() || `docker compose ${args.join(' ')} failed with code ${code}`)
+            .then((message) => finish(new Error(message)));
+        }
       });
     });
   }
@@ -4754,8 +5000,10 @@ export class ComposeService {
       cwd: stackDir,
       invocation: renderArgs,
     });
-    const admission = await prepareComposeAdmission({ cwd: stackDir, args: [...renderArgs, 'config'] });
-    const child = spawnUnderLease(admission, () => spawn('docker', [...renderArgs, 'config'], {
+    const inProject = { args: [...renderArgs, 'config'], cwd: stackDir, nodeId: this.nodeId };
+    const rule = await gitComposeCommand(inProject.args, stackDir, this.nodeId);
+    const admission = await prepareComposeAdmission({ cwd: stackDir, args: inProject.args });
+    const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
       cwd: stackDir,
       env: {
         ...process.env,
@@ -4816,10 +5064,23 @@ export class ComposeService {
       child.on('close', (code) => {
         if (capped) return;
         if (code === 0) finish(null);
-        else finish(new Error(stderr.trim() || `docker compose config exited with code ${code}`));
+        else {
+          void shownComposeFailure(inProject, rule, stderr.trim() || `docker compose config exited with code ${code}`)
+            .then((message) => finish(new Error(message)));
+        }
       });
       child.on('error', (err) => finish(err));
     });
+  }
+
+  /**
+   * What Compose warns about in the compose files alone, for a render that left
+   * its warnings out: those of a render that leaves the service env files
+   * unread. Null when there is none, because the project reads a label file.
+   */
+  public async composeFileWarnings(stackName: string): Promise<string | null> {
+    const withoutEnvFiles = await this.renderConfig(stackName, { noEnvResolution: true });
+    return withoutEnvFiles.rendered === null || withoutEnvFiles.warningsLeftOut ? null : withoutEnvFiles.stderr;
   }
 
   /**
@@ -4869,8 +5130,10 @@ export class ComposeService {
        * missing env_file makes the authored render impossible and the caller
        * only needs the teardown model. */
       noEnvResolution?: boolean;
+      /** One more Compose file, by its absolute path, merged after the files of the stack. */
+      overrideFile?: string;
     },
-  ): Promise<{ rendered: string | null; stderr: string; code: number | null; timedOut: boolean; withheld?: boolean; refusal?: string }> {
+  ): Promise<RenderOutcome> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
     }
@@ -4929,6 +5192,10 @@ export class ComposeService {
       const composeIndex = composeArgs.indexOf('compose');
       composeArgs.splice(composeIndex >= 0 ? composeIndex + 1 : 0, 0, '--profile', '*');
     }
+    if (opts?.overrideFile) {
+      await this.ensureExplicitComposeFiles(stackName, composeArgs, true);
+      composeArgs.push('-f', opts.overrideFile);
+    }
     composeArgs.push('config');
     if (opts?.noEnvResolution) composeArgs.push('--no-env-resolution');
     composeArgs.push('--format', 'json');
@@ -4966,8 +5233,11 @@ export class ComposeService {
     // The render opens the same files a mutation would, so a data restore's
     // directory fence refuses it (a typed rejection every mutating caller
     // passes on) or waits for it, as for any Compose process.
+    const inProject = { args: composeArgs, cwd: cwdResolved, nodeId: this.nodeId };
+    const rule = await gitComposeCommand(composeArgs, cwdResolved, this.nodeId);
+    const leftOut = rule.fileKeys.length > 0;
     const admission = await prepareComposeAdmission({ cwd: cwdResolved, args: composeArgs });
-    const child = spawnUnderLease(admission, () => spawn('docker', composeArgs, {
+    const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
       cwd: cwdResolved,
       env: {
         ...process.env,
@@ -4983,7 +5253,7 @@ export class ComposeService {
       let capped = false;
       let settled = false;
       const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, TIMEOUT_MS);
-      const finish = (result: { rendered: string | null; stderr: string; code: number | null; timedOut: boolean; withheld?: boolean }) => {
+      const finish = (result: RenderOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -5011,10 +5281,14 @@ export class ComposeService {
           // into that one withheld result.
           const rendered = code === 0 && !timedOut && !capped ? stdout : null;
           finish({ rendered, stderr: '', code, timedOut, withheld: true });
-        } else if (timedOut) finish({ rendered: null, stderr: stderr.trim() || 'docker compose config timed out', code, timedOut: true });
+        } else if (timedOut) finish({ rendered: null, stderr: (!leftOut && stderr.trim()) || 'docker compose config timed out', code, timedOut: true });
         else if (capped) finish({ rendered: null, stderr: 'Rendered model exceeded the size limit', code, timedOut: false });
-        else if (code === 0) finish({ rendered: stdout, stderr, code, timedOut: false });
-        else finish({ rendered: null, stderr: stderr.trim() || `docker compose config failed with code ${code}`, code, timedOut: false });
+        else if (code === 0) finish({ rendered: stdout, stderr, code, timedOut: false, ...(leftOut ? { warningsLeftOut: true } : {}) });
+        else {
+          const missingEnvFile = isMissingEnvFileRender(stderr);
+          void shownComposeFailure(inProject, rule, stderr.trim() || `docker compose config failed with code ${code}`)
+            .then((message) => finish({ rendered: null, stderr: message, code, timedOut: false, ...(missingEnvFile ? { missingEnvFile } : {}) }));
+        }
       });
     });
   }

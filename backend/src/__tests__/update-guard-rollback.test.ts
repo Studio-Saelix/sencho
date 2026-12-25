@@ -242,6 +242,19 @@ describe('buildRollbackItems', () => {
     expect(item.detail).toMatch(pattern);
   });
 
+  it.each([
+    ['recorded nothing running', { nothingRunning: true }, /recorded no running containers/],
+    ['lacks a service that was running', { servicesNotInFiles: true }, /do not define a service that was running/],
+  ])('is not ready when the generation %s', (_what, recorded, pattern) => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', ...recorded },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('blocked');
+    expect(item.detail).toMatch(pattern);
+    expect(aggregateRollbackOverall(items)).toBe('not_ready');
+  });
+
   it.each(['omits_inputs', 'unreadable', 'not_recorded'] as const)('makes no exact-restore claim for %s coverage', (restoreCoverage) => {
     const item = itemById(baseInputs({
       recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage },

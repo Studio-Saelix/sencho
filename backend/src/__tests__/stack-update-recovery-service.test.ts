@@ -109,6 +109,8 @@ vi.mock('../services/rollbackEligibility', () => ({
 }));
 
 vi.mock('../services/effectiveServiceModel', () => ({
+  // No profile hides a service unless a test says so.
+  readServiceNamesOfAllProfiles: vi.fn().mockResolvedValue([]),
   buildEffectiveServiceModel: vi.fn().mockResolvedValue({
     renderable: true,
     services: [{ name: 'web', declaredImage: 'nginx:latest', hasBuild: false, expectedReplicas: 1 }],
@@ -390,7 +392,7 @@ describe('StackUpdateRecoveryService', () => {
           if (opts.fence) throw new DataRestoreFenceError('/srv/data', 'browse', 'directory');
           if (opts.claim) {
             const { ComposeProjectClaimError } = await import('../services/ComposeService');
-            throw new ComposeProjectClaimError('Sencho cannot run this operation on "my-stack" because the Compose project has a container running from another folder (/srv/other).');
+            throw new ComposeProjectClaimError('Sencho cannot run this operation on "my-stack" because the Compose project has a running container (web-1) from another folder (/srv/other).');
           }
           throw new DockerEndpointProtectedError({ reason: 'provider', service: 'socket-proxy', message: 'carries the Docker connection' });
         },
@@ -513,7 +515,7 @@ describe('StackUpdateRecoveryService', () => {
     it('holds a project claim refusal as post_mutation and marks recovery_required when the revert fails', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails', claim: true });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: expect.stringContaining('running from another folder') });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: expect.stringContaining('from another folder') });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('post_mutation');
     });
@@ -813,6 +815,24 @@ describe('StackUpdateRecoveryService', () => {
     const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', servicesJson);
     await vi.advanceTimersByTimeAsync(3100);
     await expect(promise).resolves.toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('probeRecoveredStack accepts a running service behind a profile that is off, which Compose leaves alone', async () => {
+    const { readServiceNamesOfAllProfiles } = await import('../services/effectiveServiceModel');
+    vi.mocked(readServiceNamesOfAllProfiles).mockResolvedValueOnce(['web', 'tool']);
+    mockListContainers.mockResolvedValue([
+      { Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } },
+      { Id: 'c2', State: 'running', Labels: { 'com.docker.compose.service': 'tool' } },
+    ]);
+    mockInspectContainer.mockResolvedValue({ Image: 'sha256:oldimg', State: { Status: 'running' } });
+    vi.useFakeTimers();
+    const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', JSON.stringify([{
+      serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest',
+      referenceKind: 'moving_tag', replicas: [capturedWebReplica],
+    }]));
+    await vi.advanceTimersByTimeAsync(3100);
+    await expect(promise).resolves.toBe(true);
     vi.useRealTimers();
   });
 

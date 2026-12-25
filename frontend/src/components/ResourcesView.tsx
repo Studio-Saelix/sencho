@@ -52,6 +52,7 @@ import {
 } from '@/lib/remoteReadFailure';
 import { SortableTableHead } from '@/components/ui/sortable-table';
 import { isPrunePlan, type PrunePlan, type PruneScope, type PruneTarget } from '@/lib/prunePlan';
+import { hitTarget } from '@/lib/hit-target';
 
 // ── Interfaces ─────────────────────────────────────────────────────────────────
 
@@ -222,7 +223,7 @@ function ManagedBadge({ status, managedBy, usedByStacks, onOpenStack }: {
             : (managedBy ? [managedBy] : []);
         const cls = "inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-success/25 bg-success/8 text-success text-[10px] font-medium";
         return (
-            <span className="inline-flex items-center gap-1 flex-wrap">
+            <span className="inline-flex items-center gap-1 flex-wrap max-md:min-w-[92px] max-md:gap-y-[27px]">
                 {stacks.map((stack) => {
                     const inner = (<><span className="w-1.5 h-1.5 rounded-full bg-success shrink-0" />{stack}</>);
                     if (onOpenStack) {
@@ -230,7 +231,7 @@ function ManagedBadge({ status, managedBy, usedByStacks, onOpenStack }: {
                             <TooltipProvider key={stack}>
                                 <Tooltip>
                                     <TooltipTrigger asChild>
-                                        <button type="button" className={`${cls} hover:bg-success/15 transition-colors`} onClick={() => onOpenStack(stack)}>
+                                        <button type="button" className={hitTarget('extend', `${cls} hover:bg-success/15 transition-colors max-md:min-w-[44px] max-md:justify-center`)} onClick={() => onOpenStack(stack)}>
                                             {inner}
                                         </button>
                                     </TooltipTrigger>
@@ -293,7 +294,7 @@ function RollbackProtectedBadge({ kind, name, onOpen }: { kind?: 'stack' | 'serv
             <Tooltip>
                 <TooltipTrigger asChild>
                     {kind === 'stack' ? (
-                        <button type="button" onClick={onOpen} aria-label={`Rollback protected, show rollback generations for ${name}`} className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50">
+                        <button type="button" onClick={onOpen} aria-label={`Rollback protected, show rollback generations for ${name}`} className={hitTarget('extend', 'rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50')}>
                             {badge}
                         </button>
                     ) : badge}
@@ -1045,7 +1046,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                                             <TableCell className="font-medium">{img.RepoTags?.[0] || '<none>:<none>'}</TableCell>
                                             <TableCell className="font-mono text-xs tabular-nums">{formatBytes(img.Size)}</TableCell>
                                             <TableCell>
-                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                <div className="flex items-center gap-1.5 flex-wrap max-md:gap-y-[27px] max-md:py-1">
                                                     <Badge variant={img.Containers > 0 ? "default" : "secondary"} className="text-[10px] h-5">
                                                         {img.Containers > 0 ? "In Use" : "Unused"}
                                                     </Badge>
@@ -1396,7 +1397,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                         ? `Prune all Docker ${confirmPrune?.target}`
                         : `Prune Sencho-managed ${confirmPrune?.target}`
                 }
-                hint={confirmPrune?.scope === 'all' ? 'AFFECTS external Docker resources' : 'KEEPS external resources'}
+                hint={confirmPrune?.scope === 'all' ? 'AFFECTS external Docker resources' : 'GOES BY project name'}
                 confirmLabel={
                     planLoading
                         ? 'Preparing...'
@@ -1430,8 +1431,8 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                             </>
                         ) : (
                             <>
-                                Removes only unused {confirmPrune?.target} belonging to your Sencho stacks. External Docker resources are{' '}
-                                <span className="font-medium text-stat-value">not affected</span>.
+                                Removes unused {confirmPrune?.target} with the Compose project name of one of your stacks. An external project
+                                with the same name counts too, so check the list.
                             </>
                         )}
                     </p>

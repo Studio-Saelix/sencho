@@ -1,6 +1,6 @@
 import type { PreflightStatus } from '../preflight/types';
 import type { AssuranceCoverage } from '../assurance/types';
-import { describeCoverageGaps } from '../assurance/coverage';
+import { canCloseCoverageGap, describeCoverageGaps } from '../assurance/coverage';
 import type { UpdatePreviewImage, UpdatePreviewSummary } from '../UpdatePreviewService';
 import type { ResolvedRollbackInventory, RollbackGenerationManifest } from '../../types/rollbackGeneration';
 import { describeComposeVersionSkew, type ComposeVersionSkew } from '../../helpers/composeVersionSkew';
@@ -69,7 +69,7 @@ export function preflightSignal(
       if (gap) {
         return {
           ...base, status: 'unknown', affectsVerdict: false,
-          detail: `${lead} ${gap}. Run preflight again to confirm every check ran.`,
+          detail: `${lead} ${gap}.${canCloseCoverageGap(coverage) ? ' Run preflight again to confirm every check ran.' : ''}`,
         };
       }
       return { ...base, status: 'ok', affectsVerdict: true, detail: 'The last preflight passed.' };
@@ -480,6 +480,8 @@ export type RecoveryGenerationInfo =
     composeCoverage?: StoredComposeCoverage;
     /** The capture found no running container, so a rollback to it is refused. */
     nothingRunning?: boolean;
+    /** A service that ran at capture is not in the captured files, so a rollback to it is refused. */
+    servicesNotInFiles?: boolean;
   };
 
 /** What a stored generation holds of the compose layers it selected. */
@@ -616,6 +618,13 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
         state: 'blocked',
         label: 'Recovery generation',
         detail: `${named} recorded no running containers, so a rollback has no previous version to bring back. The next deploy or update of the running stack records a new one.`,
+      });
+    } else if (recoveryInfo.servicesNotInFiles) {
+      items.push({
+        id: 'recovery_generation',
+        state: 'blocked',
+        label: 'Recovery generation',
+        detail: `${named} holds files that do not define a service that was running when it was taken, so a rollback cannot bring back the previous version. Put the earlier Compose files back and deploy instead.`,
       });
     } else {
       const detail = detailByCoverage[recoveryInfo.restoreCoverage];

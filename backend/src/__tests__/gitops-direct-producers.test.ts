@@ -73,7 +73,7 @@ function composeVerbOf(args: readonly string[]): string | null {
   return null;
 }
 
-function fakeComposeChild(): EventEmitter {
+function fakeComposeChild(exitCode: number): EventEmitter {
   const child = new EventEmitter() as EventEmitter & {
     stdout: EventEmitter;
     stderr: EventEmitter;
@@ -84,7 +84,7 @@ function fakeComposeChild(): EventEmitter {
   child.kill = () => true;
   // The caller attaches its listeners synchronously after spawn returns, so the
   // exit cannot be announced until the current turn finishes.
-  setImmediate(() => child.emit('close', compose.exitCode));
+  setImmediate(() => child.emit('close', exitCode));
   return child;
 }
 
@@ -104,7 +104,8 @@ vi.mock('child_process', async (importOriginal) => {
     ...actual,
     spawn: (command: string, args: readonly string[], options?: unknown) => {
       if (command === 'docker' && DAEMON_COMPOSE_VERBS.has(composeVerbOf(args) ?? '')) {
-        return fakeComposeChild();
+        // `compose.exitCode` is for the command that replaces containers, not for the fetch before it.
+        return fakeComposeChild(args.includes('--no-start') ? 0 : compose.exitCode);
       }
       return (actual.spawn as unknown as (...a: unknown[]) => unknown)(command, args, options);
     },

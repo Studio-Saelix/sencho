@@ -21,6 +21,7 @@ import {
   CvssEpssQuadrantChart,
 } from './SecurityCharts';
 import { ScanNodeLauncher } from './ScanNodeLauncher';
+import { hitTarget } from '@/lib/hit-target';
 
 /** Navigate to a security tab, optionally with an Images severity filter and/or
  *  posture targeting (image refs). */
@@ -426,7 +427,7 @@ export function OverviewTab({
             <button
               type="button"
               onClick={() => onNavigate('scanner')}
-              className="mt-2 text-xs text-brand hover:underline"
+              className={hitTarget('grow', 'mt-2 text-xs text-brand hover:underline')}
             >
               Set up the scanner
             </button>

@@ -2190,6 +2190,27 @@ export async function assertComposeInputsWithinExpansionLimits(opts: {
 }
 
 /**
+ * What COMPOSE_FILE holds for a run whose argv names no `-f` file, and the
+ * separator of its entries, or null when it is unset or empty. Read from the
+ * sources that run reads (its `--env-file` values, else COMPOSE_ENV_FILES, else
+ * the `.env` in `cwd`, wherever a link leads), with `env` above them.
+ */
+export async function composeFileVariable(opts: {
+  cwd: string;
+  invocation: readonly string[];
+  env: ComposeEnvLookup;
+}): Promise<{ files: string; separator: string } | null> {
+  const cwd = await resolvePhysicalDirectory(path.resolve(opts.cwd));
+  const envFileArgs = flagValues(opts.invocation, '--env-file', '--env-file');
+  const selection = await loadSelectionEnv(cwd, cwd, envFileArgs, opts.env);
+  // Compose refuses this run before it reads any compose file.
+  if (selection === null) return null;
+  const lookup = lookupEnv(selection.context);
+  const files = lookup('COMPOSE_FILE');
+  return files ? { files, separator: lookup('COMPOSE_PATH_SEPARATOR') || DEFAULT_PATH_SEPARATOR } : null;
+}
+
+/**
  * The candidates of an ordered Compose discovery list in `dir`, up to and
  * including the first one present, as absolute paths. Compose takes the first
  * name `stat` finds (a link is followed, so one that dangles is passed over), and
