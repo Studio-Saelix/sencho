@@ -83,6 +83,7 @@ vi.mock('../services/RollbackGenerationStore', () => ({
     hasPendingRestoreIntent: vi.fn().mockResolvedValue(false),
     isRestoreInFlight: vi.fn().mockReturnValue(false),
     attachImages: vi.fn().mockResolvedValue(undefined),
+    clearMark: vi.fn().mockResolvedValue(undefined),
     readVerifiedGeneration: vi.fn().mockRejectedValue(new Error('no content in this suite')),
   },
   getBackupBaseDir: () => '/tmp/backups',

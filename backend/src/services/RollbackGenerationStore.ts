@@ -40,7 +40,7 @@ const RESTORE_INTENT_FILE = 'restore-intent.json';
  * `marker-outdated`: the Blueprint marker on the node did not name the version
  * that was captured.
  */
-export type GenerationMark = 'files-replaced' | 'marker-outdated';
+export type GenerationMark = 'files-replaced' | 'marker-outdated' | 'project-replaced';
 
 /**
  * Declaration-set brackets of restore transactions that have rewritten the
@@ -979,6 +979,19 @@ export class RollbackGenerationStore {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
     }
     await fsPromises.writeFile(markPath, '', { flush: true });
+  }
+
+  /** Take back a mark. Succeeds when there is none. */
+  static async clearMark(nodeId: number, stackName: string, generationId: string, mark: GenerationMark): Promise<void> {
+    assertSafeStackName(stackName);
+    assertSafeGenerationId(generationId);
+    const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
+    const markPath = path.resolve(genResolved, mark);
+    // Inline barrier at the mark delete sink.
+    if (!markPath.startsWith(genResolved + path.sep)) {
+      throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
+    }
+    await fsPromises.rm(markPath, { force: true });
   }
 
   /** Whether this mark was recorded on this generation. */

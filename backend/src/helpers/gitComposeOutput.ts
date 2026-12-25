@@ -10,7 +10,7 @@ import { NodeRegistry } from '../services/NodeRegistry';
 import { initialProjectDirectory } from '../services/rollbackInventory';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
-import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker } from './blueprintMarker';
+import { BLUEPRINT_MARKER_FILENAME, isMarkerFromGit, parseBlueprintMarker } from './blueprintMarker';
 import { classifyFailure, namesMissingImage } from '../services/updateGuard/failureClassifier';
 import type { FailureClassification } from '../services/updateGuard/types';
 import { prepareComposeAdmission, spawnUnderLease } from './composeArgvFence';
@@ -132,7 +132,8 @@ async function deployedByGitRollout(stackDir: string, composeDir: string): Promi
   const marker = path.resolve(stackDir, BLUEPRINT_MARKER_FILENAME);
   if (!marker.startsWith(composeDir + path.sep)) return false;
   try {
-    return parseBlueprintMarker(await fsPromises.readFile(marker, 'utf8'))?.applicationId !== undefined;
+    const written = parseBlueprintMarker(await fsPromises.readFile(marker, 'utf8'));
+    return written !== null && isMarkerFromGit(written);
   } catch (err) {
     return !['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '');
   }

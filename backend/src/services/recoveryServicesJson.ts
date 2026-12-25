@@ -144,9 +144,15 @@ export function unsettledPointReason(servicesJson: string): string | null {
     + 'The stack\'s own Rollback can still restore it.';
 }
 
-/** The services a restore of this capture leaves stopped, because none of their containers ran. */
+/**
+ * The services a restore of this capture leaves stopped, because none of their
+ * containers ran. One with neither an image nor a build is run by a provider
+ * program and never has a container.
+ */
 export function stoppedServicesOf(servicesJson: string): string[] {
-  return parseServicesJson(servicesJson).filter((svc) => svc.scale === 0).map((svc) => svc.serviceName);
+  return parseServicesJson(servicesJson)
+    .filter((svc) => svc.scale === 0 && (svc.hasBuild || svc.declaredImageRef !== null))
+    .map((svc) => svc.serviceName);
 }
 
 export function collectImageIds(services: StackRecoveryServiceCapture[]): string[] {

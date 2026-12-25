@@ -19,6 +19,8 @@ import path from 'path';
 import { existsSync, promises as fsPromises, readFileSync } from 'fs';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import { inlineBlueprintSource } from '../services/gitops/generationSource';
+import { generationFixture } from './helpers/gitopsFixtures';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 
 interface FakeContainer {
@@ -126,8 +128,9 @@ vi.mock('../utils/debug', () => ({ isDebugEnabled: () => false }));
 const docker = {
   listVolumes: async () => ({ Volumes: [] }),
   listNetworks: async () => [],
-  listContainers: async () => {
-    return world.containers.map((c) => ({
+  listContainers: async (query?: { filters?: { label?: string[] } }) => {
+    const service = query?.filters?.label?.map((label) => /^com\.docker\.compose\.service=(.*)/.exec(label)?.[1]).find(Boolean);
+    return world.containers.filter((c) => !service || (c.service ?? 'web') === service).map((c) => ({
       Id: c.id, State: c.state, Names: [`/${c.id}`], Mounts: [],
       Labels: {
         'com.docker.compose.project': STACK,
@@ -798,19 +801,53 @@ it('says which services a rollback leaves stopped because they were stopped when
   expect(res.body.note).toMatch(/including edits made on the node before the capture/);
 });
 
+const PROVIDER_REFUSED = 'A stack from Git cannot use it';
+const ordinaryStack = () => fsPromises.rm(path.join(world.stackDir, '.blueprint.json'), { force: true });
+const linkGitSource = () => db.upsertGitSource({
+  stack_name: STACK, repo_url: 'https://git.example.com/team/app.git', branch: 'main', compose_path: 'compose.yaml',
+  compose_paths: ['compose.yaml'], context_dir: null, sync_env: false, env_path: null, auth_type: 'none',
+  encrypted_token: null, encrypted_deploy_key: null, ssh_known_hosts_entry: null, ssh_host_key_fingerprint: null,
+  encrypted_ca_bundle: null, auto_apply_on_webhook: false, auto_deploy_on_apply: false,
+} as Parameters<typeof db.upsertGitSource>[0]);
+
+/** A deploy that fails on a project with a `provider` is undone, and the Rollback after it works, with nothing left out. */
+async function expectHandledAsNotFromGit() {
+  const { ComposeService } = await import('../services/ComposeService');
+  const logs = [vi.spyOn(console, 'warn'), vi.spyOn(console, 'error')];
+  world.services = { web: { image: imageOf([]), provider: { type: 'any-program' } } };
+  const image = world.containers[0].image;
+
+  world.up = async () => { world.containers = []; throw new Error(QUOTED); };
+  await expect(ComposeService.getInstance(nodeId).deployStack(STACK, undefined, true)).rejects.toMatchObject({
+    message: expect.stringContaining(QUOTED), rolledBack: true,
+  });
+  expect(world.containers).toMatchObject([{ image, state: 'running' }]);
+  expect(current()).toMatchObject({ status: 'restored_current', from_git: 0 });
+
+  world.containers = [];
+  const res = await rollBack();
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  expect(world.containers).toMatchObject([{ image, state: 'running' }]);
+  expect(JSON.stringify(logs.map((log) => log.mock.calls))).not.toContain(PROVIDER_REFUSED);
+}
+
+/** An Inline marker names no application. From the second deploy of a version on, it names the generation frozen for that. */
+const inlineMarker = (version: string) => {
+  const { applicationId: _application, ...marker } = JSON.parse(markerFor(`inline-${version}`, applied += 1));
+  return marker;
+};
+
 describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
   ['the control instance itself', async (version) => {
     const { BlueprintService } = await import('../services/BlueprintService');
-    const { generationId: _generation, artifactSetId: _artifacts, applicationId: _application, ...marker } = JSON.parse(markerFor(version, applied += 1));
     const outcome = await BlueprintService.getInstance().deployAuthorizedMaterialization({
-      blueprint: db.getBlueprint(blueprintId)!, node: db.getNode(nodeId)!, composeContent: compose(version), marker, auditPath: '/test',
+      blueprint: db.getBlueprint(blueprintId)!, node: db.getNode(nodeId)!, composeContent: compose(version), marker: inlineMarker(version), auditPath: '/test',
     });
     expect(outcome).toMatchObject({ status: 'active' });
   }, onControlInstance],
   ['a remote node', async (version) => {
-    const { generationId: _generation, artifactSetId: _artifacts, applicationId: _application, ...marker } = JSON.parse(markerFor(version, applied += 1));
     const res = await request(app).post('/api/blueprints/apply-local').set('Authorization', machineCredential())
-      .send({ stackName: STACK, composeContent: compose(version), markerContent: JSON.stringify(marker) });
+      .send({ stackName: STACK, composeContent: compose(version), markerContent: JSON.stringify(inlineMarker(version)) });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
   }, onRemoteNode],
 ])('a stack on %s after its Blueprint was detached from Git', (_where, inlineApply, apply) => {
@@ -831,6 +868,48 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
     await inlineApply('B');
     world.containers[0].state = 'restarting';
     await backup();
+  });
+
+  it('is not one from Git again after a Rollback to the project from before', async () => {
+    await inlineApply('A');
+    // The control instance names the Inline version it had there.
+    await applies(apply, 'B', 'inline-A');
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('A'));
+    expect(await backup()).toMatchObject({ gitops_generation_id: 'inline-A', from_git: 0 });
+    // Until the next apply, the marker of B still speaks for what is on disk.
+    await inlineApply('E');
+    world.services = { web: { image: 'web:A', provider: { type: 'any-program' } } };
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('A'));
+  });
+
+  it('leaves out what Compose quotes in a Rollback to a version an earlier release took the point of', async () => {
+    await applies(apply, 'B', 'A', outside('B'));
+    await applies(apply, 'C', 'B');
+    await inlineApply('D');
+    db.getDb().prepare('UPDATE stack_update_recovery_generations SET from_git = NULL WHERE id = ?').run(current()!.id);
+    world.up = quotesTheFile;
+    const errors = vi.spyOn(console, 'error');
+    expect((await rollBack()).status).toBe(500);
+    expect(JSON.stringify(errors.mock.calls)).not.toContain(QUOTED);
+  });
+
+  it('is one from Git after such a Rollback once a repair brought the version from Git back', async () => {
+    await inlineApply('A');
+    await applies(apply, 'B', null);
+    expect((await rollBack()).status).toBe(200);
+    expect(await enforce('B')).toBe(200);
+    expect(await backup()).toMatchObject({ from_git: 1 });
+  });
+
+  it('gets a new point when the version that was cut short before an Inline apply is rolled out again', async () => {
+    await inlineApply('A');
+    await stopDuringUp(apply, 'B', null);
+    await inlineApply('B');
+    await applies(apply, 'B', null);
+    expect((await rollBack()).status).toBe(200);
+    expect(fileText('compose.yaml')).toBe(compose('B'));
   });
 
   // The project a point holds stays one from Git, whatever the stack is now.
@@ -865,6 +944,11 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
       await inlineApply('E');
       expect(current()).toMatchObject({ gitops_generation_id: null });
       world.progress = '';
+    });
+
+    it('is no longer one from Git once the Inline version has a point of its own', async () => {
+      expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 0 });
+      await expectHandledAsNotFromGit();
     });
 
     /** The Rollback, with everything Sencho answered, logged and streamed. */
@@ -910,26 +994,119 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
   });
 });
 
-it('leaves out what Compose quotes in a Rollback to a point taken while the stack had a Git source without a version', async () => {
-  await fsPromises.rm(path.join(world.stackDir, '.blueprint.json'), { force: true });
-  await editFile('compose.yaml', outside('A'));
-  db.upsertGitSource({
-    stack_name: STACK, repo_url: 'https://git.example.com/team/app.git', branch: 'main', compose_path: 'compose.yaml',
-    compose_paths: ['compose.yaml'], context_dir: null, sync_env: false, env_path: null, auth_type: 'none',
-    encrypted_token: null, encrypted_deploy_key: null, ssh_known_hosts_entry: null, ssh_host_key_fingerprint: null,
-    encrypted_ca_bundle: null, auto_apply_on_webhook: false, auto_deploy_on_apply: false,
-  } as Parameters<typeof db.upsertGitSource>[0]);
+it('does not say that a Rollback left a service stopped that a provider runs, which has no container', async () => {
+  await ordinaryStack();
+  world.services = { web: { image: 'web:A' }, ext: { provider: { type: 'any-program' } } };
   await backup();
-  db.deleteGitSource(STACK);
-  expect(current()).toMatchObject({ gitops_generation_id: null });
-
-  world.up = quotesTheFile;
-  const errors = vi.spyOn(console, 'error');
+  world.up = async () => composeUp([]);
   const res = await rollBack();
-  expect(res.status).toBe(500);
-  const written = JSON.stringify([res.body, errors.mock.calls]);
-  expect(written).toContain(LEFT_OUT);
-  expect(written).not.toContain(QUOTED);
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  expect(res.body).not.toHaveProperty('stoppedServices');
+  expect(res.body.message).not.toContain('left stopped');
+});
+
+describe('a stack with a Git source', () => {
+  beforeEach(async () => {
+    await ordinaryStack();
+    linkGitSource();
+  });
+  afterEach(() => db.deleteGitSource(STACK));
+
+  it('leaves out what Compose quotes in a Rollback to a point taken while the source was applied and named no version', async () => {
+    await editFile('compose.yaml', outside('A'));
+    db.markGitSourceApplied(STACK, 'a'.repeat(40), 'hash');
+    const { GitProjectManifestService } = await import('../services/GitProjectManifestService');
+    vi.spyOn(GitProjectManifestService.getInstance(), 'readManifest').mockResolvedValue({
+      schemaVersion: 1, manifestVersion: 1, state: 'active', repo: { url: 'https://git.example.com/team/app.git', branch: 'main' }, resolvedRevision: { commitSha: 'a'.repeat(40), fetchedAt: 1 },
+      project: { root: null, composeFiles: ['compose.yaml'], effectiveProjectDir: null, projectName: STACK, invocation: ['-f', 'compose.yaml'] },
+      inputs: [{ sourcePath: 'compose.yaml', materializedPath: 'compose.yaml', role: 'compose-primary', dependencyKind: 'explicit', ownership: 'managed', sensitivity: 'low', state: 'present' }],
+      refusals: [], buildContexts: [], counts: { refused: 0 },
+    } as never);
+    await backup();
+    db.deleteGitSource(STACK);
+    expect(current()).toMatchObject({ gitops_generation_id: null, from_git: 1 });
+
+    world.up = quotesTheFile;
+    const errors = vi.spyOn(console, 'error');
+    const res = await rollBack();
+    expect(res.status).toBe(500);
+    const written = JSON.stringify([res.body, errors.mock.calls]);
+    expect(written).toContain(LEFT_OUT);
+    expect(written).not.toContain(QUOTED);
+  });
+
+  it('is not one from Git after the source is removed without having been applied', async () => {
+    await backup();
+    db.deleteGitSource(STACK);
+    await backup();
+    await expectHandledAsNotFromGit();
+  });
+});
+
+describe.each<[string, (version: string, marker: ReturnType<typeof inlineMarker>) => Promise<unknown>]>([
+  ['the control instance itself', async (version, marker) => {
+    const { BlueprintService } = await import('../services/BlueprintService');
+    expect(await BlueprintService.getInstance().deployAuthorizedMaterialization({
+      blueprint: db.getBlueprint(blueprintId)!, node: db.getNode(nodeId)!, composeContent: compose(version), marker, auditPath: '/test',
+    })).toMatchObject({ status: 'active' });
+  }],
+  ['a remote node', async (version, marker) => {
+    const res = await request(app).post('/api/blueprints/apply-local').set('Authorization', machineCredential())
+      .send({ stackName: STACK, composeContent: compose(version), markerContent: JSON.stringify(marker) });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  }],
+])('an Inline Blueprint on %s that a drift repair put back', (where, inlineApply) => {
+  const isControlInstance = where !== 'a remote node';
+
+  beforeEach(async () => {
+    if (isControlInstance) {
+      const { GitOpsStore } = await import('../services/gitops/store');
+      const store = GitOpsStore.getInstance();
+      if (!store.getGeneration('inline-I')) {
+        store.insertGeneration({ ...generationFixture('inline-I', 'inline-application'), repo_url: inlineBlueprintSource(blueprintId) });
+      }
+      vi.spyOn(store, 'getLiveBlueprintApplicationByDeployStack').mockReturnValue({ id: 'inline-application', target_mode: 'inline_blueprint' } as never);
+      vi.spyOn(store, 'getTarget').mockReturnValue({ applied_generation_id: 'inline-I' } as never);
+    }
+    // The first deploy names no generation yet, the repair does.
+    const { generationId: _generation, artifactSetId: _artifacts, ...first } = inlineMarker('I');
+    await editFile('.blueprint.json', JSON.stringify(first));
+    await inlineApply('I', first);
+    world.containers = [];
+    await inlineApply('I', inlineMarker('I'));
+  });
+
+  it('can be backed up, also while a service keeps restarting, and never counts as one from Git', async () => {
+    const name = isControlInstance ? 'inline-I' : null;
+    expect(await backup()).toMatchObject({ gitops_generation_id: name, from_git: 0 });
+    world.containers[0].state = 'restarting';
+    expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 0 });
+    world.containers[0].state = 'running';
+    expect(await backup()).toMatchObject({ gitops_generation_id: name, from_git: 0 });
+  });
+
+  it('has a failed deploy undone and can be rolled back when its project uses a provider', async () => {
+    await backup();
+    await backup();
+    await expectHandledAsNotFromGit();
+  });
+
+  if (isControlInstance) {
+    it('is judged by the generation the control instance recorded once its marker is gone', async () => {
+      await ordinaryStack();
+      expect(await backup()).toMatchObject({ gitops_generation_id: 'inline-I', from_git: 0 });
+      const { GitOpsStore } = await import('../services/gitops/store');
+      vi.mocked(GitOpsStore.getInstance().getTarget).mockReturnValue({ applied_generation_id: 'from-git' } as never);
+      expect(await backup()).toMatchObject({ gitops_generation_id: 'from-git', from_git: 1 });
+    });
+  }
+
+  it('is judged by its generation when an earlier release took the point', async () => {
+    const { id } = await backup();
+    db.getDb().prepare('UPDATE stack_update_recovery_generations SET from_git = NULL WHERE id = ?').run(id);
+    world.services = { web: { image: imageOf([]), provider: { type: 'any-program' } } };
+    expect((await rollBack()).status).toBe(200);
+  });
 });
 
 /** What the operator is answered when they name a version, and what the node then has. */
@@ -1350,6 +1527,12 @@ describe('naming the version a stack backup holds', () => {
     await expect(backup()).rejects.toMatchObject(uncertain);
     world.containers[0].state = 'running';
     expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 1 });
+  });
+
+  it('goes by the rollout a repair names, which an older control instance sends without the application', async () => {
+    const { applicationId: _application, ...marker } = JSON.parse(markerFor('B', 1));
+    await editFile('.blueprint.json', JSON.stringify({ ...marker, rolloutGenerationId: 'rollout' }));
+    expect(await backup()).toMatchObject({ gitops_generation_id: 'B', from_git: 1 });
   });
 
   it('names no version once an apply that takes no point replaced a restored one', async () => {

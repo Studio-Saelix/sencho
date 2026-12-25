@@ -37,6 +37,7 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { isPathWithinBase } from '../utils/validation';
 import {
     BLUEPRINT_MARKER_FILENAME,
+    isMarkerFromGit,
     parseBlueprintMarker,
     type BlueprintMarker,
 } from '../helpers/blueprintMarker';
@@ -1859,6 +1860,10 @@ export class BlueprintService {
                     // verified then leaves an unfinished apply, which a repeat
                     // takes up, and not a finished one under the old marker.
                     await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
+                    if (!isMarkerFromGit(expected)) {
+                        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+                        await StackUpdateRecoveryService.getInstance().markProjectReplaced(nodeId, stackName);
+                    }
                     if (reapplies) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                         StackUpdateRecoveryService.getInstance().settleHalfRestored(nodeId, stackName);

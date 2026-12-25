@@ -269,12 +269,12 @@ describe('the output of Docker Compose for a Git project', () => {
     });
 
     /** A stack of an earlier rollout that names a host file. */
-    async function earlierRollout(): Promise<{ stackName: string; dir: string }> {
+    async function earlierRollout(application: { applicationId?: string } = { applicationId: 'app' }): Promise<{ stackName: string; dir: string }> {
         const stackName = `warn-replaced-${++counter}`;
         const dir = path.join(process.env.COMPOSE_DIR!, stackName);
         await fsp.mkdir(dir);
         await fsp.writeFile(path.join(dir, 'compose.yaml'), naming('env_file'));
-        await fsp.writeFile(path.join(dir, '.blueprint.json'), JSON.stringify({ blueprintId: 9000 + counter, revision: 1, lastApplied: 1 }));
+        await fsp.writeFile(path.join(dir, '.blueprint.json'), JSON.stringify({ blueprintId: 9000 + counter, revision: 1, lastApplied: 1, ...application }));
         return { stackName, dir };
     }
 
@@ -1074,7 +1074,7 @@ describe('the output of Docker Compose for a Git project', () => {
     });
 
     it('knows a finished rollout by its marker', async () => {
-        const { stackName, dir } = await earlierRollout();
+        const { stackName, dir } = await earlierRollout({});
         const deploy = () => ComposeService.getInstance(nodeId).deployStack(stackName).then(() => '', (e: Error) => e.message);
         await unreadable(async () => {
             expect(await deploy()).toContain(NAME);

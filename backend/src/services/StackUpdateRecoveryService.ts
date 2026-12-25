@@ -50,6 +50,7 @@ import {
     isPointFromGit,
     type GitOpsRecoveryCapture,
 } from './gitops/recoveryCapture';
+import { isGitGeneration } from './gitops/generationSource';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
 import type { GitSourceManifestState } from '../types/gitProjectManifest';
@@ -71,7 +72,7 @@ import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutpu
 import { namesMissingImage } from './updateGuard/failureClassifier';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import { unfinishedStackError, unsettledServicesError } from '../helpers/uncertainBackupError';
-import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker, type BlueprintMarker } from '../helpers/blueprintMarker';
+import { BLUEPRINT_MARKER_FILENAME, isMarkerFromGit, parseBlueprintMarker, type BlueprintMarker } from '../helpers/blueprintMarker';
 import { PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
 import { COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
 
@@ -266,6 +267,16 @@ function bindingOf(row: StackUpdateRecoveryGenerationRow): GitOpsRecoveryCapture
   };
 }
 
+/** The version a rollout can be rolled back to by name that this marker says the node has. */
+function versionOf(marker: BlueprintMarker): string | null {
+  return isMarkerFromGit(marker) ? marker.generationId ?? null : null;
+}
+
+/** Whether a rollout took this point and is not known to have finished, so the project on disk can be the one it brought. */
+function isUnfinishedRollout(row: StackUpdateRecoveryGenerationRow): boolean {
+  return row.created_by === BLUEPRINT_ROLLOUT_CAPTURE && row.phase !== 'immediate_verified';
+}
+
 const SWEEP_INTERVAL_MS = 5 * 60_000;
 const INITIAL_SWEEP_DELAY_MS = 30_000;
 const MIN_RECOVERY_WINDOW_SECONDS = 90;
@@ -389,6 +400,25 @@ export class StackUpdateRecoveryService {
   }
 
   /**
+   * Record that an Inline Blueprint has been applied since the current point was
+   * taken or restored, so what the point says of the project no longer holds for
+   * the one on disk. Without it the stack counts as one from Git for longer,
+   * which is safe, so a failure is only logged.
+   */
+  public async markProjectReplaced(nodeId: number, stackName: string): Promise<void> {
+    try {
+      const current = this.getCurrent(nodeId, stackName);
+      if (current?.content_path) await RollbackGenerationStore.writeMark(nodeId, stackName, current.content_path, 'project-replaced');
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not record that the project of %s was replaced: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+    }
+  }
+
+  /**
    * Drop the capture of an operation that needs it no more. One whose restore is
    * still open holds what puts the files back, so it is left: the start of
    * Sencho puts them back, and a later sweep drops it.
@@ -476,7 +506,7 @@ export class StackUpdateRecoveryService {
       || (current.phase === 'reconciling' && apply.sameComposeFile);
     if (!stillDescribesIt) return null;
     // Only an apply that marked its point is known to have stopped this way.
-    if (!await this.hasMark(current, 'files-replaced')) return null;
+    if (!await this.hasMark(current, 'files-replaced') || await this.hasMark(current, 'project-replaced')) return null;
     await this.assertNoBlockingRestoreIntent(nodeId, stackName);
     return current;
   }
@@ -870,8 +900,9 @@ export class StackUpdateRecoveryService {
    * version. Nor is one while a service is unsettled, because the rollback would
    * leave stopped what nobody had stopped. That does not outdate the marker.
    *
-   * `fromGit` holds for such a point too: what it says of the project does not
-   * depend on which version that is.
+   * `fromGit` is a question of its own (`isProjectFromGit`): a point that names
+   * no version can hold a project from Git, and one that names a version can
+   * hold an Inline one.
    */
   private async bindingOnNode(
     stackName: string,
@@ -883,9 +914,7 @@ export class StackUpdateRecoveryService {
     try {
       const last = this.lastPoint(nodeId, stackName);
       const marker = await this.readBlueprintMarker(nodeId, stackName);
-      const fromGit = marker?.applicationId !== undefined || Boolean(known.gitops_generation_id)
-        || DatabaseService.getInstance().getGitSource(stackName) !== undefined
-        || this.followsGitProject(nodeId, stackName);
+      const fromGit = await this.isProjectFromGit(nodeId, stackName, marker, known);
       if (!marker || (!named && GitOpsStore.getInstance().getLiveDirectApplication(stackName))) {
         // No apply of a Blueprint to go by. What the last point named is still
         // what a stack without GitOps rows runs.
@@ -895,7 +924,7 @@ export class StackUpdateRecoveryService {
       const binding = await this.bindingBesideMarker(marker, known, last);
       return {
         binding: services.some((service) => service.unsettled) ? { ...EMPTY_GITOPS_RECOVERY_CAPTURE } : binding,
-        markerOutdated: binding.gitops_generation_id !== (marker.generationId ?? null),
+        markerOutdated: binding.gitops_generation_id !== versionOf(marker),
         fromGit,
       };
     } catch (error) {
@@ -905,14 +934,29 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Whether the current point says that the stack has held a project from Git:
-   * it holds one, or a rollout took it and brought one. Nothing marks a restore
-   * of it, or a rollout that was cut short, so this also holds for a stack that
-   * was detached from Git, until its point is released.
+   * Whether the project on disk is one from Git, for the point about to hold it.
+   *
+   * What says so is only ever written for content from Git: the marker of a
+   * rollout or its repair, a Git source that was applied, and a generation that
+   * is not of an Inline Blueprint. None of them follows a restore or a rollout
+   * that was cut short, so the current point is asked as well, until an Inline
+   * version is applied.
    */
-  private followsGitProject(nodeId: number, stackName: string): boolean {
+  private async isProjectFromGit(
+    nodeId: number,
+    stackName: string,
+    marker: BlueprintMarker | null,
+    known: GitOpsRecoveryCapture,
+  ): Promise<boolean> {
     const current = this.getCurrent(nodeId, stackName);
-    return current !== undefined && (isPointFromGit(current) || current.created_by === BLUEPRINT_ROLLOUT_CAPTURE);
+    const point = current && !await this.hasMark(current, 'project-replaced') ? current : undefined;
+    if (point && (isPointFromGit(point) || isUnfinishedRollout(point))) return true;
+
+    const db = DatabaseService.getInstance();
+    const isApplied = typeof db.getGitSource(stackName)?.last_applied_commit_sha === 'string';
+    if (!isApplied && !(marker ? isMarkerFromGit(marker) : isGitGeneration(db.getDb(), known.gitops_generation_id))) return false;
+    // A Rollback to a project from before Git leaves the marker as it was.
+    return !(point?.status === 'restored_current' && await this.hasCapturedComposeFile(point));
   }
 
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
@@ -939,13 +983,14 @@ export class StackUpdateRecoveryService {
   ): Promise<GitOpsRecoveryCapture> {
     const unproven = { ...EMPTY_GITOPS_RECOVERY_CAPTURE };
     if (last && (last.phase !== 'immediate_verified' || last.status === 'recovery_required')) return unproven;
-    if (!marker.generationId) return known;
-    const fromMarker = known.gitops_generation_id === marker.generationId ? known : {
-      gitops_generation_id: marker.generationId,
+    const version = versionOf(marker);
+    if (!version) return known;
+    const fromMarker = known.gitops_generation_id === version ? known : {
+      gitops_generation_id: version,
       gitops_artifact_set_id: marker.artifactSetId ?? null,
       gitops_source_acceptance_ref: null,
     };
-    if (!last || last.gitops_generation_id === marker.generationId) return fromMarker;
+    if (!last || last.gitops_generation_id === version) return fromMarker;
 
     const restored = last.status === 'restored_current';
     // The rollout that took this point finished, and wrote the marker.
@@ -996,12 +1041,12 @@ export class StackUpdateRecoveryService {
 
   /**
    * Whether the stack was last brought by a rollout, which can be rolled back by
-   * version. An Inline Blueprint names none in its marker. A marker that cannot
-   * be read counts as one of a rollout.
+   * version. A marker that cannot be read counts as one of a rollout.
    */
   private async isRolloutStack(nodeId: number, stackName: string): Promise<boolean> {
     try {
-      return (await this.readBlueprintMarker(nodeId, stackName))?.generationId !== undefined;
+      const marker = await this.readBlueprintMarker(nodeId, stackName);
+      return marker !== null && versionOf(marker) !== null;
     } catch {
       return true;
     }
@@ -1663,6 +1708,7 @@ export class StackUpdateRecoveryService {
       }
 
       const context = await resolveRestoreContext(row);
+      if (row.content_path) await RollbackGenerationStore.clearMark(row.node_id, row.stack_name, row.content_path, 'project-replaced');
       const restoredManifest = await context.restoreFromContext(transactionMeta);
       filesRestored = true;
       const restoredInvocation = restoredManifest?.invocation ?? null;

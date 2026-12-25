@@ -1,5 +1,7 @@
 import type { GitOpsApplicationRow, GitOpsTargetCurrentRow } from './types';
 import type { StackUpdateRecoveryGenerationRow } from '../DatabaseService';
+import { DatabaseService } from '../DatabaseService';
+import { isGitGeneration } from './generationSource';
 import { GitOpsStore } from './store';
 
 export type GitOpsRecoveryCapture = {
@@ -17,11 +19,13 @@ export const EMPTY_GITOPS_RECOVERY_CAPTURE: GitOpsRecoveryCapture = {
 /**
  * Whether the project a recovery point holds is one from Git, which decides what
  * is shown of Compose's output when it is restored. Not the same as naming a
- * version: a point of an uncertain state names none. One of an earlier release
- * says it by its version alone.
+ * version: a point of an uncertain state names none, and one of an Inline
+ * Blueprint can. What was recorded counts, a no included; a point of an earlier
+ * release recorded nothing and is judged by its version.
  */
 export function isPointFromGit(row: StackUpdateRecoveryGenerationRow): boolean {
-  return row.from_git === 1 || Boolean(row.gitops_generation_id);
+  if (typeof row.from_git === 'number') return row.from_git === 1;
+  return isGitGeneration(DatabaseService.getInstance().getDb(), row.gitops_generation_id);
 }
 
 /**
