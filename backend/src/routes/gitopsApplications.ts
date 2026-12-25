@@ -59,6 +59,7 @@ import { formatOperatorSentences, runBoundedGitManagedPostAccept } from '../serv
 import { GitOpsTransitions, GitOpsTransitionError } from '../services/gitops/transitions';
 import { SourceController } from '../services/gitops/SourceController';
 import { targetRestoreInFlight } from '../services/gitops/recoveryClaim';
+import { noteRollbackOnDeployment } from '../services/gitops/blueprintDeploymentProducers';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import { HEALTH_ROLLOUT_POLICIES, isHealthRolloutPolicy } from '../services/gitops/healthPolicy';
 import {
@@ -1883,6 +1884,7 @@ async function runRollbackTarget(
   }
 
   if (outcome.ok) {
+    noteRollbackOnDeployment(ctx.app.blueprint_id, nodeId, null);
     const store = GitOpsStore.getInstance();
     try {
       tx.rollbackCompleted({

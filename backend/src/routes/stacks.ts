@@ -45,6 +45,7 @@ import {
 import { loadEffectiveArtifactContext, readNodePlatform } from '../services/gitops/effectiveArtifactContext';
 import { encodeObservedArtifactIdentity } from '../services/gitops/json';
 import { parseRestoreFailureClass } from '../services/gitops/rolloutRecovery';
+import { clearRollbackNoteForStack } from '../services/gitops/blueprintDeploymentProducers';
 import { REF_MAX_LEN } from '../services/git/nativeGitTransport';
 import { validateCaBundlePem } from '../services/git/caBundle';
 import { enforcePolicyPreDeploy, type PolicyViolation } from '../services/PolicyEnforcement';
@@ -3803,17 +3804,20 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // the restore lands it arms its own recovery observation, so ending
           // the gates after it would end that one too and the rollback could
           // never be verified healthy.
-          (overridePath, invocation, overlay) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
+          (overridePath, invocation, overlay, confirmHeldImages) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
             stackName,
             overridePath,
             getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
             invocation,
             overlay,
-            () => HealthGateService.getInstance().supersedeForContainerOp(
-              req.nodeId,
-              stackName,
-              'the stack was rolled back during the observation',
-            ),
+            async () => {
+              await confirmHeldImages();
+              HealthGateService.getInstance().supersedeForContainerOp(
+                req.nodeId,
+                stackName,
+                'the stack was rolled back during the observation',
+              );
+            },
           ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
         );
@@ -3876,6 +3880,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       const { ServiceUpdateRecoveryService } = await import('../services/ServiceUpdateRecoveryService');
       ServiceUpdateRecoveryService.getInstance().invalidateActiveForStack(req.nodeId, stackName);
       dlog(`[Stacks] Rollback completed: ${sanitizeForLog(stackName)}`);
+      clearRollbackNoteForStack(req.nodeId, stackName);
       // Echo the generation the point was bound to. A hub-driven rollout
       // rollback requires this to equal the generation it asked for, so a
       // node that ignored the request cannot be reported as a restore.
@@ -3941,6 +3946,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     );
     invalidateNodeCaches(req.nodeId);
     dlog(`[Stacks] Rollback completed: ${sanitizeForLog(stackName)}`);
+    clearRollbackNoteForStack(req.nodeId, stackName);
     markCommunitySupportMilestone(res, 'recovery');
     res.json({ message: 'Stack rolled back: compose and env files restored.', ...policyEvidenceFor(res) });
     notifyActionSuccess('deploy_success', `${stackName} rolled back`, stackName, req.user?.username ?? 'system');

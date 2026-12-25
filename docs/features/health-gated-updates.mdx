@@ -98,7 +98,7 @@ The Stack Dossier carries a **Rollback readiness** section that answers one ques
 - **Previous image tag**: the known rollback target. When a generation holds prior image IDs, restore can retarget moving tags and supported local builds to those exact images; when no prior ID was captured, restoring files alone may leave a moving tag on a newer digest.
 - **Last successful deploy**: whether recent activity shows a configuration that deployed successfully.
 - **Healthchecks**: whether a rollback can be verified beyond run state.
-- **Rollback eligibility**: whether policy allows restore for the current generation (integrity and held-image posture).
+- **Rollback eligibility**: whether the current generation can be restored: its content is intact, its held images are still the ones it captured, and your [deploy enforcement policy](/features/deploy-enforcement) allows them. A rollback makes the same checks before it changes anything.
 - **Application data**: always reported as not covered. Named volumes and bind-mounted data are not included; a rollback restores the managed authored inventory (and held images where available), and your application data keeps its current state. This row exists so the limit is stated where you decide, not discovered during an incident.
 
 The overall state never reads **Ready** while managed-input coverage is partial or unknown, so the headline always agrees with the rows beneath it. A generation that leaves inputs out, or that recorded no coverage at all, holds the overall state at **Partial** even when compose files, env coverage and the previous image are all otherwise ready.

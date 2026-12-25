@@ -2862,6 +2862,29 @@ describe('ComposeService - deployStack', () => {
     expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
   });
 
+  it.each([
+    ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
+    ['update', (svc: ComposeService) => svc.updateStack('my-stack')],
+  ])('keeps why the %s failed when the policy refused the rollback', async (_name, run) => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([{
+      Id: 'crashed-c1',
+      State: 'exited',
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+    }]);
+    mockContainerInspect.mockResolvedValue({ State: { ExitCode: 1 } });
+    mockCompensateWithCandidate.mockRejectedValueOnce(
+      Object.assign(new Error('Policy "no-criticals" blocked rollback'), { code: 'ROLLBACK_PROHIBITED' }),
+    );
+
+    const result = run(ComposeService.getInstance(1)).then(() => null, (e: Error) => e);
+    await vi.runAllTimersAsync();
+    const error = await result;
+    expect(error!.message).toContain('CONTAINER_CRASHED');
+    expect(error!.message).toContain('The rollback did not run: Policy "no-criticals" blocked rollback');
+    expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
+  });
+
   it('does not roll back when atomic=false', async () => {
     setupAutoCloseSpawn();
     mockListContainers.mockResolvedValue([{

@@ -28,7 +28,6 @@ import {
   resolveComposeProjectContextForGeneration,
 } from './composeProjectContext';
 import {
-  collectImageIds,
   collectRollbackTags,
   parseServicesJson,
   parseServicesJsonStrict,
@@ -43,7 +42,8 @@ import type { ComposeMutationResult } from './ComposeService';
 import { HealthGateService } from './HealthGateService';
 import type { HealthRunReservation } from './gitops/transitions';
 import { assessGenerationEligibility } from './rollbackEligibility';
-import { enforcePolicyForImageRefs, type PolicyEnforcementOptions } from './PolicyEnforcement';
+import { checkHeldImages, resolveHeldImageTargets } from './capturedImageTarget';
+import { enforcePolicyForCapturedImages, type PolicyEnforcementOptions } from './PolicyEnforcement';
 import { describePolicyBlock } from '../helpers/policyGate';
 import type { GitSourceAppliedSpec } from './DatabaseService';
 import {
@@ -367,11 +367,15 @@ export type CompensationOutcome =
 /**
  * The compose-up a compensation drives, passed through by the caller so the
  * service never reaches for a node's runtime itself.
+ *
+ * `confirmHeldImages` must be awaited as the last step before Compose is
+ * spawned: a held tag can move while the gate scans, and it rejects then.
  */
 export type CompensationComposeUp = (
   overridePath: string,
   invocation: RollbackInvocationRecord | null,
-  overlay?: { overlayDir: string; overlayBinding: import('./gitops/sops/types').OverlayBinding },
+  overlay: { overlayDir: string; overlayBinding: import('./gitops/sops/types').OverlayBinding } | undefined,
+  confirmHeldImages: () => Promise<void>,
 ) => Promise<ComposeMutationResult | void>;
 
 export class StackUpdateRecoveryService {
@@ -947,6 +951,7 @@ export class StackUpdateRecoveryService {
               containerId: info.Id,
               imageId,
               repoDigest,
+              imageRef: inspect.Config?.Image || null,
               state,
               rollbackTag: null,
             });
@@ -1858,21 +1863,15 @@ export class StackUpdateRecoveryService {
           { code: 'ROLLBACK_PROHIBITED' },
         );
       }
-      const rollbackTags = collectRollbackTags(servicesParsed.services);
-      const heldRefs = rollbackTags.length > 0
-        ? rollbackTags
-        : collectImageIds(servicesParsed.services);
-      if (heldRefs.length === 0 && servicesParsed.services.some((s) => s.scale > 0)) {
-        throw Object.assign(
-          new Error('Recovery generation has no held image references for running services'),
-          { code: 'ROLLBACK_PROHIBITED' },
-        );
+      const held = await resolveHeldImageTargets(row, servicesParsed.services);
+      if (!held.ok) {
+        throw Object.assign(new Error(held.error), { code: 'ROLLBACK_PROHIBITED' });
       }
 
-      // Evaluate current policy against the exact held images rollback will launch
-      // (opaque tags / image ids), not the restored authored moving tags. This runs
-      // before any file moves, so a refusal changes nothing.
-      const gate = await enforcePolicyForImageRefs(row.stack_name, row.node_id, heldRefs, {
+      // Evaluate current policy against the exact captured images rollback will
+      // launch, not the opaque held tags or the restored authored moving tags. This
+      // runs before any file moves, so a refusal changes nothing.
+      const gate = await enforcePolicyForCapturedImages(row.stack_name, row.node_id, held.images, {
         bypass: policyOptions?.bypass ?? false,
         actor: policyOptions?.actor ?? 'recovery-compensate',
         ip: policyOptions?.ip,
@@ -1921,6 +1920,10 @@ export class StackUpdateRecoveryService {
           row.override_path,
           restoredInvocation,
           recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
+          async () => {
+            const now = await checkHeldImages(row.node_id, servicesParsed.services, held.state);
+            if (!now.ok) throw Object.assign(new Error(now.error), { code: 'ROLLBACK_PROHIBITED' });
+          },
         );
       } finally {
         if (recoveryOverlay) {
@@ -2015,23 +2018,22 @@ export class StackUpdateRecoveryService {
         }
       }
       // The Docker endpoint guard, the secret volume guard, the project claim
-      // guard, or a data restore's fence on a compose file the recovery up
-      // names, refused that up before Compose ran, and the files are back where
+      // guard, a data restore's fence on a compose file the recovery up names,
+      // or a held tag that moved while the images were judged, refused that up
+      // before Compose ran, and the files are back where
       // they were: no container changed, and the recovery point is still intact
       // for a later restore, so it is neither marked recovery_required nor
       // flattened into a failed restore.
       const refusedBeforeAnyMovement = (isDockerEndpointProtectedError(error)
         || isSecretVolumeProtectedError(error)
         || error instanceof ComposeProjectClaimError
-        || isDataRestoreFenceError(error))
+        || isDataRestoreFenceError(error)
+        || code === 'ROLLBACK_PROHIBITED')
         && !revertFailed && filesRevertedClean;
       if (refusedBeforeAnyMovement) failureClass = 'pre_mutation';
       gitopsRecovery?.failed(failureClass);
       if (typeof error === 'object' && error !== null) {
         Object.assign(error, { failureClass });
-      }
-      if (code === 'ROLLBACK_PROHIBITED') {
-        throw error;
       }
       if (refusedBeforeAnyMovement) {
         throw error;
@@ -2043,7 +2045,8 @@ export class StackUpdateRecoveryService {
       );
       if (!isUndoOnly) db.updateStackUpdateRecoveryGeneration(generationId, { status: 'recovery_required' });
       if (
-        code === 'GENERATION_CONTENT_MISSING'
+        code === 'ROLLBACK_PROHIBITED'
+        || code === 'GENERATION_CONTENT_MISSING'
         || code === 'HELD_IMAGE_MISSING'
         || code === 'RECOVERY_PROBE_FAILED'
       ) {

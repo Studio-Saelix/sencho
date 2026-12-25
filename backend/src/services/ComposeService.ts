@@ -45,6 +45,8 @@ import {
 } from '../utils/authoredComposeArgs';
 import {
   assertComposeInputsWithinExpansionLimits,
+  composeFileEnvWithLayer,
+  composeModelInputPaths,
   composeFileVariable,
   ComposeExpansionRefusal,
 } from '../helpers/composeExpansionGuard';
@@ -54,6 +56,7 @@ import {
   forgetUnread,
   gitComposeCommand,
   hidesPulls,
+  isGitProject,
   LEFT_OUT_STREAM,
   LeftOutComposeError,
   leftOutMessage,
@@ -82,7 +85,8 @@ import {
   type FsWorkLeaseLike,
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { DIGEST_PIN_TEMP_PREFIX } from '../helpers/digestPinTempDir';
+import type { CapturedProject } from '../helpers/capturedProject';
+import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
@@ -135,6 +139,9 @@ import {
   type SecretConsumerContainer,
   type SecretVolumeNodeFacts,
 } from './preflight/secretVolumeUse';
+
+/** The key of the compose layer that asks Compose for the project's default platform. */
+const PLATFORM_LAYER_KEY = 'x-sencho-platform';
 
 /** True when a generation capture recorded an invocation object (prefix may be empty). */
 function hasUsableCapturedInvocation(
@@ -219,7 +226,7 @@ export class ComposeRollbackError extends Error {
    */
   public gitopsDeployOperationId?: string;
 
-  /** `rollbackRefusal` is why the Docker endpoint guard refused the rollback; it is part of the message. */
+  /** `rollbackRefusal` is why a guard or the deploy policy refused the rollback; it is part of the message. */
   constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackRefusal?: string) {
     super(
       getErrorMessage(originalError, 'Compose operation failed')
@@ -245,6 +252,10 @@ function isNonFatalCompensationError(error: unknown): boolean {
   return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
 }
 
+function isRollbackProhibitedError(error: unknown): error is Error {
+  return error instanceof Error && (error as { code?: string }).code === 'ROLLBACK_PROHIBITED';
+}
+
 async function compensateOrSwallow(
   compensate: () => Promise<boolean>,
   onRefused?: (message: string) => void,
@@ -254,12 +265,15 @@ async function compensateOrSwallow(
   } catch (compError) {
     // The Docker endpoint guard, the project claim guard, or a data restore's
     // fence on a compose file the recovery up names, refused that up before
-    // Compose ran: the failed operation's own error is what the caller must
-    // see, with the reason the rollback did not happen.
+    // Compose ran, or the recovery service prohibited the rollback (policy,
+    // integrity, held images) before any file moved: the failed operation's own
+    // error is what the caller must see, with the reason the rollback did not
+    // happen.
     if (
       compError instanceof DockerEndpointProtectedError
       || compError instanceof ComposeProjectClaimError
       || isDataRestoreFenceError(compError)
+      || isRollbackProhibitedError(compError)
     ) {
       onRefused?.(compError.message);
       return false;
@@ -3237,12 +3251,13 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, confirmHeldImages) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
+              confirmHeldImages,
             ),
           ),
           (message) => {
@@ -3490,8 +3505,8 @@ export class ComposeService {
    * compensation. When `invocation` is set, Compose args come from the
    * generation capture instead of the live database-derived invocation.
    * `beforeUp` runs once every guard has passed, just before Compose is
-   * spawned; a refused up never runs it, and a Compose failure after it does
-   * not undo it. A project another folder claims refuses the up with
+   * spawned; a refused up never runs it, one that rejects refuses the up, and a
+   * Compose failure after it does not undo it. A project another folder claims refuses the up with
    * `ComposeProjectClaimError`.
    */
   async composeUpWithRecoveryOverride(
@@ -3500,7 +3515,7 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
-    beforeUp?: () => void,
+    beforeUp?: () => void | Promise<void>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
@@ -3568,7 +3583,7 @@ export class ComposeService {
       // step for a restore that is going ahead runs only once none did.
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
-        beforeUp?.();
+        await beforeUp?.();
         DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
@@ -3631,6 +3646,69 @@ export class ComposeService {
       invocation: out,
     });
     return out;
+  }
+
+  /**
+   * The platform each service of a project runs as: its own `platform`, or the
+   * project-wide `DOCKER_DEFAULT_PLATFORM`. `up` applies that default and
+   * `config` does not show it, so a layer added to the render asks Compose for
+   * the value; the environment `config` can print is not parsed, because a
+   * value that spans lines can look like another variable there. Null leaves the
+   * choice to the daemon. `source` reads a captured project, through the
+   * invocation it was captured with, instead of the live one. A failure names
+   * missing variables at most: Compose errors can quote file content, and
+   * callers record and show the message. For a captured project from Git it
+   * names none, because Compose reads the copy without the rules a stack from
+   * Git has, and a file outside the repository can name them.
+   */
+  public async servicePlatforms(
+    stackName: string,
+    source?: { project: CapturedProject; invocation: RollbackInvocationRecord | null },
+  ): Promise<Map<string, string | null>> {
+    const captured = source?.project;
+    const dir = captured?.dir ?? this.resolveValidatedStackDir(stackName);
+    // The Mesh layer names no platform, and regenerating it writes live state.
+    const invocation = source?.invocation ? { ...source.invocation, meshEnabled: false } : null;
+    let model: { services?: Record<string, { platform?: string } | null>; [PLATFORM_LAYER_KEY]?: unknown };
+    let inputs: string[] = [];
+    const layerDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), PLATFORM_LAYER_TEMP_PREFIX));
+    try {
+      const layer = path.join(layerDir, 'platform.yml');
+      await fs.promises.writeFile(layer, `${PLATFORM_LAYER_KEY}: "\${DOCKER_DEFAULT_PLATFORM:-}"\n`, { flag: 'wx', mode: 0o600 });
+      const [, ...args] = await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, invocation, captured?.dir);
+      // A rollback always names its files. A capture that did not record them
+      // gets the ones it holds under the names Compose looks for.
+      if (captured && !args.includes('-f')) {
+        for (const names of [COMPOSE_ROOT_FILENAMES, COMPOSE_OVERRIDE_FILENAMES]) {
+          const held = names.find((name) => fs.existsSync(path.join(dir, name)));
+          if (held) args.push('-f', held);
+        }
+      }
+      let env: Record<string, string> | null = null;
+      if (args.includes('-f')) {
+        args.push('-f', layer);
+      } else {
+        env = await composeFileEnvWithLayer({ cwd: dir, invocation: args, layer });
+        if (!env) throw new Error('the environment that selects the compose files could not be read');
+      }
+      args.push('config', '--format', 'json', '--no-env-resolution');
+      if (captured) inputs = await composeModelInputPaths({ cwd: dir, invocation: args });
+      model = JSON.parse(await this.captureCompose(args, dir, 20_000, env ?? undefined));
+    } catch (error) {
+      const missing = captured && await isGitProject(stackName, this.nodeId)
+        ? []
+        : parseMissingRequiredVars(getErrorMessage(error, ''));
+      throw new Error(missing.length > 0
+        ? `these required variables have no value: ${missing.join(', ')}`
+        : 'Sencho could not render the Compose files');
+    } finally {
+      await fs.promises.rm(layerDir, { recursive: true, force: true });
+    }
+    await captured?.assertInputs(inputs);
+    const fallback = model[PLATFORM_LAYER_KEY];
+    if (typeof fallback !== 'string') throw new Error('the default platform of the project could not be read');
+    return new Map(Object.entries(model.services ?? {})
+      .map(([name, service]) => [name, service?.platform || fallback || null]));
   }
 
   /**
@@ -4382,12 +4460,13 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, confirmHeldImages) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
+              confirmHeldImages,
             ),
           ),
           (message) => {
@@ -4930,15 +5009,22 @@ export class ComposeService {
     );
   }
 
-  private async captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
-    const inProject = { args: ['compose', ...args], cwd, nodeId: this.nodeId };
-    const rule = await gitComposeCommand(inProject.args, cwd, this.nodeId);
-    const admission = await prepareComposeAdmission({ cwd, args: inProject.args });
+  private async captureCompose(
+    args: string[],
+    cwd: string,
+    timeoutMs?: number,
+    extraEnv?: Record<string, string>,
+  ): Promise<string> {
+    const env = extraEnv ? { ...process.env, ...extraEnv } : undefined;
+    const inProject = { args: ['compose', ...args], cwd, nodeId: this.nodeId, ...(env ? { env } : {}) };
+    const rule = await gitComposeCommand(inProject.args, cwd, this.nodeId, env);
+    const admission = await prepareComposeAdmission({ cwd, args: inProject.args, ...(env ? { env } : {}) });
     return new Promise((resolve, reject) => {
       const child = spawnUnderLease(admission, () => spawn('docker', rule.spawnArgs, {
         cwd,
         env: {
           ...process.env,
+          ...extraEnv,
           PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         },
       }));

@@ -694,6 +694,11 @@ describe('POST /api/gitops/applications/:id/rollout/rollback', () => {
     const compensateSpy = vi
       .spyOn(StackUpdateRecoveryService.getInstance(), 'compensateWithCandidateOutcome')
       .mockResolvedValue({ rolledBack: true });
+    // What an automatic rollback that did not restore the node left on its row.
+    const row = { blueprint_id: seeded.blueprintId, node_id: seeded.nodeIds[0], status: 'failed' as const };
+    DatabaseService.getInstance().upsertDeployment({
+      ...row, last_error: 'CONTAINER_CRASHED\nThe automatic rollback failed: blocked. It did not restore the previous version.',
+    });
 
     const res = await request(app)
       .post(`/api/gitops/applications/bp:${seeded.blueprintId}/rollout/rollback`)
@@ -702,6 +707,7 @@ describe('POST /api/gitops/applications/:id/rollout/rollback', () => {
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ ok: true, results: [{ nodeId: seeded.nodeIds[0], status: 'restored' }] });
     expect(compensateSpy).toHaveBeenCalledTimes(1);
+    expect(DatabaseService.getInstance().getDeployment(row.blueprint_id, row.node_id)?.last_error).toBe('CONTAINER_CRASHED');
 
     const store = GitOpsStore.getInstance();
     const target = store.getTarget(seeded.applicationId, seeded.nodeIds[0])!;

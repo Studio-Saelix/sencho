@@ -32,6 +32,7 @@ import type {
 import { parseInterpolationRefs } from '../helpers/envVarParse';
 import { normalizeEnvFileField } from '../helpers/envFileResolution';
 import { isLikelySecretKey } from '../helpers/secretClassification';
+import { keepRollbackNote } from '../helpers/rollbackNote';
 import {
     type PreviewAction,
     type ConfirmableActionRef,
@@ -1201,7 +1202,7 @@ export function applyClearReversedEvict(blueprintId: number, nodeId: number): vo
         last_checked_at: dep.last_checked_at,
         last_drift_at: dep.last_drift_at,
         drift_summary: null,
-        last_error: null,
+        last_error: keepRollbackNote(null, dep.last_error),
     });
 }
 
