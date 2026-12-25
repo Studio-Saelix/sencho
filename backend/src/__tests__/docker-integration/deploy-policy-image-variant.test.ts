@@ -221,7 +221,7 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       expect(await ComposeService.getInstance(nodeId).projectPlatforms(stack)).toEqual({
         services: [
           { name: 'web', image: 'web:1', platform: 'linux/386', hooks: ['web:1', 'hook:1'] },
-          { name: 'api', image: `${stack}-api`, platform: 'linux/arm64', hooks: ['web:1', `${stack}-api`] },
+          { name: 'api', image: `${stack}-api`, platform: 'linux/arm64', generated: true, hooks: ['web:1', `${stack}-api`] },
         ],
         fallback: 'linux/arm64',
       });
@@ -252,7 +252,7 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       fs.writeFileSync(path.join(overlayDir, 'compose.yaml'), web());
       fs.writeFileSync(path.join(overlayDir, '.env'), SETTING);
       const compose = await composeService();
-      await gate('registry', { projectPlatforms: () => compose.projectPlatforms(stack, { overlayDir }) });
+      await gate('registry', { overlayDir });
       expect(resolved).toEqual(['web:1 linux/arm64']);
 
       fs.writeFileSync(path.join(overlayDir, 'compose.yaml'), web('container_name: ${NAME:?text}'));
@@ -262,7 +262,7 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       fs.writeFileSync(path.join(overlayDir, 'compose.yaml'), web('platform: ${VALUE}'));
       for (const value of ['decrypted-text', 'linux/decrypted-text', 'linux/arm64/decrypted-text']) {
         fs.writeFileSync(path.join(overlayDir, '.env'), `VALUE=${value}\n`);
-        const failed = await gate('registry', { projectPlatforms: () => compose.projectPlatforms(stack, { overlayDir }) });
+        const failed = await gate('registry', { overlayDir });
         expect(failed.ok).toBe(false);
         expect(failed.violations[0].error).toContain('the project names a platform Sencho does not know');
         expect(JSON.stringify(failed)).not.toContain('decrypted-text');
@@ -311,7 +311,7 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       expect(fs.readdirSync(path.join(base, stack)).sort()).toEqual(['.env', 'compose.override.yaml', 'compose.yaml']);
     });
 
-    it('is read from a staged Git version, whatever profile a service has', async () => {
+    it('is read from a staged Git version, with the profiles that will run', async () => {
       const { GitSourceService } = await import('../../services/GitSourceService');
       const { stackManagedRoot } = await import('../../services/gitops/directApplication');
       const staged = path.join(stackManagedRoot(stack), 'generations', 'candidate-1');
@@ -319,13 +319,25 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       fs.writeFileSync(path.join(staged, 'compose.yaml'), web('profiles: [extra]'));
       fs.writeFileSync(path.join(staged, 'prod.yaml'), 'services:\n  api:\n    image: api:1\n    platform: linux/386\n');
       fs.writeFileSync(path.join(staged, '.env'), SETTING);
-      const read = (candidateDir: string) => GitSourceService.getInstance().stagedCandidatePlatforms(
+      const read = (candidateDir: string, app: object = {}) => GitSourceService.getInstance().stagedCandidatePlatforms(
         stack,
-        { id: 'app', compose_paths_json: '["compose.yaml","prod.yaml"]', context_dir: null, sync_env: 1 } as never,
+        { id: 'app', compose_paths_json: '["compose.yaml","prod.yaml"]', context_dir: null, sync_env: 1, target_mode: 'direct', ...app } as never,
         { id: 'gen', candidate_dir: candidateDir, commit_sha: 'c'.repeat(40), secret_capability_json: null } as never,
       );
-      expect(Object.fromEntries((await read('generations/candidate-1')).services.map(({ name, platform }) => [name, platform])))
-        .toEqual({ web: 'linux/arm64', api: 'linux/386' });
+      const platforms = async (app?: object) =>
+        Object.fromEntries((await read('generations/candidate-1', app)).services.map(({ name, platform }) => [name, platform]));
+      const both = { web: 'linux/arm64', api: 'linux/386' };
+      expect(await platforms()).toEqual({ api: 'linux/386' });
+      // Each node of a Blueprint activates its own profiles.
+      expect(await platforms({ target_mode: 'blueprint' })).toEqual(both);
+      fs.appendFileSync(path.join(staged, '.env'), 'COMPOSE_PROFILES=extra\n');
+      expect(await platforms()).toEqual(both);
+
+      // Without a synced .env the deploy keeps the one of the stack folder.
+      fs.rmSync(path.join(staged, '.env'));
+      write('.env', `${SETTING}COMPOSE_PROFILES=extra\n`);
+      expect(await platforms({ sync_env: 0 })).toEqual(both);
+      expect(await platforms({ sync_env: 1 })).toEqual({ api: 'linux/386' });
       await expect(read('../../elsewhere')).rejects.toThrow('not in its folder');
     });
   });

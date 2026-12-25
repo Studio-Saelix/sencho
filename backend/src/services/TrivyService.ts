@@ -19,6 +19,7 @@ import TrivyInstaller, { type TrivySource } from './TrivyInstaller';
 import { FleetSyncService } from './FleetSyncService';
 import { getErrorMessage } from '../utils/errors';
 import { isDebugEnabled } from '../utils/debug';
+import { decryptedComposeOutputWithheld } from '../helpers/decryptedComposeOutput';
 import { SEVERITY_ORDER } from '../utils/severity';
 import { isSenchoRollbackHoldRef } from '../utils/senchoRollbackHold';
 import type { PolicyBlockReason } from '../utils/policy-risk';
@@ -88,6 +89,12 @@ export interface ImageScanOptions {
     /** The exact reference handed to `trivy image`; defaults to `imageRef`. */
     scanRef?: string;
     /**
+     * The name the stored row carries when `imageRef` holds a decrypted value.
+     * The error of a failed scan is then left out of the row, because it can
+     * quote the reference.
+     */
+    shownAs?: string;
+    /**
      * Cache reuse rule. `digest` (the default, and every path except the deploy
      * gate) reuses a completed row for the digest and, when the platform is
      * known, that child, inside the TTL. `database` additionally requires the
@@ -132,8 +139,9 @@ export async function sweepStaleTrivyTempDirs(): Promise<void> {
     }
 }
 
+/** Says nothing in an operation that reads decrypted values: most lines name the image. */
 function diag(msg: string, ...args: unknown[]): void {
-    if (isDebugEnabled()) console.log(`[Trivy:diag] ${sanitizeForLog(msg)}`, ...args);
+    if (isDebugEnabled() && !decryptedComposeOutputWithheld()) console.log(`[Trivy:diag] ${sanitizeForLog(msg)}`, ...args);
 }
 
 interface TrivyRawVulnerability {
@@ -456,7 +464,10 @@ export function parseTrivyOutput(raw: string): {
     try {
         parsed = JSON.parse(raw) as TrivyRawOutput;
     } catch (e) {
-        console.error('[Trivy] Failed to parse output; first 200 chars:', raw.slice(0, 200));
+        console.error(
+            '[Trivy] Failed to parse output; first 200 chars:',
+            decryptedComposeOutputWithheld() ? '(left out: it can name an image of a project with decrypted values)' : raw.slice(0, 200),
+        );
         throw new Error('Malformed Trivy output: ' + (e as Error).message);
     }
     const vulnSeen = new Set<string>();
@@ -1477,7 +1488,7 @@ class TrivyService {
             const msg = getErrorMessage(error, 'Scan failed');
             db.updateVulnerabilityScan(scanId, {
                 status: 'failed',
-                error: msg,
+                error: opts.shownAs ? 'The scan failed. Its message is left out, because it can quote a decrypted value.' : msg,
                 scan_duration_ms: Date.now() - startedAt,
             });
             diag(`finishScan: scanId=${scanId} failed: ${msg}`);
@@ -1503,7 +1514,7 @@ class TrivyService {
             );
             return cached;
         }
-        const scanId = this.beginScan(imageRef, nodeId, triggeredBy, stackContext, opts.scanners);
+        const scanId = this.beginScan(opts.shownAs ?? imageRef, nodeId, triggeredBy, stackContext, opts.scanners);
         return this.finishScan(scanId, imageRef, nodeId, opts);
     }
 
@@ -1540,7 +1551,7 @@ class TrivyService {
         imageRef: string,
         nodeId: number,
         stackName: string | null,
-        opts: { scanRef?: string; digest?: string | null; platform?: string | null; useCache?: boolean } = {},
+        opts: { scanRef?: string; digest?: string | null; platform?: string | null; useCache?: boolean; shownAs?: string } = {},
     ): Promise<VulnerabilityScan> {
         const key = CONTENT_ADDRESSED_REF.test(imageRef)
             ? JSON.stringify([nodeId, imageRef, opts.scanRef, opts.digest, opts.platform, opts.useCache ?? true])
@@ -1564,6 +1575,7 @@ class TrivyService {
                 ...(opts.scanRef ? { scanRef: opts.scanRef } : {}),
                 ...(opts.digest ? { digest: opts.digest } : {}),
                 ...(opts.platform ? { platform: opts.platform } : {}),
+                ...(opts.shownAs ? { shownAs: opts.shownAs } : {}),
             },
         );
         if (key === null) return scan;

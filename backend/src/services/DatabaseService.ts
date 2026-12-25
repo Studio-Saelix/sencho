@@ -11320,7 +11320,10 @@ stmt.run('gitops_schema_version', '1');
         platform?: string,
     ): VulnerabilityScan | null {
         if (!digest) return null;
-        const clauses = ["image_digest = ?", "node_id = ?", "status = 'completed'"];
+        // A row stored under a service name instead of an image reference (the
+        // image of a project with decrypted values) answers for no other scan:
+        // the image would otherwise never get a row under its own name.
+        const clauses = ["image_digest = ?", "node_id = ?", "status = 'completed'", "image_ref NOT LIKE '(%'"];
         const params: unknown[] = [digest, nodeId];
         if (scannersUsed) {
             clauses.push('scanners_used = ?');

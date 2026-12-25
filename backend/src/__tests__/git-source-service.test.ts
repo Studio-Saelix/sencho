@@ -11859,7 +11859,7 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
     it.each([
         ['a Git apply', 'apply', 'abcd9c0cabcd9c0cabcd9c0cabcd9c0cabcd9c0c'],
         ['a retried deploy', 'retry', 'abcd9d0dabcd9d0dabcd9d0dabcd9d0dabcd9d0d'],
-    ])('checks the image variant the decrypted env names before %s', async (_label, kind, sha) => {
+    ])('checks the image and the variant the decrypted env names before %s', async (_label, kind, sha) => {
         const stackName = `sync-env-sops-variant-${kind}`;
         const { ComposeService } = await import('../services/ComposeService');
         const trivy = (await import('../services/TrivyService')).default.getInstance();
@@ -11875,10 +11875,18 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             const { svc } = await stageSopsSyncEnv(
                 stackName,
                 sha,
-                'services:\n  web:\n    image: nginx:1.27-alpine\n',
-                { DOCKER_DEFAULT_PLATFORM: 'linux/arm64' },
+                'services:\n  web:\n    image: nginx:${TAG}\n',
+                { DOCKER_DEFAULT_PLATFORM: 'linux/arm64', TAG: '1.27-decrypted' },
             );
             expect((await svc.pull(stackName)).validation.ok).toBe(true);
+            const services = [{ name: 'web', image: 'nginx:1.27-decrypted', platform: 'linux/arm64', hooks: [] }];
+            const store = GitOpsStore.getInstance();
+            const staged = store.getLiveDirectApplication(stackName)!;
+            expect((await svc.stagedCandidatePlatforms(
+                stackName, staged, store.getGeneration(staged.candidate_generation_id!)!,
+            )).services).toEqual(services);
+            expect(await overlayEntries(stackName)).toEqual([]);
+            platformsSpy.mockClear();
             const apply = () => svc.apply(stackName, sha, { deploy: true, ...SKIP_PLAN_FINGERPRINT });
             let reason: string | undefined;
             if (kind === 'apply') {
@@ -11893,11 +11901,10 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
                 reason = (await svc.retry(stackName, { actor: 'tester' })).reason;
             }
             expect(reason).toContain('Policy "block-variant" blocked deploy');
+            expect(reason).toContain('images=[(image of service web)]');
 
-            expect(await Promise.all(platformsSpy.mock.results.map((result) => result.value))).toEqual([{
-                services: [{ name: 'web', image: 'nginx:1.27-alpine', platform: 'linux/arm64', hooks: [] }],
-                fallback: 'linux/arm64',
-            }]);
+            expect(await Promise.all(platformsSpy.mock.results.map((result) => result.value))).toEqual([{ services, fallback: 'linux/arm64' }]);
+            expect(scanSpy.mock.calls.map(([ref]) => ref)).toEqual(['nginx:1.27-decrypted']);
             expect(executed).toEqual([]);
             expect(await overlayEntries(stackName)).toEqual([]);
         } finally {

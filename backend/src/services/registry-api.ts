@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { sanitizeForLog } from '../utils/safeLog';
 import { getErrorMessage } from '../utils/errors';
 import { CacheService } from './CacheService';
+import { decryptedComposeOutputWithheld } from '../helpers/decryptedComposeOutput';
 
 export interface ParsedRef {
     registry: string;
@@ -437,6 +438,17 @@ type ManifestProbeOutcome =
     | { ok: false; reason: string };
 
 /**
+ * The log line of a failed lookup. In an operation that reads decrypted values
+ * the reference can hold one, and so can the text of the cause, so both are left
+ * out. The caller still gets the full reason.
+ */
+function lookupLogLine(what: string, ref: string, cause: string): string[] {
+    return decryptedComposeOutputWithheld()
+        ? [`[registry-api] ${what}`, 'an image of a project with decrypted values', 'the cause is left out']
+        : [`[registry-api] ${what}`, sanitizeForLog(ref), sanitizeForLog(cause)];
+}
+
+/**
  * Shared HEAD-first / GET-fallback manifest lookup for a tag or digest reference.
  * Owns auth, the HEAD request, the GET-on-405/501-or-missing-digest fallback (bounded
  * to {@link MANIFEST_EXPANSION_BODY_CAP_BYTES}), and digest/content-type extraction.
@@ -466,10 +478,7 @@ async function probeManifestForRef(
             const cause = authErr instanceof Error
                 ? ((authErr as NodeJS.ErrnoException).code ?? authErr.message)
                 : String(authErr);
-            console.error(
-                `[registry-api] Auth for ${sanitizeForLog(ref)} failed; trying anonymous:`,
-                sanitizeForLog(cause),
-            );
+            console.error(...lookupLogLine('Auth for %s failed; trying anonymous:', ref, cause));
         }
         // Reject tag/repo components with characters that could alter the
         // URL structure. Docker tags are restricted to [a-zA-Z0-9._-] per the
@@ -533,7 +542,7 @@ async function probeManifestForRef(
         const cause = e instanceof Error ? ((e as NodeJS.ErrnoException).code ?? e.message) : String(e);
         // ref and cause derive from the compose-authored image string and upstream error
         // text, so neutralize control characters before they reach the log line.
-        console.error(`[registry-api] Remote digest lookup for ${sanitizeForLog(ref)} failed:`, sanitizeForLog(cause));
+        console.error(...lookupLogLine('Remote digest lookup for %s failed:', ref, cause));
         return { ok: false, reason: `Registry unreachable for ${ref} (${cause})` };
     }
 }

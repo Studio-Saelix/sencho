@@ -79,6 +79,13 @@ export type SecurityEvidenceSource = (typeof SECURITY_EVIDENCE_SOURCES)[number];
  */
 export const NODE_WIDE_EVIDENCE_TARGET = '(node)';
 
+/**
+ * Starts the reason of an image whose reference is not one Sencho can scan. The
+ * operator's next step follows it. A block message repeats the reason, because
+ * on an unattended path that message is all the operator gets.
+ */
+export const UNREADABLE_IMAGE_REFERENCE = 'Sencho could not read the image reference, so the image was not scanned.';
+
 /** What an operator-configured rule decided to do about one evidence state. */
 export type EvidenceAvailabilityOutcome = 'allow' | 'warn' | 'block';
 

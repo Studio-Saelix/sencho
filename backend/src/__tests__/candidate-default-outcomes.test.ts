@@ -51,6 +51,10 @@ const dbStub: DbStub = {
 };
 const notificationStub: NotificationStub = { dispatchAlert: vi.fn() };
 
+vi.mock('../helpers/gitComposeOutput', async (importOriginal) => ({
+    ...await importOriginal<typeof import('../helpers/gitComposeOutput')>(),
+    isGitProject: async () => false,
+}));
 vi.mock('../services/TrivyService', () => ({ default: { getInstance: () => trivyStub } }));
 vi.mock('../services/ComposeService', () => ({ ComposeService: { getInstance: () => composeStub } }));
 vi.mock('../services/DatabaseService', () => ({ DatabaseService: { getInstance: () => dbStub } }));

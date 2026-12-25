@@ -4,6 +4,7 @@ import { CryptoService } from './CryptoService';
 import { DatabaseService, type Registry, type RegistryType } from './DatabaseService';
 import { isDebugEnabled } from '../utils/debug';
 import { sanitizeForLog } from '../utils/safeLog';
+import { decryptedComposeOutputWithheld } from '../helpers/decryptedComposeOutput';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -523,7 +524,7 @@ export class RegistryService {
 
         const match = registries.find(r => hostFromStoredRegistry(r) === normalized);
 
-        if (isDebugEnabled()) {
+        if (isDebugEnabled() && !decryptedComposeOutputWithheld()) {
             console.debug(`[RegistryService][debug] getAuthForRegistry host="${registryHost}" normalized="${normalized}" matchId=${match?.id ?? 'none'}`);
         }
 
@@ -535,7 +536,9 @@ export class RegistryService {
             }
             return { username: match.username, password: this.crypto.decrypt(match.secret) };
         } catch (e) {
-            console.warn(`[RegistryService] Could not resolve auth for ${registryHost}: ${(e as Error).message}`);
+            // The host of an image can come from a decrypted value; the registry it matched is a stored one.
+            const host = decryptedComposeOutputWithheld() ? `registry ${match.id}` : registryHost;
+            console.warn(`[RegistryService] Could not resolve auth for ${host}: ${(e as Error).message}`);
             return null;
         }
     }

@@ -129,6 +129,22 @@ describe('verifyPulledCandidates', () => {
       .toEqual(['linux/arm64', 'linux/386']);
   });
 
+  it('keeps the name an image is shown under', async () => {
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], shownAs: '(image of service web)' }], OPTIONS);
+
+    const [, , refs, options] = enforcement.enforcePolicyForImageRefs.mock.calls[0];
+    expect(refs).toEqual([CANDIDATES[0].ref]);
+    expect(options.imageNames.get(CANDIDATES[0].ref)).toBe('(image of service web)');
+    const logged = warn.mock.calls.flat().join(' ');
+    warn.mockRestore();
+    expect(logged).toContain('(image of service web)');
+    expect(logged).not.toContain(CANDIDATES[0].ref);
+  });
+
   it('treats an image that is not on the node after the pull as moved', async () => {
     docker.repoDigests = [];
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({

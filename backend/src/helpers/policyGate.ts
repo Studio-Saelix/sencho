@@ -21,7 +21,7 @@ import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry'
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
-import { NODE_WIDE_EVIDENCE_TARGET, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
+import { NODE_WIDE_EVIDENCE_TARGET, UNREADABLE_IMAGE_REFERENCE, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
 
 export { allowedPolicyEvidence, type AllowedPolicyEvidence };
 
@@ -111,6 +111,19 @@ export function describePolicyBlock(
   policy: ScanPolicy | undefined,
   violations: PolicyViolation[],
   action: BlockableAction = 'deploy',
+  evidence?: EvidenceGateDecision,
+): string {
+  const block = describeBlock(policy, violations, action, evidence);
+  // Unlike a failed scan, which is tried again, this stays until the operator
+  // acts, so the message says on what.
+  const causes = new Set(violations.flatMap(({ error }) => (error?.startsWith(UNREADABLE_IMAGE_REFERENCE) ? [error] : [])));
+  return causes.size > 0 ? `${block}. ${[...causes].join(' ')}` : block;
+}
+
+function describeBlock(
+  policy: ScanPolicy | undefined,
+  violations: PolicyViolation[],
+  action: BlockableAction,
   evidence?: EvidenceGateDecision,
 ): string {
   const name = policy?.name ?? 'policy';
@@ -205,7 +218,7 @@ export function buildPolicyGateOptions(
 export function buildSystemPolicyGateOptions(
   actor: string,
   overrides: Partial<Pick<PolicyEnforcementOptions,
-    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended' | 'projectPlatforms'>> = {},
+    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended' | 'projectPlatforms' | 'overlayDir'>> = {},
 ): PolicyEnforcementOptions {
   return {
     bypass: overrides.bypass ?? false,
@@ -216,6 +229,7 @@ export function buildSystemPolicyGateOptions(
     unattended: overrides.unattended ?? true,
     ...(overrides.imageSource ? { imageSource: overrides.imageSource } : {}),
     ...(overrides.projectPlatforms ? { projectPlatforms: overrides.projectPlatforms } : {}),
+    ...(overrides.overlayDir ? { overlayDir: overrides.overlayDir } : {}),
   };
 }
 
@@ -345,9 +359,10 @@ export async function verifyPulledCandidates(
   }
   if (checks.length === 0) return;
   const checkedRefs = [...new Set(checks.map(({ ref }) => ref))];
+  const imageNames = new Map(candidates.flatMap(({ ref, shownAs }) => (shownAs ? [[ref, shownAs] as const] : [])));
   console.warn(
     '[Policy] The pull for %s left an image the gate did not evaluate; evaluating: %s',
-    sanitizeForLog(stackName), sanitizeForLog(checkedRefs.join(', ')),
+    sanitizeForLog(stackName), sanitizeForLog(checkedRefs.map((ref) => imageNames.get(ref) ?? ref).join(', ')),
   );
   const gate = await enforcePolicyForImageRefs(stackName, nodeId, checkedRefs, {
     ...options,
@@ -356,6 +371,7 @@ export async function verifyPulledCandidates(
     // rule that governs unattended evidence.
     imageSource: 'installed',
     pulledCandidate: true,
+    ...(imageNames.size > 0 ? { imageNames } : {}),
     projectPlatforms: async () => ({
       services: checks.map(({ ref, platform }) => ({ name: ref, image: ref, platform, hooks: [] })),
       fallback: null,

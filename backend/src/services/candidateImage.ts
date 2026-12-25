@@ -71,6 +71,8 @@ export interface ProjectPlatforms {
     name: string;
     image: string;
     platform: string | null;
+    /** Set when the service names no image: `image` is then the name Compose gives the one it builds. */
+    generated?: true;
     /** The images its `pre_start` hooks run, its own `image` included when a hook names none. */
     hooks: string[];
   }>;

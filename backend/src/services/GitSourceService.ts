@@ -2251,9 +2251,10 @@ export class GitSourceService {
     }
 
     /**
-     * The platform each service of a staged candidate would run as, read the
-     * way its deploy will read it. Encrypted inputs are decrypted in an overlay
-     * for this read only.
+     * The services a staged candidate would run, with their images, hooks and
+     * platforms, read the way its deploy will read them. Encrypted inputs are
+     * decrypted in an overlay for this read only. A Blueprint candidate is read
+     * with every profile, because each node it goes to activates its own.
      */
     async stagedCandidatePlatforms(
         stackName: string,
@@ -2268,8 +2269,10 @@ export class GitSourceService {
             const composePaths: string[] = app.compose_paths_json ? JSON.parse(app.compose_paths_json) : [];
             const invocation = await this.candidateInvocation(stackName, root, composePaths, app.context_dir, app.sync_env === 1);
             if (!invocation.ok) throw new Error('Sencho could not render the staged Compose files');
-            return ComposeService.getInstance(nodeId)
-                .projectPlatforms(stackName, { cwd: root, args: ['--profile', '*', ...invocation.args.slice(1)] });
+            const args = invocation.args.slice(1);
+            if (app.target_mode === 'blueprint') args.unshift('--profile', '*');
+            else if (app.sync_env !== 1 && !args.includes('--env-file')) args.push(...await this.keptEnvFileArgs(stackName, nodeId, root));
+            return ComposeService.getInstance(nodeId).projectPlatforms(stackName, { cwd: root, args });
         };
         const capability = parseSecretCapabilityFromJson(generation.secret_capability_json);
         const inputs = capability ? sopsInputsFromCapability(capability) : [];
@@ -2291,6 +2294,27 @@ export class GitSourceService {
         } finally {
             await destroyGitOpsOverlay(overlay.binding);
         }
+    }
+
+    /**
+     * The `.env` of the stack folder, for a candidate that holds none. The
+     * deploy that follows keeps that file, and Compose reads it there.
+     */
+    private async keptEnvFileArgs(stackName: string, nodeId: number, candidateRoot: string): Promise<string[]> {
+        const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
+        const kept = path.resolve(composeDir, stackName, '.env');
+        // Inline barrier at the access sink (CodeQL path-injection).
+        if (!kept.startsWith(composeDir + path.sep)) throw new Error('Invalid stack path');
+        const exists = async (file: string) => {
+            try {
+                await fsPromises.access(file);
+                return true;
+            } catch (err) {
+                if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+                throw err;
+            }
+        };
+        return !await exists(path.join(candidateRoot, '.env')) && await exists(kept) ? ['--env-file', kept] : [];
     }
 
     /**
@@ -2454,12 +2478,6 @@ export class GitSourceService {
             },
             destroyOverlay: () => destroyGitOpsOverlay(overlay.binding),
         };
-    }
-
-    /** The platforms of the project `ctx` deploys: the decrypted copy when there is one, or the stack folder. */
-    private deployPlatforms(stackName: string, nodeId: number, ctx: DeployInvocationContext): () => Promise<ProjectPlatforms> {
-        const { overlayDir } = ctx;
-        return () => ComposeService.getInstance(nodeId).projectPlatforms(stackName, overlayDir ? { overlayDir } : undefined);
     }
 
     // ─── Hashing + diff ──────────────────────────────────────────────────────
@@ -5031,7 +5049,7 @@ export class GitSourceService {
                             // automated trigger has nobody to answer, so unproven
                             // candidate evidence is held there.
                             unattended: isAutomatedReconcileTrigger(envelope.trigger as ReconcileTrigger),
-                            projectPlatforms: this.deployPlatforms(stackName, nodeId, ctx),
+                            overlayDir: ctx.overlayDir,
                         });
                         const deployGate = await assertPolicyGateAllows(stackName, nodeId, deployPolicyOptions);
                         return await ComposeService.getInstance(nodeId).deployStack(
@@ -6496,7 +6514,7 @@ export class GitSourceService {
                             // trigger has nobody to ask, so unproven candidate
                             // evidence is held by Candidate not evaluated.
                             unattended: isAutomatedReconcileTrigger(args.reconcileTrigger),
-                            projectPlatforms: this.deployPlatforms(stackName, nodeId, ctx),
+                            overlayDir: ctx.overlayDir,
                         });
                         const applyGate = await assertPolicyGateAllows(stackName, nodeId, applyPolicyOptions);
                         if (recoveryId) {

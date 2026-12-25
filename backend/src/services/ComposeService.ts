@@ -1623,6 +1623,19 @@ export class ComposeService {
   }
 
   /**
+   * Why an operation that runs the stack folder is refused for this stack, or
+   * null when it is not: its encrypted files run only from a decrypted copy.
+   */
+  public async directRunRefusal(stackName: string): Promise<string | null> {
+    try {
+      await this.assertSopsOverlayOrRefuse(stackName);
+      return null;
+    } catch (error) {
+      return getErrorMessage(error, 'unknown');
+    }
+  }
+
+  /**
    * Refuse a direct mutation on a git-linked stack when the live `.env`
    * or a configured project env file is still age-encrypted. The caller
    * uses this when the applied generation recorded no required recipients.
@@ -3697,7 +3710,13 @@ export class ComposeService {
       services: Object.entries(model.services ?? {}).map(([name, service]) => {
         // The name Compose gives an image it builds for a service that names none.
         const image = service?.image || `${model.name ?? stackName}-${name}`;
-        return { name, image, platform: shown(service?.platform || fallback), hooks: hookImages(service?.pre_start, image) };
+        return {
+          name,
+          image,
+          platform: shown(service?.platform || fallback),
+          ...(service?.image ? {} : { generated: true as const }),
+          hooks: hookImages(service?.pre_start, image),
+        };
       }),
       fallback: shown(fallback),
     };
@@ -4955,24 +4974,39 @@ export class ComposeService {
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
    * block the deploy rather than silently allow it.
+   *
+   * `overlayDir` is the decrypted copy a deploy from Git runs. The images are
+   * then those of that copy, listed with the arguments the deploy uses, and an
+   * error of Compose can quote a decrypted value.
    */
   public async listStackImages(
     stackName: string,
     invocation?: RollbackInvocationRecord | null,
+    overlayDir?: string,
   ): Promise<string[]> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
     }
-    const stackDir = this.resolveValidatedStackDir(stackName);
+    let stackDir = this.resolveValidatedStackDir(stackName);
+    if (overlayDir) {
+      const overlayRoot = path.resolve(gitSecretsAreaBase());
+      stackDir = path.resolve(overlayDir);
+      if (!stackDir.startsWith(overlayRoot + path.sep)) throw new Error('Invalid stack path');
+    }
     // Prefer a generation-captured invocation so restored-target policy does not
     // scan with the live deploy-spec / project-env selection.
-    const useCaptured = hasUsableCapturedInvocation(invocation);
-    const fileAndEnvPrefix = useCaptured
-      ? await this.composePrefixFromCapturedInvocation(stackName, invocation)
-      : [
+    const useCaptured = !overlayDir && hasUsableCapturedInvocation(invocation);
+    let fileAndEnvPrefix: string[];
+    if (overlayDir) {
+      fileAndEnvPrefix = (await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, null, stackDir)).slice(1);
+    } else if (useCaptured) {
+      fileAndEnvPrefix = await this.composePrefixFromCapturedInvocation(stackName, invocation);
+    } else {
+      fileAndEnvPrefix = [
         ...authoredComposeFileArgs(stackName, this.nodeId),
         ...(await authoredComposeEnvFileArgs(stackName, this.nodeId)),
       ];
+    }
     if (useCaptured && invocation.meshEnabled) {
       await this.appendCapturedMeshLayer(stackName, fileAndEnvPrefix);
     }

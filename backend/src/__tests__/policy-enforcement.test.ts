@@ -53,6 +53,10 @@ const notificationStub: NotificationStub = {
   dispatchAlert: vi.fn(),
 };
 
+vi.mock('../helpers/gitComposeOutput', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../helpers/gitComposeOutput')>(),
+  isGitProject: async () => false,
+}));
 vi.mock('../services/TrivyService', () => ({
   default: { getInstance: () => trivyStub },
 }));
@@ -393,20 +397,63 @@ describe('enforcePolicyPreDeploy', () => {
     expect(result.violations[0].error).toMatch(/policy evaluation failed/i);
   });
 
-  it('skips image refs that fail validation without calling the scanner', async () => {
-    dbStub.getMatchingPolicy.mockReturnValue(mkPolicy());
-    trivyStub.isTrivyAvailable.mockReturnValue(true);
-    composeStub.listStackImages.mockResolvedValue(['not a valid ref!!!', 'nginx:1.14']);
-    trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'LOW' }));
+  describe('for a reference that cannot be read', () => {
+    const REF = 'not a valid ref!!!';
+    const gate = (opts: { bypass?: boolean; unattended?: boolean; imageSource?: 'registry' } = {}) =>
+      enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', ...opts });
 
-    const result = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u' });
+    beforeEach(() => {
+      dbStub.getMatchingPolicy.mockReturnValue(mkPolicy());
+      trivyStub.isTrivyAvailable.mockReturnValue(true);
+      composeStub.listStackImages.mockResolvedValue([REF, 'nginx:1.14']);
+      trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'LOW' }));
+    });
 
-    expect(result.ok).toBe(true);
-    expect(result.violations).toEqual([]);
-    expect(trivyStub.scanImagePreflight).toHaveBeenCalledTimes(1);
-    // An installed-image gate passes no candidate options: the reference handed
-    // to Trivy is the authored tag, exactly as before.
-    expect(trivyStub.scanImagePreflight).toHaveBeenCalledWith('nginx:1.14', 1, 'web', undefined);
+    it('blocks as a failed scan does, and still scans the other images', async () => {
+      const result = await gate();
+
+      expect(result.ok).toBe(false);
+      expect(result.violations).toEqual([expect.objectContaining({
+        imageRef: REF, scanId: 0, error: expect.stringContaining('Check the image and the variables it uses'),
+      })]);
+      expect(result.evidence?.applications).toEqual([expect.objectContaining({
+        target: REF, state: 'not_evaluated', rule: 'security_scan_failure=block',
+      })]);
+      // An installed-image gate passes no candidate options: the reference handed
+      // to Trivy is the authored tag.
+      expect(trivyStub.scanImagePreflight.mock.calls).toEqual([['nginx:1.14', 1, 'web', undefined]]);
+      expect((await gate({ bypass: true })).ok).toBe(true);
+    });
+
+    it.each(['allow', 'warn'])('follows the failed scan setting when it is %s', async (outcome) => {
+      dbStub.getGlobalSettings.mockReturnValue({ security_scan_failure: outcome });
+
+      const result = await gate();
+
+      expect(result).toMatchObject({ ok: true, violations: [] });
+      expect(result.evidence?.applications).toEqual([expect.objectContaining({ target: REF, outcome })]);
+    });
+
+    it('follows the setting for unproven candidates when nobody can answer for a pull', async () => {
+      composeStub.listStackImages.mockResolvedValue([REF]);
+      dbStub.getGlobalSettings.mockReturnValue({ security_scan_failure: 'allow' });
+
+      const result = await gate({ unattended: true, imageSource: 'registry' });
+
+      expect(result.ok).toBe(false);
+      expect(result.evidence?.applications).toEqual([expect.objectContaining({ rule: 'security_candidate_unproven=block' })]);
+    });
+
+    it('changes nothing without a blocking policy or a scanner', async () => {
+      dbStub.getMatchingPolicy.mockReturnValue(mkPolicy({ block_on_deploy: 0 }));
+      expect(await gate()).toMatchObject({ ok: true, violations: [] });
+      dbStub.getMatchingPolicy.mockReturnValue(null);
+      expect(await gate()).toMatchObject({ ok: true, violations: [] });
+      dbStub.getMatchingPolicy.mockReturnValue(mkPolicy());
+      trivyStub.isTrivyAvailable.mockReturnValue(false);
+      expect(await gate()).toMatchObject({ ok: true, violations: [], trivyMissing: true });
+      expect(composeStub.listStackImages).not.toHaveBeenCalled();
+    });
   });
 
   it('allows deploy when all scans fall below the policy threshold', async () => {
@@ -457,7 +504,7 @@ describe('enforcePolicyPreDeploy', () => {
       severity: 'UNKNOWN',
       scanId: 0,
     });
-    expect(result.violations[0].error).toMatch(/invalid image reference/i);
+    expect(result.violations[0].error).toContain('could not read the image reference');
     expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
     expect(composeStub.listStackImages).not.toHaveBeenCalled();
   });
@@ -523,7 +570,7 @@ describe('blocked-deploy log line', () => {
 
     expect(result.ok).toBe(false);
     expect(blockLines()).toEqual([
-      '[Policy] Blocked deploy for "web": 1 image(s) could not be evaluated (policy "block-high"): ${IMAGE}: Invalid image reference; the image could not be scanned',
+      '[Policy] Blocked deploy for "web": 1 image(s) could not be evaluated (policy "block-high"): ${IMAGE}: Sencho could not read the image reference, so the image was not scanned. Check the image and the variables it uses in the Compose files.',
     ]);
   });
 
@@ -634,7 +681,7 @@ describe('blocked-deploy log line', () => {
 
     expect(result.ok).toBe(false);
     expect(blockLines()).toEqual([
-      '[Policy] Blocked deploy for "web": 1 image(s) could not be evaluated (policy "block-high"): app:1 INJECTED :x: Invalid image reference; the image could not be scanned',
+      '[Policy] Blocked deploy for "web": 1 image(s) could not be evaluated (policy "block-high"): app:1 INJECTED :x: Sencho could not read the image reference, so the image was not scanned. Check the image and the variables it uses in the Compose files.',
     ]);
   });
 
