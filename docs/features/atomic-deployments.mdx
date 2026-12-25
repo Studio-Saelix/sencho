@@ -61,8 +61,12 @@ A rollback follows links when it writes, but it never writes into another stack'
 | Another place in the same stack folder | Restores the file through the link. |
 | A shared folder that is not a stack | A file backup is restored through the link. A recovery generation holds only files that live in the stack folder: a file that was already linked when it was captured is listed as not captured and keeps its current content, and a captured file that was replaced by a link since then stops the rollback. |
 | Another stack's folder | Stops, and no files are written. A link that was already there when a recovery generation was captured is not part of the generation, so the rollback leaves it alone and restores the rest. |
+| Out of the compose directory | A file backup is restored through the link, unless the control instance supplies registry credentials for a rollback on another node: that rollback stops. A recovery generation treats the link like one to a shared folder. |
+| A folder that does not exist, or whose Compose files Sencho cannot read | Stops, and no files are written. |
 
-A chain of links counts as the place where it ends. Another stack is any folder directly under your compose directory that holds a `compose.yaml`, `compose.yml`, `docker-compose.yaml`, or `docker-compose.yml`, which is also how the sidebar lists stacks. A shared folder becomes a stack as soon as it holds one of those files, so give a shared Compose file another name, such as `base.yaml`, or share it with `include:`.
+A chain of links counts as the place where it ends. Another stack is any folder directly under your compose directory that holds a `compose.yaml`, `compose.yml`, `docker-compose.yaml`, or `docker-compose.yml`, which is also how the sidebar lists stacks. A shared folder becomes a stack as soon as it holds one of those files, so give a shared Compose file another name, such as `base.yaml`, or share it with `include:`. A stack folder that is itself a link, and a folder whose files are chosen only through `COMPOSE_FILE`, are not listed as stacks, so a rollback treats them like any other folder.
+
+When a file backup has been restored and the rollback is then refused before any container changes, for example by a deploy policy or a missing external network, Sencho puts the previous files back. If one of them cannot be put back, the refusal says so and an alert names the file.
 
 ## Rollback readiness
 

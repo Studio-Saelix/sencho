@@ -733,8 +733,8 @@ describe('rollback file-revert safety on a policy-blocked rollback', () => {
     // The restored backup is blocked by policy after files were already restored.
     const gateSpy = vi
       .spyOn(policyGate, 'runPolicyGate')
-      .mockImplementation(async (_req, res) => {
-        res.status(409).json({ error: 'Rollback blocked by policy' });
+      .mockImplementation(async (_req, res, _stack, _node, _overrides, describeRefusal) => {
+        res.status(409).json(await describeRefusal?.('Rollback blocked by policy'));
         return false;
       });
     // The revert that should undo the restore itself fails (e.g. EACCES on a
@@ -748,6 +748,11 @@ describe('rollback file-revert safety on a policy-blocked rollback', () => {
         .set('Cookie', authCookie);
 
       expect(res.status).toBe(409);
+      // The answer waits for the undo, so it can say the files are not back.
+      expect(res.body).toMatchObject({
+        error: expect.stringContaining('could not be put back'),
+        failureClass: 'post_mutation',
+      });
       // The rollback must not have deployed the blocked target.
       expect(mockDeployStack).not.toHaveBeenCalled();
       await new Promise(resolve => setImmediate(resolve));
@@ -767,8 +772,8 @@ describe('rollback file-revert safety on a policy-blocked rollback', () => {
     const revert = vi.fn().mockResolvedValue(undefined);
     const gateSpy = vi
       .spyOn(policyGate, 'runPolicyGate')
-      .mockImplementation(async (_req, res) => {
-        res.status(409).json({ error: 'Rollback blocked by policy' });
+      .mockImplementation(async (_req, res, _stack, _node, _overrides, describeRefusal) => {
+        res.status(409).json(await describeRefusal?.('Rollback blocked by policy'));
         return false;
       });
     mockSnapshotStackFiles.mockResolvedValue(revert);
@@ -778,6 +783,7 @@ describe('rollback file-revert safety on a policy-blocked rollback', () => {
         .set('Cookie', authCookie);
 
       expect(res.status).toBe(409);
+      expect(res.body).toEqual({ error: 'Rollback blocked by policy' });
       expect(revert).toHaveBeenCalledTimes(1);
       expect(mockDeployStack).not.toHaveBeenCalled();
       await new Promise(resolve => setImmediate(resolve));

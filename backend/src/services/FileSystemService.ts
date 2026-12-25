@@ -52,7 +52,7 @@ function getBackupBaseDir(): string {
 import { isDebugEnabled } from '../utils/debug';
 import { isDataRestoreFenceError, DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { linkSpellings, UNPLACEABLE_LINK_CHAIN } from '../helpers/linkSpellings';
-import { RestoreLinkRefusedError, type RestoreLinkDestination } from '../helpers/restoreLinkRefusal';
+import { RestoreLinkRefusedError, RestoreUndoIncompleteError, type RestoreLinkDestination } from '../helpers/restoreLinkRefusal';
 
 /**
  * Identity of a file as it was published: the inode and mtime a staged file
@@ -2346,7 +2346,7 @@ export class FileSystemService {
    *
    * Another stack is what the stack list says it is: a folder directly under the
    * compose folder that holds a compose file. `shared` is any other place inside
-   * the compose folder.
+   * the compose folder, and the compose folder itself.
    */
   private async restoreDestination(
     stackName: string,
@@ -2361,6 +2361,7 @@ export class FileSystemService {
     const target = (await linkSpellings(lexical)).at(-1) ?? lexical;
     if (target === UNPLACEABLE_LINK_CHAIN) return 'unresolved';
     const realBase = (await linkSpellings(this.baseDir)).at(-1) ?? this.baseDir;
+    if (target === realBase) return 'shared';
     if (!target.startsWith(realBase + path.sep)) return 'outside_compose';
     const folder = path.relative(realBase, target).split(path.sep)[0];
     if (folder === stackName) return 'own';
@@ -2373,9 +2374,24 @@ export class FileSystemService {
   }
 
   /**
+   * Whether a link takes `relPath` to a folder that does not exist, where a copy
+   * would fail part way through the restore. A link to a file that does not
+   * exist yet is fine, the copy creates it. So is a missing folder with no link
+   * on it, the restore creates that.
+   */
+  private async linksIntoMissingFolder(stackName: string, relPath: string): Promise<boolean> {
+    const lexical = path.resolve(this.resolveStackDir(stackName), relPath);
+    const isLink = (abs: string) => fsPromises.lstat(abs).then((stat) => stat.isSymbolicLink(), () => false);
+    if (!(await isLink(lexical)) && !(await isLink(path.dirname(lexical)))) return false;
+    const target = (await linkSpellings(lexical)).at(-1) ?? lexical;
+    return fsPromises.stat(path.dirname(target)).then(() => false, (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
+  }
+
+  /**
    * Refuse a restore before its first write when a link would carry any of
-   * `relPaths` (files it writes, or folders it creates) into another stack.
-   * Links inside the stack, and into a folder that is not a stack, are followed.
+   * `relPaths` (files it writes, or folders it creates) into another stack or
+   * into a folder that does not exist. Links inside the stack, and into a folder
+   * that is not a stack, are followed.
    *
    * Asked when the restore runs, never remembered from the capture, so a link
    * added since then, or a shared folder that has become a stack, is judged by
@@ -2390,9 +2406,10 @@ export class FileSystemService {
     // The stack folder first: one that is itself a link carries every write.
     for (const relPath of new Set(['', ...relPaths])) {
       const destination = await this.restoreDestination(stackName, relPath);
-      if (destination === 'own' || destination === 'shared') continue;
-      if (destination === 'outside_compose' && !options.refuseOutsideCompose) continue;
-      throw new RestoreLinkRefusedError(relPath, destination);
+      const followed = destination === 'own' || destination === 'shared'
+        || (destination === 'outside_compose' && !options.refuseOutsideCompose);
+      if (!followed) throw new RestoreLinkRefusedError(relPath, destination);
+      if (await this.linksIntoMissingFolder(stackName, relPath)) throw new RestoreLinkRefusedError(relPath, 'missing');
     }
   }
 
@@ -2692,6 +2709,22 @@ export class FileSystemService {
   }
 
   /**
+   * The files the backup slot holds. A backup restore copies every one of them
+   * back into the stack, whatever the project env list says now. Empty when
+   * there is no slot to read: the restore itself reports that.
+   */
+  private async backupSlotFiles(stackName: string): Promise<string[]> {
+    const backupRoot = path.resolve(getBackupBaseDir());
+    const backupDir = path.resolve(backupRoot, String(this.nodeId), stackName);
+    if (!backupDir.startsWith(backupRoot + path.sep)) return [];
+    try {
+      return (await fsPromises.readdir(backupDir)).filter((item) => !BACKUP_MARKER_FILES.has(item));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * Register a stack file transaction (a rollback's restore and the revert it
    * may need, a backup restore and its undo, a files-only Git revert) with a
    * data restore's directory fences, before its first write, or throw the
@@ -2714,19 +2747,7 @@ export class FileSystemService {
     const stackDir = this.resolveStackDir(stackName);
     const names = new Set<string>([...PROTECTED_STACK_FILES, ...relativePaths]);
     if (options.backupSlot) {
-      // A backup restore copies every file its slot holds back into the
-      // stack, whatever the project env list says now.
-      const backupRoot = path.resolve(getBackupBaseDir());
-      const backupDir = path.resolve(backupRoot, String(this.nodeId), stackName);
-      if (backupDir.startsWith(backupRoot + path.sep)) {
-        try {
-          for (const item of await fsPromises.readdir(backupDir)) {
-            if (!BACKUP_MARKER_FILES.has(item)) names.add(item);
-          }
-        } catch {
-          // No slot to read: the restore itself reports it.
-        }
-      }
+      for (const item of await this.backupSlotFiles(stackName)) names.add(item);
     }
     try {
       for (const f of DatabaseService.getInstance().getStackProjectEnvFiles(this.nodeId, stackName)) names.add(f);
@@ -2890,10 +2911,15 @@ export class FileSystemService {
   }
 
   /**
-   * Capture the current managed stack files (PROTECTED_STACK_FILES plus configured
-   * project env files) in memory and return a function that puts them back,
-   * faithfully (writing the captured contents and removing any managed file that
-   * did not exist when captured).
+   * Capture the current managed stack files (PROTECTED_STACK_FILES, configured
+   * project env files and the files the backup slot would restore) in memory and
+   * return a function that puts them back, faithfully (writing the captured
+   * contents and removing any managed file that did not exist when captured).
+   *
+   * The undo decides file by file. A file that still holds what was captured is
+   * left alone, wherever a link takes it. A write that would change another stack
+   * is refused, and so is one that fails, but every other file is put back first.
+   * It then throws RestoreUndoIncompleteError naming the files that are not back.
    *
    * Used by the rollback route to undo a restored backup when the policy gate
    * blocks before the deploy commits: restoreStackFiles has already overwritten
@@ -2905,6 +2931,7 @@ export class FileSystemService {
     await this.assertRealWithinBase(stackDir);
     const baseResolved = path.resolve(this.baseDir);
     const snapshot = new Map<string, Buffer>();
+    const links = new Map<string, string>();
 
     // Collect the unified set: PROTECTED_STACK_FILES + configured project env files.
     const files = new Set(PROTECTED_STACK_FILES);
@@ -2916,11 +2943,17 @@ export class FileSystemService {
     } catch {
       // DB read failure: snapshot without project env files (safe fallback).
     }
+    for (const f of await this.backupSlotFiles(stackName)) files.add(f);
 
     for (const file of files) {
       const target = path.resolve(baseResolved, path.join(stackDir, file));
       if (!target.startsWith(baseResolved + path.sep)) {
         throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
+      }
+      try {
+        links.set(file, await fsPromises.readlink(target));
+      } catch {
+        // Not a link, or not there: the read below says which.
       }
       try {
         snapshot.set(file, await fsPromises.readFile(target));
@@ -2929,23 +2962,64 @@ export class FileSystemService {
       }
     }
     return async () => {
-      // A link can have changed since the capture, so the way back is checked too.
-      await this.assertRestoreStaysOutOfOtherStacks(stackName, snapshot.keys());
+      const failures = new Map<string, unknown>();
       for (const file of files) {
         const target = path.resolve(baseResolved, path.join(stackDir, file));
         if (!target.startsWith(baseResolved + path.sep)) continue;
         const saved = snapshot.get(file);
-        if (saved !== undefined) {
-          await fsPromises.writeFile(target, saved);
-        } else {
-          try {
-            await fsPromises.unlink(target);
-          } catch (e: unknown) {
-            if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
+        const linkedTo = links.get(file);
+        try {
+          // The restore removes a link the backup does not hold: put the link back, not a copy.
+          if (linkedTo !== undefined && !(await this.leafExists(target))) {
+            await this.assertRestoreStaysOutOfOtherStacks(stackName, [path.dirname(file)]);
+            await fsPromises.symlink(linkedTo, target);
           }
+          if (saved !== undefined) {
+            if (await this.fileHolds(target, saved)) continue;
+            // A link can have changed since the capture, so the way back is checked too.
+            await this.assertRestoreStaysOutOfOtherStacks(stackName, [file]);
+            await fsPromises.writeFile(target, saved);
+          } else if (await this.leafExists(target)) {
+            if (linkedTo !== undefined) {
+              // A link to nothing when captured. Still one: it is as it was. If a
+              // file is there now, the restore made it, or someone else did, so
+              // neither it nor the link is removed on a guess.
+              if (await fsPromises.stat(target).then(() => true, () => false)) {
+                failures.set(file, 'linked to a missing file before, and that file exists now');
+              }
+              continue;
+            }
+            // Removing a link never touches its target, so only the folder matters.
+            await this.assertRestoreStaysOutOfOtherStacks(stackName, [path.dirname(file)]);
+            await fsPromises.unlink(target);
+          }
+        } catch (e: unknown) {
+          failures.set(file, e);
         }
       }
+      if (failures.size > 0) throw new RestoreUndoIncompleteError(failures);
     };
+  }
+
+  /** Whether there is anything at `target` itself, a link to nothing included. */
+  private async leafExists(target: string): Promise<boolean> {
+    try {
+      await fsPromises.lstat(target);
+      return true;
+    } catch (e: unknown) {
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+      throw e;
+    }
+  }
+
+  /** Whether `target` can be read and holds exactly `content`. */
+  private async fileHolds(target: string, content: Buffer): Promise<boolean> {
+    try {
+      return (await fsPromises.readFile(target)).equals(content);
+    } catch {
+      // Missing or unreadable: the write that follows puts it back or says why not.
+      return false;
+    }
   }
 
   /**

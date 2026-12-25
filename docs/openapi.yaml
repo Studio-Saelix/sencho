@@ -4537,7 +4537,7 @@ paths:
               example:
                 error: No backup available for this stack.
         "409":
-          description: The rollback was refused. With the code `restore_link_refused`, a link would have carried a restored file out of the stack, and no files were written.
+          description: The rollback was refused. With the code `restore_link_refused`, a link would have carried a restored file out of the stack or into a folder that does not exist, and no files were written. When a refused rollback could not put every file back, `failureClass` is `post_mutation` and the error says so.
           content:
             application/json:
               schema:
@@ -4548,9 +4548,13 @@ paths:
                     type: string
                   code:
                     type: string
+                  failureClass:
+                    type: string
+                    enum: [pre_mutation, post_mutation]
               example:
                 error: '"compose.yaml" is reached through a link into another stack, so no files were written. Replace the link with a regular file or folder, then try again. To share a file between stacks, use include: instead of a link.'
                 code: restore_link_refused
+                failureClass: pre_mutation
         "500":
           $ref: "#/components/responses/InternalError"
 

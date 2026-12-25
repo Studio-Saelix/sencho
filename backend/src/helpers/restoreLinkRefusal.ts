@@ -35,13 +35,38 @@ export class RestoreLinkRefusedError extends Error {
   readonly code = RESTORE_LINK_REFUSED_CODE;
 
   /** `relPath` is relative to the stack folder; empty for the folder itself. */
-  constructor(relPath: string, destination: RestoreLinkDestination) {
+  constructor(relPath: string, readonly destination: RestoreLinkDestination) {
     super(
       `${relPath === '' ? 'The stack folder' : `"${relPath}"`} ${DESTINATION_TEXT[destination]}, so no files were written. `
       + 'Replace the link with a regular file or folder, then try again. '
       + 'To share a file between stacks, use include: instead of a link.',
     );
     this.name = 'RestoreLinkRefusedError';
+  }
+}
+
+/**
+ * Thrown by the undo of a refused rollback when some files are not back as they
+ * were. Every other file is. Unlike the refusal above, it always means that the
+ * stack folder is not what it was before the rollback.
+ */
+export class RestoreUndoIncompleteError extends Error {
+  /**
+   * `failures` holds what stopped each file, by path relative to the stack
+   * folder: the error, or the reason in words.
+   */
+  constructor(failures: ReadonlyMap<string, unknown>) {
+    const reason = (cause: unknown): string => {
+      if (typeof cause === 'string') return cause;
+      if (cause instanceof RestoreLinkRefusedError) return DESTINATION_TEXT[cause.destination];
+      return `failed with ${(cause as NodeJS.ErrnoException | null)?.code ?? 'an unknown error'}`;
+    };
+    const reasons = [...failures].map(([file, cause]) => `"${file}" ${reason(cause)}`);
+    super(
+      `Some stack files could not be put back after the rollback was refused: ${reasons.join('; ')}. `
+      + 'Check them before deploying again.',
+    );
+    this.name = 'RestoreUndoIncompleteError';
   }
 }
 

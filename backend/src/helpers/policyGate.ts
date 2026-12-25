@@ -240,6 +240,9 @@ export async function assertPolicyGateAllows(
  * incomplete evidence the decision is kept on `res.locals` for
  * `policyEvidenceFor` to add to the success response, and the candidates it
  * evaluated are kept there for `pulledCandidateVerifier`.
+ *
+ * `describeRefusal` runs before the 409 is sent, for a caller that has to put
+ * something back first and say in the answer whether it could.
  */
 export async function runPolicyGate(
   req: Request,
@@ -250,11 +253,13 @@ export async function runPolicyGate(
     imageSource?: PolicyEnforcementOptions['imageSource'];
     unattended?: boolean;
   } = {},
+  describeRefusal: (message: string) => Promise<{ error: string; failureClass?: 'post_mutation' }> = async (message) => ({ error: message }),
 ): Promise<boolean> {
   const gate = await enforcePolicyPreDeploy(stackName, nodeId, buildPolicyGateOptions(req, overrides));
   if (!gate.ok) {
+    const described = await describeRefusal(describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence));
     res.status(409).json({
-      error: describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence),
+      ...described,
       ...policyBlockPayload(gate.policy, gate.violations, gate.evidence),
     });
     return false;
