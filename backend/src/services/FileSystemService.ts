@@ -2939,6 +2939,8 @@ export class FileSystemService {
     const baseResolved = path.resolve(this.baseDir);
     const snapshot = new Map<string, Buffer>();
     const links = new Map<string, string>();
+    // Where a link to nothing leads, when a restore may create that file.
+    const creatable = new Map<string, string>();
 
     // Collect the unified set: PROTECTED_STACK_FILES + configured project env files.
     const files = new Set(PROTECTED_STACK_FILES);
@@ -2966,6 +2968,9 @@ export class FileSystemService {
         snapshot.set(file, await fsPromises.readFile(target));
       } catch (e: unknown) {
         if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
+        if (links.has(file) && ['own', 'shared'].includes(await this.restoreDestination(stackName, file))) {
+          creatable.set(file, (await linkSpellings(target)).at(-1) ?? target);
+        }
       }
     }
     return async () => {
@@ -2992,11 +2997,12 @@ export class FileSystemService {
           } else if (await this.leafExists(target)) {
             if (linkedTo !== undefined) {
               // A link to nothing when captured. The link stays; a file it leads
-              // to now goes only when it is the one the restore made through it.
+              // to now goes only when it is the one the restore made through it:
+              // in the place the link led to then, holding what the backup holds.
               if (!(await fsPromises.stat(target).then(() => true, () => false))) continue;
               const created = await fsPromises.realpath(target);
               const realBase = await fsPromises.realpath(this.baseDir);
-              if (created.startsWith(realBase + path.sep)
+              if (created === creatable.get(file) && created.startsWith(realBase + path.sep)
                 && await this.backupSlotHolds(stackName, file, await fsPromises.readFile(created))) {
                 await fsPromises.unlink(created);
               } else {

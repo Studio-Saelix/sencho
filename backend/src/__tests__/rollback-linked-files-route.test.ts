@@ -485,6 +485,27 @@ describe('putting the files back after a refused rollback', () => {
     expect(alerts.mock.calls[0][2]).toContain('".env" linked to a missing file before, and that file exists now');
   });
 
+  it('never removes a file of another stack through a link that was changed while the rollback ran', async () => {
+    put('a/.env', 'TAG=old\n');
+    await captureSlot();
+    put('b/same.env', 'TAG=old\n');
+    fs.mkdirSync(at('shared'));
+    link('a/.env', '../shared/app.env');
+    await refuseWith('data restore', () => link('a/.env', '../b/same.env'));
+    expect((await rollback()).body.failureClass).toBe('post_mutation');
+    expect(read('b/same.env')).toBe('TAG=old\n');
+  });
+
+  it('never removes a file another stack gains while the rollback runs', async () => {
+    put('a/.env', 'TAG=old\n');
+    await captureSlot();
+    link('a/.env', '../b/new.env');
+    await deliver({ 'compose.yaml': OLD });
+    await refuseWith('data restore', () => put('b/new.env', 'TAG=old\n'));
+    expect((await deliveredRollback()).body.failureClass).toBe('post_mutation');
+    expect(read('b/new.env')).toBe('TAG=old\n');
+  });
+
   it('leaves a link to a missing file in place', async () => {
     link('a/prod.env', '../b/gone.env');
     await selectEnvFiles(['prod.env']);
