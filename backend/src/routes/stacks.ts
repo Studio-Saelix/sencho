@@ -61,6 +61,7 @@ import {
 } from '../services/driftDismissals';
 import { MAX_TARGET_COUNT, readDismissalMode } from '../helpers/dismissalMode';
 import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
+import { isGitGeneration } from '../services/gitops/generationSource';
 import { ComposeDoctorService } from '../services/ComposeDoctorService';
 import { RULE_IDS, isPreflightNoteFinding } from '../services/preflight/rules';
 import { parseServiceImages, isPreflightAckActive } from '../utils/preflight-ack-filter';
@@ -3705,7 +3706,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     // `getCurrent` answers undefined, not null, when no generation is current.
     const current = StackUpdateRecoveryService.getInstance().getCurrent(req.nodeId, stackName);
     recoveryUp = Boolean(current);
-    fromRollout = Boolean(current?.gitops_generation_id);
+    fromRollout = isGitGeneration(DatabaseService.getInstance().getDb(), current?.gitops_generation_id);
     await FileSystemService.getInstance(req.nodeId).refuseIfComposeFenced(stackName, { pinsComposeFiles: recoveryUp });
   } catch (error) {
     if (isDataRestoreFenceError(error)) {
