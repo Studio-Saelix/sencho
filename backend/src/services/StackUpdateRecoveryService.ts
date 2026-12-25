@@ -47,6 +47,7 @@ import type { GitSourceAppliedSpec } from './DatabaseService';
 import {
     captureGitOpsRecoveryBinding,
     EMPTY_GITOPS_RECOVERY_CAPTURE,
+    isPointFromGit,
     type GitOpsRecoveryCapture,
 } from './gitops/recoveryCapture';
 import { GitOpsStore } from './gitops/store';
@@ -797,7 +798,7 @@ export class StackUpdateRecoveryService {
 
       overridePath = await this.writeRecoveryOverride(nodeId, stackName, generationId, services);
 
-      const { binding, markerOutdated } = await this.bindingOnNode(stackName, nodeId, input.gitopsBinding, services);
+      const { binding, markerOutdated, fromGit } = await this.bindingOnNode(stackName, nodeId, input.gitopsBinding, services);
       if (markerOutdated) await RollbackGenerationStore.writeMark(nodeId, stackName, generationId, 'marker-outdated');
 
       const now = Date.now();
@@ -824,6 +825,7 @@ export class StackUpdateRecoveryService {
         released_at: null,
         released_by: null,
         ...binding,
+        from_git: fromGit ? 1 : 0,
       };
       DatabaseService.getInstance().insertStackUpdateRecoveryGeneration(row);
       return row;
@@ -867,32 +869,49 @@ export class StackUpdateRecoveryService {
    * named: a rollback to it is then refused rather than answered with another
    * version. Nor is one while a service is unsettled, because the rollback would
    * leave stopped what nobody had stopped. That does not outdate the marker.
+   *
+   * `fromGit` holds for such a point too: what it says of the project does not
+   * depend on which version that is.
    */
   private async bindingOnNode(
     stackName: string,
     nodeId: number,
     named: GitOpsRecoveryCapture | undefined,
     services: StackRecoveryServiceCapture[],
-  ): Promise<{ binding: GitOpsRecoveryCapture; markerOutdated: boolean }> {
+  ): Promise<{ binding: GitOpsRecoveryCapture; markerOutdated: boolean; fromGit: boolean }> {
     const known = named ?? this.bindingFromGitOpsRows(stackName, nodeId);
     try {
       const last = this.lastPoint(nodeId, stackName);
       const marker = await this.readBlueprintMarker(nodeId, stackName);
+      const fromGit = marker?.applicationId !== undefined || Boolean(known.gitops_generation_id)
+        || this.followsGitProject(nodeId, stackName);
       if (!marker || (!named && GitOpsStore.getInstance().getLiveDirectApplication(stackName))) {
         // No apply of a Blueprint to go by. What the last point named is still
         // what a stack without GitOps rows runs.
         const binding = named || known.gitops_generation_id || !last ? known : bindingOf(last);
-        return { binding, markerOutdated: false };
+        return { binding, markerOutdated: false, fromGit };
       }
       const binding = await this.bindingBesideMarker(marker, known, last);
       return {
         binding: services.some((service) => service.unsettled) ? { ...EMPTY_GITOPS_RECOVERY_CAPTURE } : binding,
         markerOutdated: binding.gitops_generation_id !== (marker.generationId ?? null),
+        fromGit,
       };
     } catch (error) {
       this.warnUnbound(stackName, error);
-      return { binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, markerOutdated: true };
+      return { binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, markerOutdated: true, fromGit: true };
     }
+  }
+
+  /**
+   * Whether the current point says that the stack has held a project from Git:
+   * it holds one, or a rollout took it and brought one. Nothing marks a restore
+   * of it, or a rollout that was cut short, so this also holds for a stack that
+   * was detached from Git, until its point is released.
+   */
+  private followsGitProject(nodeId: number, stackName: string): boolean {
+    const current = this.getCurrent(nodeId, stackName);
+    return current !== undefined && (isPointFromGit(current) || current.created_by === BLUEPRINT_ROLLOUT_CAPTURE);
   }
 
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
@@ -1018,7 +1037,8 @@ export class StackUpdateRecoveryService {
    * Refused where it would replace a point a rollout can be rolled back to by
    * one of an uncertain state: the stack is between two versions, or a service
    * is down that nobody is known to have stopped. What decides is how the stack
-   * is now. A stack that runs is never refused.
+   * is now, not that something went wrong before. A stack can be between two
+   * versions although all of it runs.
    */
   public async captureCurrentBackup(input: Omit<CaptureStackUpdateInput, 'operationKind'>): Promise<StackUpdateRecoveryGenerationRow> {
     const current = this.getCurrent(input.nodeId, input.stackName);
@@ -1495,7 +1515,7 @@ export class StackUpdateRecoveryService {
     try {
       // A restored Blueprint rollout has no Git source on this node, so the
       // generation says that the project is from Git.
-      return await runAsGitProject(Boolean(row.gitops_generation_id), row.stack_name, () => (
+      return await runAsGitProject(isPointFromGit(row), row.stack_name, () => (
         this.compensateUnderFileLease(generationId, row, composeUp, policyOptions)
       ));
     } finally {

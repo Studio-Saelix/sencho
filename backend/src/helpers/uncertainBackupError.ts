@@ -5,10 +5,14 @@ function refusal(message: string): Error {
   return Object.assign(new Error(message), { code: UNCERTAIN_BACKUP_CODE });
 }
 
-/** The stack is between two versions. Also answers a snapshot restore, so it does not speak of a backup. */
+/**
+ * The stack is between two versions, although all of it can run: a deploy by
+ * hand does not complete a rollout that was cut short. Also answers a snapshot
+ * restore, so it does not speak of a backup.
+ */
 export function unfinishedStackError(stackName: string): Error {
   return refusal(
-    `Nothing was changed: the last deployment or rollback of "${stackName}" did not finish, `
+    `Nothing was changed: a deployment or rollback of "${stackName}" did not finish, `
     + 'and a recovery point taken now would replace the one that still holds a whole version. '
     + "Roll out the Blueprint again, or use the stack's Rollback to go back to that version, then try again.",
   );

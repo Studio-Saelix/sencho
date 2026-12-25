@@ -472,6 +472,11 @@ export interface StackUpdateRecoveryGenerationRow {
     gitops_generation_id?: string | null;
     gitops_artifact_set_id?: string | null;
     gitops_source_acceptance_ref?: string | null;
+    /**
+     * 1 when the captured project is one from Git, also when the point names no
+     * version. Null on points of earlier releases. Read it with `isPointFromGit`.
+     */
+    from_git?: number | null;
 }
 
 /** Durable cleanup tombstone for stack/node deletion artifact sweep. */
@@ -4264,6 +4269,7 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_generation_id', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_artifact_set_id', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_source_acceptance_ref', 'TEXT');
+        this.tryAddColumn('stack_update_recovery_generations', 'from_git', 'INTEGER');
     }
 
     private migrateGitOpsPauseOrigin(): void {
@@ -6802,8 +6808,8 @@ stmt.run('gitops_schema_version', '1');
                 operation_kind, override_path, services_json, health_gate_id, gate_retain_until,
                 artifact_expires_at, operation_lease_expires_at, created_at, updated_at,
                 created_by, artifacts_retired, gitops_generation_id, gitops_artifact_set_id,
-                gitops_source_acceptance_ref
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                gitops_source_acceptance_ref, from_git
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             row.id, row.node_id, row.stack_name, row.status, row.phase, row.is_current,
             row.backup_slot_id, row.content_path ?? null, row.operation_kind ?? null,
@@ -6811,7 +6817,7 @@ stmt.run('gitops_schema_version', '1');
             row.gate_retain_until, row.artifact_expires_at, row.operation_lease_expires_at,
             row.created_at, row.updated_at, row.created_by, row.artifacts_retired ?? 0,
             row.gitops_generation_id ?? null, row.gitops_artifact_set_id ?? null,
-            row.gitops_source_acceptance_ref ?? null,
+            row.gitops_source_acceptance_ref ?? null, row.from_git ?? null,
         );
     }
 

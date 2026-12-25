@@ -37,6 +37,12 @@ const world = {
   tags: new Map<string, string>(),
   /** Runs in place of the next `up` or `stop`: fail it, or never return from it. */
   up: null as null | (() => Promise<void>),
+  /** What Compose writes about an env file it does not accept. */
+  refusal: null as null | string,
+  /** The services Compose renders, when not the ones of the compose file. */
+  services: null as null | Record<string, unknown>,
+  /** What the operator who asked for the operation sees of it meanwhile. */
+  progress: '',
 };
 
 const fileText = (name: string) => {
@@ -98,13 +104,22 @@ vi.mock('child_process', async () => {
             code = 1;
           }
         }
-        child.stdout.emit('data', Buffer.from(JSON.stringify({ name: STACK, services: { web: { image: imageOf([]) } } })));
+        if (args.includes('config') && !args.includes('--no-env-resolution') && world.refusal) {
+          child.stderr.emit('data', Buffer.from(world.refusal));
+          code = 1;
+        }
+        child.stdout.emit('data', Buffer.from(JSON.stringify({ name: STACK, services: world.services ?? { web: { image: imageOf([]) } } })));
         child.emit('close', code);
       });
       return child;
     }),
   };
 });
+
+vi.mock('../websocket/generic', async () => ({
+  ...await vi.importActual<typeof import('../websocket/generic')>('../websocket/generic'),
+  getTerminalWs: () => ({ readyState: 1, send: (text: string) => { world.progress += text; } }),
+}));
 
 vi.mock('../utils/debug', () => ({ isDebugEnabled: () => false }));
 
@@ -160,13 +175,19 @@ beforeAll(async () => {
 afterAll(() => cleanupTestDb(tmpDir));
 
 const compose = (version: string) => `services:\n  web:\n    image: web:${version}\n`;
+/** A version whose build folder is outside the repository, and a failed up that quotes a file in it. */
+const outside = (version: string) => `${compose(version)}    build: /srv/outside\n`;
+// Plain words: anything that looks like a secret is redacted whatever the project is.
+const QUOTED = 'unknown instruction: the seventh line of a file';
+const quotesTheFile = async () => { throw new Error(QUOTED); };
+const LEFT_OUT = 'Its message is left out, because this project can use';
 const markerFor = (generationId: string, lastApplied: number) => JSON.stringify({
   blueprintId, revision: 1, lastApplied, applicationId: 'application', generationId, artifactSetId: `artifacts-${generationId}`,
 });
 
 beforeEach(async () => {
   (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
-  Object.assign(world, { containers: [], up: null });
+  Object.assign(world, { containers: [], up: null, refusal: null, services: null, progress: '' });
   await fsPromises.rm(world.stackDir, { recursive: true, force: true });
   await fsPromises.mkdir(world.stackDir, { recursive: true });
   db.getDb().prepare('DELETE FROM stack_update_recovery_generations').run();
@@ -199,8 +220,8 @@ beforeEach(async () => {
 
 afterEach(() => vi.restoreAllMocks());
 
-/** One apply of a rollout: `running` is the version the control instance last saw acknowledged. */
-type Apply = (version: string, running: string, content?: string) => Promise<{ ok: boolean; error?: string }>;
+/** One apply of a rollout: `running` is the version the control instance last saw acknowledged, if any. */
+type Apply = (version: string, running: string | null, content?: string) => Promise<{ ok: boolean; error?: string }>;
 let applied = 10;
 
 const machineCredential = () => `Bearer ${jwt.sign({ scope: 'node_proxy', nodeId }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
@@ -215,7 +236,7 @@ const onRemoteNode: Apply = async (version, running, content = compose(version))
       markerContent: markerFor(version, applied += 1),
       allowGitManagedContent: true,
       captureRecovery: true,
-      recoveryBinding: { generationId: running, artifactSetId: `artifacts-${running}`, sourceAcceptanceRef: null },
+      recoveryBinding: { generationId: running, artifactSetId: running && `artifacts-${running}`, sourceAcceptanceRef: null },
     });
   return { ok: res.status === 200, error: res.body.error };
 };
@@ -237,12 +258,12 @@ const onControlInstance: Apply = async (version, running, content = compose(vers
     marker: JSON.parse(markerFor(version, applied += 1)),
     auditPath: '/test',
     captureRecovery: true,
-    recoveryBinding: { gitops_generation_id: running, gitops_artifact_set_id: `artifacts-${running}`, gitops_source_acceptance_ref: null },
+    recoveryBinding: { gitops_generation_id: running, gitops_artifact_set_id: running && `artifacts-${running}`, gitops_source_acceptance_ref: null },
   });
   return { ok: outcome.status === 'active', error: outcome.error };
 };
 
-async function applies(apply: Apply, version: string, running: string, content?: string) {
+async function applies(apply: Apply, version: string, running: string | null, content?: string) {
   expect(await apply(version, running, content)).toEqual({ ok: true, error: undefined });
 }
 
@@ -268,7 +289,7 @@ async function expectRollbackReturnsA() {
 }
 
 /** Sencho stops while its `up` runs, and starts again. */
-async function stopDuringUp(apply: Apply, version: string, running: string, partial: () => void = () => undefined, content?: string) {
+async function stopDuringUp(apply: Apply, version: string, running: string | null, partial: () => void = () => undefined, content?: string) {
   await new Promise<void>((reached) => {
     world.up = () => { partial(); reached(); return new Promise(() => undefined); };
     void apply(version, running, content);
@@ -516,6 +537,19 @@ describe('a repeat apply that fails or is cut short', () => {
     expect((await apply('B', 'B')).error).toMatch(/containers of two images, so nothing was put back\. Use the stack's Rollback/);
     expect(current()?.id).toBe(point);
     await applies(apply, 'B', 'B');
+    expect(current()?.id).toBe(point);
+  });
+
+  it('is refused, as any apply is, when a service has containers of two images and nothing was cut short', async () => {
+    await applies(apply, 'B', 'A');
+    const point = current()!.id;
+    world.containers.push({ ...world.containers[0], id: 'other-replica', image: 'sha256:moved', config: 'moved', number: '2' });
+    const before = structuredClone(world.containers);
+    const up = vi.fn(async () => undefined);
+    world.up = up;
+    expect((await apply('B', 'B')).error).toMatch(/mixed replica images/);
+    expect(up).not.toHaveBeenCalled();
+    expect(world.containers).toEqual(before);
     expect(current()?.id).toBe(point);
   });
 
@@ -798,6 +832,82 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
     world.containers[0].state = 'restarting';
     await backup();
   });
+
+  // The project a point holds stays one from Git, whatever the stack is now.
+  describe.each<[string, () => Promise<unknown>]>([
+    ['after a version that was cut short', async () => {
+      await applies(apply, 'B', 'A');
+      await stopDuringUp(apply, 'C', 'B', () => composeUp([]), outside('C'));
+      await applies(apply, 'D', 'B');
+    }],
+    ['after the first version from Git was cut short', async () => {
+      await inlineApply('A');
+      await stopDuringUp(apply, 'B', null, () => composeUp([]), outside('B'));
+      await applies(apply, 'C', null);
+    }],
+    ['while a service kept restarting', async () => {
+      await applies(apply, 'B', 'A', outside('B'));
+      world.containers[0].state = 'restarting';
+      await applies(apply, 'C', 'B');
+      world.containers[0].state = 'running';
+    }],
+    ['by the second backup of what a stack Rollback had brought back', async () => {
+      await applies(apply, 'B', 'A', outside('B'));
+      await applies(apply, 'C', 'B');
+      await inlineApply('D');
+      expect((await rollBack()).status).toBe(200);
+      await backup();
+      await backup();
+    }],
+  ])('and rolled back to a point without a version, taken %s', (_when, takePoint) => {
+    beforeEach(async () => {
+      await takePoint();
+      await inlineApply('E');
+      expect(current()).toMatchObject({ gitops_generation_id: null });
+      world.progress = '';
+    });
+
+    /** The Rollback, with everything Sencho answered, logged and streamed. */
+    async function rollBackAndRead() {
+      const logs = [vi.spyOn(console, 'warn'), vi.spyOn(console, 'error')];
+      const res = await rollBack();
+      return { status: res.status, written: JSON.stringify([res.body, ...logs.map((log) => log.mock.calls)]) };
+    }
+
+    it('shows nothing Compose quotes from outside the repository when the restore fails', async () => {
+      world.up = quotesTheFile;
+      const { status, written } = await rollBackAndRead();
+      expect(status).toBe(500);
+      expect(written).toContain(LEFT_OUT);
+      expect(written).not.toContain(QUOTED);
+      expect(world.progress).toContain('The output of Docker Compose is left out');
+      expect(world.progress).not.toContain(QUOTED);
+    });
+
+    it('does not run a program that the project names', async () => {
+      world.services = { web: { provider: { type: 'any-program' } } };
+      const up = vi.fn(async () => undefined);
+      world.up = up;
+      const { status, written } = await rollBackAndRead();
+      expect(status).toBe(500);
+      expect(written).toContain('A stack from Git cannot use it');
+      expect(up).not.toHaveBeenCalled();
+    });
+
+    it('shows nothing Compose quotes when the check before the restore cannot read the project', async () => {
+      await editFile('compose.yaml', `${compose('E')}    env_file: /srv/outside.env\n`);
+      const { ComposeService } = await import('../services/ComposeService');
+      vi.mocked(ComposeService.prototype.evaluateDockerEndpoint).mockImplementation(async () => {
+        const { stderr } = await ComposeService.getInstance(nodeId).renderConfig(STACK);
+        return { reason: 'unresolved', service: null, message: stderr };
+      });
+      world.refusal = QUOTED;
+      const { status, written } = await rollBackAndRead();
+      expect(status).toBe(409);
+      expect(written).toContain('The message from Docker Compose is left out');
+      expect(written).not.toContain(QUOTED);
+    });
+  });
 });
 
 /** What the operator is answered when they name a version, and what the node then has. */
@@ -912,10 +1022,6 @@ describe.each<[string, Apply]>([
   ['the control instance itself', onControlInstance],
   ['a remote node', onRemoteNode],
 ])('what Compose says about a project of %s that builds from outside the repository', (_where, apply) => {
-  const outside = (version: string) => `${compose(version)}    build: /srv/outside\n`;
-  const quotesTheFile = async () => { throw new Error('unknown instruction: TOKEN=quoted-line'); };
-  const LEFT_OUT = 'Its message is left out, because this project can use';
-
   it('is left out when an apply fails and nothing is put back', async () => {
     await applies(apply, 'B', 'A', outside('B'));
     await stopDuringUp(apply, 'B', 'B', () => {
@@ -925,7 +1031,7 @@ describe.each<[string, Apply]>([
     const { error } = await apply('B', 'B', outside('B'));
     expect(error).toContain(LEFT_OUT);
     expect(error).toMatch(/so nothing was put back\. Use the stack's Rollback/);
-    expect(error).not.toContain('quoted-line');
+    expect(error).not.toContain(QUOTED);
   });
 
   it('is left out when the Rollback to a point that names no version fails', async () => {
@@ -939,7 +1045,7 @@ describe.each<[string, Apply]>([
     expect(res.status).toBe(500);
     const written = JSON.stringify([res.body, ...logs.map((log) => log.mock.calls)]);
     expect(written).toContain(LEFT_OUT);
-    expect(written).not.toContain('quoted-line');
+    expect(written).not.toContain(QUOTED);
   });
 });
 
@@ -1019,7 +1125,7 @@ describe('naming the version a stack backup holds', () => {
     expect(fileText('compose.yaml')).toBe(compose('B'));
     const res = await askBackup();
     expect(res.status).toBe(409);
-    expect(res.body.error).toMatch(/last deployment or rollback of "app" did not finish/);
+    expect(res.body.error).toMatch(/: a deployment or rollback of "app" did not finish/);
     await expectRollbackReturnsA();
     expect((await askBackup()).status).toBe(200);
   });
@@ -1043,6 +1149,10 @@ describe('naming the version a stack backup holds', () => {
     await recovery.reconcileInterruptedRestoresAtStartup();
     expect(db.isComposeRunOpen(nodeId, STACK)).toBe(false);
     await expect(backup()).rejects.toMatchObject(uncertain);
+    // A deploy by hand runs every service, and does not complete the rollout.
+    await ComposeService.getInstance(nodeId).deployStack(STACK, undefined, false);
+    expect(world.containers).toMatchObject([{ state: 'running' }]);
+    await expect(backup()).rejects.toThrow(/: a deployment or rollback of "app" did not finish/);
     expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
   });
 
@@ -1217,7 +1327,7 @@ describe('naming the version a stack backup holds', () => {
     world.containers[0].state = 'restarting';
     await expect(backup()).rejects.toMatchObject(uncertain);
     world.containers[0].state = 'running';
-    expect(await backup()).toMatchObject({ gitops_generation_id: null });
+    expect(await backup()).toMatchObject({ gitops_generation_id: null, from_git: 1 });
   });
 
   it('names no version once an apply that takes no point replaced a restored one', async () => {

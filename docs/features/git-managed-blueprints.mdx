@@ -153,10 +153,10 @@ A recovery generation captured right after a rollout that was cut short on the n
 
 When the node holds a recovery generation that names an application generation, a [stack backup](/features/atomic-deployments) that would replace it with an uncertain one is refused, and so is the restore of that stack from a [fleet snapshot](/features/fleet-backups), which takes a backup first. The refusal says which of two reasons applies:
 
-- **The last deployment or rollback did not finish**, so the stack may hold parts of two versions. Roll out the Blueprint again, or use the stack's **Rollback** to go back to the version the recovery generation holds.
+- **A deployment or rollback did not finish**, so the stack may hold parts of two versions. This can apply while every service runs: if a rollout was cut short after it wrote the new files and before it started a container, a **Deploy** by hand or a drift repair does not complete it. Roll out the Blueprint again, or use the stack's **Rollback** to go back to the version the recovery generation holds.
 - **A service is not running normally.** Its container was never started or keeps restarting, or it is down after an operation that was cut short or failed. The message names the service. Get it running, or roll out the Blueprint again. A finished one-time job or a service you stopped yourself counts here too if an earlier operation on the stack failed or was cut short and nothing was rolled out since.
 
-A stack whose services all run after a finished deployment is not refused for these reasons. After **Detach Git** and the next apply, neither reason blocks a backup, because there is no rollout left to roll back. A rollout of a new version captures its own recovery generation even while one of the reasons applies, because it needs one to undo itself.
+Once a rollout has finished and every service runs, neither reason applies. After **Detach Git** and the next apply, neither reason blocks a backup, because there is no rollout left to roll back. A rollout of a new version captures its own recovery generation even while one of the reasons applies, because it needs one to undo itself.
 
 If a stack **Rollback** is cut short on the node and a rollout then brings the version the node was running before you started that **Rollback**, the node keeps the recovery generation the rollback was restoring, whether that rollout succeeds or fails. You can run the stack's **Rollback** again.
 

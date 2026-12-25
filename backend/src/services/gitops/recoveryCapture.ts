@@ -1,4 +1,5 @@
 import type { GitOpsApplicationRow, GitOpsTargetCurrentRow } from './types';
+import type { StackUpdateRecoveryGenerationRow } from '../DatabaseService';
 import { GitOpsStore } from './store';
 
 export type GitOpsRecoveryCapture = {
@@ -12,6 +13,16 @@ export const EMPTY_GITOPS_RECOVERY_CAPTURE: GitOpsRecoveryCapture = {
   gitops_artifact_set_id: null,
   gitops_source_acceptance_ref: null,
 };
+
+/**
+ * Whether the project a recovery point holds is one from Git, which decides what
+ * is shown of Compose's output when it is restored. Not the same as naming a
+ * version: a point of an uncertain state names none. One of an earlier release
+ * says it by its version alone.
+ */
+export function isPointFromGit(row: StackUpdateRecoveryGenerationRow): boolean {
+  return row.from_git === 1 || Boolean(row.gitops_generation_id);
+}
 
 /**
  * The generation a target is running, in the sense each mode can prove.
