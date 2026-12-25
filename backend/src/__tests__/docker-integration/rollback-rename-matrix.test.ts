@@ -140,6 +140,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     private repo: HttpsGitRepo | null = null;
     /** What the files select, what Sencho deployed last, and every name it deployed under. */
     private files: Name = null;
+    private version: Version = 'v1';
     private readonly deployed: string[] = [];
     /** Taken from the steps when a recovery point is captured. */
     private point: { projects: Set<string>; previous: Container[] } | null = null;
@@ -273,6 +274,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         this.repo = await startHttpsGitRepo(root);
         this.repo.commit(files);
         this.files = step.commit;
+        this.version = step.version;
         const res = await call('post', '/from-git', {
           stack_name: this.name, repo_url: this.repo.url, branch: 'main', compose_path: 'compose.yaml', auth_type: 'none',
           ca_bundle: this.repo.caPem, sync_env: false, deploy_now: true, skip_scan: true,
@@ -287,6 +289,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const before = await this.containers();
       this.capture(before);
       this.files = step.commit;
+      this.version = step.version;
       const apply = () => call('post', `/${this.name}/git-source/apply`, {
         commitSha, planFingerprint: pull.body.planFingerprint ?? pull.body.plan?.fingerprint, deploy: step.deploy,
       });
@@ -306,6 +309,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         const res = await call('put', `/${this.name}`, { content: this.text(step.save, step.version) });
         expect(res.status, JSON.stringify(res.body)).toBe(200);
         this.files = step.save;
+        this.version = step.version;
         return;
       }
       const before = await this.containers();
@@ -320,6 +324,13 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         return;
       }
       await run('docker', ['compose', '-p', this.project('hand'), 'up', '-d'], { cwd: this.dir });
+      if (this.version === 'crash') {
+        // It runs for a moment first, and must not be read as a running copy then.
+        const web = await docker(
+          'ps', '-aq', '--filter', `label=com.docker.compose.project=${this.project('hand')}`, '--filter', 'label=com.docker.compose.service=web',
+        );
+        await docker('wait', ...lines(web));
+      }
       await this.mark();
     }
 

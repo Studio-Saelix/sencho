@@ -1027,8 +1027,9 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     it('says why and starts the current version again when the previous one cannot start', async () => {
       const stack = `${RUN}fl`;
       const before = await renamedStack(stack);
-      const held = docker(['image', 'ls', '--format', '{{.Repository}}:{{.Tag}}']).split('\n').filter((ref) => ref.startsWith('sencho-rb/'));
-      const images = held.map(imageId);
+      // An image that another test left can have no other name, and would be gone for good.
+      const held = docker(['image', 'ls', '--format', '{{.Repository}}:{{.Tag}}']).split('\n')
+        .filter((ref) => ref.startsWith('sencho-rb/') && imageId(ref) === imageId(BASE_IMAGE));
       docker(['rmi', ...held]);
 
       const res = await call('post', `/${stack}/rollback`, {});
@@ -1039,7 +1040,7 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
       expect(running(stack).map((c) => c.id)).toEqual(before);
       expect(fs.readFileSync(path.join(process.env.COMPOSE_DIR!, stack, 'compose.yaml'), 'utf8')).toContain(`${stack}-two`);
 
-      held.forEach((ref, i) => docker(['tag', images[i], ref]));
+      held.forEach((ref) => docker(['tag', BASE_IMAGE, ref]));
       const again = await call('post', `/${stack}/rollback`, {});
       expect(again.status, JSON.stringify(again.body)).toBe(200);
       expect(running(stack).map((c) => [c.project, c.image])).toEqual([[`${stack}-one`, imageId(BASE_IMAGE)]]);
