@@ -107,6 +107,8 @@ Events without an associated stack (system-level notifications) are kept up to 1
 
 Cleanup runs on the same schedule as container-metrics cleanup, so retention applies even on long-running instances.
 
+An older entry for a failed action of a stack from Git can read `The Compose message for this entry is no longer stored.` The entry keeps its time, stack, and outcome, and newer entries are stored as usual. To see what Docker Compose reports now, run the action again. Scheduled task runs, webhook history, GitOps history, rollout pause reasons and Blueprint deployment errors can show the same sentence. A stack that was never from Git can show it too: when it has the same name as a stack that is or was from Git, or, in scheduled task runs and webhook history, when the task or webhook was edited after the run. The earlier messages were removed once and cannot be brought back.
+
 ## Accessing the Activity tab
 
 1. Click any stack in the left sidebar to open it.

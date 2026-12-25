@@ -5,7 +5,7 @@
  * safe to import statically from a test file whose singletons are only wired up
  * once setupTestDb has run.
  */
-import type { GitOpsApplicationRow } from '../../services/gitops/types';
+import type { GitOpsApplicationRow, GitOpsGenerationRow, GitOpsIntentRevisionRow } from '../../services/gitops/types';
 import { DEFAULT_PLACEMENT_POLICY, DEFAULT_ROLLOUT_AUTHORIZATION_POLICY } from '../../services/gitops/policyComposition';
 
 /**
@@ -120,5 +120,61 @@ export function blueprintApplicationFixture(id: string, blueprintId: number): Gi
         materialization_fingerprint: null,
         created_at: now,
         updated_at: now,
+    };
+}
+
+/** A stored generation, from Git unless `repo_url` is replaced. */
+export function generationFixture(id: string, applicationId: string): GitOpsGenerationRow {
+    return {
+        id,
+        application_id: applicationId,
+        commit_sha: 'a'.repeat(40),
+        repo_url: 'https://github.com/example/repo.git',
+        configured_ref: 'main',
+        resolved_ref_kind: null,
+        repo_identity_json: '{}',
+        manifest_version: 1,
+        candidate_dir: `generations/${id}`,
+        applied_dir: `generations/${id}-applied`,
+        expected_invocation_json: '{}',
+        materialization_fingerprint: 'a'.repeat(64),
+        validation_ok: 1,
+        plan_blocked: 0,
+        change_plan_fingerprint: null,
+        operation_id: `op-${id}`,
+        trigger: 'manual',
+        actor: 'tester',
+        previous_generation_id: null,
+        redacted_limitations_json: '[]',
+        portable_manifest_json: null,
+        compose_inputs_json: null,
+        source_policy_evidence_json: null,
+        security_policy_evidence_json: null,
+        support_requirements_json: null,
+        compatibility_requirements_json: null,
+        secret_capability_json: null,
+        created_at: 1,
+    };
+}
+
+/** What a Blueprint application deploys, and under which stack name. */
+export function intentFixture(id: string, applicationId: string, blueprintId: number, stackName: string): GitOpsIntentRevisionRow {
+    return {
+        id,
+        application_id: applicationId,
+        blueprint_id: blueprintId,
+        compose_content_sha256: 'a'.repeat(64),
+        blueprint_revision: 1,
+        deploy_stack_name: stackName,
+        selector_json: '{}',
+        pinned_node_id: null,
+        cordon_implications_json: '[]',
+        rollout_strategy_json: '{}',
+        runtime_drift_policy: null,
+        stateful_policy_json: null,
+        health_failure_rollback_policy_json: null,
+        operation_id: `op-${id}`,
+        actor: 'tester',
+        created_at: 1,
     };
 }
