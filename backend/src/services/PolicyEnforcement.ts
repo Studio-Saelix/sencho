@@ -1616,6 +1616,49 @@ function storedImageName(shownAs: string, stackName: string): string {
     return `${shownAs.slice(0, -1)} in stack ${stackName})`;
 }
 
+/**
+ * The gate for the services a rollback starts that its rollback point does not
+ * hold: a profile an encrypted value activates is not in the files as they are
+ * stored, so the point has no captured image for it. `readProject` reads the
+ * decrypted copy the rollback runs. Such a service runs the image its files
+ * name, as the node holds it. A copy that cannot be read counts as a failed
+ * scan, because the services it starts are then not known.
+ */
+export async function enforcePolicyForUncapturedServices(
+    stackName: string,
+    nodeId: number,
+    captured: ReadonlySet<string>,
+    readProject: () => Promise<ProjectPlatforms>,
+    opts: PolicyEnforcementOptions,
+): Promise<PolicyEnforcementResult> {
+    const pass: PolicyEnforcementResult = { ok: true, bypassed: false, violations: [] };
+    if (!judgesImages(nodeId, stackName)) return pass;
+    const project = await runWithDecryptedComposeOutput({ stackName, nodeId }, readProject).catch(() => {
+        // The error can quote a decrypted value.
+        console.warn('[Policy] The services a rollback of %s starts could not be read', sanitizeForLog(stackName));
+        return null;
+    });
+    const services = (project?.services ?? []).filter(({ name }) => !captured.has(name))
+        // A hook with an image of its own is not judged on a rollback.
+        .map((service) => ({ ...service, hooks: service.hooks.filter((ref) => ref === service.image) }));
+    if (project && services.length === 0) return pass;
+    const imageRefs = project ? [...new Set(services.map(({ image }) => image))] : [UNREAD_CANDIDATE];
+    return enforcePolicyForImageRefs(stackName, nodeId, imageRefs, {
+        ...opts,
+        projectPlatforms: async () => ({ services, fallback: project?.fallback ?? null }),
+        imageNames: project
+            ? imageNamesByService(imageRefs, { services, fallback: null }, await plainTextImages(nodeId, stackName))
+            : new Map([[UNREAD_CANDIDATE, '(images of this project)']]),
+    });
+}
+
+/** Whether a blocking policy and a scanner judge the images of this stack. */
+function judgesImages(nodeId: number, stackName: string): boolean {
+    if (!TrivyService.getInstance().isTrivyAvailable()) return false;
+    const policy = DatabaseService.getInstance().getMatchingPolicy(nodeId, stackName, FleetSyncService.getSelfIdentity());
+    return Boolean(policy?.enabled && policy.block_on_deploy);
+}
+
 /** Why an evaluation that names an image by its service says no more about a failure. */
 const LEFT_OUT_IMAGE_ERROR = 'the message is left out, because it can quote a decrypted value';
 
@@ -2315,7 +2358,7 @@ export async function evaluateCandidatePolicy(
     return { status: 'allowed', policy: result.policy, evidence: result.evidence };
 }
 
-/** Stands for the images of a candidate that names none and does not render. No image is written like this. */
+/** Stands for the images of a project that does not render. No image is written like this. */
 const UNREAD_CANDIDATE = '(candidate)';
 
 /**
@@ -2332,9 +2375,7 @@ async function candidateImages(
     opts: PolicyEnforcementOptions,
 ): Promise<{ imageRefs: string[]; opts: Pick<PolicyEnforcementOptions, 'projectPlatforms' | 'imageNames'> }> {
     const unread = { imageRefs, opts: {} };
-    if (!opts.projectPlatforms || !TrivyService.getInstance().isTrivyAvailable()) return unread;
-    const policy = DatabaseService.getInstance().getMatchingPolicy(nodeId, stackName, FleetSyncService.getSelfIdentity());
-    if (!policy?.enabled || !policy.block_on_deploy) return unread;
+    if (!opts.projectPlatforms || !judgesImages(nodeId, stackName)) return unread;
     const read = opts.projectPlatforms();
     const project = await read.catch(() => null);
     if (!project) {

@@ -121,7 +121,12 @@ async function checkHeldImagesPresent(
   }
 }
 
-/** Asks what the restore itself asks, so readiness and rollback cannot disagree. */
+/**
+ * Asks what the restore itself asks about the images its point captured, so
+ * readiness and rollback cannot disagree on them. A service that only the
+ * decrypted copy of an encrypted stack starts is judged by the restore alone:
+ * a readiness read decrypts nothing.
+ */
 async function checkSecurityPostureBlocked(
   row: StackUpdateRecoveryGenerationRow,
   held: HeldImagesParse,
