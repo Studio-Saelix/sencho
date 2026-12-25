@@ -737,6 +737,23 @@ describe('the output of Docker Compose for a Git project', () => {
         expect(recorded(stackName)?.split(',')).toContain(input);
     });
 
+    it.each<[string, string, string, object]>([
+        ['build folder', 'build', building('shared/app'), { build: { context: 'DIR/shared/app', dockerfile: 'Dockerfile' } }],
+        ['Dockerfile', 'build', building('{ context: ., dockerfile: shared/Dockerfile }'), { build: { context: 'DIR', dockerfile: 'shared/Dockerfile' } }],
+        ['seccomp profile', 'seccomp', `${WEB}    security_opt: [ "seccomp:shared/profile.json" ]\n`, { security_opt: ['seccomp:shared/profile.json'] }],
+    ])('leaves out the output of a deploy with a %s behind a link that leads out of the stack folder', async (_name, input, content, service) => {
+        const { stackName } = await applied(WEB);
+        const dir = stackDir(stackName);
+        await fsp.writeFile(path.join(dir, 'compose.yaml'), content);
+        await fsp.writeFile(path.join(dir, 'model.json'), JSON.stringify({ name: 'p', services: { web: { image: 'nginx', ...service } } }).replaceAll('DIR', dir));
+        await fsp.symlink(path.join(tmpDir, 'beside'), path.join(dir, 'shared'));
+        expect(await messages.namesQuotableFile(stackName, nodeId)).toBe(true);
+        const deploy = await call('post', stackName, 'deploy');
+        expect(deploy.text).toContain(messages.RUN_INPUT_FAILURE);
+        expect(deploy.text + kept()).not.toContain(RUN_TEXT);
+        expect(recorded(stackName)?.split(',')).toContain(input);
+    });
+
     it.each(['not a model', '[]', '{"name":"p"}', '{"services":[]}'])('takes everything as named when Compose accepts a project whose model cannot be read: %s', async (answer) => {
         const { stackName } = await applied(WEB);
         for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), answer);

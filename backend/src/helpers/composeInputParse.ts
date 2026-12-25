@@ -146,6 +146,8 @@ export interface ParseOptions {
      * Unset also applies the shape rules of a Git source (composeFileShape.ts).
      */
     reportUnenumerable?: boolean;
+    /** Whether a path of the stack folder stays in it once links are followed. Unset takes every path as written. */
+    keeps?: (stackPath: string) => boolean;
 }
 
 /** An include or extends target that is reported but not read. */
@@ -165,6 +167,8 @@ interface ComposeRefs {
     walkStopped: boolean;
     /** What the project opens outside itself only while Compose runs a command. */
     runInputs: Set<RunInput>;
+    /** `keeps` of the options. */
+    keeps: (stackPath: string) => boolean;
     /** The runtime base of the main project, for paths that Compose never resolves from an included file. */
     mainProjectBase: string | null;
     /** The build folders and Dockerfiles of each service, across all files. */
@@ -822,13 +826,16 @@ export function placeInStack(text: string, base: string | null = null, roots: re
 function noteBuildInputs(build: Record<string, unknown>, service: string, refs: ComposeRefs, ctx: FileContext): void {
     const context = placeInStack(asString(build.context) ?? '.', ctx.runtimeProjectBase);
     const merged = [build, ...mergeSourceMaps(build['<<'])];
-    if (context === null || !merged.every(namesNoOtherBuildInput)) refs.runInputs.add('build');
+    if (context === null || !refs.keeps(context) || !merged.every(namesNoOtherBuildInput)) refs.runInputs.add('build');
 
     const paths = refs.buildPaths.get(service) ?? { contexts: new Set(), dockerfiles: new Set() };
     refs.buildPaths.set(service, paths);
     paths.contexts.add(context ?? '');
     const dockerfile = asString(build.dockerfile);
-    if (dockerfile !== undefined) paths.dockerfiles.add(dockerfile);
+    if (dockerfile === undefined) return;
+    paths.dockerfiles.add(dockerfile);
+    const place = placeInStack(dockerfile, context);
+    if (place !== null && !refs.keeps(place)) refs.runInputs.add('build');
 }
 
 /**
@@ -952,7 +959,10 @@ function walkService(serviceName: string, service: unknown, fromFile: string, re
     collectBindMounts(record.volumes, fromFile, refs, ctx);
     if (record.extends !== undefined) refs.hasExtends = true;
     // Compose reads the path of a profile from the main project directory, also when an included or extended file names it.
-    const isInside = (profile: string): boolean => placeInStack(profile, refs.mainProjectBase) !== null;
+    const isInside = (profile: string): boolean => {
+        const place = placeInStack(profile, refs.mainProjectBase);
+        return place !== null && refs.keeps(place);
+    };
     const definitions = [record, ...mergeSourceMaps(record['<<'])];
     if (definitions.some((source) => namesOutsideProfile(source.security_opt, isInside))) refs.runInputs.add('seccomp');
     if (record.provider !== undefined && record.provider !== null) {
@@ -1365,11 +1375,14 @@ function readAndRecurse(
     );
 }
 
+/** `fromFile` of the project's own .env, which no Compose file declares. */
+export const PROJECT_DECLARATION = '<project>';
+
 export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
 ): ParsedDeclaredInputs {
-    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false, readHooks: new WeakSet() };
+    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), keeps: opts.keeps ?? (() => true), mainProjectBase: opts.projectRoot ?? null, buildPaths: new Map(), hasExtends: false, readHooks: new WeakSet() };
     const visited = new Set<string>();
     const stack = new Set<string>();
     // Merged (-f) files share the TOP project's bases: the context dir, or
@@ -1399,7 +1412,7 @@ export function parseDeclaredInputs(
     // substitution). Always declared; classification decides managed vs absent.
     const interpRoot = opts.projectRoot ?? '';
     const interpPath = interpRoot ? `${interpRoot}/.env` : '.env';
-    emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', '<project>', 'project-root');
+    emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', PROJECT_DECLARATION, 'project-root');
 
     if (hasOutsideDockerfile(refs)) refs.runInputs.add('build');
     return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors, runInputs: [...refs.runInputs] };

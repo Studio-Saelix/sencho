@@ -1,71 +1,16 @@
 /**
  * Proves per-source CA bundles work without the process-wide NODE_EXTRA_CA_CERTS bridge.
  */
-import { spawn } from 'child_process';
 import { promises as fs, readFileSync } from 'fs';
-import https from 'https';
 import os from 'os';
 import path from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { nativeGitTransport } from '../services/git/nativeGitTransport';
-import { buildBareRepo } from './__helpers__/gitFixture';
+import { buildBareRepo, serveRepo } from './__helpers__/gitFixture';
 import { requireGitBinary } from './__helpers__/externalDeps';
 
 const FIXTURES_DIR = path.resolve(__dirname, '..', '..', '..', 'e2e', 'fixtures');
 const CA_PEM = readFileSync(path.join(FIXTURES_DIR, 'git-ca.pem'), 'utf8');
-
-function serveRepo(bareDir: string): Promise<{ url: string; close: () => void }> {
-    return new Promise((resolve, reject) => {
-        const server = https.createServer(
-            {
-                cert: readFileSync(path.join(FIXTURES_DIR, 'git-server.pem')),
-                key: readFileSync(path.join(FIXTURES_DIR, 'git-server.key')),
-            },
-            (req, res) => {
-                const url = req.url ?? '/';
-                if (!url.startsWith('/repo.git/')) {
-                    res.statusCode = 404;
-                    res.end('unknown repo');
-                    return;
-                }
-                const pathname = url.slice('/repo.git'.length).split('?')[0];
-                if (pathname === '/info/refs' && (req.method === 'GET' || req.method === 'POST')) {
-                    const ps = spawn('git', ['upload-pack', '--stateless-rpc', '--advertise-refs', bareDir]);
-                    let out = Buffer.alloc(0);
-                    ps.stdout.on('data', (d: Buffer) => { out = Buffer.concat([out, d]); });
-                    ps.on('close', (code) => {
-                        if (code !== 0) {
-                            res.statusCode = 500;
-                            res.end('git upload-pack failed');
-                            return;
-                        }
-                        res.setHeader('content-type', 'application/x-git-upload-pack-advertisement');
-                        res.end(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), out]));
-                    });
-                    return;
-                }
-                if (pathname === '/git-upload-pack' && req.method === 'POST') {
-                    const ps = spawn('git', ['upload-pack', '--stateless-rpc', bareDir]);
-                    res.setHeader('content-type', 'application/x-git-upload-pack-result');
-                    ps.stdout.pipe(res);
-                    req.pipe(ps.stdin);
-                    return;
-                }
-                res.statusCode = 404;
-                res.end('unsupported');
-            },
-        );
-        server.on('error', reject);
-        server.listen(0, '127.0.0.1', () => {
-            const address = server.address();
-            if (address === null || typeof address === 'string') {
-                reject(new Error('server did not bind'));
-                return;
-            }
-            resolve({ url: `https://127.0.0.1:${address.port}/repo.git`, close: () => server.close() });
-        });
-    });
-}
 
 describe.skipIf(!requireGitBinary())('per-source private CA transport (real git)', () => {
     let repoUrl: string;
