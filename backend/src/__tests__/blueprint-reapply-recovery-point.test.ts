@@ -2371,9 +2371,10 @@ describe('a version is only named when Compose was given its file', () => {
 
   it('goes by the current point when the clock was set back before it was taken', async () => {
     await applies(apply, 'B', 'A');
-    await applies(apply, 'C', 'B');
+    await stopsBeforeUp(() => apply('C', 'B'));
     db.getDb().prepare('UPDATE stack_update_recovery_generations SET created_at = 1 WHERE id = ?').run(current()!.id);
-    await applies(apply, 'D', 'C');
+    await byLabel();
+    await applies(apply, 'D', 'B');
     expect(await ask('C')).toBe('200 C running');
   });
 
