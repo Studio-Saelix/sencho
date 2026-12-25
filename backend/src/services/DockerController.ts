@@ -4584,15 +4584,8 @@ class DockerController {
     absDirToStack: Map<string, string>,
   ): { stack: string | null; contradiction: boolean } {
     const workingDir = labels['com.docker.compose.project.working_dir'];
-    const pathLabels: string[] = [];
-    if (workingDir) pathLabels.push(workingDir);
-    const configFiles = labels['com.docker.compose.project.config_files'];
-    if (configFiles) {
-      for (const file of configFiles.split(',')) {
-        const trimmed = file.trim();
-        if (trimmed) pathLabels.push(trimmed);
-      }
-    }
+    const pathLabels = DockerController.recordedConfigFiles(labels);
+    if (workingDir) pathLabels.unshift(workingDir);
 
     let pathStack: string | null = null;
     for (const label of pathLabels) {
@@ -5498,12 +5491,48 @@ class DockerController {
   /** The Compose files a container records, in order, as absolute paths. */
   private static composeConfigFiles(labels: Record<string, string>): string[] {
     const workingDir = labels['com.docker.compose.project.working_dir'];
-    return (labels['com.docker.compose.project.config_files'] ?? '')
-      .split(',')
-      .map((file) => file.trim())
-      .filter(Boolean)
+    return DockerController.recordedConfigFiles(labels)
       .map((file) => DockerController.resolvePathLabel(file, workingDir))
       .filter((file): file is string => file !== null);
+  }
+
+  /**
+   * The Compose files a container records, in order, exactly as written. Every
+   * check here reads the label through this: Compose joins the paths with
+   * commas and escapes nothing, so a comma, or a space at either end, can be
+   * part of a name.
+   */
+  private static recordedConfigFiles(labels: Record<string, string>): string[] {
+    const label = labels['com.docker.compose.project.config_files'] ?? '';
+    const workingDir = labels['com.docker.compose.project.working_dir'];
+    const files: string[] = [];
+    let start = 0;
+    for (let comma = label.indexOf(','); comma !== -1; comma = label.indexOf(',', comma + 1)) {
+      if (!DockerController.commaEndsConfigFile(label, start, comma, workingDir)) continue;
+      files.push(label.slice(start, comma));
+      start = comma + 1;
+    }
+    files.push(label.slice(start));
+    return files.filter(Boolean);
+  }
+
+  /**
+   * Whether the comma ends the file name that begins at `start`, or is part of
+   * it. Compose writes absolute paths, so after one only a comma before another
+   * absolute path can end it. Compose v1 also wrote relative names, which any
+   * comma can end.
+   *
+   * Such a comma can still be in a folder name (`<stack>/a,/b/compose.yaml`).
+   * Ending the name there would turn another project's folder into a file of the
+   * stack, so it counts as part of the name when the project folder the
+   * container records contains it, or when the path with the comma is on disk.
+   */
+  private static commaEndsConfigFile(label: string, start: number, comma: number, workingDir: string | undefined): boolean {
+    if (path.isAbsolute(label.slice(start, comma)) && !path.isAbsolute(label.slice(comma + 1))) return false;
+    if (workingDir && comma < start + workingDir.length && label.startsWith(workingDir + path.sep, start)) return false;
+    const partEnd = label.indexOf(path.sep, comma);
+    const withComma = DockerController.resolvePathLabel(label.slice(start, partEnd === -1 ? undefined : partEnd), workingDir);
+    return withComma === null || DockerController.realPathOrNull(withComma) === null;
   }
 
   /**
@@ -5604,7 +5633,7 @@ class DockerController {
     const workingDir = labels['com.docker.compose.project.working_dir'];
     if (workingDir && underStack(workingDir)) return true;
 
-    const firstFile = labels['com.docker.compose.project.config_files']?.split(',')[0]?.trim();
+    const [firstFile] = DockerController.composeConfigFiles(labels);
     return firstFile ? underStack(firstFile) : false;
   }
 

@@ -793,6 +793,62 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(readData(stack)).toBe('theirs');
   });
 
+  // Compose lists a container's files with commas between them and escapes none.
+  it.each([
+    ['ext,db', 'its own folder'], ['ext,db', 'the stack folder'],
+    ['ext,/db', 'its own folder'], ['ext,/db', 'the stack folder'],
+  ])('leaves a project alone that lives in the folder %s of the stack folder and runs with %s as project directory', async (folder, projectDir) => {
+    const stack = newProject('claimcomma');
+    const stackDir = path.join(composeDir, stack);
+    const nested = path.join(stackDir, folder);
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), compose('mine'));
+    fs.writeFileSync(path.join(nested, 'compose.yaml'), compose('theirs').replace('  web:', '  db:'));
+    docker('compose', '--project-directory', projectDir === 'its own folder' ? nested : stackDir,
+      '-f', path.join(nested, 'compose.yaml'), '-p', stack, 'up', '-d');
+    const theirs = only(stack);
+    writeData(theirs, 'theirs');
+
+    await expectRefused(stack, /a running container \(.+-db-1\) from another folder/);
+    for (const url of ['update', 'down']) expect((await call('post', `${stack}/${url}`)).status, url).toBe(409);
+    expect(only(stack)).toBe(theirs);
+    expect(docker('inspect', '-f', '{{.State.Running}}', theirs)).toBe('true');
+    expect(readData(stack)).toBe('theirs');
+  });
+
+  it.each([
+    ['in the name of its Compose file', '', 'sub/a,b.yaml'],
+    ['in the name of a folder above it', 'a,b/stacks', null],
+    ['at the end of the name of a folder above it', 'a,/stacks', null],
+    ['in the name of a folder above it, and a selected file', 'a,b/stacks', 'sub/a.yaml'],
+  ])('acts on its own containers with a comma %s', async (_label, above, selected) => {
+    const stack = newProject('claimcommaown');
+    const base = path.join(composeDir, above);
+    const stackDir = path.join(base, stack);
+    fs.mkdirSync(path.join(stackDir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), withSide(compose('plain')));
+    if (selected) {
+      fs.writeFileSync(path.join(stackDir, selected), `name: ${stack}\n${withSide(compose('selected'))}`);
+      fs.writeFileSync(path.join(stackDir, '.env'), `COMPOSE_FILE=${selected}\n`);
+    }
+    const before = DatabaseService.getInstance().getNode(nodeId)!.compose_dir;
+    DatabaseService.getInstance().updateNode(nodeId, { compose_dir: base });
+    try {
+      for (const action of ['deploy', 'deploy', 'update', 'services/web/update', 'stop', 'down', 'deploy']) {
+        const res = await call('post', `${stack}/${action}`);
+        expect(res.status, `${action}: ${JSON.stringify(res.body)}`).toBe(200);
+      }
+      expect(ids(stack).map((id) => docker('inspect', '-f', '{{.Config.Env}}', id)).join()).toContain(`VALUE=${selected ? 'selected' : 'plain'}`);
+      const deleted = await call('delete', `${stack}?pruneVolumes=true`);
+      expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+      expect(ids(stack)).toEqual([]);
+      expect(volumeExists(stack)).toBe(false);
+    } finally {
+      DatabaseService.getInstance().updateNode(nodeId, { compose_dir: before });
+      if (above) fs.rmSync(path.join(composeDir, above.split('/')[0]), { recursive: true, force: true });
+    }
+  });
+
   it('keeps a stack\'s containers its own when COMPOSE_FILE moves to another folder in it', async () => {
     const stack = newProject('claimselect');
     const stackDir = path.join(composeDir, stack);

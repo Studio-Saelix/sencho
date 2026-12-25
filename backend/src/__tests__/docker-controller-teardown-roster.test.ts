@@ -229,6 +229,64 @@ describe('DockerController - what a stack is deployed from', () => {
     }
   });
 
+  describe('with a comma or a space in the paths Compose records', () => {
+    const everyAction = async (one: ReturnType<typeof container>, safe: boolean, name: string) => {
+      mockDocker.listContainers.mockResolvedValue([one]);
+      for (const [action, answer] of Object.entries(await answers())) expect(answer, `${name} ${action}`).toMatchObject({ safe });
+    };
+
+    it.each(['a,b', 'a,', ',a', 'a, b '])('lets a stack act on its containers when a folder above it is named "%s"', async (above) => {
+      composeDirRef.current = path.join(composeDirRef.current, above, 'compose');
+      await write('copy', 'compose.yaml', COPY);
+      await write('copy', 'nested/compose.yaml', COPY);
+      const file = at('compose.yaml');
+      await everyAction(container(at(), file), true, 'plain');
+      await everyAction(container(at(), `${file},${at('override.yaml')}`), true, 'override');
+      await everyAction(container(at(), `${file},/srv/data/override.yaml`), true, 'override elsewhere');
+      await everyAction(container('/srv/project-dir', file), true, 'project directory elsewhere');
+      await everyAction(container(at('nested'), at('nested', 'compose.yaml')), false, 'nested project');
+
+      await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+      await everyAction(container(at('nested'), at('nested', 'compose.yaml')), true, 'selected');
+
+      mockDocker.listContainers.mockResolvedValue([container('/srv/project-dir', file)]);
+      expect(await DockerController.getInstance(1).listContainersBoundToStackDir('copy')).toHaveLength(1);
+    });
+
+    it('counts a selected file with a comma in its name, and no other', async () => {
+      await write('copy', '.env', 'COMPOSE_FILE=nested/a,b.yaml\n');
+      await write('copy', 'nested/a,b.yaml', COPY);
+      await everyAction(container(at('nested'), at('nested', 'a,b.yaml')), true, 'selected');
+      await everyAction(container(at('nested'), `${at('nested', 'a,b.yaml')},${at('nested', 'c.yaml')}`), true, 'selected with another');
+      for (const other of ['a', 'a,c.yaml', 'a,b.yaml ']) await everyAction(container(at('nested'), at('nested', other)), false, other);
+    });
+
+    it.each([
+      ['ext,db', true], ['ext,db', false], ['ext,/db', true], ['ext,/db', false], ['ext,-', false],
+    ])('refuses a project in the folder %s of the stack folder (on disk: %s)', async (folder, onDisk) => {
+      if (onDisk) await write('copy', `${folder}/compose.yaml`, COPY);
+      const file = `${at()}/${folder}/compose.yaml`;
+      await everyAction(container(`${at()}/${folder}`, file), false, 'own project directory');
+      await everyAction(container(`${at()}/${folder}`, `${file},${at()}/${folder}/more.yaml`), false, 'two files');
+      if (!onDisk && folder === 'ext,/db') return;
+      await everyAction(container(at(), file), false, 'the stack folder as project directory');
+      await everyAction(container('/srv/project-dir', file), false, 'project directory elsewhere');
+    });
+
+    it('reads the relative names of Compose v1', async () => {
+      for (const files of ['docker-compose.yml', 'docker-compose.yml,docker-compose.override.yml', 'docker-compose.yml,nested/more.yml', 'docker-compose.yml,/srv/data/more.yml']) {
+        await everyAction(container(at(), files), true, files);
+      }
+      await write('copy', 'ext,db/docker-compose.yml', COPY);
+      await everyAction(container(at(), 'ext,db/docker-compose.yml'), false, 'a project in a folder with a comma');
+    });
+
+    it('does not take a file for the selected one that differs by a space', async () => {
+      await write('copy', '.env', 'COMPOSE_FILE=nested/compose.yaml\n');
+      await everyAction(container(at('nested'), at('nested', 'compose.yaml ')), false, 'space at the end');
+    });
+  });
+
   it('records no file for a stack deployed from its own folder', async () => {
     await DockerController.getInstance(1).recordStackComposeFile('copy');
     await write('copy', '.env', 'COMPOSE_FILE=compose.yaml\n');
