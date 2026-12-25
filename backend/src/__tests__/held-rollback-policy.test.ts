@@ -712,7 +712,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     it('keeps it when the deploy was refused before it started anything', async () => {
       const { outcome, row } = await crashOver(PASSING, undefined, null, { note, refusedBeforeStart: true });
       expect(outcome.error).not.toContain('automatic rollback');
-      expect(row?.last_error).toBe(`${outcome.error}\n${note}`);
+      expect(row?.last_error).toBe(`${outcome.error}\nEarlier: ${note}`);
     });
 
     it('replaces it when the rollback of this deploy fails too', async () => {

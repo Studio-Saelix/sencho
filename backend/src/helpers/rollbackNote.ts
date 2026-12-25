@@ -22,7 +22,9 @@ import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
 const NOTE_START = 'The automatic rollback failed';
 /** For a restore that may have worked: its answer or the record of it was lost. */
 export const UNCONFIRMED_ROLLBACK_NOTE = 'Sencho could not confirm the automatic rollback.';
-const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${NOTE_START}[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
+/** Stands before a note that is older than the text above it. */
+const EARLIER = 'Earlier: ';
+const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:${NOTE_START}[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
 
 const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
   [DOCKER_ENDPOINT_PROTECTED_CODE, 'the check that protects the Docker connection of this node refused it'],
@@ -101,6 +103,11 @@ export function rollbackErrorNote(error: unknown): string {
   );
 }
 
+/** The note `text` ends with. */
+export function rollbackNoteIn(text: string | null | undefined): string | null {
+  return text?.match(NOTE_LINE)?.[0].trim() ?? null;
+}
+
 export function withoutRollbackNote(text: string | null): string | null {
   return text?.replace(NOTE_LINE, '') || null;
 }
@@ -110,9 +117,14 @@ export function withRollbackNote(text: string | null, note: string): string {
   return rest ? `${rest}\n${note}` : note;
 }
 
-/** `text` with the note `previous` ends with, unless `text` has one of its own. */
+/**
+ * `text` with the note `previous` ends with, unless `text` has one of its own.
+ * Under a newer text it says that it is the earlier one, or it would read as
+ * part of a failure whose own rollback may have worked.
+ */
 export function keepRollbackNote(text: string | null, previous: string | null | undefined): string | null {
-  if (text && NOTE_LINE.test(text)) return text;
-  const note = previous?.match(NOTE_LINE)?.[0].trim();
-  return note ? withRollbackNote(text, note) : text;
+  if (rollbackNoteIn(text)) return text;
+  const note = rollbackNoteIn(previous)?.replace(EARLIER, '');
+  if (!note) return text;
+  return withRollbackNote(text, text ? `${EARLIER}${note}` : note);
 }

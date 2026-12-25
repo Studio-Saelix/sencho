@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { describePolicyBlock } from '../helpers/policyGate';
 import {
-  UNCONFIRMED_ROLLBACK_NOTE, rollbackErrorNote, rollbackNote, withRollbackNote, withoutRollbackNote,
+  UNCONFIRMED_ROLLBACK_NOTE, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
 } from '../helpers/rollbackNote';
 import { decideEvidenceGate } from '../services/securityEvidence';
 import type { ScanPolicy } from '../services/DatabaseService';
@@ -92,5 +92,18 @@ describe('the note about a failed automatic rollback', () => {
     }
     expect(withoutRollbackNote(text)).toBe(crash);
     expect(withoutRollbackNote(null)).toBeNull();
+  });
+
+  it('says that it is the earlier one under a newer failure, once, and not after that failure is gone', () => {
+    const note = rollbackNote({ code: 'STACK_BUSY' }, true);
+    const first = keepRollbackNote('port in use', `crash\n${note}`);
+    expect(first).toBe(`port in use\nEarlier: ${note}`);
+    const second = keepRollbackNote('node busy', first);
+    expect(second).toBe(`node busy\nEarlier: ${note}`);
+    expect(rollbackNoteIn(second)).toBe(`Earlier: ${note}`);
+    expect(withoutRollbackNote(second)).toBe('node busy');
+    expect(keepRollbackNote(null, second)).toBe(note);
+    expect(withRollbackNote(second, UNCONFIRMED_ROLLBACK_NOTE)).toBe(`node busy\n${UNCONFIRMED_ROLLBACK_NOTE}`);
+    expect(rollbackNoteIn('port in use')).toBeNull();
   });
 });

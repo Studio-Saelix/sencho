@@ -38,6 +38,7 @@ import {
     commitBlueprintUpdate,
 } from '../services/gitops/blueprintProducers';
 import { projectBlueprintRevision, projectCommittedRevision } from '../helpers/gitopsResponse';
+import { rollbackNoteIn, withoutRollbackNote } from '../helpers/rollbackNote';
 import { rollbackCandidatesForApplication } from '../services/gitops/rolloutRecovery';
 import { isValidStackName } from '../utils/validation';
 import { parseIntParam } from '../utils/parseIntParam';
@@ -283,7 +284,13 @@ function summarizeBlueprint(blueprintId: number) {
         blueprint,
         // `awaitingApply`: running since before deployments were confirmed, so
         // only partly checked, and never repaired, until the next Apply.
-        deployments: deployments.map((dep) => ({ ...dep, awaitingApply: kept.has(dep.node_id) })),
+        // `rollbackNote`: apart from the error, because it can be older than it.
+        deployments: deployments.map((dep) => ({
+            ...dep,
+            last_error: withoutRollbackNote(dep.last_error),
+            rollbackNote: rollbackNoteIn(dep.last_error),
+            awaitingApply: kept.has(dep.node_id),
+        })),
         statusCounts: counts,
         effectiveApproval: auth?.effectiveApproval ?? 'pending',
         unauthorizedActions: auth?.unauthorizedActions ?? [],

@@ -81,6 +81,8 @@ export interface BlueprintDeployment {
     last_drift_at: number | null;
     drift_summary: string | null;
     last_error: string | null;
+    /** What an automatic rollback that failed left to say. It can be older than `last_error` and `drift_summary`. */
+    rollbackNote?: string | null;
     /**
      * No deploy has been confirmed on this node, so the image cannot be compared
      * and nothing is repaired there until the next Apply. Absent from an older backend.

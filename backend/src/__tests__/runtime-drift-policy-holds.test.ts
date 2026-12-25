@@ -1791,7 +1791,7 @@ describe('the note about a failed automatic rollback outlives the drift around i
     health('not_running');
     await tick(blueprint, node);
     await tick(blueprint, node);
-    expect(row()).toMatchObject({ status: 'drifted', last_error: `the node is busy\n${NOTE}` });
+    expect(row()).toMatchObject({ status: 'drifted', last_error: `the node is busy\nEarlier: ${NOTE}` });
     expect(alert.mock.calls.map((call) => call[2])).toEqual([expect.stringMatching(/failed: the node is busy$/)]);
     health('running');
     await tick(blueprint, node);
@@ -1815,7 +1815,7 @@ describe('the note about a failed automatic rollback outlives the drift around i
     vi.spyOn(BlueprintService.getInstance(), 'applyLocalUnderLock').mockRejectedValue(new Error('port is already allocated'));
     health('not_running');
     await tick(blueprint, node);
-    expect(row()).toMatchObject({ status: 'failed', last_error: `port is already allocated\n${NOTE}` });
+    expect(row()).toMatchObject({ status: 'failed', last_error: `port is already allocated\nEarlier: ${NOTE}` });
     expect(alert.mock.calls.map((call) => call[2])).toEqual([expect.stringMatching(/failed: port is already allocated$/)]);
   });
 

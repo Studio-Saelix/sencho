@@ -198,7 +198,7 @@ A Git-managed Blueprint shows its GitOps status block instead, withholds **Apply
   <img src="/images/blueprint-model/detail-sheet.png" alt="Blueprint detail sheet showing header, action bar, status, and deployment table" />
 </Frame>
 
-The deployment table lists every node currently in the blueprint's resolved selector set. Each row carries the node name, the deployment status, the last-activity timestamp, a notes column (drift summary or the last error message), and the action available for that row.
+The deployment table lists every node currently in the blueprint's resolved selector set. Each row carries the node name, the deployment status, the last-activity timestamp, a notes column (why the row reads as it does: the last error message, the drift, or why Sencho is waiting; on a Git-managed Blueprint, a failed automatic rollback is a second line below it), and the action available for that row.
 
 Possible status values:
 
