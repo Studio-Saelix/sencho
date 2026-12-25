@@ -131,12 +131,12 @@ function splitComposeEnvFileList(value: string): string[] {
 /**
  * `COMPOSE_FILE` is a chain whose separator is `COMPOSE_PATH_SEPARATOR` or the
  * OS path delimiter, not a comma. It is read from the same environment the
- * project name is, so a separator the stack `.env` supplies applies.
+ * project name is, so a separator the stack `.env` supplies applies. Compose
+ * takes each name as written, so a space at either end is part of it.
  */
 function splitComposeFileList(value: string, separator: string | undefined): string[] {
   return value
     .split(separator === undefined || separator === '' ? path.delimiter : separator)
-    .map((entry) => entry.trim())
     .filter(Boolean);
 }
 
@@ -247,6 +247,41 @@ async function readRelocatedProjectEnv(env: ComposeEnvFiles, projectDir: string)
   }
 }
 
+/** The files a `COMPOSE_FILE` setting selects, or none when it is not set. */
+function selectedComposeFiles(env: ComposeEnvFiles, projectDir: string): string[] {
+  const configured = env.lookup('COMPOSE_FILE');
+  if (!configured) return [];
+  return splitComposeFileList(configured, env.lookup('COMPOSE_PATH_SEPARATOR'))
+    .map((file) => path.resolve(projectDir, file));
+}
+
+/**
+ * The first file a stack's `COMPOSE_FILE` setting selects, or null when it has
+ * none or cannot be read. Its folder is the project directory Compose records on
+ * the containers. A Git source with several files names them itself, and its
+ * first one is always in the stack folder.
+ */
+export async function readSelectedComposeFile(
+  stackName: string,
+  nodeId: number,
+  baseDirOverride: string,
+): Promise<string | null> {
+  const baseDir = path.resolve(baseDirOverride);
+  const stackDir = path.resolve(baseDir, stackName);
+  // Canonical js/path-injection barrier inline with the realpath sink.
+  if (!stackDir.startsWith(baseDir + path.sep)) return null;
+  try {
+    if (flagValue(authoredComposeFileArgs(stackName, nodeId), ['-f', '--file']) !== null) return null;
+    const projectDir = await fs.realpath(stackDir);
+    const envFiles = flagValues(await authoredComposeEnvFileArgs(stackName, nodeId), ['--env-file']);
+    const { env, unknown } = await readProjectEnv(projectDir, envFiles);
+    return unknown ? null : selectedComposeFiles(env, projectDir)[0] ?? null;
+  } catch {
+    // Unread means no file is counted as the stack's, the safe answer.
+    return null;
+  }
+}
+
 /**
  * Resolve the effective project name of a stack. Every input is the one
  * Compose itself would receive: the authored file set and project pin, the
@@ -280,7 +315,16 @@ export async function readComposeProjectIdentity(
     }
     const projectDirFlag = flagValue(fileArgs, ['--project-directory']);
     explicitProjectDir = projectDirFlag !== null;
-    projectDir = path.resolve(projectDirFlag ?? stackDir);
+    // Compose runs in the stack folder and reads its own working directory with
+    // links followed, so a folder that is a link gives the name of its target. A
+    // `--project-directory` keeps the name it is given.
+    if (projectDirFlag !== null) {
+      projectDir = path.resolve(projectDirFlag);
+    } else {
+      // Canonical js/path-injection barrier inline with the realpath sink.
+      if (!stackDir.startsWith(baseDir + path.sep)) return { project: null, unknown: true };
+      projectDir = await fs.realpath(stackDir).catch(() => stackDir);
+    }
     authoredFiles = flagValues(fileArgs, ['-f', '--file']).map((file) => path.resolve(projectDir, file));
   } catch {
     return { project: null, unknown: true };
@@ -299,13 +343,7 @@ export async function readComposeProjectIdentity(
   const { env } = projectEnv;
   if (projectEnv.unknown) return { project: null, unknown: true };
 
-  if (authoredFiles.length === 0) {
-    const configuredComposeFiles = env.lookup('COMPOSE_FILE');
-    if (configuredComposeFiles) {
-      authoredFiles = splitComposeFileList(configuredComposeFiles, env.lookup('COMPOSE_PATH_SEPARATOR'))
-        .map((file) => path.resolve(projectDir, file));
-    }
-  }
+  if (authoredFiles.length === 0) authoredFiles = selectedComposeFiles(env, projectDir);
   const explicitFiles = authoredFiles.length > 0;
   if (authoredFiles.length === 0) {
     const discovered = await discoverAuthoredFiles(projectDir);

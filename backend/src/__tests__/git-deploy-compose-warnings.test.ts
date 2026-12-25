@@ -14,6 +14,7 @@ import { inspect } from 'util';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { generationFixture } from './helpers/gitopsFixtures';
 import { signTestSession } from './helpers/sessionToken';
 import { cleanupTestDb, setupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 
@@ -67,6 +68,15 @@ name=${OTHER_NAME}
 [ $reads = yes ] && name=${NAME}
 [ $warn = yes ] && [ ! -e "$bin/says" ] && echo "level=warning msg=\\"The \\\\\\"$name\\\\\\" variable is not set. Defaulting to a blank string.\\"" >&2
 case " $* " in *" pull "*|*" ps "*|*" down "*) [ -e "$bin/pulls" ] && exit 0 ;; esac
+# The step of a deploy that only fetches and builds. Compose stops it at the volume that its last file names.
+case " $* " in
+  *" --no-start "*) if [ -e "$bin/stops" ]; then
+    echo "#1 RUN cat ${RUN_TEXT}"; [ -e "$bin/says" ] && cat "$bin/says" >&2
+    grep -qs clean "$bin/stops" && exit 0
+    for arg; do case "$arg" in *image-step.json) volume=$(grep -o 'sencho-image-step-[0-9a-f-]*' "$arg" | head -1) ;; esac; done
+    echo "external volume \\"$volume\\" not found" >&2; exit 1
+  fi ;;
+esac
 # These are opened by the command itself, so a check accepts the project. A start without a build quotes the image.
 if grep -qsE 'build:|seccomp|include:|extends:' compose.yaml || [ -e "$bin/kept" ]; then
   case " $* " in
@@ -193,7 +203,7 @@ describe('the output of Docker Compose for a Git project', () => {
         return { stackName, result };
     }
 
-    async function blueprintOutcome(compose: string): Promise<unknown> {
+    async function blueprintOutcome(compose: string, application: { applicationId?: string } = { applicationId: 'app' }): Promise<unknown> {
         const service = BlueprintService.getInstance();
         const db = DatabaseService.getInstance();
         const blueprint = db.createBlueprint({
@@ -202,7 +212,7 @@ describe('the output of Docker Compose for a Git project', () => {
         });
         const outcome = await service.deployAuthorizedMaterialization({
             blueprint, node: db.getNode(nodeId)!, composeContent: compose, auditPath: '/api/blueprints/test/rollout',
-            marker: { blueprintId: blueprint.id, revision: 1, lastApplied: 1 },
+            marker: { blueprintId: blueprint.id, revision: 1, lastApplied: 1, ...application },
         });
         expect(db.getDeployment(blueprint.id, nodeId)?.last_error).toBeTruthy();
         return outcome;
@@ -280,7 +290,7 @@ describe('the output of Docker Compose for a Git project', () => {
 
     it('leaves warnings out when a failed rollout brings back the project before it', async () => {
         const { stackName } = await earlierRollout();
-        const remote = await applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true });
+        const remote = await withFlag('stops', '', () => applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true }));
         expect(remote.body.error).toContain(REASON);
         expect(logged.join('\n')).toContain('Compensation failed');
         expect(kept()).not.toContain(NAME);
@@ -509,6 +519,21 @@ describe('the output of Docker Compose for a Git project', () => {
         });
     });
 
+    it('leaves out the output of the step that builds before the containers are replaced, and goes on to replace them', async () => {
+        const { stackName } = await applied(HOST_BUILD);
+        const { ws, text } = progress();
+        const argvFile = path.join(tmpDir, 'bin', 'argv');
+        const before = (await fsp.readFile(argvFile, 'utf8')).length;
+        await withFlag('stops', '', () => withFlag('succeeds', '', () => ComposeService.getInstance(nodeId).deployStack(stackName, ws)));
+        const ups = (await fsp.readFile(argvFile, 'utf8')).slice(before).split('\n').filter((line) => / up /.test(line));
+        expect(ups).toHaveLength(2);
+        expect(ups[0]).toContain('--no-start --no-recreate');
+        expect(ups[1]).toContain('--pull never --no-build');
+        expect(text()).toContain(messages.LEFT_OUT_STREAM['run-input']);
+        expect(text() + kept()).not.toContain(RUN_TEXT);
+        expect(text() + kept()).not.toContain('sencho-image-step');
+    });
+
     it('leaves out the output of a build when a stack is created with a deploy, updated, or rolled out', async () => {
         commit(HOST_BUILD);
         const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
@@ -535,7 +560,7 @@ describe('the output of Docker Compose for a Git project', () => {
     it('leaves out the output of a build when a failed rollout brings back the project before it', async () => {
         const { stackName, dir } = await earlierRollout();
         await fsp.writeFile(path.join(dir, 'compose.yaml'), HOST_BUILD);
-        const remote = await applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true });
+        const remote = await withFlag('stops', '', () => applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true }));
         expect(remote.body.error).toContain(messages.RUN_INPUT_FAILURE);
         expect(logged.join('\n')).toContain('Compensation failed');
         expect(kept()).not.toContain(RUN_TEXT);
@@ -801,6 +826,19 @@ describe('the output of Docker Compose for a Git project', () => {
             expect(await ran(before)).toEqual([]);
         });
 
+        it('removes no confirmed container when it refuses a take down', async () => {
+            const { stackName } = await applied(WEB);
+            for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), MODEL);
+            const { default: DockerController } = await import('../services/DockerController');
+            const id = 'a'.repeat(64);
+            vi.spyOn(DockerController.prototype, 'teardownProjectClaim').mockResolvedValue({ safe: true, accepted: [id] });
+            const remove = vi.spyOn(DockerController.prototype, 'removeConfirmedContainers').mockResolvedValue();
+            const before = await argv();
+            await expect(ComposeService.getInstance(nodeId).runDown(stackName, { confirmContainers: [id] })).rejects.toThrow(messages.PROVIDER_REFUSAL);
+            expect(remove).not.toHaveBeenCalled();
+            expect(await ran(before)).toEqual([]);
+        });
+
         it('leaves a stack that is not from Git as it is', async () => {
             const stackName = await localStack(PROVIDER);
             for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), MODEL);
@@ -939,6 +977,14 @@ describe('the output of Docker Compose for a Git project', () => {
         });
         expect(text()).toContain(messages.LEFT_OUT_STREAM['was-unread']);
         for (const out of [...shown, text(), kept()]) expect(out).not.toContain(NAME);
+
+        // Images that are ready replace no container, however that step ends.
+        for (const stops of ['at the volume', 'clean']) {
+            const failed = progress();
+            await saysContainer(() => withFlag('stops', stops, () => expect(compose.deployStack(stackName, failed.ws)).rejects.toThrow(messages.WAS_UNREAD_FAILURE)));
+            expect(failed.text() + kept()).not.toContain(NAME);
+            expect(recorded(stackName)).toBe('unread');
+        }
 
         // One service is not the whole stack.
         await withFlag('kept', '', () => withFlag('succeeds', '', () => withFlag('pulls', '', () => compose.updateService(stackName, 'web', false).catch(() => undefined))));
@@ -1080,6 +1126,57 @@ describe('the output of Docker Compose for a Git project', () => {
             expect(await deploy()).toContain(NAME);
             await fsp.writeFile(path.join(dir, '.blueprint.json'), JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 1, applicationId: 'app' }));
             expect(await deploy()).toContain(messages.UNREADABLE_ENV_FILE);
+        });
+    });
+
+    // Last: what these keep of the output would show in the checks above.
+    describe('a Blueprint that does not come from Git', () => {
+        /** A recovery point that names a generation of an Inline Blueprint. */
+        async function inlinePoint(compose: string, model?: object) {
+            const stackName = await localStack(compose);
+            if (model) await fsp.writeFile(path.join(process.env.COMPOSE_DIR!, stackName, 'model.json'), JSON.stringify(model));
+            const { inlineBlueprintSource } = await import('../services/gitops/generationSource');
+            const { GitOpsStore } = await import('../services/gitops/store');
+            GitOpsStore.getInstance().insertGeneration({ ...generationFixture(`inline-${counter}`, 'app-inline'), repo_url: inlineBlueprintSource(counter) });
+            const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+            const recovery = StackUpdateRecoveryService.getInstance();
+            const point = await recovery.captureCandidate({
+                nodeId, stackName, createdBy: 'test', operationKind: 'deployment',
+                gitopsBinding: { gitops_generation_id: `inline-${counter}`, gitops_artifact_set_id: null, gitops_source_acceptance_ref: null },
+            });
+            const restore = () => recovery.compensateWithCandidate(point.id, (overridePath, invocation, overlay) =>
+                ComposeService.getInstance(nodeId).composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay));
+            return { stackName, recovery, point, restore };
+        }
+        const remembered = (stackName: string) => DatabaseService.getInstance().getSystemState(`git_outside_inputs:${nodeId}:${stackName}`);
+
+        it('shows the output of a rollback', async () => {
+            const { stackName, restore } = await inlinePoint(HOST_BUILD);
+            expect(await restore()).toBe(false);
+            expect(logged.join('\n')).toContain(RUN_TEXT);
+            expect(logged.join('\n')).not.toContain(messages.RUN_INPUT_FAILURE);
+            expect(remembered(stackName)).toBeNull();
+        });
+
+        it('does not refuse a rollback for a service that uses a provider', async () => {
+            const { restore } = await inlinePoint(WEB, { name: 'p', services: { web: { provider: { type: 'x' } } } });
+            expect(await restore()).toBe(false);
+            expect(logged.join('\n')).toContain(REASON);
+            expect(logged.join('\n')).not.toContain(messages.PROVIDER_REFUSAL);
+        });
+
+        it('answers a refused rollback request with what Compose says', async () => {
+            const { stackName, recovery, point } = await inlinePoint(naming('env_file'));
+            vi.spyOn(recovery, 'getCurrent').mockReturnValue(point);
+            await unreadable(async () => {
+                expect((await call('post', stackName, 'rollback')).text).not.toContain(messages.UNREADABLE_ENV_FILE);
+            });
+        });
+
+        it('shows the output when Enforce puts it back', async () => {
+            const outcome = JSON.stringify(await blueprintOutcome(HOST_BUILD, {}));
+            expect(outcome).toContain(RUN_TEXT);
+            expect(remembered(`warn-bp-${counter}`)).toBeNull();
         });
     });
 });

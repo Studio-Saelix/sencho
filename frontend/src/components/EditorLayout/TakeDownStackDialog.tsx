@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react';
 import { ConfirmModal } from '../ui/modal';
 import { Checkbox } from '../ui/checkbox';
+import type { TakeDownContainer } from '@/lib/stackUpdate';
 
 export interface TakeDownStackDialogProps {
     open: boolean;
     onOpenChange: (open: boolean) => void;
     stackName: string | null;
     showVolumeOption: boolean;
+    /** Stopped containers the node asks about: the take down removes exactly these. */
+    confirmContainers?: TakeDownContainer[];
     onConfirm: (removeVolumes: boolean) => void | Promise<void>;
     /** True while the take-down request owns the flow (from stackActionMap). */
     confirming?: boolean;
@@ -17,6 +20,7 @@ export function TakeDownStackDialog({
     onOpenChange,
     stackName,
     showVolumeOption,
+    confirmContainers,
     onConfirm,
     confirming = false,
 }: TakeDownStackDialogProps) {
@@ -28,12 +32,16 @@ export function TakeDownStackDialog({
         if (!open) setRemoveVolumes(false);
     }, [open]);
 
+    const asking = confirmContainers !== undefined;
+    // Confirming is offered only while volumes stay, whatever was ticked before.
+    const willRemoveVolumes = removeVolumes && !asking;
+
     return (
         <ConfirmModal
             open={open}
             onOpenChange={onOpenChange}
             variant="destructive"
-            kicker={`${(stackName ?? 'STACK').toUpperCase()} · TAKE DOWN${removeVolumes ? '' : ' · REVERSIBLE'}`}
+            kicker={`${(stackName ?? 'STACK').toUpperCase()} · TAKE DOWN${willRemoveVolumes || asking ? '' : ' · REVERSIBLE'}`}
             title={
                 stackName ? (
                     <>
@@ -44,13 +52,44 @@ export function TakeDownStackDialog({
                 )
             }
             description="This removes running containers and compose-created networks. The stack configuration stays on disk so you can deploy again later."
-            hint={removeVolumes ? 'VOLUMES REMOVED' : 'VOLUMES KEPT'}
-            confirmLabel="Take down"
+            hint={asking ? 'NAMED VOLUMES KEPT' : willRemoveVolumes ? 'VOLUMES REMOVED' : 'VOLUMES KEPT'}
+            confirmLabel={asking ? 'Remove and take down' : 'Take down'}
             busyConfirmLabel="Taking down..."
             confirming={confirming}
-            onConfirm={() => onConfirm(removeVolumes)}
+            onConfirm={() => onConfirm(willRemoveVolumes)}
         >
-            {showVolumeOption && (
+            {asking && (
+                <>
+                    <p className="text-sm text-stat-subtitle">
+                        These stopped containers use this stack&apos;s Compose project, but nothing shows that this
+                        stack started them. Cancel if any belongs to another project.
+                    </p>
+                    <ul
+                        aria-label="Containers to remove"
+                        className="divide-y divide-card-border/60 rounded-md border border-card-border"
+                    >
+                        {confirmContainers.map((container) => (
+                            <li key={container.id} className="space-y-1 px-3 py-2">
+                                <p className="font-mono text-xs text-stat-value wrap-anywhere">
+                                    {container.name ?? container.id.slice(0, 12)}
+                                </p>
+                                <p className="font-mono text-[11px] text-stat-subtitle wrap-anywhere">
+                                    {[
+                                        container.service && `service ${container.service}`,
+                                        container.oneOff && 'one-off',
+                                        container.folder ? `from ${container.folder}` : 'no folder recorded',
+                                        container.name && container.id.slice(0, 12),
+                                    ].filter(Boolean).join(' · ')}
+                                </p>
+                            </li>
+                        ))}
+                    </ul>
+                    <p className="text-sm text-stat-subtitle">
+                        Data inside the containers and in anonymous volumes is lost.
+                    </p>
+                </>
+            )}
+            {showVolumeOption && !asking && (
                 <div className="flex items-center gap-2">
                     <Checkbox
                         id="take-down-remove-volumes"

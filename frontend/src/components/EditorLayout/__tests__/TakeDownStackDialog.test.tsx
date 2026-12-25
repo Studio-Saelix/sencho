@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
 import { TakeDownStackDialog } from '../TakeDownStackDialog';
@@ -94,5 +94,40 @@ describe('TakeDownStackDialog', () => {
         expect(screen.getByRole('button', { name: /Take down/i })).toBeDisabled();
         expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
         expect(screen.getByTestId('take-down-remove-volumes')).toBeDisabled();
+    });
+
+    it('lists the containers a node asks about and never removes volumes with them', async () => {
+        const user = userEvent.setup();
+        const onConfirm = vi.fn();
+        const { rerender } = renderDialog(true, { onConfirm });
+        await user.click(screen.getByTestId('take-down-remove-volumes'));
+
+        rerender(
+            <TakeDownStackDialog
+                open
+                onOpenChange={vi.fn()}
+                stackName="plex"
+                showVolumeOption
+                confirmContainers={[
+                    { id: 'a'.repeat(64), name: 'plex-web-1', service: 'web', folder: '/srv/old/plex', oneOff: false },
+                    { id: 'b'.repeat(64), name: null, service: 'job', folder: 'op-1', oneOff: true },
+                    { id: 'c'.repeat(64), name: 'odd', service: null, folder: '', oneOff: false },
+                ]}
+                onConfirm={onConfirm}
+            />,
+        );
+
+        const items = within(screen.getByRole('list', { name: 'Containers to remove' })).getAllByRole('listitem');
+        expect(items.map((item) => item.textContent)).toEqual([
+            'plex-web-1service web · from /srv/old/plex · aaaaaaaaaaaa',
+            'bbbbbbbbbbbbservice job · one-off · from op-1',
+            'oddno folder recorded · cccccccccccc',
+        ]);
+        expect(screen.getByText(/Cancel if any belongs to another project/)).toBeInTheDocument();
+        expect(screen.getByText(/anonymous volumes is lost/)).toBeInTheDocument();
+        expect(screen.queryByTestId('take-down-remove-volumes')).toBeNull();
+
+        await user.click(screen.getByRole('button', { name: 'Remove and take down' }));
+        expect(onConfirm).toHaveBeenCalledWith(false);
     });
 });

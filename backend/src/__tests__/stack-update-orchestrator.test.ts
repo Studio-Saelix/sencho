@@ -17,6 +17,7 @@ const { state } = vi.hoisted(() => ({
 }));
 
 vi.mock('../services/ComposeService', () => ({
+  ComposeProjectClaimError: class extends Error {},
   ComposeService: {
     getInstance: () => ({ updateStack: state.updateStack, evaluateDockerEndpoint: state.evaluateDockerEndpoint }),
   },

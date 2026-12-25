@@ -109,6 +109,12 @@ it('builds the plan on open and keeps Prune disabled until it is reviewed', asyn
   expect(pruneCalls(true)).toEqual([{ targets: ['images'], scope: 'managed', dryRun: true }]);
 });
 
+it('says that the managed scope goes by project name, an external project included', async () => {
+  renderSheet();
+  expect(screen.getByText(/one of your stacks\. An external project with the same name counts too\./)).toBeInTheDocument();
+  await waitForPlan();
+});
+
 it('does not touch the network while closed', () => {
   renderSheet({ open: false });
   expect(mockedFetch).not.toHaveBeenCalled();

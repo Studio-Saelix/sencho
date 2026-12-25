@@ -18,7 +18,7 @@ vi.mock('@/lib/api', () => ({
   }),
 }));
 vi.mock('@/components/ui/toast-store', () => ({
-  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), loading: vi.fn(() => 'loading-id'), dismiss: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn(), loading: vi.fn(() => 'loading-id'), dismiss: vi.fn() },
 }));
 vi.mock('../../Terminal', () => ({ default: () => null }));
 vi.mock('../../StructuredLogViewer', () => ({ default: () => null }));
@@ -150,6 +150,7 @@ function makeOverlay(over: Partial<OverlayState> = {}): OverlayState {
     deleteTarget: null,
     closeDeleteDialog: vi.fn(),
     closeTakeDownDialog: vi.fn(),
+    askTakeDownConfirmation: vi.fn(),
     ...over,
   } as unknown as OverlayState;
 }
@@ -3018,6 +3019,57 @@ describe('useStackActions refusal target binding', () => {
     expect(overlayState.closeTakeDownDialog).toHaveBeenCalled();
   });
 
+  describe('take down of containers the node asks about', () => {
+    const id = 'c'.repeat(64);
+    const container = { id, name: 'web-app-1', service: 'app', folder: '/srv/old/web', oneOff: false };
+    const refusal = (confirmContainers: unknown) => new Response(
+      JSON.stringify({ error: 'claimed', code: 'project_claim_conflict', confirmContainers }), { status: 409 },
+    );
+    const target = { name: 'web.yml', nodeId: 1 };
+    const setupTakeDown = (takeDownTarget: object = target) => setup({
+      overlay: { takeDownTarget: takeDownTarget as never },
+      stackList: { selectedFile: 'web.yml', files: ['web.yml'] },
+    });
+
+    it('puts them in the open dialog and removes nothing yet', async () => {
+      vi.mocked(apiFetch).mockReset();
+      vi.mocked(apiFetch).mockResolvedValue(refusal([container]));
+      const { result, overlayState } = setupTakeDown();
+
+      await act(async () => { await result.current.takeDownStack(false); });
+
+      const [, init] = vi.mocked(apiFetch).mock.calls.find(([url]) => url === '/stacks/web.yml/down')!;
+      expect(init?.body).toBeUndefined();
+      expect(overlayState.askTakeDownConfirmation).toHaveBeenCalledWith(target, [container]);
+      expect(overlayState.closeTakeDownDialog).not.toHaveBeenCalled();
+    });
+
+    it('sends exactly the ids the dialog showed', async () => {
+      vi.mocked(apiFetch).mockReset();
+      vi.mocked(apiFetch).mockImplementation(async () => new Response('{}', { status: 200 }));
+      const { result, overlayState } = setupTakeDown({ ...target, confirmContainers: [container] });
+
+      await act(async () => { await result.current.takeDownStack(false); });
+
+      const [, init] = vi.mocked(apiFetch).mock.calls.find(([url]) => url === '/stacks/web.yml/down')!;
+      expect(JSON.parse(String(init?.body))).toEqual({ confirmContainers: [id] });
+      expect(overlayState.closeTakeDownDialog).toHaveBeenCalled();
+    });
+
+    it.each([['no list', undefined], ['an entry it cannot show', [container, { name: 'x' }]]])(
+      'asks nothing and says why when the refusal carries %s', async (_label, list) => {
+        vi.mocked(apiFetch).mockReset();
+        vi.mocked(apiFetch).mockImplementation(async () => refusal(list));
+        const { result, overlayState } = setupTakeDown();
+
+        await act(async () => { await result.current.takeDownStack(false); });
+
+        expect(overlayState.askTakeDownConfirmation).not.toHaveBeenCalled();
+        expect(overlayState.closeTakeDownDialog).not.toHaveBeenCalled();
+        expect(toast.error).toHaveBeenCalledWith('claimed');
+      });
+  });
+
   it.each([
     ['pull', () => 'pullStackImages'],
     ['rollback', () => 'rollbackStack'],
@@ -4339,6 +4391,28 @@ describe('useStackActions.deleteStack', () => {
     expect(onDeletedOpenStack).toHaveBeenCalledTimes(1);
     expect(overlayState.closeDeleteDialog).toHaveBeenCalled();
     expect(stackListState.refreshStacks).toHaveBeenCalled();
+  });
+
+  it('names the volumes a delete kept, and reports a plain success otherwise', async () => {
+    vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ success: true, keptVolumes: ['web_a', 'web_b'] }), { status: 200 }));
+    const options = { overlay: { deleteTarget: { name: 'web.yml', nodeId: 1 } } };
+    const { result, overlayState } = setup(options);
+    vi.mocked(toast.warning).mockClear();
+    vi.mocked(toast.success).mockClear();
+
+    await act(async () => { await result.current.deleteStack(true); });
+
+    expect(toast.warning).toHaveBeenCalledWith('Stack deleted. Volumes kept because they may belong to another project: web_a, web_b');
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(overlayState.closeDeleteDialog).toHaveBeenCalled();
+
+    vi.mocked(toast.warning).mockClear();
+    vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ success: true }), { status: 200 }));
+    const plain = setup(options);
+    await act(async () => { await plain.result.current.deleteStack(true); });
+
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledWith('Stack deleted successfully!');
   });
 
   it('passes pruneVolumes=true through unconditionally, including on nodes without the capability', async () => {

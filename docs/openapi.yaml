@@ -3496,16 +3496,25 @@ paths:
           required: false
           schema:
             type: boolean
-          description: When `true`, also removes the stack's compose volumes. Refused with `423` when the stack declares a recovery repository volume.
+          description: When `true`, also removes the volumes the stack's Compose files declare and those its own containers use. Refused with `423` when the stack declares a recovery repository volume.
       responses:
         "200":
           description: Stack deleted.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SuccessMessage"
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                  keptVolumes:
+                    type: array
+                    items:
+                      type: string
+                    description: Present with `pruneVolumes=true` when volumes that carry the stack's Compose project name were kept because nothing shows they are this stack's.
               example:
-                message: Stack deleted successfully
+                success: true
         "403":
           $ref: "#/components/responses/Forbidden"
         "423":
@@ -4308,7 +4317,7 @@ paths:
       operationId: downStack
       tags: [Stacks]
       summary: Tear down stack
-      description: Runs `docker compose down` for the stack, removing containers and networks. The stack definition remains on disk. Requires `stack:deploy` permission. Pass `removeVolumes=true` to also remove compose volumes when the node advertises the `stack-down-remove-volumes` capability. A volume removal is refused with `423` when the stack declares a recovery repository volume, or when its volumes could not be read; nothing is stopped.
+      description: Runs `docker compose down` for the stack, removing containers and networks. The stack definition remains on disk. Requires `stack:deploy` permission. Pass `removeVolumes=true` to also remove compose volumes when the node advertises the `stack-down-remove-volumes` capability. A volume removal is refused with `423` when the stack declares a recovery repository volume, or when its volumes could not be read; nothing is stopped. Answers `409` with `project_claim_conflict` when the Compose project holds containers that are not known to be this stack's. When volumes are kept and every such container is stopped, and each is from a folder Sencho does not find, has labels that do not say which folder or which Compose files started it, or is a one-off container from another stack folder, the answer lists them in `confirmContainers`; send their ids back in the body to have them removed before the stack is taken down.
       parameters:
         - $ref: "#/components/parameters/stackName"
         - $ref: "#/components/parameters/nodeId"
@@ -4318,6 +4327,20 @@ paths:
           schema:
             type: boolean
           description: When `true`, runs `docker compose down --volumes`. Only honored when the target node advertises `stack-down-remove-volumes`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                confirmContainers:
+                  type: array
+                  maxItems: 500
+                  description: Full ids of stopped containers you confirm as this stack's own, from the `confirmContainers` list of an earlier `409`. A container of the project that needs confirming and is not listed refuses the whole take down. Ignored when volumes are removed.
+                  items:
+                    type: string
+                    pattern: "^[0-9a-f]{64}$"
       responses:
         "200":
           description: Command started.
@@ -4331,13 +4354,47 @@ paths:
                     type: string
                     example: Command started
         "400":
-          description: Volume removal requested on a node that does not support it.
+          description: Volume removal requested on a node that does not support it, or `confirmContainers` is not a list of full container ids (`invalid_confirm_containers`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Refused before anything was stopped, for example with `project_claim_conflict` when the Compose project holds containers that are not known to be this stack's.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                    example: project_claim_conflict
+                  confirmContainers:
+                    type: array
+                    description: Present with `project_claim_conflict` when confirming these stopped containers is all the take down needs.
+                    items:
+                      type: object
+                      required: [id, name, service, folder, oneOff]
+                      properties:
+                        id:
+                          type: string
+                        name:
+                          type: string
+                          nullable: true
+                          description: "`null` when the container was started from decrypted Git inputs."
+                        service:
+                          type: string
+                          nullable: true
+                        folder:
+                          type: string
+                          description: The folder the container records as the one that started it, or the operation id of a decrypt folder. Empty when the container records no folder.
+                        oneOff:
+                          type: boolean
         "423":
           description: Volume removal refused because the stack declares a recovery repository volume, or its volumes could not be read. The `code` is `recovery_volume_protected`.
           content:
@@ -4830,6 +4887,11 @@ paths:
         A service whose `io.sencho.update` label is `disabled` is refused with
         409 before any Compose call. This is the operator's own update, so
         `manual` and an unrecognized value do not block it.
+
+        Also refused with 409 and `project_claim_conflict`, before anything is
+        pulled, when the stack's Compose project is claimed by another stack or
+        holds containers that are not known to be this stack's. The same check
+        runs again after the pull or build, before the service is recreated.
       parameters:
         - $ref: "#/components/parameters/stackName"
         - name: serviceName
@@ -4993,6 +5055,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Restore refused before any image is retagged, for example with `project_claim_conflict` when the stack's Compose project is claimed by another stack or holds containers that are not known to be this stack's.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "500":
           description: Service restore failed.
           content:
@@ -7297,7 +7365,13 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: One or more snapshot files for the stack could not be decrypted.
+          description: |
+            The restore was refused. `SNAPSHOT_FILE_UNAVAILABLE`: one or more
+            snapshot files for the stack could not be decrypted.
+            `project_claim_conflict`: the snapshot files were restored, but the
+            stack was not redeployed, because its Compose project is claimed by
+            another stack or holds containers that are not known to be this
+            stack's.
           content:
             application/json:
               schema:
@@ -7308,7 +7382,7 @@ paths:
                     type: string
                   code:
                     type: string
-                    enum: [SNAPSHOT_FILE_UNAVAILABLE]
+                    enum: [SNAPSHOT_FILE_UNAVAILABLE, project_claim_conflict]
         "500":
           $ref: "#/components/responses/InternalError"
   /api/scheduled-tasks:

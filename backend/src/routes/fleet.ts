@@ -14,7 +14,7 @@ import { type MemoryWire } from '../helpers/hostMemory';
 import { readLocalHostSample, hostSampleToWire } from '../helpers/hostSample';
 import { requestAcceptsUnknownHostUsage } from '../helpers/hostUsageNegotiation';
 import { FileSystemService } from '../services/FileSystemService';
-import { ComposeService } from '../services/ComposeService';
+import { ComposeProjectClaimError, ComposeService, PROJECT_CLAIM_CONFLICT_CODE } from '../services/ComposeService';
 import { StackOpLockService } from '../services/StackOpLockService';
 import SelfUpdateService, { type EndpointProviderOption, type PinInfo } from '../services/SelfUpdateService';
 import {
@@ -3509,17 +3509,28 @@ async function applySnapshotStackFiles(
 // gate decision rides back on its deploy response; it is returned so the hub's
 // own response can report it, as the local arm does from its central gate.
 /**
- * A remote node that refused the redeploy with a data restore's fence: the
- * files were already restored, so the answer says so, with the node's reason
- * and the fence's code. Null for any other error.
+ * A redeploy refused because the stack's Compose project is not its own, here
+ * or on a remote node, or refused by a data restore's fence on a remote node:
+ * the files were already restored, so the answer says so, with the reason and
+ * its code. Null for any other error.
  */
-function fenceRefusedRedeploy(error: unknown): Error | null {
-  const remote = error as { code?: unknown; httpStatus?: unknown; remoteError?: unknown } | null;
-  if (remote?.code !== DATA_RESTORE_FENCE_CODE || remote.httpStatus !== 409 || typeof remote.remoteError !== 'string') return null;
+function refusedRedeploy(error: unknown): Error | null {
+  const refusal = error as { code?: unknown; httpStatus?: unknown; remoteError?: unknown } | null;
+  const reason = error instanceof ComposeProjectClaimError ? error.message
+    : refusal?.httpStatus === 409 && typeof refusal.remoteError === 'string'
+      && (refusal.code === DATA_RESTORE_FENCE_CODE || refusal.code === PROJECT_CLAIM_CONFLICT_CODE)
+      ? refusal.remoteError : null;
+  if (reason === null) return null;
   return Object.assign(
-    new Error(`The snapshot files were restored, but the stack was not redeployed. ${remote.remoteError}`),
-    { code: DATA_RESTORE_FENCE_CODE, httpStatus: 409, cause: error },
+    new Error(`The snapshot files were restored, but the stack was not redeployed. ${reason}`),
+    { code: refusal?.code, httpStatus: 409, cause: error },
   );
+}
+
+/** The code of a redeploy that was refused with the files already restored. */
+function refusedRedeployCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === DATA_RESTORE_FENCE_CODE || code === PROJECT_CLAIM_CONFLICT_CODE ? code : undefined;
 }
 
 async function redeploySnapshotStack(
@@ -3830,7 +3841,7 @@ fleetRouter.post('/snapshots/:id/restore', authMiddleware, async (req: Request, 
         node,
         stackName,
         node.type === 'local' ? pulledDeployCandidateVerification(req, res, stackName, node.id) : undefined,
-      ).catch((redeployError: unknown) => { throw fenceRefusedRedeploy(redeployError) ?? redeployError; });
+      ).catch((redeployError: unknown) => { throw refusedRedeploy(redeployError) ?? redeployError; });
       if (redeployResult.policyEvidence) res.locals.policyEvidence = redeployResult.policyEvidence;
     }
 
@@ -3841,7 +3852,7 @@ fleetRouter.post('/snapshots/:id/restore', authMiddleware, async (req: Request, 
       res.status(503).json({ error: error.message });
       return;
     }
-    const conflict = fleetSnapshotApplyConflictCode(error);
+    const conflict = fleetSnapshotApplyConflictCode(error) ?? refusedRedeployCode(error);
     if (conflict) {
       res.status(409).json({ error: getErrorMessage(error, 'Restore conflict'), code: conflict });
       return;
@@ -3879,7 +3890,7 @@ interface SnapshotRestoreResult {
   error?: string;
   /** A non-fatal documentation-notes restore failure; files still restored. */
   notesError?: string;
-  /** Machine-readable refusal code (registry delivery, Docker endpoint guard, or a data restore's fence), when the redeploy failed on one. */
+  /** Machine-readable refusal code (registry delivery, Docker endpoint guard, a Compose project that is not the stack's own, or a data restore's fence), when the redeploy failed on one. */
   code?: string;
   /** Set when the redeploy proceeded on evidence that was not a clean pass. */
   policyEvidence?: AllowedPolicyEvidence;
@@ -4026,13 +4037,13 @@ fleetRouter.post('/snapshots/:id/restore-all', authMiddleware, async (req: Reque
                 { code: DOCKER_ENDPOINT_PROTECTED_CODE, httpStatus: 409, cause: redeployError },
               );
             }
-            throw fenceRefusedRedeploy(redeployError) ?? redeployError;
+            throw refusedRedeploy(redeployError) ?? redeployError;
           }
           redeployed = true;
         }
         results.push({ nodeId: group.nodeId, nodeName: group.nodeName, stackName: group.stackName, success: true, redeployed, notesRestored, notesError, ...(policyEvidence ? { policyEvidence } : {}) });
       } catch (e) {
-        results.push({ nodeId: group.nodeId, nodeName: group.nodeName, stackName: group.stackName, success: false, redeployed: false, notesRestored: false, error: getErrorMessage(e, 'Restore failed'), code: registryDeliveryRefusal(e)?.code ?? (dockerEndpointRefusalOf(e) ? DOCKER_ENDPOINT_PROTECTED_CODE : ((e as { code?: unknown })?.code === DATA_RESTORE_FENCE_CODE ? DATA_RESTORE_FENCE_CODE : undefined)) });
+        results.push({ nodeId: group.nodeId, nodeName: group.nodeName, stackName: group.stackName, success: false, redeployed: false, notesRestored: false, error: getErrorMessage(e, 'Restore failed'), code: registryDeliveryRefusal(e)?.code ?? (dockerEndpointRefusalOf(e) ? DOCKER_ENDPOINT_PROTECTED_CODE : refusedRedeployCode(e)) });
       }
     }
 
