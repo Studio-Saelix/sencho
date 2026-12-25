@@ -5,12 +5,14 @@
  * where one came from. For a stack from Git that names, or has named, a label
  * file outside its folder, a label is shown only when its origin is known:
  * Compose or Sencho set it, the image has it, or the project declares it with
- * the same value outside such a file.
+ * the same value outside such a file. For one whose compose files Sencho cannot
+ * read, or could not when the containers were made, only Compose, Sencho and the
+ * project can vouch for a label.
  */
 import type { ContainerInfo, ImageInspectInfo } from 'dockerode';
 import fs from 'fs';
 import path from 'path';
-import { anyRunInput, CONTAINER_START_FAILURE, deletedStackBuiltFromOutside, deployedOutsideInputs, type OutsideInput } from '../helpers/gitComposeOutput';
+import { anyOutsideInput, CONTAINER_START_FAILURE, deletedStackBuiltFromOutside, deployedOutsideInputs, UNREAD_START_FAILURE, type OutsideInput } from '../helpers/gitComposeOutput';
 import type { ShownModel } from '../helpers/outsideServiceFiles';
 import { isManagedSenchoLabel, parseLabelEntries, unescapeRenderedDollar } from '../helpers/senchoLabels';
 import { getErrorMessage } from '../utils/errors';
@@ -166,8 +168,9 @@ export function runtimeLabelReader(nodeId: number): (container: LabelledContaine
 
 /**
  * The error to pass on when Docker answers that it could not start a container.
- * It can quote the seccomp profile, and the user and the command that the image
- * sets. `inspect` reads the container.
+ * It can quote the seccomp profile, the user and the command that the image
+ * sets, and any text of a project that Sencho could not read. `inspect` reads
+ * the container.
  */
 export async function shownStartError(
   nodeId: number,
@@ -177,20 +180,22 @@ export async function shownStartError(
   const statusCode = (error as { statusCode?: number } | null)?.statusCode;
   // Without a status Docker was not reached; with these the container runs already or is gone.
   if (statusCode === undefined || statusCode === 304 || statusCode === 404) return error;
-  let quotable: boolean;
+  let message: string | null = null;
   try {
     const { Name, Image, Config } = await inspect();
     const labels = Config?.Labels ?? {};
     const stackName = stackOfContainer(labels, nodeId);
     const outside = stackName === null ? new Set<OutsideInput>() : await deployedOutsideInputs(stackName, nodeId);
-    quotable = outside.has('build') || outside.has('seccomp')
+    if (outside.has('unread')) message = UNREAD_START_FAILURE;
+    else if (outside.has('build') || outside.has('seccomp')
       || (GENERATED_NAME.test(Name ?? '') && await anyOutsideBuild(nodeId)
-        && !isMadeByCompose(labels, await labelsOfImage(nodeId, Image)));
+        && !isMadeByCompose(labels, await labelsOfImage(nodeId, Image)))) message = CONTAINER_START_FAILURE;
   } catch {
     // Nothing says which stack this is, so any on the node can be the one.
-    quotable = anyRunInput(nodeId, 'build') || anyRunInput(nodeId, 'seccomp');
+    if (anyOutsideInput(nodeId, 'unread')) message = UNREAD_START_FAILURE;
+    else if (anyOutsideInput(nodeId, 'build') || anyOutsideInput(nodeId, 'seccomp')) message = CONTAINER_START_FAILURE;
   }
-  return quotable ? Object.assign(new Error(CONTAINER_START_FAILURE), { statusCode }) : error;
+  return message === null ? error : Object.assign(new Error(message), { statusCode });
 }
 
 interface InspectedImage {
@@ -209,7 +214,7 @@ interface ImageLayer {
 
 /** Whether any stack from Git on the node, a deleted one too, can have built an image from outside its folder. */
 async function anyOutsideBuild(nodeId: number): Promise<boolean> {
-  if (anyRunInput(nodeId, 'build') || deletedStackBuiltFromOutside(nodeId)) return true;
+  if (anyOutsideInput(nodeId, 'build') || deletedStackBuiltFromOutside(nodeId)) return true;
   // A stack that nothing has read yet has no record.
   for (const stackName of await FileSystemService.getInstance(nodeId).getStacks()) {
     if ((await deployedOutsideInputs(stackName, nodeId)).has('build')) return true;

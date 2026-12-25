@@ -88,6 +88,12 @@ export const CONTAINER_START_FAILURE = 'Docker could not start the container. '
   + 'Its message is left out, because the container can use a build input or a seccomp profile from outside the repository, and the message can quote it. '
   + 'Run "docker start" with the name of the container on the host to see why.';
 
+/** The same for a container that can be from a version of the project that Sencho could not read. */
+export const UNREAD_START_FAILURE = 'Docker could not start the container. '
+  + 'Its message is left out, because the container can be from compose files that Sencho could not read, and the message can quote what it took from them. '
+  + 'Correct the compose files in the repository if needed, then deploy the whole stack. '
+  + 'To see why this start failed, run "docker start" with the name of the container on the host.';
+
 /** A helper container ran Compose on the project of Sencho itself, and that project is from Git. */
 export const OWN_PROJECT_FAILURE = 'Docker Compose failed for the project that runs Sencho. '
   + 'Run "docker compose config" in its folder on the host to check the project, then run the update there to see why it fails. '
@@ -263,15 +269,19 @@ export function forgetOutsideInputs(stackName: string, nodeId: number): void {
   db.deleteSystemState(outsideInputsKey(stackName, nodeId));
 }
 
-/** What the containers and images of a stack from Git can hold from outside its folder. Empty for any other stack. */
+/**
+ * What the containers and images of a stack from Git can hold from outside its
+ * folder. Empty for any other stack. They can hold any input of a project that
+ * Sencho cannot read, also once it is corrected, until Compose has replaced them.
+ */
 export async function deployedOutsideInputs(stackName: string, nodeId: number): Promise<ReadonlySet<OutsideInput>> {
   if (!await isGitProject(stackName, nodeId)) return new Set();
   const reads = await gitProjectReads(stackName, nodeId);
-  return reads.unread ? new Set(['label_file', ...reads.runInputs]) : rememberedOutsideInputs(stackName, nodeId);
+  return reads.unread || reads.wasUnread ? new Set(['label_file', ...RUN_INPUTS, 'unread']) : rememberedOutsideInputs(stackName, nodeId);
 }
 
-/** Whether any stack from Git on the node can have used such an input from outside its folder. */
-export function anyRunInput(nodeId: number, input: RunInput): boolean {
+/** Whether any stack from Git on the node has a note of such an input. */
+export function anyOutsideInput(nodeId: number, input: OutsideInput): boolean {
   return DatabaseService.getInstance().listSystemState(outsideInputsKey('', nodeId)).some((stored) => parseOutsideInputs(stored).has(input));
 }
 
