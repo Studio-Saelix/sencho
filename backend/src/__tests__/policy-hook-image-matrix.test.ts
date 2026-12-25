@@ -481,9 +481,10 @@ describe.each([
     ['a service with a hook builds it', [{ name: 'web', image: LOCAL, policy: '', build: true, hook: X }]],
     ['a hook runs the image its own service builds', [{ name: 'web', image: LOCAL, policy: '', build: true, hook: LOCAL }]],
     ['a hook runs the image another service builds', [{ name: 'web', image: WEB, policy: '', hook: LOCAL }, { name: 'api', image: LOCAL, policy: 'build', build: true }]],
-  ])('is built by the first deploy when %s', async (_case, project) => {
+    ['a hook runs it and the node holds no image', [{ name: 'web', image: WEB, policy: '', hook: LOCAL }, { name: 'api', image: LOCAL, policy: '', build: true }]],
+  ])('is built by the first deploy when %s', async (name, project) => {
     services = project;
-    if (project.length > 1) node.set(WEB, { index: WEB_INDEX, variants: [NODE] });
+    if (project.length > 1 && !name.endsWith('no image')) node.set(WEB, { index: WEB_INDEX, variants: [NODE] });
     expect(await deploy()).toBe('started');
     expect(node.get(LOCAL)?.index).toBe(BUILT);
   });
@@ -574,6 +575,21 @@ describe('single cases', () => {
     node = before;
     refused.add(`${OLD} ${NODE}`);
     expect((await run('deploy')).outcome).toBe('refused before the pull');
+  });
+
+  it.each([
+    ['deploy', '', 'refused after the pull'],
+    ['deploy', 'never', 'refused before the pull'],
+    ['stack update', 'never', 'refused before the pull'],
+    ['update of web', 'never', 'refused after the pull'],
+  ] as const)('judges a local ID that a hook and another service run (%s, web "%s")', async (operation, policy, outcome) => {
+    services = [{ name: 'web', image: WEB, policy, hook: OLD }, { name: 'api', image: OLD, policy: 'never' }];
+    node.set(OLD, { index: OLD, variants: [NODE] });
+    const before = new Map(node);
+    expect((await run(operation)).outcome).toBe('started');
+    node = before;
+    refused.add(`${OLD} ${NODE}`);
+    expect((await run(operation)).outcome).toBe(outcome);
   });
 
   it('still judges a hook image named by its local ID when the platforms cannot be read', async () => {

@@ -187,7 +187,7 @@ describe('evaluatedDeployCandidateVerification', () => {
 
   describe('with the image of a hook', () => {
     const hook = { ref: 'registry.example.com/tool:1', variants: [null], decided: [] };
-    const localId = { ...hook, ref: `sha256:${'d'.repeat(64)}` };
+    const localId = { ...hook, ref: `sha256:${'d'.repeat(64)}`, unpullable: true as const };
     const web = { ...CANDIDATES[0], services: ['web'] };
 
     it('leaves the pulls to up when the gate evaluated no registry image', () => {

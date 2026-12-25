@@ -52,7 +52,6 @@ import {
     localImageLastTagTime,
     heldImage,
     heldVariants,
-    LOCAL_IMAGE_ID,
     localImagePlatform,
     nodePlatformFor,
     normalizedPullPolicy,
@@ -220,6 +219,8 @@ export interface HookImage {
     variants: Array<string | null>;
     /** The images the decision covers: a digest that names the image, and the variant of it. */
     decided: Array<{ digests: string[]; platform: string | null }>;
+    /** `compose pull` of the service that owns the hook fails for it: a local ID names it, or a service builds it. */
+    unpullable?: true;
 }
 
 /** One registry candidate a gate decision covered. */
@@ -583,6 +584,9 @@ async function readProjectPlatforms(
     }
 }
 
+/** A reference that names an image by its local ID, which no registry can answer for. */
+const LOCAL_IMAGE_ID = /^(sha256:)?[a-f0-9]{64}$/;
+
 /**
  * Decide, for each reference, whether this operation will run the registry image
  * or the one already on the node, and resolve the registry image.
@@ -655,10 +659,14 @@ async function planCandidates(
     const registryMode = mode === 'registry';
 
     // `compose pull` of a service also pulls the images of its hooks, which
-    // fails for one named by a local image ID. A deploy pulls the own image of
-    // such a service by reference instead, and leaves its hooks to Compose.
+    // fails for one named by a local image ID or built by a service. A deploy
+    // pulls the own image of such a service by reference instead, and leaves its
+    // hooks to `up`.
+    const unpullable = (image: string): boolean => LOCAL_IMAGE_ID.test(image) || (services !== null
+        && (services.some((spec) => spec.hasBuild && spec.declaredImage === image)
+            || generatedBuildServiceFor(image, services, projectName) !== undefined));
     const pulledByReference = new Set(registryMode ? [] : services
-        ?.filter((spec) => spec.hookImages?.some((image) => LOCAL_IMAGE_ID.test(image)))
+        ?.filter((spec) => spec.hookImages?.some(unpullable))
         .map((spec) => spec.name));
     const resolveEntry = async (
         ref: string,
@@ -1093,6 +1101,7 @@ async function planCandidates(
                 const label = entry.kind === 'candidate' ? entry.resolution.platform : entry.platform;
                 return [{ digests, platform: label ? platformCacheKey(label) : held?.platform ?? null }];
             }),
+            ...(services?.some((spec) => spec.hookImages?.includes(ref)) && unpullable(ref) ? { unpullable: true } : {}),
         });
     }
     return { plan, pullServices, noPullOnUp, hookImages };

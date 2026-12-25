@@ -302,9 +302,6 @@ export async function localImageExists(
   }
 }
 
-/** A reference that names an image by its local ID, which no registry can answer for. */
-export const LOCAL_IMAGE_ID = /^(sha256:)?[a-f0-9]{64}$/;
-
 /** What a node holds under a reference. */
 export interface HeldImage {
   id: string | null;

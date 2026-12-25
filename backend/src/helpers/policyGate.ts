@@ -13,7 +13,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { heldImage, LOCAL_IMAGE_ID } from '../services/candidateImage';
+import { heldImage } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
@@ -326,14 +326,15 @@ export async function verifyPulledCandidates(
   if (!candidates || candidates.length === 0) return;
   const checks: Array<{ ref: string; platform: string | null }> = [];
   for (const ref of new Set(candidates.map((candidate) => candidate.ref))) {
-    if (!parseImageRef(ref)) continue;
+    const ofRef = candidates.filter((candidate) => candidate.ref === ref);
+    const hook = ofRef.find((candidate) => 'variants' in candidate);
+    // A hook can name an image by its local ID, which is no reference of a registry.
+    if (!hook && !parseImageRef(ref)) continue;
     // An image that is not on the node after a pull that was supposed to fetch
     // it certainly is not provably the one that was scanned.
     const held = await heldImage(nodeId, ref);
     const digests = new Set([held?.id, ...held?.digests ?? []].map((digest) => digest?.toLowerCase()));
     const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
-    const ofRef = candidates.filter((candidate) => candidate.ref === ref);
-    const hook = ofRef.find((candidate) => 'variants' in candidate);
     if (hook) {
       const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
       const undecided = hook.variants.filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
@@ -434,10 +435,9 @@ export function evaluatedDeployCandidateVerification(
   const pullRefs = [...new Map(registryCandidates
     .filter((candidate) => !candidate.services?.length)
     .map(({ ref, platform }) => [ref, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
-  // `compose pull` cannot pull a service with a hook that names a local image
-  // ID, so the other images of that service are left to `up`.
+  // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
   const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
-  const upPulls = plainUp || (!noPullOnUp && hookImages.some(({ ref }) => LOCAL_IMAGE_ID.test(ref)));
+  const upPulls = plainUp || (!noPullOnUp && hookImages.some(({ unpullable }) => unpullable));
   const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
   return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };
 }
