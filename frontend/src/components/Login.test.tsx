@@ -72,3 +72,25 @@ describe('Login "Stay signed in"', () => {
     await waitFor(() => expect(ssoLdapLoginMock).toHaveBeenCalledWith('admin', 'password123', true));
   });
 });
+
+describe('Login failure messages', () => {
+  const DISK_FULL = 'Sencho\'s disk is full, so it cannot sign you in or save account changes. Free up space on the disk that holds Sencho\'s data, then try again.';
+
+  it('shows the reason the server gives for refusing a password sign-in', async () => {
+    loginMock.mockResolvedValueOnce({ success: false, error: DISK_FULL });
+    render(<Login />);
+    await fillCredentials();
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+
+    expect(await screen.findByText(DISK_FULL)).toBeInTheDocument();
+  });
+
+  it('shows the reason a single sign-on redirect brings back', async () => {
+    window.history.replaceState({}, '', `/?sso_error=${encodeURIComponent(DISK_FULL)}`);
+    render(<Login />);
+    await waitForPasswordForm();
+
+    expect(screen.getByText(DISK_FULL)).toBeInTheDocument();
+    expect(window.location.search).toBe('');
+  });
+});
