@@ -3455,3 +3455,200 @@ describe('a stack with several services, when the rollout after one that was cut
     expect(project()).toEqual(before);
   });
 });
+
+/**
+ * A link that leads into another stack stops a rollback before it writes. What
+ * the node says about the versions must then be what it said before.
+ */
+describe('a link that stands in the way of putting files back', () => {
+  const apply = onRemoteNode;
+  const NOTE = 'The automatic rollback failed: a link in the stack leads somewhere a rollback must not write. It did not restore the previous version.';
+  const other = () => path.join(path.dirname(world.stackDir), 'other');
+  const env = () => path.join(world.stackDir, '.env');
+  const linkEnv = async () => {
+    await fsPromises.rm(env(), { force: true });
+    await fsPromises.symlink('../other/.env', env());
+  };
+  const unlinkEnv = async () => {
+    await fsPromises.rm(env());
+    await editFile('.env', 'MODE=one\n');
+  };
+  /** Every file of both stacks, a link by where it leads. */
+  const files = async () => Object.fromEntries(await Promise.all([world.stackDir, other()].flatMap(async (dir) => (
+    Promise.all((await fsPromises.readdir(dir)).sort().map(async (name) => {
+      const file = path.join(dir, name);
+      return [file, await fsPromises.readlink(file).then((to) => `-> ${to}`, () => fsPromises.readFile(file, 'utf8'))];
+    }))
+  ))).then((perStack) => perStack.flat())) as Record<string, string>;
+  const otherIsUntouched = async () => {
+    expect(await fsPromises.readFile(path.join(other(), '.env'), 'utf8')).toBe('OTHER=1\n');
+    expect(await fsPromises.readFile(path.join(other(), 'compose.yaml'), 'utf8')).toBe(compose('other'));
+  };
+  /** All that a rollback which is refused must leave as it is. */
+  const state = async () => ({
+    files: await files(), record: db.getStackVersion(nodeId, STACK), runOpen: db.isComposeRunOpen(nodeId, STACK),
+    points: allPoints(), current: current(), containers: structuredClone(world.containers),
+  });
+  const refusedByTheLink = { status: 409, body: { code: 'restore_link_refused', failureClass: 'pre_mutation' } };
+
+  beforeEach(async () => {
+    await fsPromises.mkdir(other(), { recursive: true });
+    await fsPromises.writeFile(path.join(other(), 'compose.yaml'), compose('other'));
+    await fsPromises.writeFile(path.join(other(), '.env'), 'OTHER=1\n');
+  });
+  afterEach(() => fsPromises.rm(other(), { recursive: true, force: true }));
+
+  it.each([['by name', 'A'], ['without a name', undefined]])('changes no record when a rollback %s is refused, and the version stays available', async (_how, version) => {
+    await applies(apply, 'B', 'A');
+    await linkEnv();
+    const before = await state();
+    expect(await rollBack(version)).toMatchObject(refusedByTheLink);
+    expect(await state()).toEqual(before);
+    await unlinkEnv();
+    await expectRollbackReturnsA();
+    expect(world.containers).toMatchObject([{ image: 'sha256:web:A', state: 'running' }]);
+  });
+
+  it('still names the running version on the next rollout after a refused rollback', async () => {
+    await applies(apply, 'B', 'A');
+    await linkEnv();
+    expect(await rollBack()).toMatchObject(refusedByTheLink);
+    await unlinkEnv();
+    await applies(apply, 'C', 'B');
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+  });
+
+  it('refuses the rollback of a rollout on this node with the same answer', async () => {
+    await applies(onControlInstance, 'B', 'A');
+    await linkEnv();
+    const before = await state();
+    const { restoreTargetToGeneration } = await import('../services/gitops/rolloutRecovery');
+    const send = () => restoreTargetToGeneration({
+      app: { id: 'application' } as never, stackName: STACK, nodeId, generationId: 'A', actor: 'operator', role: 'admin', scopedActions: ['stack:deploy'],
+    });
+    expect(await send()).toMatchObject({ ok: false, code: 'restore_link_refused', failureClass: 'pre_mutation' });
+    expect(await state()).toEqual(before);
+    await unlinkEnv();
+    expect(await send()).toMatchObject({ ok: true });
+    expect(fileText('compose.yaml')).toBe(compose('A'));
+  });
+
+  it.each<[string, Apply]>([
+    ['the control instance itself', onControlInstance],
+    ['a remote node', onRemoteNode],
+  ])('keeps the version before a rollout on %s that fails while the link appears', async (where, send) => {
+    const point = await (async () => {
+      world.up = async () => { composeUp([]); await linkEnv(); throw new Error('crashed'); };
+      const outcome = await send('B', 'A');
+      expect(outcome.ok).toBe(false);
+      expect(outcome.error, where).toContain(NOTE);
+      return current()!;
+    })();
+    await otherIsUntouched();
+    expect(await fsPromises.readlink(env())).toBe('../other/.env');
+    expect(point).toMatchObject({ gitops_generation_id: 'A', status: 'active' });
+    expect(db.isComposeRunOpen(nodeId, STACK)).toBe(true);
+    expect(JSON.parse(db.getStackVersion(nodeId, STACK)!)).toMatchObject({ version: { generationId: 'A' }, next: { generationId: 'B' } });
+
+    await unlinkEnv();
+    await expectRollbackReturnsA();
+    expect(db.isComposeRunOpen(nodeId, STACK)).toBe(false);
+    await applies(send, 'C', 'A');
+    expect(await rollBackTo('A')).toEqual({ status: 200, code: undefined, compose: compose('A') });
+  });
+
+  it('keeps the earlier point when the running version is sent again and fails while the link appears', async () => {
+    await applies(apply, 'B', 'A');
+    const point = current()!.id;
+    world.up = async () => { world.containers = []; await linkEnv(); throw new Error('crashed'); };
+    const outcome = await apply('B', 'B');
+    expect(outcome.ok).toBe(false);
+    expect(outcome.error).toContain('were changed since its recovery point was taken, so nothing was put back');
+    await otherIsUntouched();
+    expect(candidates()).toEqual([]);
+    expect(current()).toMatchObject({ id: point, status: 'active' });
+    await unlinkEnv();
+    await expectRollbackReturnsA();
+  });
+
+  it('puts nothing back through a link made after a rollout was cut short, and keeps its point', async () => {
+    await stopDuringUp(apply, 'B', 'A', () => composeUp([]));
+    const point = current()!.id;
+    world.containers.forEach((c) => { c.state = 'exited'; });
+    await linkEnv();
+    world.up = failingUp;
+    const outcome = await apply('B', 'A');
+    expect(outcome.ok).toBe(false);
+    await otherIsUntouched();
+    expect(await fsPromises.readlink(env())).toBe('../other/.env');
+    expect(await rollBack()).toMatchObject(refusedByTheLink);
+    await unlinkEnv();
+    expect(current()?.id).toBe(point);
+    await expectRollbackReturnsA();
+  });
+
+  it('names what ran when a rollout stops before Compose and its files cannot go back for the link', async () => {
+    await applies(apply, 'B', 'A');
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementationOnce(async () => { await linkEnv(); throw new Error('refused'); });
+    expect((await apply('C', 'B')).ok).toBe(false);
+    await otherIsUntouched();
+    expect(fileText('compose.yaml')).toBe(compose('B'));
+    expect(db.isComposeRunOpen(nodeId, STACK)).toBe(false);
+    await unlinkEnv();
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+    expect(world.containers).toMatchObject([{ image: 'sha256:web:B', state: 'running' }]);
+  });
+});
+
+/** A stack without a recovery point: its Rollback restores the backup of its files. */
+describe('a rollback from the file backup of a stack that has a version', () => {
+  beforeEach(async () => {
+    const { FileSystemService } = await import('../services/FileSystemService');
+    await FileSystemService.getInstance(nodeId).backupStackFiles(STACK);
+    await applies(onRemoteNode, 'B', 'A');
+    expect(await recovery.releaseGeneration(current()!.id, 'operator')).toMatchObject({ ok: true });
+    expect(current()).toBeUndefined();
+    // Released points leave their empty folder next to the backup's files.
+    await fsPromises.rm(path.join(process.env.DATA_DIR!, 'backups', String(nodeId), STACK, 'generations'), { recursive: true });
+  });
+
+  const all = () => ({ compose: fileText('compose.yaml'), record: db.getStackVersion(nodeId, STACK), runOpen: db.isComposeRunOpen(nodeId, STACK) });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['the image could not be downloaded', async () => {
+      const { ComposeService } = await import('../services/ComposeService');
+      vi.spyOn(ComposeService.prototype as unknown as { acquireImagesForUp: () => Promise<string[]> }, 'acquireImagesForUp')
+        .mockRejectedValueOnce(new Error('the image could not be downloaded'));
+    }],
+    ['the name is in use', async () => {
+      const { ComposeService, ComposeProjectClaimError } = await import('../services/ComposeService');
+      vi.spyOn(ComposeService.prototype as unknown as { assertDeployProjectClaimSafe: () => Promise<void> }, 'assertDeployProjectClaimSafe')
+        .mockRejectedValue(new ComposeProjectClaimError('the name is in use'));
+    }],
+  ])('still names the running version when it is undone because %s', async (why, stop) => {
+    const before = all();
+    expect(before.runOpen).toBe(false);
+    await stop();
+    const res = await rollBack();
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.body.error).toContain(why);
+    expect(all()).toEqual(before);
+    expect(await backup()).toMatchObject({ gitops_generation_id: 'B' });
+  });
+
+  it('names no version when Compose fails after it began, and keeps the restored files', async () => {
+    world.up = async () => { throw new Error('up failed'); };
+    const res = await rollBack();
+    expect(res.body.error).toContain('up failed');
+    expect(all()).toMatchObject({ compose: compose('A'), runOpen: true });
+    expect(await backup()).toMatchObject({ gitops_generation_id: null });
+  });
+
+  it('names no version when it goes through, because nothing says which one the backup was', async () => {
+    const res = await rollBack();
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(all()).toMatchObject({ compose: compose('A'), runOpen: false });
+    expect(await backup()).toMatchObject({ gitops_generation_id: null });
+  });
+});
