@@ -1141,12 +1141,15 @@ async function planCandidates(
         const replacedByService = builds || declared.some(pulls);
         if (!replacedByService && !owners.some(pulls)) {
             // The hook starts the variant Docker picks, which can be another one than its services run.
-            const covered = entries.some((entry) => entry.kind !== 'installed'
-                || !entry.platform || platformCacheKey(entry.platform) === held?.platform);
-            if (held?.id && !covered) entries.push({ kind: 'installed', why: 'not_pulled' });
+            const covers = (platform: string | null | undefined) => entries.some((entry) => entry.kind === 'installed'
+                && (entry.platform ? platformCacheKey(entry.platform) : held?.platform) === platform);
+            if (held?.id && !covers(held.platform)) entries.push({ kind: 'installed', why: 'not_pulled' });
+            for (const { platform } of held?.id ? declared : []) {
+                const named = platform ? keyOf(platform) : null;
+                if (named && !covers(named)) entries.push({ kind: 'installed', why: 'not_pulled', platform: named });
+            }
             continue;
         }
-        if (owners.every((spec) => normalizedPullPolicy(spec.pullPolicy) === 'never')) continue;
         const fallback = effectiveServicePlatform(platforms.fallback, nodePlatform);
         // A dry run has no pull after which the new image is evaluated, so it
         // evaluates what the hook would pull, unless a build provides the image.
@@ -1156,19 +1159,38 @@ async function planCandidates(
             : null;
         const pulled = fallback.ok && fallback.platform ? platformKey(fallback.platform) : null;
         // A pull of the image the node holds changes at most the variant Docker
-        // picks, and so does every pull of an image named by digest.
+        // picks, and so does every pull of an image named by digest. A service
+        // of another platform changes it when its pull brings the variant of the
+        // node, or replaces the only one the store can hold.
         const pinned = classifyReferenceKind(ref) === 'digest_pinned';
-        const sameImage = pinned || (next?.kind === 'candidate' && [held?.id, ...held?.digests ?? []].some((digest) =>
-            digest === next.indexDigest || digest === next.platformDigest));
+        const pickChanges = declared.some((spec) => spec.platform && pulls(spec) && keyOf(spec.platform) !== held?.platform
+            && (!held?.severalVariants || keyOf(spec.platform) === keyOf(null)));
+        const fetched = [next, ...entries.map((entry) => (entry.kind === 'candidate' ? entry.resolution : null))]
+            .flatMap((resolution) => (resolution?.kind === 'candidate' ? [resolution] : []));
+        const sameImage = pinned || ((held?.severalVariants || !pickChanges) && fetched.length > 0 && fetched.every(({ indexDigest, platformDigest }) =>
+            [held?.id, ...held?.digests ?? []].some((digest) => digest === indexDigest || digest === platformDigest)));
         const samePick = sameImage && (!held?.id || (pulled !== null && held.platform === platformCacheKey(pulled))
             || (held.severalVariants === true && held.platform === keyOf(null)));
-        const kept = entries.filter((entry) => entry.kind !== 'installed' || entry.unproven
+        const ownersPull = owners.some((spec) => normalizedPullPolicy(spec.pullPolicy) !== 'never');
+        const kept = entries.filter((entry) => !ownersPull || entry.kind !== 'installed' || entry.unproven
             || samePick || (sameImage && entry.platform));
+        // The held image is no evidence for what a pull of another one brings.
+        const judges = (key: string) => kept.some((entry) => (entry.kind === 'candidate'
+            ? platformCacheKey(entry.resolution.platform) === platformCacheKey(key)
+            : entry.kind === 'installed' && sameImage && platformCacheKey(entry.platform ?? held?.platform ?? key) === platformCacheKey(key)));
+        // The variant the hook starts stays the held one, also when only services of another platform run the image.
+        if (samePick && !pickChanges && held?.id && held.platform && !judges(held.platform)) kept.push({ kind: 'installed', why: 'not_pulled' });
         if (preview && !samePick && next?.kind === 'candidate') {
             kept.push({ kind: 'candidate', resolution: next, services: [] });
         }
-        if (preview && pinned && !replacedByService && pulled && !kept.some((entry) =>
-            entry.kind === 'installed' && platformCacheKey(entry.platform ?? held?.platform ?? pulled) === platformCacheKey(pulled))) {
+        // A dry run has no check after the pull, so it also evaluates each variant a service names.
+        if (preview && !builds) for (const spec of declared) {
+            const named = effectiveServicePlatform(spec.platform ?? null, nodePlatform);
+            if (!spec.platform || !named.ok || !named.platform || judges(platformKey(named.platform))) continue;
+            const variant = await resolveCandidateImage(nodeId, ref, named.platform);
+            if (variant.kind === 'candidate') kept.push({ kind: 'candidate', resolution: variant, services: [] });
+        }
+        if (preview && pinned && !replacedByService && pulled && !judges(pulled)) {
             kept.push({ kind: 'installed', why: 'digest_pinned', platform: pulled });
         }
         // With no registry image to evaluate, a dry run answers for the one the
