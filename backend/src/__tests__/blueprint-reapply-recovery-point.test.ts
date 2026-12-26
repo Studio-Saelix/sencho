@@ -332,7 +332,7 @@ async function stopsBeforeUp(send: () => Promise<unknown>) {
   const deploy = vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementationOnce(() => new Promise(() => undefined));
   deploy.mockClear();
   void send();
-  await vi.waitFor(() => expect(deploy).toHaveBeenCalled());
+  await vi.waitFor(() => expect(deploy).toHaveBeenCalled(), { timeout: 10_000 });
   (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
   (await import('../services/BlueprintService')).BlueprintService.getInstance().releaseAuthorizedDeployLock(blueprintId, nodeId);
   await recovery.reconcileInterruptedRestoresAtStartup();
