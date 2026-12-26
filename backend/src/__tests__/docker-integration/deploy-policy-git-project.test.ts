@@ -33,11 +33,13 @@ vi.mock('../../services/candidateImage', async (importOriginal) => {
   return {
     ...actual,
     nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
-    localImageExists: async (_nodeId: number, ref: string) => outside.present && ref !== outside.absent,
+    // The node holds the variant for its own platform only.
+    localImageExists: async (_nodeId: number, ref: string, platform?: { architecture: string } | null) =>
+      outside.present && ref !== outside.absent && (!platform || platform.architecture === 'amd64'),
     localImagePlatform: async () => 'linux/amd64',
     heldImage: async () => (outside.present ? { id: outside.heldId, platform: 'linux/amd64', digests: [outside.heldId], severalVariants: true } : null),
     resolveCandidateImage: async (...args: Parameters<typeof actual.resolveCandidateImage>) => {
-      const [, ref] = args;
+      const [, ref, wanted] = args;
       outside.resolved.push(ref);
       // No registry is asked about a digest or a local ID.
       if (outside.registry === 'real' || ref.includes('sha256:')) return actual.resolveCandidateImage(...args);
@@ -45,7 +47,8 @@ vi.mock('../../services/candidateImage', async (importOriginal) => {
         return { kind: 'unresolved', ref, state: 'unavailable', failureClass: 'registry_unavailable', reason: `Registry unreachable for ${ref}` };
       }
       return {
-        kind: 'candidate', ref, scanRef: `${ref}@${DIGEST}`, indexDigest: DIGEST, platformDigest: DIGEST, platform: 'linux/amd64', qualification: 'exact',
+        kind: 'candidate', ref, scanRef: `${ref}@${DIGEST}`, indexDigest: DIGEST, platformDigest: DIGEST,
+        platform: wanted ? `${wanted.os}/${wanted.architecture}` : 'linux/amd64', qualification: 'exact',
       };
     },
   };
@@ -211,6 +214,31 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
 
     scanResult = 'clean';
     await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
+  });
+
+  it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`))('judges the held image of a hook before the pull when a service of another platform runs the same encrypted tag', async () => {
+    project(HOOK + service('third', 'image: hook:${SECRET}', 'platform: linux/386'));
+    const trivy = (await import('../../services/TrivyService')).default.getInstance();
+    const scan = vi.mocked(trivy.scanImage).getMockImplementation();
+    // Only the image the node holds has a finding, not the one the registry has for the other platform.
+    vi.mocked(trivy.scanImage).mockImplementation(async (ref, node, options) => {
+      scanResult = ref === `hook:${VALUE}` && !options?.scanRef ? 'critical' : 'clean';
+      if (!scan) throw new Error('the scanner is not given');
+      return scan(ref, node, options);
+    });
+    const blocked = await gate();
+    expect(blocked.ok).toBe(false);
+    expect(blocked.violations.map(({ imageRef }) => imageRef)).toEqual(['(image of service third)']);
+    expect(JSON.stringify(blocked.violations)).not.toContain(VALUE);
+    expect(await stored()).not.toContain(VALUE);
+    expect(logged.join('\n')).not.toContain(VALUE);
+
+    vi.mocked(trivy.scanImage).mockImplementation(async (ref, node, options) => {
+      if (!scan) throw new Error('the scanner is not given');
+      scanResult = 'clean';
+      return scan(ref, node, options);
+    });
+    expect((await gate()).ok).toBe(true);
   });
 
   it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`))('pulls an image the node does not hold by the digest an encrypted value names, once it is judged', async () => {
