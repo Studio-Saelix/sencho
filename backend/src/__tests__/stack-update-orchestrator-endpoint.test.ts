@@ -4,7 +4,7 @@
  * refusal raised inside the Compose call (the in-lock re-check) keeps its code
  * instead of becoming a generic compose failure.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import type { EffectiveServiceModelResult, EffectiveServiceSpec } from '../services/effectiveServiceModel';
 import { allowingPolicy, blockingPolicy } from './__helpers__/updatePolicyFixture';
 
@@ -22,12 +22,17 @@ const { state } = vi.hoisted(() => ({
     tag: vi.fn(),
     capturedGate: vi.fn(),
     servicePlatforms: vi.fn(),
+    listStackImages: vi.fn(),
     imageGate: vi.fn(),
     /** The variants the node holds of the captured image; the first is the daemon's default. */
     variants: [] as string[],
     model: null as EffectiveServiceModelResult | null,
     /** The image each tag names on the node. */
     tags: {} as Record<string, string>,
+    /** The image of each running container of the service. */
+    running: [] as string[],
+    /** What the recovery row holds instead of its usual content. */
+    recovery: {} as Record<string, unknown>,
   },
 }));
 
@@ -40,6 +45,7 @@ vi.mock('../services/ComposeService', () => ({
       updateService: state.updateService,
       recreateServiceFromLocal: state.recreateServiceFromLocal,
       servicePlatforms: state.servicePlatforms,
+      listStackImages: state.listStackImages,
     }),
   },
 }));
@@ -77,7 +83,8 @@ vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
       getDocker: () => ({
-        listContainers: vi.fn().mockResolvedValue([]),
+        listContainers: async () => state.running.map((Id) => ({ Id })),
+        getContainer: (Image: string) => ({ inspect: async () => ({ State: { Status: 'running' }, Image }) }),
         getImage: (ref: string) => ({
           inspect: async () => (ref in state.tags ? { Id: state.tags[ref], RepoDigests: [] } : state.variants.length === 0 ? { Id: 'sha256:held', RepoDigests: [] } : {
             Id: 'sha256:held', RepoDigests: ['registry.example.com/proxy@sha256:held'],
@@ -110,6 +117,7 @@ vi.mock('../services/ServiceUpdateRecoveryService', () => ({
         majority_image_id: 'sha256:held',
         declared_image_ref: 'proxy:1',
         replicas_json: JSON.stringify([{ imageId: 'sha256:held', repoDigest: null, imageRef: 'proxy:1' }]),
+        ...state.recovery,
       }),
       claim: state.claim,
       startClaimRenewal: vi.fn(),
@@ -124,6 +132,12 @@ vi.mock('../services/ServiceUpdateRecoveryService', () => ({
 import { StackUpdateOrchestrator } from '../services/StackUpdateOrchestrator';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { ComposeProjectClaimError } from '../services/ComposeService';
+import { DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { FileSystemService } from '../services/FileSystemService';
+import { ImageUpdateService } from '../services/ImageUpdateService';
+import { DriftLedgerService } from '../services/DriftLedgerService';
+import { DatabaseService } from '../services/DatabaseService';
+import { MeshService } from '../services/MeshService';
 
 const orch = () => StackUpdateOrchestrator.getInstance();
 const policyOptions = { bypass: false, actor: 'tester' };
@@ -153,7 +167,10 @@ beforeEach(() => {
   state.tag.mockResolvedValue(undefined);
   state.variants = [];
   state.tags = { 'proxy:1': 'sha256:updated', 'proxy:2': 'sha256:other' };
+  state.running = [];
+  state.recovery = {};
   state.servicePlatforms.mockResolvedValue(new Map());
+  state.listStackImages.mockResolvedValue([]);
   state.capturedGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
   state.imageGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
 });
@@ -464,6 +481,7 @@ describe('the image the Compose file names', () => {
   it.each<[string, () => void]>([
     ['image', () => { state.model = files({ declaredImage: 'proxy:2', hookImages: ['hook:1'] }); }],
     ['hook image', () => { state.model = files({ hookImages: ['hook:2'] }); }],
+    ['way it gets its image', () => { state.model = files({ hasBuild: true, hookImages: ['hook:1'] }); }],
     ['image a hook tag names', () => { state.tags['hook:1'] = 'sha256:other'; }],
     ['platform', () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: false }]])); }],
     ['use of its own image by a hook', () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: null, hook: true }]])); }],
@@ -480,6 +498,7 @@ describe('the image the Compose file names', () => {
 
   it.each<[string, boolean, () => void]>([
     ['the image of a service it pulls', false, () => { state.model = files({ declaredImage: 'proxy:2', hookImages: ['hook:1'] }); }],
+    ['whether it builds its image', false, () => { state.model = files({ hasBuild: true, hookImages: ['hook:1'] }); }],
     ['the platform of a service it pulls', false, () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: false }]])); }],
     ['the use of its own image by a hook', false, () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: null, hook: true }]])); }],
     ['the image of a hook of a service it builds', true, () => { state.tags['hook:1'] = 'sha256:other'; }],
@@ -537,6 +556,7 @@ describe('the image the Compose file names', () => {
   ])('goes on with an update when a hook runs the image just built, which the service %s', async (_name, declaredImage, name) => {
     const model = files({ declaredImage, hasBuild: true, hookImages: ['hook:1'] });
     state.model = { ...model, projectName: 'project' } as EffectiveServiceModelResult;
+    state.listStackImages.mockResolvedValue([name]);
     const run = composeRuns(() => { state.tags[name] = 'sha256:built'; state.tags['hook:1'] = 'sha256:built'; });
 
     await orch().execute(ctx, { policyOptions });
@@ -551,6 +571,144 @@ describe('the image the Compose file names', () => {
     await orch().execute(ctx, { policyOptions });
 
     expect(run.started).toBe(true);
+  });
+
+  it.each([
+    ['image of the service', 'proxy:1'],
+    ['image of a hook', 'hook:1'],
+  ])('starts nothing for an update when the %s moves while the policy judges what was pulled', async (_name, tag) => {
+    state.tags['hook:1'] = 'sha256:hook';
+    state.model = files({ hookImages: ['hook:1'] });
+    const allowed = { ok: true, bypassed: false, violations: [] };
+    state.imageGate
+      .mockResolvedValueOnce({ ...allowed, evaluatedCandidates: [{ ref: 'proxy:1', indexDigest: 'sha256:a', platformDigest: 'sha256:b' }] })
+      .mockImplementationOnce(async () => { state.tags[tag] = 'sha256:other'; return allowed; });
+    const run = composeRuns(() => { state.tags['proxy:1'] = 'sha256:pulled'; state.tags['hook:1'] = 'sha256:pulled-hook'; });
+
+    expect(await orch().execute(ctx, { policyOptions })).toMatchObject(refused);
+    expect(state.imageGate).toHaveBeenCalledTimes(2);
+    expect(run.started).toBe(false);
+  });
+
+  it('moves the tag as the file spells it for a restore', async () => {
+    state.model = files({ declaredImage: 'docker.io/library/proxy:1' });
+    const run = composeRuns(() => undefined);
+
+    await orch().restore(ctx, restoreOptions);
+
+    expect(run.started).toBe(true);
+    expect(state.tag.mock.calls).toEqual([[{ repo: 'docker.io/library/proxy', tag: '1' }]]);
+  });
+
+  const localId = 'a'.repeat(64);
+
+  it('takes an image ID without its prefix for the image it names, and moves no tag', async () => {
+    state.recovery = { declared_image_ref: localId };
+    state.tags[localId] = 'sha256:held';
+    state.model = files({ declaredImage: localId });
+    const run = composeRuns(() => undefined);
+
+    await orch().restore(ctx, restoreOptions);
+
+    expect(run.started).toBe(true);
+    expect(state.tag).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the tag it ran as after an update to an image ID', localId, 'proxy:1', 'proxy:1'],
+    ['its ID when it ran under a tag Sencho made', 'proxy@sha256:abc', 'sencho-rb/web:1', 'sha256:held'],
+  ])('names the previous image by %s', async (_name, declared, ranAs, expected) => {
+    state.recovery = {
+      declared_image_ref: declared,
+      replicas_json: JSON.stringify([{ imageId: 'sha256:held', repoDigest: null, imageRef: ranAs }]),
+    };
+    state.tags[ranAs] = 'sha256:held';
+    state.model = files({ declaredImage: 'proxy:2' });
+
+    const result = await orch().restore(ctx, restoreOptions);
+
+    expect(result).toMatchObject({ ...refused, error: expect.stringContaining(`this restore is for "${expected}"`) });
+  });
+
+  it.each(['update', 'restore'])('answers a single-service %s as the data restore that holds its files, and starts nothing', async (action) => {
+    const fence = new DataRestoreFenceError('/srv/data', 'browse', 'directory');
+    const asked = vi.spyOn(FileSystemService.prototype, 'refuseIfComposeFenced').mockResolvedValue(undefined);
+    const run = composeRuns(() => {
+      asked.mockRejectedValue(fence);
+      state.servicePlatforms.mockRejectedValue(new Error('could not render'));
+      state.model = { renderable: false, code: 'effective_model_render_failed', error: 'could not render' };
+    });
+
+    const work = action === 'update' ? orch().execute(ctx, { policyOptions }) : orch().restore(ctx, restoreOptions);
+    await expect(work).rejects.toBe(fence);
+
+    asked.mockRestore();
+    expect(run.started).toBe(false);
+    expect(state.tag).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['before the pull', (platforms: () => void) => platforms(), () => undefined],
+    ['before the container is replaced', () => undefined, (platforms: () => void) => platforms()],
+  ])('goes on with an update when the platforms are unreadable once, %s', async (_name, first, later) => {
+    const once = () => { state.servicePlatforms.mockRejectedValueOnce(new Error('timeout')); };
+    state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: false }]]));
+    first(once);
+    const run = composeRuns(() => later(once));
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(run.started).toBe(true);
+  });
+
+  describe('once Compose has started the service', () => {
+    const recheck = vi.spyOn(ImageUpdateService.prototype, 'recheckStack');
+    const drift = vi.spyOn(DriftLedgerService.prototype, 'reconcileServiceForStack');
+    const mesh = vi.spyOn(MeshService.prototype, 'refreshAliasCache');
+    const meshed = vi.spyOn(DatabaseService.prototype, 'isMeshStackEnabled');
+
+    beforeEach(() => {
+      recheck.mockResolvedValue({ outcome: 'cleared', warning: null });
+      drift.mockResolvedValue({ detected: 0, resolved: 0 });
+      mesh.mockResolvedValue(undefined);
+      meshed.mockReturnValue(true);
+      // Nothing observes the health of the service, which these cases are not about.
+      state.prepare.mockResolvedValue({ prepareToken: 'tok', snapshotOk: false });
+    });
+
+    afterAll(() => {
+      for (const spy of [recheck, drift, mesh, meshed]) spy.mockRestore();
+    });
+
+    it.each([
+      ['the name with a hyphen', ['project-socket-proxy']],
+      ['the name with an underscore, beside an older image with a hyphen', ['project_socket-proxy']],
+      ['a name another service declares too', ['project-socket-proxy', 'project_socket-proxy']],
+    ])('reports an update of a service that builds its image as done when Compose gives it %s', async (_name, images) => {
+      state.model = { ...files({ declaredImage: null, hasBuild: true }), projectName: 'project' } as EffectiveServiceModelResult;
+      state.listStackImages.mockResolvedValue(images);
+      state.tags['project-socket-proxy'] = 'sha256:older';
+      composeRuns(() => {
+        state.tags[images.at(-1) as string] = 'sha256:built';
+        state.running = ['sha256:built'];
+      });
+
+      expect(await orch().execute(ctx, { policyOptions })).toMatchObject({ kind: 'service_done', newImageId: 'sha256:built' });
+    });
+
+    it.each([
+      ['update', 'service_update_replica_divergence'],
+      ['restore', 'restore_replica_divergence'],
+    ])('reads the updates, the drift and the Mesh aliases again when a single-service %s ended on another image', async (action, code) => {
+      composeRuns(() => { state.running = ['sha256:other']; });
+
+      const work = action === 'update' ? orch().execute(ctx, { policyOptions }) : orch().restore(ctx, restoreOptions);
+
+      expect(await work).toMatchObject({ kind: 'service_failed', code });
+      expect(recheck).toHaveBeenCalledWith(0, 'web', { updatedService: 'socket-proxy', verification: true });
+      expect(drift).toHaveBeenCalledWith(0, 'web', 'socket-proxy');
+      expect(mesh).toHaveBeenCalled();
+    });
   });
 });
 

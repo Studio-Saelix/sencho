@@ -187,7 +187,7 @@ function splitImageRef(ref: string): { repo: string; tag: string } {
 
 /** What a tag names, however it is spelled; null for a digest or a local ID. */
 function parseTag(ref: string): ParsedRef | null {
-  return ref.includes('@') ? null : parseImageRef(ref);
+  return ref.includes('@') || /^[a-f0-9]{64}$/.test(ref) ? null : parseImageRef(ref);
 }
 
 /** The replicas that ran the image a restore is for. Empty when the snapshot is corrupt. */
@@ -205,24 +205,47 @@ function capturedReplicas(recovery: ServiceUpdateRecoveryRow): ServiceReplicaSna
 
 /** What `up` starts for a service from the live files: its image, its platform and its hooks. */
 interface ServiceStart {
-  /** The name Compose gives the image it builds when the service declares none. */
+  /** The name Compose gives the image it builds when the service declares none; null when that is not certain. */
   image: string | null;
+  declared: boolean;
   hasBuild: boolean;
   hooks: string[];
   /** Its platform, and whether a hook runs its image too, for which the daemon picks the variant. */
   variant: { platform: string | null; hook: boolean } | null;
 }
 
+/** What only Compose can say about a service: its variant, and the images of the project when one has a generated name. */
+interface ComposeAnswers {
+  variant: ServiceStart['variant'];
+  images: string[];
+}
+
 function serviceStart(
   { spec, projectName }: { spec: EffectiveServiceSpec; projectName: string | null },
-  variant: ServiceStart['variant'],
+  { variant, images }: ComposeAnswers,
 ): ServiceStart {
+  // The separator depends on the compatibility mode of Compose. Both names are
+  // listed when another service declares one of them, and then neither is certain.
+  const generated = ['-', '_'].map((separator) => `${projectName}${separator}${spec.name}`).filter((name) => images.includes(name));
   return {
-    image: spec.declaredImage ?? (projectName ? `${projectName}-${spec.name}` : null),
+    image: spec.declaredImage ?? (generated.length === 1 ? generated[0] : null),
+    declared: spec.declaredImage !== null,
     hasBuild: spec.hasBuild,
     hooks: spec.hookImages ?? [],
     variant,
   };
+}
+
+/** The answer of `read`, asked once more when it fails; null when it fails again. */
+async function readTwice<T>(what: string, read: () => Promise<T>): Promise<T | null> {
+  try {
+    return await read();
+  } catch {
+    return read().catch((error: unknown) => {
+      console.warn('[StackUpdateOrchestrator] Could not read %s: %s', what, sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return null;
+    });
+  }
 }
 
 /**
@@ -363,10 +386,10 @@ export class StackUpdateOrchestrator {
     const updateClaim = await this.projectClaimRefusal(nodeId, stackName);
     if (updateClaim) return serviceFailed(updateClaim.code, updateClaim.message, { serviceName });
 
-    const judged = serviceStart(loaded, await this.serviceVariant(nodeId, stackName, serviceName));
+    const judged = serviceStart(loaded, await this.composeAnswers(nodeId, stackName, serviceName, spec.declaredImage !== null));
     const heldImageId = await this.localImageId(nodeId, judged.image);
     // A build fetches no hook image, so the policy judges the ones the node holds now.
-    // For a service that pulls, `verifyPulledCandidates` judges what the pull left.
+    // A pull can fetch them, so for a service that pulls they are read after it.
     const judgedHookIds = spec.hasBuild ? await this.localImageIds(nodeId, judged.hooks) : null;
 
     AutoHealService.getInstance().suppress(nodeId, stackName, serviceName);
@@ -425,13 +448,16 @@ export class StackUpdateOrchestrator {
           stackName, serviceName, spec.hasBuild, options.terminalWs ?? undefined,
           async () => {
             await assertUpdatePolicyUnchanged(nodeId, ctx.policy);
-            // Read before the pulled image is verified, so a tag that moves after that is noticed.
-            const localImageId = await this.localImageId(nodeId, judged.image);
+            // Read before the pulled images are verified, so a tag that moves after that is noticed.
+            const [localImageId, hooks] = await Promise.all([
+              this.localImageId(nodeId, judged.image),
+              judgedHookIds ?? this.localImageIds(nodeId, judged.hooks),
+            ]);
             startedImageId = judgedAsHeld ? heldImageId : localImageId;
             await verifyPulledCandidates(stackName, nodeId, evaluatedCandidates, options.policyOptions);
             await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged, {
               own: startedImageId,
-              hooks: judgedHookIds,
+              hooks,
               built: spec.hasBuild ? localImageId : null,
             });
           },
@@ -600,7 +626,7 @@ export class StackUpdateOrchestrator {
         );
       }
 
-      const judged = serviceStart(loaded, await this.serviceVariant(nodeId, stackName, serviceName));
+      const judged = serviceStart(loaded, await this.composeAnswers(nodeId, stackName, serviceName, spec.declaredImage !== null));
       const image = await this.restoreImage(nodeId, spec, recovery);
       if (!image.ok) return serviceFailed(SERVICE_IMAGE_CHANGED_CODE, image.error, { serviceName, recoveryId });
 
@@ -803,16 +829,22 @@ export class StackUpdateOrchestrator {
     return { ok: true, spec, services: model.services, projectName: model.projectName ?? null };
   }
 
-  /** Null when it cannot be read: the policy gate decides that case itself. */
-  private async serviceVariant(nodeId: number, stackName: string, serviceName: string): Promise<ServiceStart['variant']> {
-    const platforms = await ComposeService.getInstance(nodeId).servicePlatforms(stackName).catch(() => null);
-    return platforms?.get(serviceName) ?? null;
+  /** The variant is null when it cannot be read: the policy gate decides that case itself. */
+  private async composeAnswers(nodeId: number, stackName: string, serviceName: string, declared: boolean): Promise<ComposeAnswers> {
+    const compose = ComposeService.getInstance(nodeId);
+    const [platforms, images] = await Promise.all([
+      readTwice('the platforms of the services', () => compose.servicePlatforms(stackName)),
+      declared ? null : readTwice('the image names of the project', () => compose.listStackImages(stackName)),
+    ]);
+    return { variant: platforms?.get(serviceName) ?? null, images: images ?? [] };
   }
 
   /**
    * The files can be saved, and a tag moved, while the policy judges or an image
    * is pulled, and Compose reads them again. The platform is read first: that
    * takes a Compose run of its own, and the file must be read close to `up`.
+   * A data restore that holds the files is why they could not be read, so its
+   * refusal is the answer then.
    */
   private async assertServiceStartUnchanged(
     nodeId: number,
@@ -822,24 +854,25 @@ export class StackUpdateOrchestrator {
     images: {
       /** The image the name of the service has to mean; left out when a restore moves that name. */
       own?: string | null;
-      /** The image of each hook; null when another check judges them. */
-      hooks: Array<string | null> | null;
+      /** The image of each hook. */
+      hooks: Array<string | null>;
       /** The image this operation built for the service, which a hook may run too. */
       built?: string | null;
     },
   ): Promise<void> {
-    const variant = await this.serviceVariant(nodeId, stackName, serviceName);
+    const answers = await this.composeAnswers(nodeId, stackName, serviceName, judged.declared);
     const [loaded, own, hooks] = await Promise.all([
       this.loadServiceSpec(nodeId, stackName, serviceName),
       this.localImageId(nodeId, judged.image),
-      images.hooks ? this.localImageIds(nodeId, judged.hooks) : [],
+      this.localImageIds(nodeId, judged.hooks),
     ]);
     if (
       loaded.ok
-      && isDeepStrictEqual(serviceStart(loaded, variant), judged)
+      && isDeepStrictEqual(serviceStart(loaded, answers), judged)
       && (images.own === undefined || own === images.own)
-      && hooks.every((id, index) => id === images.hooks?.[index] || (id !== null && id === images.built))
+      && hooks.every((id, index) => id === images.hooks[index] || (id !== null && id === images.built))
     ) return;
+    await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
     throw new ServiceImageChangedError(serviceName);
   }
 
@@ -965,8 +998,12 @@ export class StackUpdateOrchestrator {
         }),
       };
     }
-    // A file or tag that changed in the moment Compose read it.
+    // A file or tag that changed in the moment Compose read it. The container was
+    // replaced all the same, so what Sencho shows about the service has to follow.
     if (convergence.imageId && expectedImageId && convergence.imageId !== expectedImageId) {
+      await ImageUpdateService.getInstance().recheckStack(nodeId, stackName, { updatedService: serviceName, verification: true });
+      await DriftLedgerService.getInstance().reconcileServiceForStack(nodeId, stackName, serviceName);
+      await this.refreshMeshIfEnabled(nodeId, stackName);
       return {
         ok: false,
         result: serviceFailed(

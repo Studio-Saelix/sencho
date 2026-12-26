@@ -182,6 +182,7 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
   });
 
   const BUILD = ['build:', '  context: .', `  dockerfile_inline: "FROM ${UPDATED}\\nLABEL restore=test"`];
+  const built = (version: string) => ['build:', '  context: .', `  dockerfile_inline: "FROM ${UPDATED}\\nLABEL version=${version}"`];
 
   it.each<[string, string[]]>([
     ['an image', []],
@@ -329,6 +330,22 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
     expect(container()).toEqual(before);
   });
 
+  it('updates a service to the image it builds when Compose names it with an underscore and an older image has the other name', async () => {
+    fs.writeFileSync(path.join(base, stack, '.env'), 'COMPOSE_COMPATIBILITY=true\n');
+    docker(['tag', OTHER, `${stack}-web`]);
+    write('', ...built('1'));
+    docker(['compose', 'build'], path.join(base, stack));
+    up();
+    const previous = container().image;
+    write('', ...built('2'));
+    const res = await post('update');
+    expect(res.body).not.toHaveProperty('code');
+    expect(res.status).toBe(200);
+    expect(container().image).not.toBe(previous);
+    expect(container().image).toBe(imageId(`${stack}_web`));
+    docker(['rmi', '-f', `${stack}-web`, `${stack}_web`]);
+  });
+
   it('leaves an updated service alone when its tag moves to another image during the update', async () => {
     write(TAG);
     up();
@@ -364,7 +381,6 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
   });
 
   describe.skipIf(!composeKnowsHooks())('with a hook', () => {
-    const built = (version: string) => ['build:', '  context: .', `  dockerfile_inline: "FROM ${UPDATED}\\nLABEL version=${version}"`];
     const hook = (image: string) => ['pre_start:', `  - image: ${image}`, '    command: ["true"]'];
 
     it.each<[string, string, () => string]>([
@@ -417,6 +433,29 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
       expect(res.body).toMatchObject({ code: 'service_image_changed' });
       expect(state()).toMatchObject(before);
       expect(state().file).not.toBe(file);
+    });
+
+    it('leaves a service it pulls alone when the tag of a hook moves again while the policy judges what was pulled', async () => {
+      // The node holds another image under both tags, so the update pulls both.
+      const hookTag = OTHER_PLATFORM_UPDATED;
+      for (const tag of [REGISTRY_TAG, hookTag]) docker(['tag', PREVIOUS, tag]);
+      write(REGISTRY_TAG, 'pull_policy: always', ...hook(hookTag));
+      up();
+      critical = [imageId(OTHER)];
+      const before = container();
+      const { ComposeService } = await import('../../services/ComposeService');
+      const prototype = ComposeService.prototype as unknown as { execute: (command: string, args: string[], ...rest: unknown[]) => Promise<void> };
+      const execute = prototype.execute;
+      vi.spyOn(prototype, 'execute').mockImplementation(async function (this: unknown, command, args, ...rest) {
+        await execute.call(this, command, args, ...rest);
+        if (args.includes('pull')) duringScan = () => docker(['tag', OTHER, hookTag]);
+      });
+      const res = await post('update');
+      expect(duringScan).toBeNull();
+      docker(['rmi', '-f', hookTag]);
+      expect(res.body).toMatchObject({ code: 'service_image_changed' });
+      expect(res.status).toBe(409);
+      expect(container()).toEqual(before);
     });
 
     it('leaves a service it builds alone when the tag of a hook moves to another image during the update', async () => {
