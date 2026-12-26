@@ -362,7 +362,7 @@ export async function verifyPulledCandidates(
     const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
     if (hook) {
       const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
-      const variants = hook.variants.map((variant) => variant && startedVariant(held, variant));
+      const variants = hook.variants.map((variant) => (variant && !hook.jobVariants?.includes(variant) ? startedVariant(held, variant) : variant));
       for (const variant of hook.ifHeld) {
         if (await holdsVariant(nodeId, held, variantOf(variant)) !== false) variants.push(variant);
       }

@@ -812,6 +812,25 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('a 
   });
 });
 
+describe('a job that pulls the variant of the node after the check, on an image store that holds one variant', () => {
+  it.each(OPERATIONS.filter((operation) => operation !== 'update of web').flatMap((operation) => ['', 'missing', 'daily'].map((policy) =>
+    ({ operation, policy }))))('is judged for that variant in a $operation with policy "$policy"', async ({ operation, policy }) => {
+    keepsVariants = false;
+    const arrange = () => {
+      services = [{ name: 'web', image: WEB, policy: '', hook: X }, { name: 'api', image: X, policy: 'always', platform: OTHER }];
+      jobs = [{ image: X, policy, platform: NODE }];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], [X, { index: OLD, variants: [NODE] }]]);
+    };
+    arrange();
+    expect((await run(operation)).outcome).toBe('started');
+    expect(started).toContain(`${NEW} ${NODE}`);
+    arrange();
+    refused = new Set([`${NEW} ${NODE}`]);
+    expect((await run(operation)).outcome).toMatch(/^refused/);
+    expect(started).toEqual([]);
+  });
+});
+
 /** A first deploy, where Compose builds what it cannot pull. */
 describe.each([
   ['a failed scan is accepted', { security_scan_failure: 'allow' }, false],

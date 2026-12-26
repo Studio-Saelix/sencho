@@ -238,6 +238,8 @@ export interface HookImage {
     shownAs?: string;
     /** The variants that start from this image. Null, always there for the hook, is the one Docker picks. */
     variants: Array<string | null>;
+    /** Those of `variants` a job names. A job can pull after the check, so it starts that variant and no other. */
+    jobVariants?: string[];
     /** The images the decision covers: a digest that names the image, and the variant of it. */
     decided: Array<{ digests: string[]; platform: string | null }>;
     /** The variants of jobs that never pull. One the node does not hold then does not start. */
@@ -1240,10 +1242,8 @@ async function planCandidates(
         plan.set(ref, kept);
     }
     for (const [ref, held] of heldHookImages) {
-        const users = [
-            ...starting.filter((service) => service.image === ref),
-            ...jobs.filter((job) => job.image === ref && job.held && job.policy !== 'never' && job.policy !== 'always'),
-        ];
+        const jobUsers = jobs.filter((job) => job.image === ref && job.held && job.policy !== 'never' && job.policy !== 'always');
+        const users = [...starting.filter((service) => service.image === ref), ...jobUsers];
         const variantsOf = (runners: Array<{ platform: string | null }>) => runners.flatMap(({ platform }): Array<string | null> => {
             const effective = effectiveServicePlatform(platform, nodePlatform);
             if (!effective.ok) return [];
@@ -1252,6 +1252,7 @@ async function planCandidates(
         hookImages.push({
             ref,
             variants: [...new Set([...variantsOf(users), null])],
+            jobVariants: variantsOf(jobUsers).filter((variant) => variant !== null),
             ifHeld: variantsOf(jobs.filter((job) => job.image === ref && job.policy === 'never')).filter((variant) => variant !== null),
             decided: (plan.get(ref) ?? []).flatMap((entry) => {
                 if (entry.kind === 'unresolved' || (entry.kind === 'installed' && entry.unproven)) return [];
