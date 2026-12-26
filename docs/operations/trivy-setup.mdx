@@ -17,7 +17,7 @@ Trivy is installed independently on each node. In a fleet, the Scanner setup tab
 
 ## Why Trivy is not bundled
 
-Trivy's vulnerability database updates multiple times per day and is around 100 MB. Bundling Trivy would force every Sencho instance to carry an out-of-date database in its image, then re-download on first scan. Keeping Trivy external lets you:
+Trivy's vulnerability database updates multiple times per day, is around 150 MB to download, and takes about 2 GB on disk. Bundling Trivy would force every Sencho instance to carry an out-of-date database in its image, then re-download on first scan. Keeping Trivy external lets you:
 
 - Pick the Trivy version you want and upgrade it on your own schedule.
 - Persist the Trivy cache (the vulnerability DB) across Sencho container restarts.
@@ -159,9 +159,9 @@ docker compose up -d
 
 ## Persisting the vulnerability database
 
-Trivy downloads a ~100 MB vulnerability database on first run and refreshes it every six hours. Without a persistent cache, every Sencho restart re-downloads the database, wasting bandwidth and adding 10 to 30 seconds to the first scan.
+Trivy downloads a ~150 MB vulnerability database on first run and refreshes it every six hours. Unpacked, it takes about 2 GB on disk. Scanning an image that contains Java archives adds a second database: about 1 GB to download, and 1.6 GB on disk. Without a persistent cache, every Sencho restart re-downloads the database, wasting bandwidth and adding 10 to 30 seconds to the first scan.
 
-The managed install (Option 1) writes its cache to `/app/data/trivy-cache` inside Sencho's data volume automatically, so no extra configuration is needed.
+The managed install (Option 1) writes its cache to `/app/data/trivy-cache` inside Sencho's data volume automatically, so no extra configuration is needed. [Leave it out of data directory backups](/operations/backup#simple-file-copy).
 
 For Options 2 and 3, set `TRIVY_CACHE_DIR` to a directory inside a named or bind-mounted volume. The directory must be writable by the Sencho process.
 
