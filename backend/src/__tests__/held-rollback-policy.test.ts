@@ -20,6 +20,7 @@ import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
 import { DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
+import { RestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { SecretVolumeProtectedError } from '../helpers/secretVolume';
 import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJson';
 
@@ -625,6 +626,23 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     expect(error?.message).toContain('The rollback did not run: Policy "no-criticals" blocked rollback');
     expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
     expect(upPrevious).not.toHaveBeenCalled();
+  });
+
+  it('asks the policy before the links: a link refuses a version the policy allows, and is not looked at for one it blocks', async () => {
+    restoreFromContext.mockRejectedValue(new RestoreLinkRefusedError('compose.yaml', 'other_stack'));
+    const allowed = await failingOperation(PASSING);
+    expect(scanned).toContain(PASSING);
+    expect(allowed.error?.message).toContain(CRASH);
+    expect(allowed.error?.message).toContain('The rollback did not run: "compose.yaml" is reached through a link into another stack');
+    expect(m.rollbackInfo(allowed.error)).toEqual({ attempted: true, rolledBack: false });
+    expect(allowed.upPrevious).not.toHaveBeenCalled();
+    expect(restoreFromContext).toHaveBeenCalledTimes(1);
+
+    m.db.getDb().prepare('DELETE FROM stack_update_recovery_generations').run();
+    const blocked = await failingOperation(BLOCKED);
+    expect(blocked.error?.message).toContain('The rollback did not run: Policy "no-criticals" blocked rollback');
+    expect(blocked.error?.message).not.toContain('link');
+    expect(restoreFromContext).toHaveBeenCalledTimes(1);
   });
 
   it('refuses the previous version when its held image moves before it starts', async () => {

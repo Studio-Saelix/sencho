@@ -782,8 +782,18 @@ export class RollbackGenerationStore {
     // has to stay inside the stack. A path only being deleted is observed on the
     // leaf, so a managed path that has become a link is judged as a link: the
     // delete removes the link and never reaches a target outside the stack.
+    // A link that takes either kind out of the stack is refused here, with the
+    // place it leads to, while nothing has moved.
+    const kindInsideStack = async <T>(rel: string, look: () => Promise<T>): Promise<T> => {
+      try {
+        return await look();
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'SYMLINK_ESCAPE') throw e;
+        throw await fsSvc.restoreLinkRefusal(stackName, rel);
+      }
+    };
     for (const rel of restorablePaths) {
-      const kind = await fsSvc.pathKind(stackName, rel, scope);
+      const kind = await kindInsideStack(rel, () => fsSvc.pathKind(stackName, rel, scope));
       if (kind === 'directory') {
         throw Object.assign(
           new Error(
@@ -794,7 +804,7 @@ export class RollbackGenerationStore {
       }
     }
     for (const rel of deleteRelByKey.values()) {
-      const kind = await fsSvc.observeStackPath(stackName, rel, scope);
+      const kind = await kindInsideStack(rel, () => fsSvc.observeStackPath(stackName, rel, scope));
       if (kind === 'directory') {
         throw Object.assign(
           new Error(

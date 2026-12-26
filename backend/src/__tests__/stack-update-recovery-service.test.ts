@@ -162,6 +162,7 @@ vi.mock('fs/promises', () => ({
 }));
 
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from '../services/DatabaseService';
+import { ReplacedProject } from '../services/recoveryReplacedProject';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 
 /** What a capture records for one running service. */
@@ -319,6 +320,7 @@ describe('StackUpdateRecoveryService', () => {
 
     mockListContainers.mockResolvedValue([{ Id: 'c1', State: 'exited', Labels: { 'com.docker.compose.service': 'web' } }]);
     mockInspectContainer.mockResolvedValue({ State: { ExitCode: 0 } });
+    const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack');
 
     vi.useFakeTimers();
     const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(
@@ -335,6 +337,9 @@ describe('StackUpdateRecoveryService', () => {
       'gen-2',
       expect.objectContaining({ status: 'restored_current' }),
     );
+    // The up ended well, so there is no container the engine may still be creating.
+    expect(putBack.mock.calls).toEqual([[false]]);
+    putBack.mockRestore();
   });
 
   describe('a Docker endpoint guard refusal of the restore up', () => {
@@ -526,6 +531,25 @@ describe('StackUpdateRecoveryService', () => {
       await expect(outcome).rejects.toMatchObject({ code: 'project_claim_conflict', failureClass: 'pre_mutation' });
       expect(update).not.toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('pre_mutation');
+    });
+
+    it('holds a refusal of the up as post_mutation, with what the undo could not do, once containers were stopped for it', async () => {
+      const changed = vi.spyOn(ReplacedProject.prototype, 'changedContainers', 'get').mockReturnValue(true);
+      const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack').mockResolvedValue('Some containers could not be started again.');
+      try {
+        const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'clean', claim: true });
+
+        await expect(outcome).resolves.toEqual({
+          rolledBack: false, failureClass: 'post_mutation', reason: expect.stringMatching(/from another folder.* could not be started again\.$/),
+        });
+        expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
+        expect(failed).toHaveBeenCalledWith('post_mutation');
+        // The up failed, so the engine may still be creating a container.
+        expect(putBack.mock.calls).toEqual([[true]]);
+      } finally {
+        changed.mockRestore();
+        putBack.mockRestore();
+      }
     });
 
     it('holds a project claim refusal as post_mutation and marks recovery_required when the revert fails', async () => {

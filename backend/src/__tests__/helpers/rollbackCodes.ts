@@ -7,6 +7,7 @@ export const QUOTED_ROLLBACK_CODES: Record<string, string> = {
   secret_volume_protected: 'the check that protects volumes holding secrets refused it',
   project_claim_conflict: 'the check that no other folder uses this Compose project refused it',
   data_restore: 'a data restore stood in its way',
+  restore_link_refused: 'a link in the stack leads somewhere a rollback must not write',
   self_stack_protected: 'the stack is the running Sencho instance',
   GENERATION_CONTENT_MISSING: 'the files of the rollback point are missing or incomplete',
   HELD_IMAGE_MISSING: 'an image held for the rollback is missing',

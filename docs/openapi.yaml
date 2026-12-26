@@ -4601,15 +4601,39 @@ paths:
               example:
                 error: "There is nothing to roll back to: this stack has no backup."
         "409":
-          description: The rollback was refused and changed nothing, for example because the previous version still runs under an earlier Compose project name. `error` says why.
+          description: The rollback was refused, for example because the previous version still runs under an earlier Compose project name. `error` says why. With the code `restore_link_refused`, a link would have carried a restored file into another stack, out of the compose directory or into a folder that does not exist, and no files were written. When a refused rollback could not put every file back, `failureClass` is `post_mutation` and the error says so.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                  failureClass:
+                    type: string
+                    enum: [pre_mutation, post_mutation]
               example:
-                error: "There is nothing to roll back to: this recovery point recorded no running containers. Nothing was changed; the next deploy or update of the running stack records a new recovery point."
+                error: '"compose.yaml" is reached through a link into another stack, so no files were written. Replace the link with a regular file or folder, then try again. To share a file between stacks, use include: instead of a link.'
+                code: restore_link_refused
+                failureClass: pre_mutation
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: The rollback failed. When a file backup was restored and the rollback failed before Compose started the containers, the previous files are put back and `failureClass` is `pre_mutation`, or `post_mutation` when a file was changed meanwhile and is kept as it is, or could not be put back.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                  failureClass:
+                    type: string
+                    enum: [pre_mutation, post_mutation]
 
   /api/stacks/{stackName}/backup:
     get:
