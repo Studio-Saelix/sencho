@@ -607,10 +607,10 @@ describe('compose mode (a plain up)', () => {
       PLATFORM_DIGEST,
     ].sort());
     expect(result.pullServices).toEqual(['web', 'tools']);
-    // `compose pull` fetches the reference once, so each platform is pulled as well.
+    // `compose pull` fetches the reference once, so each platform is pulled as well, the one of the node first.
     expect(result.evaluatedCandidates?.filter((candidate) => 'pullByReference' in candidate)).toEqual([
-      { ref: 'registry.example.com/web:latest', pullByReference: true, platform: 'linux/amd64' },
       { ref: 'registry.example.com/web:latest', pullByReference: true, platform: 'linux/arm64' },
+      { ref: 'registry.example.com/web:latest', pullByReference: true, platform: 'linux/amd64' },
     ]);
   });
 
@@ -723,8 +723,8 @@ describe('compose mode (a plain up)', () => {
     expect(result.evaluatedCandidates).toEqual([
       { ...evaluated, platform: 'linux/amd64', services: ['web'] },
       { ...evaluated, platform: 'linux/arm64', services: ['tools'] },
-      { ref, pullByReference: true, platform: 'linux/amd64' },
       { ref, pullByReference: true, platform: 'linux/arm64' },
+      { ref, pullByReference: true, platform: 'linux/amd64' },
     ]);
     expect(result.pullServices).toEqual(['web', 'tools']);
   });

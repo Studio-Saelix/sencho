@@ -547,17 +547,20 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
       expect((await run('deploy')).gate.violations).toHaveLength(1);
     });
 
-    // Only this store loses the refused variant, and a hook that never pulls or no hook at all keeps its verdict.
+    // This store loses the refused variant to the service of another platform. The deploy pulls it once more before that
+    // unless the tag moved, so it keeps its verdict.
     if (!keeps && web === undefined) it.each<[string, Job[], boolean]>([
       ['there is no job', [], false],
       ['the job runs the other platform', [{ image: X, policy: 'always', platform: OTHER }], false],
       ['the job never pulls', [{ image: X, policy: 'never', platform: NODE }], false],
       ['the tag moved', [{ image: X, policy: 'always' }], true],
-    ])('starts when the refused image does not come back because %s', async (_reason, project, moved) => {
+    ])('judges the refused image the deploy pulls again when %s', async (_reason, project, moved) => {
       jobs = project;
       if (moved) registry.set(X, { index: NEW, variants: [NODE, OTHER] });
-      refused.add(`${OLD} ${NODE}`);
       expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
+      refused.add(`${OLD} ${NODE}`);
+      node.set(X, { index: OLD, variants: [NODE] });
+      expect(await deployAndDryRun()).toEqual(moved ? { outcome: 'started', dry: true } : { outcome: 'refused before the pull', dry: false });
     });
   });
 
@@ -689,6 +692,47 @@ describe('two services that run one image on two platforms', () => {
     if (!beside) services.pop();
     expect((await run('deploy')).outcome).toBe('started');
     expect(started).toEqual(expect.arrayContaining([`${NEW} ${NODE}`, `${NEW} ${OTHER}`]));
+  });
+
+  /** This store keeps the variant of the last pull, and a service that names no platform starts whichever that is. */
+  describe.each([['before', false], ['after', true]])('on a store that holds one variant, the service that names a platform %s the one that names none', (_order, reverse) => {
+    const localHook = 'sha256:' + '5'.repeat(64);
+    // A hook named by a local ID makes the deploy pull the image of its service by reference.
+    const hooks: Array<[string, string[]]> = [['no hook', []], ['a hook on both', ['first', 'second']], ['a hook on the one without a platform', ['first']], ['a hook on the one with a platform', ['second']]];
+    const arrangeOne = (withHook: string[], first: string, second: string, holds: Image | null) => {
+      arrange(X, first, second, undefined, holds);
+      keepsVariants = false;
+      node.set(localHook, { index: localHook, variants: [NODE] });
+      for (const service of services) if (withHook.includes(service.name)) service.hook = localHook;
+      if (!reverse) services = [services[1], services[0], services[2]];
+    };
+    // `up` pulls again by itself beside such a hook, in no fixed order, so the image is only missing there.
+    const oneVariant = hooks.flatMap(([name, withHook]) => (withHook.length > 0 ? ['', 'missing'] : policies).flatMap((first) =>
+      (withHook.length > 0 ? ['', 'missing'] : policies).flatMap((second) => held.map(([holding, holds]) => ({ name, withHook, first, second, holding, holds })))));
+
+    it.each(oneVariant)('starts both with $name, "$first" and "$second" when the node holds $holding', async ({ withHook, first, second, holds }) => {
+      arrangeOne(withHook, first, second, holds);
+      expect((await run('deploy')).outcome).toBe('started');
+      expect(started).toContain(`${NEW} ${OTHER}`);
+    });
+
+    // Docker runs a 386 image for a service of amd64, but not the other way round.
+    it('pulls the variant of the node first when both services name a platform', async () => {
+      arrangeOne([], '', '', null);
+      for (const service of services) if (service.name === 'first') service.platform = NODE;
+      const { gate } = await run('deploy');
+      const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
+      expect(boundary?.pullRefs).toEqual([{ ref: X, platform: NODE }, { ref: X, platform: OTHER }]);
+    });
+
+    it.each(hooks)('starts no refused variant with %s', async (_name, withHook) => {
+      for (const variant of [NODE, OTHER]) {
+        arrangeOne(withHook, '', '', null);
+        refused = new Set([`${NEW} ${variant}`]);
+        expect((await run('deploy')).outcome).toBe('refused before the pull');
+        expect(started).toEqual([]);
+      }
+    });
   });
 
   it('pulls an image once when both services run the same variant', async () => {

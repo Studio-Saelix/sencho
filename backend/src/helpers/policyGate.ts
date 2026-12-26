@@ -468,7 +468,8 @@ export function evaluatedDeployCandidateVerification(
       : registryCandidates.flatMap((candidate) => candidate.services ?? []),
   )];
   const byReference = plainUp ? [] : (candidates ?? []).filter((candidate) => 'pullByReference' in candidate);
-  const pullRefs = [...new Map([...registryCandidates.filter((candidate) => !candidate.services?.length), ...byReference]
+  // The plan orders the pulls of one image, so they go before the candidates that name no service.
+  const pullRefs = [...new Map([...byReference, ...registryCandidates.filter((candidate) => !candidate.services?.length)]
     .map(({ ref, platform }) => [`${ref} ${platform ?? ''}`, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
   const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
   return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };

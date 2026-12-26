@@ -1036,8 +1036,14 @@ async function planCandidates(
             .filter(([, group]) => !group.invalid && group.services.some((spec) =>
                 declaresPlatform(spec) || !['never', 'build'].includes(normalizedPullPolicy(spec.pullPolicy))))
             .map(([key, group]) => presenceFor(key, group)))).every(Boolean);
-        const composePulls: ReferencePull[] = [];
+        // An image store that holds one variant per tag keeps the last pull. A
+        // service that names no platform starts whichever that is, so the
+        // variant of the node comes first and the ones services name after it.
+        const nodeKey = nodePlatform ? platformGroupKey(nodePlatform) : 'platform-unknown';
+        const pulls: ReferencePull[] = [];
+        let composePulls = false;
         for (const [key, group] of byPlatform) {
+            const addPull = (pull: ReferencePull) => (key === nodeKey ? pulls.unshift(pull) : pulls.push(pull));
             const needsLocalCopy = group.services.some(
                 (spec) => needsPresence(normalizedPullPolicy(spec.pullPolicy)),
             );
@@ -1081,12 +1087,13 @@ async function planCandidates(
             }
             const entry = await resolveEntry(ref, pulling.map((spec) => spec.name), group.platform);
             if (entry.kind !== 'unresolved' && pulling.every((spec) => pulledByReference.has(spec.name))) {
-                referencePulls.push({
+                addPull({
                     ref, pullByReference: true,
                     ...(group.platform && pulling.some(declaresPlatform) ? { platform: platformKey(group.platform) } : {}),
                 });
             } else if (entry.kind !== 'unresolved' && !registryMode) {
-                composePulls.push({ ref, pullByReference: true, ...(group.platform ? { platform: platformKey(group.platform) } : {}) });
+                composePulls = true;
+                addPull({ ref, pullByReference: true, ...(group.platform ? { platform: platformKey(group.platform) } : {}) });
             }
             // A resolution failure still belongs to the platform it was asked
             // for, so the record can name the variant the gate could not prove.
@@ -1110,7 +1117,8 @@ async function planCandidates(
                 }
                 : withPlatform);
         }
-        if (composePulls.length > 1) pullsPerPlatform.push(...composePulls);
+        if (!composePulls) referencePulls.push(...pulls);
+        else if (pulls.length > 1) pullsPerPlatform.push(...pulls);
         // A service in a group that does not pull is evaluated as the
         // installed child it runs: the named platform for a service that
         // declared one, and the local image's own child for a service that
