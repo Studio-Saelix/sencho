@@ -15,6 +15,7 @@ import request from 'supertest';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import type { PointEntry } from '../services/recovery/types';
+import { stackLabels } from './__helpers__/composeLabels';
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
@@ -63,7 +64,7 @@ async function stubDocker(options: { inUse?: boolean } = {}): Promise<void> {
   const createdAt = new Date().toISOString();
   const containers = options.inUse === false ? [] : [{
     Id: 'c1',
-    Labels: { 'com.docker.compose.project': STACK, 'com.docker.compose.service': 'db' },
+    Labels: stackLabels(STACK, 'db'),
     Mounts: [{ Type: 'volume', Name: 'app_data' }],
   }];
   vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({

@@ -15,6 +15,7 @@ import type Docker from 'dockerode';
 import { errorMessageForLog } from '../utils/safeLog';
 import { FileSystemService } from '../services/FileSystemService';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { stackLabels } from './__helpers__/composeLabels';
 
 const renderResults = new Map<string, { rendered: string | null; stderr: string; timedOut: boolean }>();
 
@@ -51,7 +52,7 @@ function containerFixtures() {
     {
       Id: 'c1',
       State: 'running',
-      Labels: { 'com.docker.compose.project': 'myproject', 'com.docker.compose.service': 'db' },
+      Labels: stackLabels('stack-dir', 'db', 'myproject'),
       Mounts: [{ Type: 'volume', Name: 'shared_data' }],
     },
     {
@@ -443,6 +444,51 @@ describe('dependents', () => {
     expect(resolution.dependents).toEqual([{ stackName: 'deleted-stack', serviceName: null }]);
     // The label names a project no known stack runs under, so it is not current either.
     expect(resolution.current).toEqual([]);
+  });
+});
+
+describe('the check of saved volume declarations', () => {
+  const declares = (volumeName: string) => ({ rendered: modelWithVolume('myproject', volumeName), stderr: '', timedOut: false });
+  const save = (volumeName: string, dependents: Array<{ stackName: string; serviceName: string | null }>): string => (
+    storageIdentity.StorageIdentityStore.getInstance().observe({
+      ownerNodeKey: ENGINE, kind: 'named_volume', locator: volumeName, generationToken: 'g1', dependents,
+    }).storageKey
+  );
+  const saved = (storageKey: string) => storageIdentity.StorageIdentityStore.getInstance().listDependents(storageKey);
+  const check = () => volumeSources.checkRecordedVolumeDeclarations(1);
+
+  beforeEach(() => {
+    recoveryDbModule.recoveryDb().prepare("DELETE FROM system_state WHERE key = 'recovery_volume_declarations_checked'").run();
+  });
+
+  it('keeps a declaration the Compose file confirms, removes one it does not, and leaves rows from containers', async () => {
+    renderResults.set('stack-dir', declares('declared_data'));
+    const declared = save('declared_data', [{ stackName: 'stack-dir', serviceName: null }]);
+    const undeclared = save('other_data', [
+      { stackName: 'stack-dir', serviceName: null },
+      { stackName: 'stack-dir', serviceName: 'db' },
+    ]);
+    expect(await check()).toBe(1);
+    expect(saved(declared)).toEqual([{ stackName: 'stack-dir', serviceName: null }]);
+    expect(saved(undeclared)).toEqual([{ stackName: 'stack-dir', serviceName: 'db' }]);
+  });
+
+  it('runs once: a declaration saved afterwards is not compared again', async () => {
+    renderResults.set('stack-dir', declares('declared_data'));
+    expect(await check()).toBe(0);
+    const later = save('later_data', [{ stackName: 'stack-dir', serviceName: null }]);
+    expect(await check()).toBe(0);
+    expect(saved(later)).toHaveLength(1);
+  });
+
+  it('keeps the declaration of a stack that does not render, and checks it at the next start', async () => {
+    renderResults.set('broken', { rendered: null, stderr: 'yaml: line 3: did not find expected key', timedOut: false });
+    const key = save('other_data', [{ stackName: 'broken', serviceName: null }]);
+    expect(await check()).toBe(0);
+    expect(saved(key)).toHaveLength(1);
+    renderResults.set('broken', declares('declared_data'));
+    expect(await check()).toBe(1);
+    expect(saved(key)).toEqual([]);
   });
 });
 
