@@ -2,8 +2,9 @@
  * What a rendered model says a project opens outside its folder. Each definition
  * is what Docker Compose 5.8 writes for it.
  */
-import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'fs';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'fs';
+import os from 'os';
 import path from 'path';
 import { parseDeclaredInputs } from '../helpers/composeInputParse';
 import { readRenderedModel } from '../helpers/renderedRunInputs';
@@ -116,6 +117,45 @@ describe('readRenderedModel', () => {
         expect(read({ provider: { type: 'sh' } })?.hasProvider).toBe(true);
         expect(read({ provider: { type: 'sh' } }, 'jobs')?.hasProvider).toBe(true);
         expect(read({ provider: null })?.hasProvider).toBe(false);
+    });
+});
+
+describe.skipIf(process.platform === 'win32')('readRenderedModel with links in the stack folder', () => {
+    let base: string;
+    let stack: string;
+    let overlay: string;
+
+    beforeAll(() => {
+        base = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'rendered-links-')));
+        stack = path.join(base, 'app');
+        overlay = path.join(base, 'overlay');
+        for (const dir of [path.join(stack, 'web'), overlay, path.join(base, 'other')]) mkdirSync(dir, { recursive: true });
+        symlinkSync('../other', path.join(stack, 'out'));
+        symlinkSync(path.join(stack, 'web'), path.join(stack, 'absolute'));
+        symlinkSync('web', path.join(stack, 'inside'));
+    });
+
+    afterAll(() => rmSync(base, { recursive: true, force: true }));
+
+    const uses: Array<[string, (folder: string) => object, object]> = [
+        ['a build folder', (folder) => ({ build: { context: path.join(stack, folder), dockerfile: 'Dockerfile' } }), { runInputs: ['build'] }],
+        ['a Dockerfile', (folder) => ({ build: { context: stack, dockerfile: `${folder}/Dockerfile` } }), { runInputs: ['build'] }],
+        ['a seccomp profile', (folder) => ({ security_opt: [`seccomp:${folder}/profile.json`] }), { runInputs: ['seccomp'] }],
+        ['a label file', (folder) => ({ label_file: [path.join(stack, folder, 'app.labels')] }), { hostLabelFile: true }],
+    ];
+    const none = { runInputs: [], hostLabelFile: false, hasProvider: false };
+    const readFrom = (roots: string[], definition: object) => readRenderedModel({ services: { web: definition } }, { roots, projectDir: stack });
+
+    it.each(uses)('counts %s behind a link that leads out or has an absolute target', (_name, use, counted) => {
+        for (const folder of ['out', 'absolute']) expect(readFrom([stack], use(folder))).toEqual({ ...none, ...counted });
+    });
+
+    it.each(uses)('does not count %s in a folder of the stack, or behind a link that stays in it', (_name, use) => {
+        for (const folder of ['web', 'inside']) expect(readFrom([stack], use(folder))).toEqual(none);
+    });
+
+    it.each(uses)('counts %s when only one of the folders of the project has the link', (_name, use, counted) => {
+        for (const roots of [[overlay, stack], [stack, overlay]]) expect(readFrom(roots, use('out'))).toEqual({ ...none, ...counted });
     });
 });
 

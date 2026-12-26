@@ -24,12 +24,15 @@ function composeAvailable(): boolean {
 }
 
 const HOOK = ['pre_start:', '  - image: hook:1', '    command: ["true"]'];
+const JOB = 'jobs:\n  nightly:\n    image: hook:1\n    triggers:\n      schedule:\n        - cron: "0 0 * * *"\n';
 
-/** The hook case needs a Compose that knows `pre_start`. */
-function composeKnowsHooks(): boolean {
+/** The hook cases need a Compose that knows `pre_start`, and the job case one that knows `jobs`. */
+const composeKnowsHooks = () => composeReads(web(...HOOK));
+const composeKnowsJobs = () => composeReads(web(...HOOK) + JOB);
+function composeReads(project: string): boolean {
   try {
     execFileSync('docker', ['compose', '-f', '-', 'config', '--quiet'], {
-      input: `name: probe\n${web(...HOOK)}`, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30_000, windowsHide: true,
+      input: `name: probe\n${project}`, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30_000, windowsHide: true,
     });
     return true;
   } catch {
@@ -198,14 +201,49 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       ['its own image and a platform', hook(...own, 'platform: linux/386'), SETTING,
         { update: ['web:1 linux/arm64', 'hook:1 linux/amd64'], deploy: ['linux/arm64'], installed: ['linux/arm64', null] }],
       ['the image of its service, on a platform the service names', ['platform: linux/386', ...hook()], '',
-        { update: ['web:1 linux/386'], deploy: ['linux/386', null], installed: ['linux/386', null] }],
+        { update: ['web:1 linux/386'], deploy: ['linux/386'], installed: ['linux/386', null] }],
       ['the image of its service', hook(), SETTING,
-        { update: ['web:1 linux/arm64'], deploy: ['linux/arm64', null], installed: ['linux/arm64', null] }],
-    ])('is the one the node starts as well, with %s', async (_name, lines, env, expected) => {
+        { update: ['web:1 linux/arm64'], deploy: ['linux/arm64'], installed: ['linux/arm64', null] }],
+    ])('is the one of the node as well, with %s', async (_name, lines, env, expected) => {
       write('compose.yaml', web(...lines));
       write('.env', env);
       const result = await checked();
       expect({ ...result, update: result.update.sort() }).toEqual({ ...expected, update: expected.update.sort() });
+    });
+
+    const ID = `sha256:${'e'.repeat(64)}`;
+    it.skipIf(!composeKnowsHooks()).each([
+      ['allowed', 'LOW', true],
+      ['refused', 'CRITICAL', false],
+    ])('is read by its local ID when the hook names one, and %s', async (_name, severity, ok) => {
+      const TrivyService = (await import('../../services/TrivyService')).default;
+      const seen: string[] = [];
+      vi.spyOn(TrivyService.getInstance(), 'scanImagePreflight').mockImplementation(async (ref) => {
+        seen.push(ref);
+        return { id: 1, status: 'completed', highest_severity: ref === ID ? severity : 'LOW', scanned_at: Date.now(), image_digest: DIGEST } as never;
+      });
+      // The image of a service that is an ID is left out of the list.
+      write('compose.yaml', `${web(...hook(`image: ${ID}`))}  api:\n    image: ${DIGEST}\n`);
+      for (const source of ['compose', 'installed'] as const) {
+        seen.length = 0;
+        expect((await gate(source)).ok).toBe(ok);
+        expect(seen.sort()).toEqual([ID, 'web:1']);
+      }
+    });
+
+    it.skipIf(!composeKnowsJobs())('is the one of a job too when a job runs the image of the hook', async () => {
+      const project = web('pull_policy: never', ...hook(...own));
+      for (const [content, asked] of [
+        [project, ['linux/amd64']],
+        [project + JOB, ['linux/amd64']],
+        [`${project}${JOB}    platform: linux/386\n`, ['linux/386', 'linux/amd64']],
+        [`${project}${JOB}    platform: linux/386\n    pull_policy: never\n`, ['linux/amd64']],
+        [`${web('pull_policy: never')}${JOB}    platform: linux/386\n`, ['linux/386']],
+      ] as const) {
+        write('compose.yaml', content);
+        await gate('compose');
+        expect([...resolved].sort()).toEqual(asked.map((platform) => `hook:1 ${platform}`));
+      }
     });
 
     it('is not the platform the rendered project gives the hook', async () => {
@@ -216,12 +254,17 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
           web: { image: 'web:1', platform: 'linux/386', pre_start: [{ platform: 'linux/386' }, { image: 'hook:1', platform: 'linux/386' }] },
           api: { pre_start: [{ image: 'web:1' }, {}] },
         },
+        jobs: { nightly: { image: 'job:1' }, weekly: { platform: 'linux/386', pull_policy: 'always' } },
       }));
       write('compose.yaml', web());
       expect(await ComposeService.getInstance(nodeId).projectPlatforms(stack)).toEqual({
         services: [
           { name: 'web', image: 'web:1', platform: 'linux/386', hooks: ['web:1', 'hook:1'] },
           { name: 'api', image: `${stack}-api`, platform: 'linux/arm64', generated: true, hooks: ['web:1', `${stack}-api`] },
+        ],
+        jobs: [
+          { image: 'job:1', platform: 'linux/arm64', pullPolicy: null },
+          { image: `${stack}-weekly`, platform: 'linux/386', pullPolicy: 'always' },
         ],
         fallback: 'linux/arm64',
       });

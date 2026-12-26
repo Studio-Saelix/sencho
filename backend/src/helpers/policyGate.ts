@@ -13,7 +13,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { heldImage } from '../services/candidateImage';
+import { heldImage, holdsVariant } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
@@ -327,9 +327,10 @@ export class PulledCandidateBlockedError extends Error {
  * which one Compose will select.
  *
  * An image a `pre_start` hook runs is the exception: Compose names no platform
- * for the hook, so what Docker picks from the images the node holds now is what
- * the hook starts. That variant, and the variant of each service that runs the
- * same image, is evaluated here unless the gate decided on exactly that image.
+ * for the hook, and pulls the image with rules of its own, so what Docker picks
+ * from the images the node holds now is what the hook starts. That variant, and
+ * the variant of each service that runs the same image, is evaluated here unless
+ * the gate decided on exactly that image.
  */
 export async function verifyPulledCandidates(
   stackName: string,
@@ -340,17 +341,22 @@ export async function verifyPulledCandidates(
   if (!candidates || candidates.length === 0) return;
   const checks: Array<{ ref: string; platform: string | null }> = [];
   for (const ref of new Set(candidates.map((candidate) => candidate.ref))) {
-    if (!parseImageRef(ref)) continue;
+    const ofRef = candidates.filter((candidate) => candidate.ref === ref);
+    const hook = ofRef.find((candidate) => 'variants' in candidate);
+    // A hook can name an image by its local ID, which is no reference of a registry.
+    if (!hook && !parseImageRef(ref)) continue;
     // An image that is not on the node after a pull that was supposed to fetch
     // it certainly is not provably the one that was scanned.
     const held = await heldImage(nodeId, ref);
     const digests = new Set([held?.id, ...held?.digests ?? []].map((digest) => digest?.toLowerCase()));
     const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
-    const ofRef = candidates.filter((candidate) => candidate.ref === ref);
-    const hook = ofRef.find((candidate) => 'variants' in candidate);
     if (hook) {
       const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
-      const undecided = hook.variants.filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
+      const variants = [...hook.variants];
+      for (const variant of hook.ifHeld) {
+        if (await holdsVariant(nodeId, held, variantOf(variant)) !== false) variants.push(variant);
+      }
+      const undecided = [...new Set(variants)].filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
         decided.platform === variantOf(variant) && holds(decided.digests)));
       // What Docker picks is checked once when a service names that variant.
       checks.push(...undecided
@@ -419,6 +425,13 @@ export interface DeployCandidateVerification {
    * the variant the project names when it names one.
    */
   pullRefs: Array<{ ref: string; platform?: string }>;
+  /**
+   * Set when a hook runs an image: the verifier waits until Compose has fetched
+   * and built what is left for `up`. `build` only builds, because the pulls above
+   * fetch the evaluated images. `pull` also fetches by the pull policies: the gate
+   * evaluated no registry image, or a service cannot be pulled above.
+   */
+  imagesFirst?: 'pull' | 'build';
   /** Absent when the boundary exists only to keep `up` from fetching. */
   verifyPulled?: () => Promise<void>;
 }
@@ -433,16 +446,21 @@ export function evaluatedDeployCandidateVerification(
 ): DeployCandidateVerification | undefined {
   const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options);
   if (!verifyPulled && !noPullOnUp) return undefined;
+  const registryCandidates = (candidates ?? []).filter((candidate) => 'indexDigest' in candidate);
+  const plainUp = registryCandidates.length === 0 && !noPullOnUp;
   const pullServices = [...new Set(
     evaluatedPullServices && evaluatedPullServices.length > 0
       ? evaluatedPullServices
-      : (candidates ?? []).flatMap((candidate) => ('services' in candidate && candidate.services) || []),
+      : registryCandidates.flatMap((candidate) => candidate.services ?? []),
   )];
-  const pullRefs = [...new Map((candidates ?? []).flatMap((candidate) => {
-    const pull = 'variants' in candidate ? candidate.pull : candidate.services?.length ? undefined : candidate;
-    return pull ? [[candidate.ref, { ref: candidate.ref, ...(pull.platform ? { platform: pull.platform } : {}) }] as const] : [];
-  })).values()];
-  return { pullServices, pullRefs, ...(verifyPulled ? { verifyPulled } : {}) };
+  const pullRefs = [...new Map(registryCandidates
+    .filter((candidate) => !candidate.services?.length)
+    .map(({ ref, platform }) => [ref, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
+  // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
+  const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
+  const upPulls = plainUp || (!noPullOnUp && hookImages.some(({ unpullable }) => unpullable));
+  const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
+  return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };
 }
 
 /**

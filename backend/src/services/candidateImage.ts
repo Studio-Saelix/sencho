@@ -78,6 +78,8 @@ export interface ProjectPlatforms {
     /** The images its `pre_start` hooks run, its own `image` included when a hook names none. */
     hooks: string[];
   }>;
+  /** Its jobs. `up` pulls the image of a scheduled one for the job itself, whatever the services declare. */
+  jobs?: Array<{ image: string; platform: string | null; pullPolicy: string | null }>;
   /**
    * The platform an image that belongs to no service is pulled for. A hook's
    * container does not run as it: Compose names no platform there, so Docker
@@ -304,6 +306,31 @@ export async function localImageExists(
   }
 }
 
+/** What the daemon reports about an image it holds. */
+export interface LocalImage {
+  Id?: string;
+  RepoDigests?: string[];
+  Os?: string;
+  Architecture?: string;
+  Variant?: string;
+  Descriptor?: { mediaType?: string };
+}
+
+const INDEX_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'application/vnd.oci.image.index.v1+json',
+  'application/vnd.docker.distribution.manifest.list.v2+json',
+]);
+
+/**
+ * Whether one ID can stand for several platform variants. A classic store's ID
+ * names one image config. A multi-platform store's names whatever was pulled:
+ * an index, whose digest is then the ID itself.
+ */
+export function coversSeveralPlatforms(image: LocalImage): boolean {
+  if (image.Descriptor?.mediaType) return INDEX_MEDIA_TYPES.has(image.Descriptor.mediaType);
+  return (image.RepoDigests ?? []).some((digest) => digest.endsWith(`@${image.Id}`));
+}
+
 /** What a node holds under a reference. */
 export interface HeldImage {
   id: string | null;
@@ -311,12 +338,8 @@ export interface HeldImage {
   platform: string | null;
   /** The registry digests of the image. */
   digests: string[];
-  /**
-   * A pull of another variant of the same image leaves this one there. The
-   * containerd image store, which alone reports a descriptor, does that; the
-   * older store replaces it.
-   */
-  keepsVariant: boolean;
+  /** The node can hold other variants of the image too. */
+  severalVariants: boolean;
 }
 
 /**
@@ -331,11 +354,58 @@ export async function heldImage(nodeId: number, ref: string): Promise<HeldImage 
       id: info.Id ?? null,
       platform: imagePlatformLabel(info),
       digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
-      keepsVariant: Boolean((info as { Descriptor?: unknown }).Descriptor),
+      severalVariants: coversSeveralPlatforms(info),
     };
   } catch (error) {
-    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [], keepsVariant: false };
+    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [], severalVariants: true };
   }
+}
+
+interface LocalManifest {
+  Kind?: string;
+  Available?: boolean;
+  ImageData?: { Platform?: { os?: string; architecture?: string; variant?: string } };
+}
+
+/** The variants of an index this node really holds, or null when the daemon cannot list them. */
+export async function heldVariants(nodeId: number, imageId: string): Promise<string[] | null> {
+  try {
+    // The client's `inspect()` drops query options, so the call is made directly.
+    const { modem } = DockerController.getInstance(nodeId).getDocker();
+    const detail = await new Promise<unknown>((resolve, reject) => {
+      modem.dial({
+        path: `/images/${imageId}/json?`,
+        method: 'GET',
+        options: { manifests: true },
+        statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
+      }, (error, data) => (error ? reject(error) : resolve(data)));
+    });
+    const manifests = (detail as { Manifests?: LocalManifest[] } | null)?.Manifests;
+    if (!Array.isArray(manifests)) return null;
+    const labels: string[] = [];
+    for (const manifest of manifests) {
+      if (manifest.Kind !== 'image' || manifest.Available !== true) continue;
+      const platform = manifest.ImageData?.Platform;
+      const label = imagePlatformLabel({
+        Os: platform?.os, Architecture: platform?.architecture, Variant: platform?.variant,
+      });
+      if (!label) return null;
+      labels.push(label);
+    }
+    return labels.sort();
+  } catch {
+    // An older daemon has no such list; the caller then proves the variant another way.
+    return null;
+  }
+}
+
+/** Whether the node holds the variant `platform` of an image; null when the daemon does not say. */
+export async function holdsVariant(nodeId: number, held: HeldImage | null, platform: string | null): Promise<boolean | null> {
+  if (!held) return false;
+  const listed = held.id ? await heldVariants(nodeId, held.id) : null;
+  if (listed) return platform !== null && listed.includes(platform);
+  if (held.platform !== null && held.platform === platform) return true;
+  return held.severalVariants || held.platform === null ? null : false;
 }
 
 /**

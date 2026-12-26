@@ -15,7 +15,7 @@
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
 import { withCapturedProject } from '../helpers/capturedProject';
-import { effectiveServicePlatform, nodePlatformFor } from './candidateImage';
+import { coversSeveralPlatforms, effectiveServicePlatform, heldVariants, nodePlatformFor, type LocalImage } from './candidateImage';
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './DatabaseService';
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
@@ -52,26 +52,6 @@ export interface CapturedImageTarget {
  */
 export type ServicePlatforms = Map<string, { platform: string | null; hook: boolean }>;
 
-interface LocalImage {
-  Id?: string;
-  RepoDigests?: string[];
-  Os?: string;
-  Architecture?: string;
-  Variant?: string;
-  Descriptor?: { mediaType?: string };
-}
-
-interface LocalManifest {
-  Kind?: string;
-  Available?: boolean;
-  ImageData?: { Platform?: { os?: string; architecture?: string; variant?: string } };
-}
-
-const INDEX_MEDIA_TYPES: ReadonlySet<string> = new Set([
-  'application/vnd.oci.image.index.v1+json',
-  'application/vnd.docker.distribution.manifest.list.v2+json',
-]);
-
 /** The image a reference resolves to on the node, or null when the node does not hold it. */
 export async function inspectLocalImage(nodeId: number, ref: string): Promise<LocalImage | null> {
   try {
@@ -98,48 +78,6 @@ async function localScanRef(
   if (!repoDigest || isSenchoRollbackHoldRef(repoDigest)) return imageId;
   const resolved = await inspectLocalImage(nodeId, repoDigest).catch(() => null);
   return resolved?.Id === imageId ? repoDigest : imageId;
-}
-
-/**
- * Whether one ID can stand for several platform variants. A classic store's ID
- * names one image config. A multi-platform store's names whatever was pulled:
- * an index, whose digest is then the ID itself.
- */
-function coversSeveralPlatforms(image: LocalImage): boolean {
-  if (image.Descriptor?.mediaType) return INDEX_MEDIA_TYPES.has(image.Descriptor.mediaType);
-  return (image.RepoDigests ?? []).some((digest) => digest.endsWith(`@${image.Id}`));
-}
-
-/** The variants of an index this node really holds, or null when the daemon cannot list them. */
-async function heldVariants(nodeId: number, imageId: string): Promise<string[] | null> {
-  try {
-    // The client's `inspect()` drops query options, so the call is made directly.
-    const { modem } = DockerController.getInstance(nodeId).getDocker();
-    const detail = await new Promise<unknown>((resolve, reject) => {
-      modem.dial({
-        path: `/images/${imageId}/json?`,
-        method: 'GET',
-        options: { manifests: true },
-        statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
-      }, (error, data) => (error ? reject(error) : resolve(data)));
-    });
-    const manifests = (detail as { Manifests?: LocalManifest[] } | null)?.Manifests;
-    if (!Array.isArray(manifests)) return null;
-    const labels: string[] = [];
-    for (const manifest of manifests) {
-      if (manifest.Kind !== 'image' || manifest.Available !== true) continue;
-      const platform = manifest.ImageData?.Platform;
-      const label = imagePlatformLabel({
-        Os: platform?.os, Architecture: platform?.architecture, Variant: platform?.variant,
-      });
-      if (!label) return null;
-      labels.push(label);
-    }
-    return labels.sort();
-  } catch {
-    // An older daemon has no such list; the caller then proves the variant another way.
-    return null;
-  }
 }
 
 /** The reference a registry serves this multi-platform image under, or the ID when none is known. */

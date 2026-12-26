@@ -35,7 +35,7 @@ vi.mock('../../services/candidateImage', async (importOriginal) => {
     nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
     localImageExists: async () => outside.present,
     localImagePlatform: async () => 'linux/amd64',
-    heldImage: async () => (outside.present ? { id: DIGEST, platform: 'linux/amd64', digests: [DIGEST], keepsVariant: true } : null),
+    heldImage: async () => (outside.present ? { id: DIGEST, platform: 'linux/amd64', digests: [DIGEST], severalVariants: true } : null),
     resolveCandidateImage: async (...args: Parameters<typeof actual.resolveCandidateImage>) => {
       const [, ref] = args;
       outside.resolved.push(ref);

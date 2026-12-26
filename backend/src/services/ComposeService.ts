@@ -3020,7 +3020,7 @@ export class ComposeService {
           // letting `up` fetch again would reopen the window the verification
           // closed. Only services the gate evaluated as candidates are pulled,
           // so a service with no pull_policy is not re-fetched here.
-          if (verification) upAction.push('--pull', 'never');
+          if (verification && verification.imagesFirst !== 'pull') upAction.push('--pull', 'never');
           let args: string[];
           if (digestPins && Object.keys(digestPins).length > 0) {
             const pinned = await this.withDigestPinOverlay(
@@ -3073,13 +3073,16 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
-            if (verification.verifyPulled) await verification.verifyPulled();
+            if (!verification.imagesFirst) await verification.verifyPulled?.();
           }
           // The images the up would still pull or build itself are fetched
           // here, so the claim check below runs after the slow part and not
           // before it.
           sendOutput('=== Preparing images ===\n');
           args.push(...await this.acquireImagesForUp(stackName, args, stackDir, ws, env));
+          // Nothing fetches or builds after this, so what the node holds now is
+          // what the services and their hooks start.
+          if (verification?.imagesFirst) await verification.verifyPulled?.();
           // The up's own files are admitted against a data restore's directory
           // fences here, after the pulls and the verification and before the
           // first irreversible step (orphan removal, retiring the gates), and
@@ -3664,6 +3667,7 @@ export class ComposeService {
       services?: Record<string, {
         platform?: string; image?: string; pre_start?: unknown; scale?: number; deploy?: { replicas?: number };
       } | null>;
+      jobs?: Record<string, { platform?: string; image?: string; pull_policy?: string } | null>;
       [PLATFORM_LAYER_KEY]?: unknown;
     };
     let inputs: string[] = [];
@@ -3709,10 +3713,11 @@ export class ComposeService {
     const hides = Boolean(overlayDir || prepared || fromGit);
     const shown = (platform: string | undefined) =>
       (platform && hides && !isKnownPlatform(platform) ? HIDDEN_PLATFORM : platform || null);
+    // Compose names an image it builds for a service or a job that names none.
+    const imageOf = (name: string, spec: { image?: string } | null) => spec?.image || `${model.name ?? stackName}-${name}`;
     return {
       services: Object.entries(model.services ?? {}).map(([name, service]) => {
-        // The name Compose gives an image it builds for a service that names none.
-        const image = service?.image || `${model.name ?? stackName}-${name}`;
+        const image = imageOf(name, service);
         return {
           name,
           image,
@@ -3722,6 +3727,9 @@ export class ComposeService {
           hooks: hookImages(service?.pre_start, image),
         };
       }),
+      jobs: Object.entries(model.jobs ?? {}).map(([name, job]) => ({
+        image: imageOf(name, job), platform: shown(job?.platform || fallback), pullPolicy: job?.pull_policy ?? null,
+      })),
       fallback: shown(fallback),
     };
   }
@@ -4980,7 +4988,8 @@ export class ComposeService {
    * `docker compose up` runs. Path traversal is guarded against the node's
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
-   * block the deploy rather than silently allow it.
+   * block the deploy rather than silently allow it. An image named by a local
+   * ID is left out unless `keepIds` asks for it.
    *
    * `overlayDir` is the decrypted copy a deploy from Git runs. The images are
    * then those of that copy, listed with the arguments the deploy uses, and an
@@ -4989,6 +4998,7 @@ export class ComposeService {
   public async listStackImages(
     stackName: string,
     invocation?: RollbackInvocationRecord | null,
+    keepIds = false,
     overlayDir?: string,
   ): Promise<string[]> {
     if (!isValidStackName(stackName)) {
@@ -5027,7 +5037,7 @@ export class ComposeService {
     for (const raw of stdout.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
-      if (line.startsWith('sha256:')) continue;
+      if (!keepIds && line.startsWith('sha256:')) continue;
       if (seen.has(line)) continue;
       seen.add(line);
       images.push(line);
