@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'util';
 import WebSocket from 'ws';
 import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
@@ -6,7 +7,7 @@ import DockerController from './DockerController';
 import { ComposeProjectClaimError, ComposeService } from './ComposeService';
 import { FileSystemService } from './FileSystemService';
 import { HealthGateService } from './HealthGateService';
-import { describeCapturedImage, type CapturedImageTarget } from './capturedImageTarget';
+import { describeCapturedImage, inspectLocalImage, type CapturedImageTarget } from './capturedImageTarget';
 import { AutoHealService } from './AutoHealService';
 import { ImageUpdateService } from './ImageUpdateService';
 import {
@@ -162,6 +163,15 @@ export function evaluateServiceReplicaConvergence(
   return { kind: 'converged', imageId: [...distinct][0] };
 }
 
+const SERVICE_IMAGE_CHANGED_CODE = 'service_image_changed';
+
+/** What the files start for the service is not what this operation was judged for, so nothing was started. */
+class ServiceImageChangedError extends Error {
+  constructor(serviceName: string) {
+    super(`The image or platform of service "${serviceName}" changed, or could not be read again, while this was running. Its container was not replaced. Try again.`);
+  }
+}
+
 /** Parse a tag image ref into a Docker tag() repo + tag pair. */
 function splitImageRef(ref: string): { repo: string; tag: string } {
   const lastSlash = ref.lastIndexOf('/');
@@ -310,6 +320,8 @@ export class StackUpdateOrchestrator {
     const updateClaim = await this.projectClaimRefusal(nodeId, stackName);
     if (updateClaim) return serviceFailed(updateClaim.code, updateClaim.message, { serviceName });
 
+    const judged = await this.serviceStart(nodeId, stackName, spec);
+
     AutoHealService.getInstance().suppress(nodeId, stackName, serviceName);
     let observing = false;
     let recoveryId: string | null = null;
@@ -362,6 +374,7 @@ export class StackUpdateOrchestrator {
           async () => {
             await assertUpdatePolicyUnchanged(nodeId, ctx.policy);
             await verifyPulledCandidates(stackName, nodeId, evaluatedCandidates, options.policyOptions);
+            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged);
           },
         );
       } catch (composeError) {
@@ -385,6 +398,9 @@ export class StackUpdateOrchestrator {
               ),
             },
           );
+        }
+        if (composeError instanceof ServiceImageChangedError) {
+          return serviceFailed(SERVICE_IMAGE_CHANGED_CODE, composeError.message, { serviceName, recoveryId });
         }
         if (composeError instanceof UpdatePolicyChangedError) {
           return serviceFailed(
@@ -525,6 +541,12 @@ export class StackUpdateOrchestrator {
         );
       }
 
+      const judged = await this.serviceStart(nodeId, stackName, spec);
+      const image = await this.restoreImage(nodeId, spec, recovery);
+      if (!image.ok) return serviceFailed(SERVICE_IMAGE_CHANGED_CODE, image.error, { serviceName, recoveryId });
+
+      const hookImageIds = () => Promise.all(judged.hooks.map((ref) => this.localImageId(nodeId, ref)));
+      const judgedHookIds = await hookImageIds();
       const scanTargets = [
         ...await this.resolveRestoreScanTargets(nodeId, stackName, serviceName, recovery),
         // Its hooks run what the node holds under their own reference.
@@ -568,6 +590,13 @@ export class StackUpdateOrchestrator {
         await ComposeService.getInstance(nodeId).recreateServiceFromLocal(
           stackName, serviceName, options.terminalWs ?? undefined,
           async () => {
+            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged);
+            if (!isDeepStrictEqual(await hookImageIds(), judgedHookIds)) throw new ServiceImageChangedError(serviceName);
+            if (!image.retag) {
+              // Nothing is moved, so the name in the file has to mean the captured image still.
+              if ((await this.restoreImage(nodeId, spec, recovery)).ok) return;
+              throw new ServiceImageChangedError(serviceName);
+            }
             try {
               const { repo, tag } = splitImageRef(recovery.declared_image_ref);
               await DockerController.getInstance(nodeId).getDocker()
@@ -585,6 +614,9 @@ export class StackUpdateOrchestrator {
             getErrorMessage((retagFailure as { error: unknown }).error, 'Could not retag the recovery image'),
             { serviceName, mutationStage: 'retag', recoveryId },
           );
+        }
+        if (composeError instanceof ServiceImageChangedError) {
+          return serviceFailed(SERVICE_IMAGE_CHANGED_CODE, composeError.message, { serviceName, recoveryId });
         }
         // As for a service update: the fence's refusal is not a failed restore.
         if (isDataRestoreFenceError(composeError)) throw composeError;
@@ -612,6 +644,14 @@ export class StackUpdateOrchestrator {
       if (!observed.ok) return observed.result;
       observing = observed.observing;
       const healthGateId = observed.healthGateId;
+      // A file or tag that changed in the moment Compose read it: never report that as restored.
+      if (observed.newImageId && observed.newImageId !== recovery.majority_image_id) {
+        return serviceFailed(
+          'restore_replica_divergence',
+          `Service "${serviceName}" was recreated, but not on the image this restore is for. Restore it again.`,
+          { serviceName, mutationStage: 'inspect', recoveryId },
+        );
+      }
 
       try {
         ServiceUpdateRecoveryService.getInstance().markConsumed(recoveryId, healthGateId);
@@ -712,6 +752,60 @@ export class StackUpdateOrchestrator {
       };
     }
     return { ok: true, spec, services: model.services };
+  }
+
+  /** What `up` starts for the service from the live files: its image, its platform and its hooks. */
+  private async serviceStart(nodeId: number, stackName: string, spec: EffectiveServiceSpec) {
+    // A platform that cannot be read is null here; the policy gate decides that case itself.
+    const platforms = await ComposeService.getInstance(nodeId).servicePlatforms(stackName).catch(() => null);
+    return {
+      image: spec.declaredImage,
+      hasBuild: spec.hasBuild,
+      hooks: spec.hookImages ?? [],
+      platform: platforms?.get(spec.name) ?? null,
+    };
+  }
+
+  /** The files can be saved while the policy judges or an image is pulled, and Compose reads them again. */
+  private async assertServiceStartUnchanged(
+    nodeId: number,
+    stackName: string,
+    serviceName: string,
+    judged: Awaited<ReturnType<StackUpdateOrchestrator['serviceStart']>>,
+  ): Promise<void> {
+    const loaded = await this.loadServiceSpec(nodeId, stackName, serviceName);
+    if (loaded.ok && isDeepStrictEqual(await this.serviceStart(nodeId, stackName, loaded.spec), judged)) return;
+    throw new ServiceImageChangedError(serviceName);
+  }
+
+  private async localImageId(nodeId: number, ref: string): Promise<string | null> {
+    return (await inspectLocalImage(nodeId, ref))?.Id ?? null;
+  }
+
+  /**
+   * A restore starts the captured image, but Compose starts the one the files
+   * name. They are the same when that name already means the captured image, or
+   * is the tag the restore moves back to it. Any other name is refused.
+   */
+  private async restoreImage(
+    nodeId: number,
+    spec: EffectiveServiceSpec,
+    recovery: ServiceUpdateRecoveryRow,
+  ): Promise<{ ok: true; retag: boolean } | { ok: false; error: string }> {
+    const { declaredImage } = spec;
+    if (declaredImage) {
+      const isTag = !declaredImage.includes('@') && !declaredImage.startsWith('sha256:');
+      if (isTag && isDeepStrictEqual(splitImageRef(declaredImage), splitImageRef(recovery.declared_image_ref))) {
+        return { ok: true, retag: true };
+      }
+      if (await this.localImageId(nodeId, declaredImage) === recovery.majority_image_id) return { ok: true, retag: false };
+    }
+    return {
+      ok: false,
+      error: `The Compose file names ${declaredImage ? `the image "${declaredImage}"` : 'no image'} for service "${spec.name}", `
+        + `and this restore is for "${recovery.declared_image_ref}". Nothing was changed. `
+        + 'Set that image in the file again to restore it, or deploy the stack to run the file as it is.',
+    };
   }
 
   private async checkPolicyOrFail(

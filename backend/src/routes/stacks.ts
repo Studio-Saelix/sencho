@@ -3132,6 +3132,7 @@ function serviceFailureStatus(code: string): number {
     case 'update_policy_blocked':
     case 'recovery_not_restorable':
     case 'recovery_claim_failed':
+    case 'service_image_changed':
     case DOCKER_ENDPOINT_PROTECTED_CODE:
     case PROJECT_CLAIM_CONFLICT_CODE:
       return 409;

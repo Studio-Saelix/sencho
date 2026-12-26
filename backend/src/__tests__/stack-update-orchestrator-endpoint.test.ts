@@ -26,6 +26,8 @@ const { state } = vi.hoisted(() => ({
     /** The variants the node holds of the captured image; the first is the daemon's default. */
     variants: [] as string[],
     model: null as EffectiveServiceModelResult | null,
+    /** The image each tag names on the node. */
+    tags: {} as Record<string, string>,
   },
 }));
 
@@ -70,8 +72,8 @@ vi.mock('../services/DockerController', () => ({
     getInstance: () => ({
       getDocker: () => ({
         listContainers: vi.fn().mockResolvedValue([]),
-        getImage: () => ({
-          inspect: async () => (state.variants.length === 0 ? { Id: 'sha256:held', RepoDigests: [] } : {
+        getImage: (ref: string) => ({
+          inspect: async () => (ref in state.tags ? { Id: state.tags[ref], RepoDigests: [] } : state.variants.length === 0 ? { Id: 'sha256:held', RepoDigests: [] } : {
             Id: 'sha256:held', RepoDigests: ['registry.example.com/proxy@sha256:held'],
             Os: state.variants[0].split('/')[0], Architecture: state.variants[0].split('/')[1],
           }),
@@ -144,6 +146,8 @@ beforeEach(() => {
   state.createIfEligible.mockReturnValue({ eligible: false });
   state.tag.mockResolvedValue(undefined);
   state.variants = [];
+  state.tags = { 'proxy:1': 'sha256:updated', 'proxy:2': 'sha256:other' };
+  state.servicePlatforms.mockResolvedValue(new Map());
   state.capturedGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
   state.imageGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
 });
@@ -398,6 +402,70 @@ describe('service-scoped restore', () => {
     const result = await orch().restore(ctx, restoreOptions);
 
     expect(result).toMatchObject({ kind: 'service_failed', code: 'restore_compose_failed', error: 'no such image' });
+  });
+});
+
+describe('the image the Compose file names', () => {
+  const restoreOptions = { policyOptions, recoveryId: 'rec-1' };
+  const files = (over: Partial<EffectiveServiceSpec>): EffectiveServiceModelResult =>
+    ({ renderable: true, services: [spec('app'), { ...spec('socket-proxy'), ...over }] });
+  const refused = { kind: 'service_failed', code: 'service_image_changed' };
+  /** Runs the step before `up` once `change` happened, and records whether `up` came. */
+  const composeRuns = (change: () => void) => {
+    const run = { started: false };
+    state.recreateServiceFromLocal.mockImplementation(async (...args: unknown[]) => {
+      change();
+      await (args.at(-1) as () => Promise<void>)();
+      run.started = true;
+    });
+    return run;
+  };
+
+  it.each<[string, Partial<EffectiveServiceSpec>]>([
+    ['another tag', { declaredImage: 'proxy:2' }],
+    ['no image', { declaredImage: null, hasBuild: true }],
+  ])('refuses a restore before the policy, the claim and Compose when it is %s', async (_name, over) => {
+    state.model = files(over);
+
+    expect(await orch().restore(ctx, restoreOptions)).toMatchObject({ ...refused, recoveryId: 'rec-1' });
+    expect(state.capturedGate).not.toHaveBeenCalled();
+    expect(state.claim).not.toHaveBeenCalled();
+    expect(state.recreateServiceFromLocal).not.toHaveBeenCalled();
+  });
+
+  it('moves no tag for a restore when it already means the previous image', async () => {
+    state.tags['proxy:2'] = 'sha256:held';
+    state.model = files({ declaredImage: 'proxy:2' });
+    const run = composeRuns(() => undefined);
+
+    await orch().restore(ctx, restoreOptions);
+
+    expect(run.started).toBe(true);
+    expect(state.tag).not.toHaveBeenCalled();
+  });
+
+  it('starts nothing for a restore when that name moves to another image after the policy judged it', async () => {
+    state.tags['proxy:2'] = 'sha256:held';
+    state.model = files({ declaredImage: 'proxy:2' });
+    const run = composeRuns(() => { state.tags['proxy:2'] = 'sha256:other'; });
+
+    expect(await orch().restore(ctx, restoreOptions)).toMatchObject(refused);
+    expect(run.started).toBe(false);
+  });
+
+  it.each<[string, () => void]>([
+    ['image', () => { state.model = files({ declaredImage: 'proxy:2', hookImages: ['hook:1'] }); }],
+    ['hook image', () => { state.model = files({ hookImages: ['hook:2'] }); }],
+    ['image a hook tag names', () => { state.tags['hook:1'] = 'sha256:other'; }],
+    ['platform', () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: false }]])); }],
+  ])('starts nothing when the %s changes after the policy judged it', async (_name, change) => {
+    state.model = files({ hookImages: ['hook:1'] });
+    const run = composeRuns(change);
+
+    expect(await orch().restore(ctx, restoreOptions)).toMatchObject(refused);
+    expect(run.started).toBe(false);
+    expect(state.tag).not.toHaveBeenCalled();
+    expect(state.reactivate).toHaveBeenCalledWith('rec-1');
   });
 });
 

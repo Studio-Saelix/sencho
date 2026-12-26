@@ -4869,6 +4869,10 @@ paths:
         409 before any Compose call. This is the operator's own update, so
         `manual` and an unrecognized value do not block it.
 
+        Stopped with 409 and `service_image_changed` when the image or platform
+        of the service changes in the Compose file while the update runs. The
+        previous container keeps running.
+
         Also refused with 409 and `project_claim_conflict`, before anything is
         pulled, when the stack's Compose project is claimed by another stack or
         holds containers that are not known to be this stack's. The same check
@@ -4987,8 +4991,9 @@ paths:
       summary: Restore one Compose service from a recovery snapshot
       description: |
         Retags the captured majority image onto the declared tag and recreates
-        only that service. Body must include `recoveryId` from a prior service
-        update. Requires `stack:deploy`.
+        only that service. No tag is moved when the Compose file names the
+        captured image another way, for example by digest. Body must include
+        `recoveryId` from a prior service update. Requires `stack:deploy`.
       parameters:
         - $ref: "#/components/parameters/stackName"
         - name: serviceName
@@ -5037,7 +5042,7 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "409":
-          description: Restore refused before any image is retagged, for example with `project_claim_conflict` when the stack's Compose project is claimed by another stack or holds containers that are not known to be this stack's.
+          description: Restore refused before any image is retagged, for example with `project_claim_conflict` when the stack's Compose project is claimed by another stack or holds containers that are not known to be this stack's, or with `service_image_changed` when the Compose file names an image other than the one the restore is for.
           content:
             application/json:
               schema:
