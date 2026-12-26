@@ -4612,7 +4612,7 @@ paths:
               example:
                 error: "There is nothing to roll back to: this stack has no backup."
         "409":
-          description: The rollback was refused, for example because the previous version still runs under an earlier Compose project name, or because no service was running when the recovery generation was captured and the stack runs now. In the second case, stop the stack and send the request again. The files are then restored and the stack stays stopped, without containers, until it is deployed. `error` says why. With the code `restore_link_refused`, a link would have carried a restored file into another stack, out of the compose directory or into a folder that does not exist, and no files were written. When a refused rollback could not put every file back, `failureClass` is `post_mutation` and the error says so.
+          description: The rollback was refused, for example because the previous version still runs under an earlier Compose project name, or because no service was running when the recovery generation was captured and the stack runs now. In the second case, stop the stack and send the request again. When `error` lists container ids, the stop route does not find those containers, so stop them on the host instead. The files are then restored and the stack stays stopped, without containers, until it is deployed. `error` says why. With the code `restore_link_refused`, a link would have carried a restored file into another stack, out of the compose directory or into a folder that does not exist, and no files were written. When a refused rollback could not put every file back, `failureClass` is `post_mutation` and the error says so.
           content:
             application/json:
               schema:

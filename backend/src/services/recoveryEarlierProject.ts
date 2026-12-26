@@ -101,6 +101,18 @@ export function projectsAtCapture(stackName: string, own: readonly ProjectMember
 }
 
 /**
+ * Fingerprint of the project a restore of `row` starts, when the row alone shows it.
+ * A point without a content store restores only under the stack name.
+ */
+export function restoredProjectOf(
+  row: Pick<StackUpdateRecoveryGenerationRow, 'stack_name' | 'content_path' | 'projects_at_capture' | 'earlier_project'>,
+): string | undefined {
+  if (!row.content_path) return projectFingerprint(row.stack_name, normalizeComposeProjectName(row.stack_name));
+  const captured = row.projects_at_capture ? JSON.parse(row.projects_at_capture) as string[] : [];
+  return captured.length === 1 && !row.earlier_project ? captured[0] : undefined;
+}
+
+/**
  * Whether a rollback may replace the containers under `project`, which the
  * current files select: only when Sencho deployed the stack under it last, and
  * the recovery point recorded that it had no containers then. `unknown` when

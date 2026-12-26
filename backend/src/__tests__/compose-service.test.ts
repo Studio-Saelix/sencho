@@ -908,6 +908,15 @@ describe('ComposeService - runCommand', () => {
     );
   });
 
+  it.each(['start', 'restart'] as const)('does not %s a stack whose files select containers that a rollback kept', async (action) => {
+    const kept = { Id: 'abcdef0123456789', Names: ['/secret-web-1-replaced-abcdef012345'], State: 'exited' };
+    mockGetContainersByStack.mockResolvedValueOnce([kept]);
+    const error = await ComposeService.getInstance(1).runCommand('my-stack', action).catch((reason: Error) => reason);
+    expect(error).toMatchObject({ message: expect.stringContaining('(container ids: abcdef012345). Deploy the stack instead.') });
+    expect(String(error)).not.toContain('secret');
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
   it('resolves on exit code 0', async () => {
     const proc = createMockProcess();
     mockSpawn.mockReturnValue(proc);

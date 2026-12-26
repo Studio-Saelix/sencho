@@ -35,6 +35,7 @@ import {
   recordedNothingRunning,
   recordedServicesNotInFiles,
   scrapeRollbackTagsLenient,
+  stopThenRollBack,
   UNSETTLED_STATES,
   unsettledServicesOf,
   type StackRecoveryReplicaCapture,
@@ -76,9 +77,11 @@ import {
   earlierVersionLeftRunning,
   earlierVersionRefusal,
   findEarlierVersion,
+  projectFingerprint,
   recordDeployedProject,
   removeRenamedVersion,
   removeSetAside,
+  restoredProjectOf,
   projectsAtCapture,
   runningUnderAnotherName,
   showsHiddenProject,
@@ -123,14 +126,14 @@ export const NOTHING_TO_ROLL_BACK_TO =
   'There is nothing to roll back to: this recovery point recorded no running containers. '
   + 'Nothing was changed; the next deploy or update of the running stack records a new recovery point.';
 
-/** Refuses a rollback that would only stop what runs. `outOfReach` are the containers Stop does not find. */
-const nothingRanRefusal = (outOfReach: readonly ProjectMember[] = []): Error => Object.assign(new Error(
+/** Refuses a rollback that would only stop what runs. `outOfReach` are the ids of the containers Stop does not find. */
+const nothingRanRefusal = (outOfReach: readonly string[]): Error => Object.assign(new Error(
   'No service was running when this recovery point was taken, so a rollback would stop what runs now and start nothing. '
-  + `Nothing was changed. To go back anyway, ${outOfReach.length > 0
-    ? 'stop the containers on the host first, because the current files select another Compose project than the one they run under '
-      + `(container ids: ${outOfReach.map((member) => member.id.slice(0, 12)).join(', ')})`
-    : 'stop the stack first'}, then roll back.`,
+  + `Nothing was changed. ${stopThenRollBack(outOfReach)}`,
 ), { code: 'ROLLBACK_PROHIBITED' });
+
+/** For a refusal after the files were restored, when they could not be put back: a point from before the content store cannot. */
+const FILES_LEFT_IN_PLACE = 'No container was changed, but the files of the recovery point are in place now';
 
 const NO_PREVIOUS_VERSION =
   'There was no previous version to bring back: the stack had no running containers before this run. '
@@ -1246,15 +1249,42 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Whether containers of the stack run under the project its current files
-   * select. Files that cannot be read count every running one of the stack.
+   * The running containers that a rollback to `row`, at which nothing ran, would
+   * stop without starting anything: those under the project the current files
+   * select, or the point's own. Files that cannot be read count every running one
+   * of the stack. `outOfReach` picks the ids Stop does not find, as of this call.
    */
-  public async runsUnderCurrentFiles(nodeId: number, stackName: string): Promise<boolean> {
+  public async stopsForNothing(row: StackUpdateRecoveryGenerationRow): Promise<{
+    running: ProjectMember[];
+    outOfReach: (members: readonly ProjectMember[]) => string[];
+  }> {
+    const { node_id: nodeId, stack_name: stackName } = row;
     const project = await this.currentProject(
       nodeId, stackName, this.bindingFromGitOpsRows(stackName, nodeId).gitops_generation_id ?? null,
     );
-    return (await this.listOwnContainers(nodeId, stackName))
-      .some((member) => member.live && (project === null || member.project === project));
+    const restored = restoredProjectOf(row);
+    const live = (await this.listOwnContainers(nodeId, stackName)).filter((member) => member.live);
+    const found = live.length > 0 ? await this.foundByStop(nodeId, stackName) : new Set<string>();
+    return {
+      running: live.filter((member) => project === null || member.project === project
+        || projectFingerprint(stackName, member.project) === restored),
+      outOfReach: (members) => members.map(({ id }) => id).filter((id) => !found.has(id.slice(0, 12))),
+    };
+  }
+
+  /** The short ids of what Stop acts on. */
+  private async foundByStop(nodeId: number, stackName: string): Promise<Set<string>> {
+    try {
+      const found = await DockerController.getInstance(nodeId).getContainersByStack(stackName);
+      return new Set(found.map(({ Id }) => String(Id).slice(0, 12)));
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not check which containers of %s Stop finds: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return new Set();
+    }
   }
 
   /** Read something from the current files, decrypted when the stack has encrypted inputs. Null when that fails. */
@@ -2144,6 +2174,7 @@ export class StackUpdateRecoveryService {
     const gitopsRecovery = this.beginGitOpsRecovery(row);
 
     let filesRestored = false;
+    let isUpNext = false;
     let isCommitted = false;
     let currentVersion: ReplacedProject | null = null;
     try {
@@ -2187,10 +2218,8 @@ export class StackUpdateRecoveryService {
       if (cause !== 'failed_run' && !isNamedVersion && recordedNoContainers(row.services_json)) {
         throw Object.assign(new Error(NOTHING_TO_ROLL_BACK_TO), { code: 'ROLLBACK_PROHIBITED' });
       }
-      const mustBeStopped = cause === 'manual' && recordedNothingRunning(row.services_json);
-      if (mustBeStopped && await this.runsUnderCurrentFiles(row.node_id, row.stack_name)) {
-        throw nothingRanRefusal();
-      }
+      const wouldStop = cause === 'manual' && recordedNothingRunning(row.services_json) ? await this.stopsForNothing(row) : null;
+      if (wouldStop && wouldStop.running.length > 0) throw nothingRanRefusal(wouldStop.outOfReach(wouldStop.running));
       const held = await resolveHeldImageTargets(row, servicesParsed.services);
       if (!held.ok) {
         throw Object.assign(new Error(held.error), { code: 'ROLLBACK_PROHIBITED' });
@@ -2246,16 +2275,17 @@ export class StackUpdateRecoveryService {
         }
         const now = await checkHeldImages(row.node_id, servicesParsed.services, held.state);
         if (!now.ok) throw Object.assign(new Error(now.error), { code: 'ROLLBACK_PROHIBITED' });
-        // The current files can hold a new project name that was saved and never deployed.
-        if (mustBeStopped) {
+        // The row does not always show the point's project, and a container can have started since.
+        if (wouldStop) {
           const running = (await this.listOwnContainers(row.node_id, row.stack_name))
             .filter((member) => member.live && member.project === project);
-          if (running.length > 0) throw nothingRanRefusal(running);
+          if (running.length > 0) throw nothingRanRefusal(wouldStop.outOfReach(running));
         }
         restoredProject = project;
         await replaced.stepAside(project);
         await removeSetAside(row.node_id, row.stack_name, project);
         recordDeployedProject(row.node_id, row.stack_name, project);
+        isUpNext = true;
       };
 
       // Only a callback that reports a Compose mutation licenses the deployed
@@ -2392,8 +2422,13 @@ export class StackUpdateRecoveryService {
         || code === 'ROLLBACK_PROHIBITED'
         || code === PREVIOUS_VERSION_RUNS)
         && !currentVersion?.changedContainers && !revertFailed && filesRevertedClean;
+      // Also after an error that is no refusal, such as a Docker timeout, when nothing was stopped or started.
+      const isUntouched = !isUpNext && !currentVersion?.changedContainers && !revertFailed && filesRevertedClean;
+      if (!wasRunOpen && (refusedBeforeAnyMovement || isUntouched)) db.closeComposeRun(row.node_id, row.stack_name);
+      if (code === 'ROLLBACK_PROHIBITED' && !filesRevertedClean && error instanceof Error) {
+        error.message = error.message.replace('Nothing was changed', FILES_LEFT_IN_PLACE);
+      }
       if (refusedBeforeAnyMovement) {
-        if (!wasRunOpen) db.closeComposeRun(row.node_id, row.stack_name);
         const removedDeployed = (error as { removedDeployedVersion?: unknown }).removedDeployedVersion === true;
         failureClass = removedDeployed ? 'post_mutation' : 'pre_mutation';
       }

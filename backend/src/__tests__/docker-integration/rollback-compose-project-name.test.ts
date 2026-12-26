@@ -138,9 +138,18 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     return () => spies.flatMap((spy) => spy.mock.calls).map((args) => args.map(String).join(' ')).join('\n');
   }
 
-  const call = (method: 'get' | 'post' | 'put' | 'delete', url: string, body?: object) => {
+  const answered: string[] = [];
+  /** Everything the API answers from here on. */
+  function captureAnswers(): () => string {
+    const from = answered.length;
+    return () => answered.slice(from).join('\n');
+  }
+
+  const call = async (method: 'get' | 'post' | 'put' | 'delete', url: string, body?: object) => {
     const req = request(app)[method](`/api/stacks${url}`).set('Cookie', cookie);
-    return body === undefined ? req : req.send(body);
+    const res = await (body === undefined ? req : req.send(body));
+    answered.push(res.text);
+    return res;
   };
 
   async function editorStack(stack: string, content: string): Promise<void> {
@@ -255,7 +264,13 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
 
     expect(refused.status, JSON.stringify(refused.body)).toBe(409);
     expect(refused.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
-    expect(refused.body.error).toContain(isInReach ? 'stop the stack first, then roll back' : `(container ids: ${runs[0].id.slice(0, 12)}), then roll back`);
+    const advice = isInReach
+      ? 'stop the stack first, then roll back'
+      : `because Stop does not find them (container ids: ${runs[0].id.slice(0, 12)}), then roll back`;
+    expect(refused.body.error).toContain(advice);
+    const readiness = await call('get', `/${stack}/rollback-readiness`);
+    expect(readiness.body.items.find((item: { id: string }) => item.id === 'recovery_generation'))
+      .toMatchObject({ state: 'blocked', detail: expect.stringContaining(advice) });
     expect(running(stack)).toEqual(runs);
     expect(fs.readFileSync(file, 'utf8')).toBe(saved);
 
@@ -263,6 +278,7 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
       const stopped = await call('post', `/${stack}/stop`, {});
       expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
     } else {
+      expect((await call('post', `/${stack}/stop`, {})).status).toBe(404);
       docker(['stop', runs[0].id]);
     }
     expect(running(stack)).toEqual([]);
@@ -309,6 +325,29 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     await save(stack, composeText(`${stack}-new`, NEXT_IMAGE, [STAY_UP]));
 
     await rollsBackOnceStopped(stack, before, false);
+  });
+
+  it('refuses it too when the project name is an encrypted value, and does not show the name', async () => {
+    const stack = `${RUN}dx`;
+    const { identity, recipient } = await ageIdentity();
+    const files = async (image: string) => ({
+      'compose.yaml': composeText('${PROJECT_NAME}', image, [STAY_UP]),
+      '.env': await buildSopsAgeDotenvDocument({ values: { PROJECT_NAME: `${stack}-hidden` }, identity, recipient }),
+    });
+    const logged = captureConsole();
+    await gitStack(stack, { 'compose.yaml': composeText(null, BASE_IMAGE, [STAY_UP]), '.env': 'APP_VALUE=plain\n' }, true);
+    expect((await call('post', `/${stack}/git-source/sops-identities/import`, { identity })).status).toBe(201);
+    const first = await files(BASE_IMAGE);
+    await applyCommit(stack, first);
+    docker(['stop', running(`${stack}-hidden`)[0].id]);
+    await applyCommit(stack, await files(NEXT_IMAGE));
+    const answers = captureAnswers();
+
+    await rollsBackOnceStopped(stack, first['compose.yaml'], false);
+
+    expect(answers()).toContain('Stop does not find them');
+    expect(answers()).not.toContain('hidden');
+    expect(logged()).not.toContain('hidden');
   });
 
   it('brings the previous commit of a custom-named Git stack back up', async () => {

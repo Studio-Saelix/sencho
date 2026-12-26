@@ -232,6 +232,9 @@ beforeEach(async () => {
     id: c.Id, name: c.Names[0].slice(1), fixedName: true, live: !['exited', 'created'].includes(c.State), project: c.Labels['com.docker.compose.project'],
     service: c.Labels['com.docker.compose.service'], number: c.Labels['com.docker.compose.container-number'], own: true,
   })));
+  vi.spyOn(DockerController.prototype, 'getContainersByStack').mockImplementation(async () => (
+    world.containers.map((c) => ({ Id: c.id, Names: [`/${c.id}`], State: c.state, Service: c.service ?? 'web' })) as never
+  ));
   const { ComposeService } = await import('../services/ComposeService');
   const inner = ComposeService.prototype as unknown as Record<string, () => Promise<unknown>>;
   for (const guard of ['assertProjectClaimForUp', 'ensureExternalNetworksForDeploy', 'noteComposeVersionSkew', 'refreshExposureCache', 'assertNoHookVolumeCleanup', 'assertNoSecretVolumeUse', 'assertStackActionProjectClaimSafe']) {
@@ -885,8 +888,17 @@ describe('a Rollback to a point taken while no service ran', () => {
     expect(whatRuns()).toBe('B running');
   });
 
-  it.each(['', '/rollback-readiness'])('is refused while the stack runs, and says what to do%s', async (panel) => {
+  it.each([
+    ['', '', 'stop the stack first, then roll back.'],
+    ['', '/rollback-readiness', 'stop the stack first, then roll back.'],
+    [' for a stack that Stop does not find', '', undefined],
+    [' for a stack that Stop does not find', '/rollback-readiness', undefined],
+  ])('is refused while the stack runs, and says what to do%s%s', async (_which, panel, advice) => {
     const up = vi.fn(async () => undefined);
+    if (!advice) {
+      const { default: DockerController } = await import('../services/DockerController');
+      vi.spyOn(DockerController.prototype, 'getContainersByStack').mockResolvedValue([]);
+    }
     world.up = up;
     const res = panel
       ? await request(app).get(`/api/stacks/${STACK}${panel}`).set('Authorization', machineCredential())
@@ -894,7 +906,9 @@ describe('a Rollback to a point taken while no service ran', () => {
     expect(res.status).toBe(panel ? 200 : 409);
     if (panel) expect(res.body.overall).toBe('not_ready');
     else expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
-    expect(JSON.stringify(res.body)).toMatch(/no service was running.*stop the stack first, then roll back/i);
+    expect(JSON.stringify(res.body)).toMatch(/no service was running/i);
+    expect(JSON.stringify(res.body)).toContain(`To go back anyway, ${advice
+      ?? `stop the containers on the host first, because Stop does not find them (container ids: ${world.containers[0].id.slice(0, 12)}), then roll back.`}`);
     expect(up).not.toHaveBeenCalled();
     expect(whatRuns()).toBe('B running');
     expect(fileText('compose.yaml')).toBe(compose('B'));

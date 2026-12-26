@@ -249,6 +249,8 @@ describe('ReplacedProject', () => {
     const project = replaced('two');
     await project.stepAside('one');
     expect(docker.renameContainer).toHaveBeenCalledWith('new-1', 'two-fixed-replaced-new-1');
+    // Cut short while it stops, the container keeps the name that Start looks for.
+    expect(docker.stopContainer.mock.invocationCallOrder[0]).toBeLessThan(docker.renameContainer.mock.invocationCallOrder[0]);
 
     docker.listProjectMembers.mockResolvedValueOnce([member('old-1', 'one'), member('new-1', 'two')])
       .mockResolvedValue([member('new-1', 'two')]);

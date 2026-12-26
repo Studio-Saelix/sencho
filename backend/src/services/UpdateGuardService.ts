@@ -465,9 +465,12 @@ export class UpdateGuardService {
       : false;
     const notInFiles = recordedServicesNotInFiles(currentGen?.services_json ?? '');
     const allStopped = currentGen !== undefined && recordedNothingRunning(currentGen.services_json);
-    const runsNow = allStopped
-      ? await this.collect('running containers', stackName, () => recoverySvc.runsUnderCurrentFiles(nodeId, stackName))
-      : false;
+    const wouldStop = currentGen && allStopped
+      ? await this.collect('running containers', stackName, async () => {
+        const { running, outOfReach } = await recoverySvc.stopsForNothing(currentGen);
+        return running.length > 0 ? { outOfReach: outOfReach(running) } : null;
+      })
+      : null;
     const recoveryGeneration = currentGen
       ? {
         exists: true as const,
@@ -476,7 +479,7 @@ export class UpdateGuardService {
         composeCoverage,
         noContainers: recordedNoContainers(currentGen.services_json),
         allStopped,
-        runsNow: runsNow === true,
+        wouldStop: wouldStop === 'error' ? null : wouldStop,
         stoppedServices: stoppedServicesOf(currentGen.services_json),
         servicesNotInFiles: notInFiles.noneLeft || notInFiles.looksRenamed
           ? 'refused' as const

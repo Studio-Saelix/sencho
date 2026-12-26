@@ -117,11 +117,12 @@ export class ReplacedProject {
     this.stoppedAny = this.aside.length > 0;
     const stops = await Promise.allSettled(this.aside.map(async (member) => {
       try {
+        // The stop can take long, and one cut short there must leave a container that Start still finds.
+        if (member.live) await this.docker.stopContainer(member.id, { endpointGuard: 'batch-checked' });
         // A fixed `container_name` would block the previous version from taking it.
         if (member.name && member.fixedName) {
           await this.giveSetAsideName(member);
         }
-        if (member.live) await this.docker.stopContainer(member.id, { endpointGuard: 'batch-checked' });
       } catch (error) {
         throw withoutNames('stop', member, error);
       }

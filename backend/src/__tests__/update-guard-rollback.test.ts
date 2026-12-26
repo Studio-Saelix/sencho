@@ -244,7 +244,8 @@ describe('buildRollbackItems', () => {
 
   it.each([
     ['recorded nothing running', { noContainers: true, allStopped: true }, /recorded no running containers/],
-    ['holds a stopped stack and the stack runs', { allStopped: true, runsNow: true, stoppedServices: ['web'] }, /no service was running.*stop the stack first, then roll back/],
+    ['holds a stopped stack and the stack runs', { allStopped: true, wouldStop: { outOfReach: [] }, stoppedServices: ['web'] }, /no service was running.*stop the stack first, then roll back/],
+    ['holds a stopped stack and Stop does not find what runs', { allStopped: true, wouldStop: { outOfReach: ['abcdef0123456789'] } }, /stop the containers on the host first, because Stop does not find them \(container ids: abcdef012345\), then roll back/],
     ['lacks a service that was running', { servicesNotInFiles: 'refused' as const }, /do not define a service that was running/],
     ['holds a version that still runs under an earlier project name', { earlierVersionRuns: true, otherVolumes: true }, /still runs under the name the project had before/],
   ])('is not ready when the generation %s', (_what, recorded, pattern) => {

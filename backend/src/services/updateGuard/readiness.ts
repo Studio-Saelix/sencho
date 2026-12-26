@@ -5,6 +5,7 @@ import type { UpdatePreviewImage, UpdatePreviewSummary } from '../UpdatePreviewS
 import type { ResolvedRollbackInventory, RollbackGenerationManifest } from '../../types/rollbackGeneration';
 import { describeComposeVersionSkew, type ComposeVersionSkew } from '../../helpers/composeVersionSkew';
 import type { ServiceUpdatePolicy } from '../updatePolicy';
+import { stopThenRollBack } from '../recoveryServicesJson';
 import { SENCHO_UPDATE_LABEL } from '../../helpers/senchoLabels';
 import type {
   ContainerProbe,
@@ -482,8 +483,8 @@ export type RecoveryGenerationInfo =
     noContainers?: boolean;
     /** It recorded containers, and none of them ran. */
     allStopped?: boolean;
-    /** Containers run under the project the current files select, so a rollback to a stopped stack is refused. */
-    runsNow?: boolean;
+    /** The stack runs, so a rollback to a stopped stack is refused; with the ids of the containers Stop does not find. */
+    wouldStop?: { outOfReach: readonly string[] } | null;
     /** The services a rollback leaves stopped. */
     stoppedServices?: readonly string[];
     /** A service that ran at capture is not in the captured files: what a rollback does about it. */
@@ -654,12 +655,12 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
         label: 'Recovery generation',
         detail: `${named} holds files that do not define a service that was running when it was taken. A rollback brings back the other services and leaves that one out.${leftStopped}`,
       });
-    } else if (recoveryInfo.allStopped && recoveryInfo.runsNow) {
+    } else if (recoveryInfo.allStopped && recoveryInfo.wouldStop) {
       items.push({
         id: 'recovery_generation',
         state: 'blocked',
         label: 'Recovery generation',
-        detail: `${named} was taken while no service was running, so a rollback is refused while the stack runs. To go back anyway, stop the stack first, then roll back.`,
+        detail: `${named} was taken while no service was running, so a rollback is refused while the stack runs. ${stopThenRollBack(recoveryInfo.wouldStop.outOfReach)}`,
       });
     } else if (recoveryInfo.allStopped) {
       items.push({

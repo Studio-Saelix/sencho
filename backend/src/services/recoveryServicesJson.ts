@@ -150,6 +150,19 @@ export function unsettledServicesOf(servicesJson: string): string[] {
   return parseServicesJson(servicesJson).filter((svc) => svc.unsettled).map((svc) => svc.serviceName);
 }
 
+/**
+ * The way to a rollback that is refused while the stack runs. `outOfReach` are the
+ * ids of the containers that Stop does not find: it reads the files as they are on
+ * disk, so it misses what runs under a name saved after the deploy or an encrypted one.
+ */
+export function stopThenRollBack(outOfReach: readonly string[]): string {
+  const step = outOfReach.length > 0
+    ? 'stop the containers on the host first, because Stop does not find them '
+      + `(container ids: ${outOfReach.map((id) => id.slice(0, 12)).join(', ')})`
+    : 'stop the stack first';
+  return `To go back anyway, ${step}, then roll back.`;
+}
+
 /** What to do first when the stack's own Rollback is the way to a point at which nothing ran: it is refused while the stack runs. */
 export function stopFirstAdvice(servicesJson: string): string {
   return recordedNothingRunning(servicesJson) && !recordedNoContainers(servicesJson)

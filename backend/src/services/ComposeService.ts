@@ -6,6 +6,7 @@ import type Docker from 'dockerode';
 import { parse as parseYaml } from 'yaml';
 import WebSocket from 'ws';
 import DockerController, { type TakeDownConfirmation } from './DockerController';
+import { withoutSetAside } from '../helpers/setAsideContainer';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
 import { MeshService } from './MeshService';
@@ -2351,6 +2352,7 @@ export class ComposeService {
     // Resolve the arguments first: a stack whose compose cannot be resolved is
     // refused before anything is touched, and must not cost a live gate.
     const args = await this.authoredComposeArgs(stackName, [action]);
+    if (action === 'start' || action === 'restart') await this.assertNoKeptContainers(stackName);
     // A scheduled down, stop or restart addresses the whole Compose project,
     // so a project another folder also declares would stop or restart that
     // folder's containers. `start` is excluded because it stops nothing.
@@ -2373,6 +2375,19 @@ export class ComposeService {
       );
     }
     await this.runPartialCompose(stackName, () => this.execute('docker', args, stackDir, ws));
+  }
+
+  /** Compose starts every container of the project, so also one that a rollback kept, beside the version that runs now. */
+  private async assertNoKeptContainers(stackName: string): Promise<void> {
+    const found = await DockerController.getInstance(this.nodeId).getContainersByStack(stackName) ?? [];
+    const startable = withoutSetAside(found);
+    const kept = found.filter((container) => !startable.includes(container));
+    if (kept.length === 0) return;
+    // By id only: a container name can hold a decrypted project name.
+    throw new Error(
+      'Nothing was started, because the current files select containers that a rollback stopped and kept '
+      + `(container ids: ${kept.map(({ Id }) => String(Id).slice(0, 12)).join(', ')}). Deploy the stack instead.`,
+    );
   }
 
   /**
