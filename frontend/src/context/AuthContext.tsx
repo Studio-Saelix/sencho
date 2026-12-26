@@ -70,26 +70,36 @@ function signalAuthChanged(): void {
 /** How long one sign-out request may wait for the server. */
 const SIGN_OUT_TIMEOUT_MS = 10_000;
 
+/** The server's status for a write that failed because its disk is full. */
+const DISK_FULL_STATUS = 507;
+
 /**
- * Ask the server to end this browser's session, retrying once. Resolves true
+ * Ask the server to end this browser's session, retrying once. `ok` is true
  * only when the server confirmed it. The session cookie is httpOnly, so the
  * page cannot drop it itself: until the server answers, the session is live.
+ * `reason` is the server's own message when its disk is full.
  */
-async function requestSignOut(): Promise<boolean> {
+async function requestSignOut(): Promise<{ ok: boolean; reason?: string }> {
+  let reason: string | undefined;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    reason = undefined;
     try {
       const response = await fetch('/api/auth/logout', {
         method: 'POST',
         credentials: 'include',
         signal: AbortSignal.timeout(SIGN_OUT_TIMEOUT_MS),
       });
-      if (response.ok) return true;
+      if (response.ok) return { ok: true };
       console.error('Sign out failed with status', response.status);
+      if (response.status === DISK_FULL_STATUS) {
+        const data = await response.json() as { error?: string };
+        reason = data.error;
+      }
     } catch (error) {
       console.error('Sign out error:', error);
     }
   }
-  return false;
+  return { ok: false, reason };
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -335,8 +345,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const cancelMfa = async () => {
-    if (!(await requestSignOut())) {
-      toast.error('Could not cancel the sign-in: the server could not confirm it. Try again.');
+    const { ok, reason } = await requestSignOut();
+    if (!ok) {
+      toast.error(reason || 'Could not cancel the sign-in: the server could not confirm it. Try again.');
       return;
     }
     clearStackStatusesFetch();
@@ -348,8 +359,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = async () => {
-    if (!(await requestSignOut())) {
-      toast.error('Could not sign out: the server could not confirm it. You are still signed in. Try again.');
+    const { ok, reason } = await requestSignOut();
+    if (!ok) {
+      toast.error(reason || 'Could not sign out: the server could not confirm it. You are still signed in. Try again.');
       return;
     }
     clearStackStatusesFetch();
