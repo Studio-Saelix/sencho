@@ -1034,6 +1034,7 @@ class TrivyService {
             nodeId,
             scannersUsed,
             request.cachePlatform ?? undefined,
+            options.shownAs,
         );
         if (!cached) return null;
         const reusable = await this.canReuseCachedScan(
@@ -1094,6 +1095,7 @@ class TrivyService {
                     nodeId,
                     scannersUsed,
                     cachePlatform ?? undefined,
+                    options.shownAs,
                 );
                 if (cached && (await this.canReuseCachedScan(cached, options.cacheRule ?? 'digest', startedAt))) {
                     diag(
@@ -1364,6 +1366,7 @@ class TrivyService {
                 platform: opts.platform,
                 scanRef: opts.scanRef,
                 cacheRule: opts.cacheRule,
+                shownAs: opts.shownAs,
             });
             // A cache hit is the existing row's answer, not a new observation.
             // The placeholder row the caller opened for progress must not become

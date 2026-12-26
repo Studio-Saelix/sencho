@@ -4651,10 +4651,10 @@ export class ComposeService {
       if (beforeUp) await beforeUp();
       // A project can also have started under this name in the meantime.
       await this.assertUpProjectClaimSafe(stackName);
-      // The pull or build this update needs already ran above. A `pull_policy:
-      // always` service would otherwise fetch again here, after the gate checked
-      // the image that pull or build produced, and an image removed since that
-      // check would be built again.
+      // The pull or build this update needs already ran above, and the gate
+      // checked the image it produced. This `up` therefore fetches nothing, also
+      // for `pull_policy: always`, and builds nothing: an image removed since
+      // that check is an error.
       await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
     }, sendOutput);
   }
