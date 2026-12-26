@@ -125,18 +125,22 @@ const compose = {
     if (policy === 'missing' || policy === 'if_not_present' || policy === 'build') return absent;
     return policy === 'always' || explicit || absent || intervalDue;
   },
-  /** `tolerant` is the pull of `up`, which goes on without an image that a service can build. */
+  /**
+   * `tolerant` is the pull of `up`, which goes on without an image that a service
+   * can build, and pulls for each service. `compose pull` pulls an image name once.
+   */
   pullFor(selected: Service[], explicit: boolean, ignoreBuildable: boolean, tolerant = false) {
     const absent = new Set([...services.map(({ image }) => image), ...services.flatMap(hooksOf)].filter(compose.absent));
-    const scheduled = new Map<string, string | null | undefined>();
+    const scheduled: Array<[string, string | null | undefined]> = [];
+    const covered = (ref: string) => scheduled.some(([other]) => other === ref);
     for (const { image, policy, platform, build } of selected) {
-      if (policy === 'build' || (build && ignoreBuildable) || scheduled.has(image)) continue;
-      if (compose.pulls(policy, image, explicit, absent.has(image))) scheduled.set(image, platform ?? fallback);
+      if (policy === 'build' || (build && ignoreBuildable) || (!tolerant && covered(image))) continue;
+      if (compose.pulls(policy, image, explicit, absent.has(image))) scheduled.push([image, platform ?? fallback]);
     }
     for (const service of selected) for (const hook of hooksOf(service)) {
       const { image, policy } = service;
-      if (hook === image || scheduled.has(hook)) continue;
-      if (compose.pulls(policy, hook, explicit, absent.has(hook))) scheduled.set(hook, fallback);
+      if (hook === image || covered(hook)) continue;
+      if (compose.pulls(policy, hook, explicit, absent.has(hook))) scheduled.push([hook, fallback]);
     }
     for (const [ref, platform] of scheduled) {
       try {
@@ -594,6 +598,57 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('th
       }
     }
     expect(wrong).toEqual([]);
+  });
+});
+
+/** No hook runs the image, so nothing but the plan makes the variants of both services arrive. */
+describe('two services that run one image on two platforms', () => {
+  const policies = ['', 'always', 'missing', 'daily'];
+  const held: Array<[string, Image | null]> = [
+    ['nothing', null], ['an older image for one', { index: OLD, variants: [NODE] }], ['an older image for the other', { index: OLD, variants: [OTHER] }],
+    ['the image for one', { index: NEW, variants: [NODE] }], ['the image for the other', { index: NEW, variants: [OTHER] }],
+  ];
+  const cases = policies.flatMap((first) => policies.flatMap((second) => [undefined, NODE].map((platform) => ({ first, second, platform }))));
+
+  const arrange = (image: string, first: string, second: string, platform: string | undefined, holds: Image | null) => {
+    keepsVariants = true;
+    intervalDue = true;
+    services = [
+      { name: 'first', image, policy: first, ...(platform ? { platform } : {}) }, { name: 'second', image, policy: second, platform: OTHER },
+      { name: 'web', image: WEB, policy: 'always' },
+    ];
+    registry.set(image, { index: NEW, variants: [NODE, OTHER] });
+    node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], ...(holds ? [[image, holds] as const] : [])]);
+  };
+
+  it.each(held.flatMap(([name, holds]) => cases.map((entry) => ({ ...entry, name, holds }))))(
+    'starts both variants when the node holds $name, with "$first" (own platform: $platform) and "$second"',
+    async ({ first, second, platform, holds }) => {
+      arrange(X, first, second, platform, holds);
+      expect((await run('deploy')).outcome).toBe('started');
+      expect(started).toEqual(expect.arrayContaining([`${NEW} ${NODE}`, `${NEW} ${OTHER}`]));
+      for (const variant of [NODE, OTHER]) {
+        arrange(X, first, second, platform, holds);
+        refused = new Set([`${NEW} ${variant}`]);
+        expect((await run('deploy')).outcome).toBe('refused before the pull');
+      }
+    },
+  );
+
+  it.each([[true, 'beside an image that is pulled'], [false, 'on its own']])('starts both variants of an image named by digest (%s: %s)', async (beside) => {
+    const image = `registry.example.com/tool@${NEW}`;
+    arrange(image, '', '', NODE, null);
+    if (!beside) services.pop();
+    expect((await run('deploy')).outcome).toBe('started');
+    expect(started).toEqual(expect.arrayContaining([`${NEW} ${NODE}`, `${NEW} ${OTHER}`]));
+  });
+
+  it('pulls an image once when both services run the same variant', async () => {
+    arrange(X, '', '', OTHER, null);
+    const { gate } = await run('deploy');
+    const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
+    expect(boundary).toMatchObject({ pullServices: ['first', 'second', 'web'], pullRefs: [] });
+    expect(started).toContain(`${NEW} ${OTHER}`);
   });
 });
 

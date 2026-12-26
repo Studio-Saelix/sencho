@@ -672,6 +672,8 @@ async function planCandidates(
 }> {
     const hookImages: HookImage[] = [];
     const referencePulls: ReferencePull[] = [];
+    /** One `compose pull` fetches an image name once, so each platform of a shared image also needs a pull of its own. */
+    const pullsPerPlatform: ReferencePull[] = [];
     const plan = new Map<string, CandidatePlanEntry[]>();
     // Every service the operation will fetch, including a digest pin Compose
     // fetches by its pinned digest. The deploy executor pulls exactly these
@@ -1027,11 +1029,19 @@ async function planCandidates(
                 addInstalledChild((await localChild()) ?? '', null);
             }
         };
+        // `up` counts an image as absent when it lacks the platform any service
+        // names, and then fetches it for each service that pulls a missing image.
+        // A pull for a service that names none also moves the tag for the others.
+        const heldForEachPlatform = async (): Promise<boolean> => (await Promise.all([...byPlatform]
+            .filter(([, group]) => !group.invalid && group.services.some((spec) =>
+                declaresPlatform(spec) || !['never', 'build'].includes(normalizedPullPolicy(spec.pullPolicy))))
+            .map(([key, group]) => presenceFor(key, group)))).every(Boolean);
+        const composePulls: ReferencePull[] = [];
         for (const [key, group] of byPlatform) {
             const needsLocalCopy = group.services.some(
                 (spec) => needsPresence(normalizedPullPolicy(spec.pullPolicy)),
             );
-            const present = needsLocalCopy ? await presenceFor(key, group) : false;
+            const present = needsLocalCopy && await presenceFor(key, group) && (registryMode || await heldForEachPlatform());
             // The tag time is per reference, not per platform, so one read
             // serves every group that has a present image and an interval.
             const intervalTagTime = !registryMode && present
@@ -1075,6 +1085,8 @@ async function planCandidates(
                     ref, pullByReference: true,
                     ...(group.platform && pulling.some(declaresPlatform) ? { platform: platformKey(group.platform) } : {}),
                 });
+            } else if (entry.kind !== 'unresolved' && !registryMode) {
+                composePulls.push({ ref, pullByReference: true, ...(group.platform ? { platform: platformKey(group.platform) } : {}) });
             }
             // A resolution failure still belongs to the platform it was asked
             // for, so the record can name the variant the gate could not prove.
@@ -1098,6 +1110,7 @@ async function planCandidates(
                 }
                 : withPlatform);
         }
+        if (composePulls.length > 1) pullsPerPlatform.push(...composePulls);
         // A service in a group that does not pull is evaluated as the
         // installed child it runs: the named platform for a service that
         // declared one, and the local image's own child for a service that
@@ -1128,6 +1141,7 @@ async function planCandidates(
         noPullOnUp,
         services?.some((spec) => spec.hookImages?.some(unpullable)) === true,
     );
+    if (!plainUp) referencePulls.push(...pullsPerPlatform);
     for (const ref of hookRefs) {
         const entries = plan.get(ref);
         const declared = services?.filter((spec) => spec.declaredImage === ref) ?? [];

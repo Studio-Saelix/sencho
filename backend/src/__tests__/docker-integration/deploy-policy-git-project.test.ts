@@ -216,6 +216,24 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
   });
 
+  it.each([['nothing', false], ['the image for one platform', true]])('pulls an encrypted tag for each platform that runs it when the node holds %s', async (_held, present) => {
+    const { evaluatedDeployCandidateVerification } = await import('../../helpers/policyGate');
+    outside.present = present;
+    const pulls = async (platform: string) => {
+      project(service('first', 'image: app:${SECRET}', 'platform: linux/amd64') + service('second', 'image: app:${SECRET}', `platform: ${platform}`));
+      const result = await gate();
+      expect(result.ok).toBe(true);
+      return evaluatedDeployCandidateVerification(stack, nodeId, result.evaluatedCandidates, { bypass: false, actor: 'u' }, result.pullServices, result.noPullOnUp);
+    };
+    const image = `app:${VALUE}`;
+    expect(await pulls('linux/386')).toMatchObject({
+      pullServices: ['first', 'second'], pullRefs: [{ ref: image, platform: 'linux/amd64' }, { ref: image, platform: 'linux/386' }],
+    });
+    const same = await pulls('linux/amd64');
+    if (present) expect(same).toBeUndefined();
+    else expect(same).toMatchObject({ pullServices: ['first', 'second'], pullRefs: [] });
+  });
+
   it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`))('judges the held image of a hook before the pull when a service of another platform runs the same encrypted tag', async () => {
     project(HOOK + service('third', 'image: hook:${SECRET}', 'platform: linux/386'));
     const trivy = (await import('../../services/TrivyService')).default.getInstance();

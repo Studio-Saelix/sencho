@@ -602,11 +602,16 @@ describe('compose mode (a plain up)', () => {
       { os: 'linux', architecture: 'amd64' },
       { os: 'linux', architecture: 'arm64' },
     ]);
-    expect(result.evaluatedCandidates?.map((candidate) => ('platformDigest' in candidate ? candidate.platformDigest : null)).sort()).toEqual([
+    expect(result.evaluatedCandidates?.flatMap((candidate) => ('platformDigest' in candidate ? [candidate.platformDigest] : [])).sort()).toEqual([
       OTHER_DIGEST,
       PLATFORM_DIGEST,
     ].sort());
     expect(result.pullServices).toEqual(['web', 'tools']);
+    // `compose pull` fetches the reference once, so each platform is pulled as well.
+    expect(result.evaluatedCandidates?.filter((candidate) => 'pullByReference' in candidate)).toEqual([
+      { ref: 'registry.example.com/web:latest', pullByReference: true, platform: 'linux/amd64' },
+      { ref: 'registry.example.com/web:latest', pullByReference: true, platform: 'linux/arm64' },
+    ]);
   });
 
   it('evaluates the platform child Compose would fetch when the local copy is another platform', async () => {
@@ -684,9 +689,13 @@ describe('compose mode (a plain up)', () => {
     expect(result.pullServices).toEqual(['web']);
   });
 
-  it('checks presence per platform when services share a reference', async () => {
-    // The local arm64 child satisfies the arm64 service, but not the amd64 one,
-    // so only the amd64 service is a candidate and only it is pulled.
+  it.each([
+    ['the default', null],
+    ['missing', 'missing'],
+    ['a daily interval', 'daily'],
+  ] as const)('evaluates each platform of a shared reference when the node lacks one, with %s pull policy', async (_label, pullPolicy) => {
+    // The node holds the arm64 child only. Compose then counts the image as
+    // absent and fetches it for both services, so the held child is replaced.
     candidates.platform = { os: 'linux', architecture: 'arm64' };
     candidates.localImageExists.mockImplementation(async (
       _nodeId: number,
@@ -701,30 +710,27 @@ describe('compose mode (a plain up)', () => {
     }));
     modelWith([
       { name: 'web', declaredImage: 'registry.example.com/web:latest', hasBuild: false, pullPolicy: null, platform: 'linux/amd64', expectedReplicas: 1, dependsOn: [], hasHealthcheck: false },
-      { name: 'tools', declaredImage: 'registry.example.com/web:latest', hasBuild: false, pullPolicy: null, platform: 'linux/arm64', expectedReplicas: 1, dependsOn: [], hasHealthcheck: false },
+      { name: 'tools', declaredImage: 'registry.example.com/web:latest', hasBuild: false, pullPolicy, platform: 'linux/arm64', expectedReplicas: 1, dependsOn: [], hasHealthcheck: false },
     ]);
 
     const result = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose' });
 
-    expect(candidates.resolve).toHaveBeenCalledTimes(1);
-    expect(candidates.resolve).toHaveBeenCalledWith(
-      1, 'registry.example.com/web:latest', { os: 'linux', architecture: 'amd64' },
-    );
-    expect(result.evaluatedCandidates).toEqual([{
-      ref: 'registry.example.com/web:latest',
-      indexDigest: INDEX,
-      platformDigest: OTHER_DIGEST,
-      platform: 'linux/amd64',
-      services: ['web'],
-    }]);
-    expect(result.pullServices).toEqual(['web']);
+    const ref = 'registry.example.com/web:latest';
+    expect(candidates.resolve.mock.calls).toEqual([
+      [1, ref, { os: 'linux', architecture: 'amd64' }], [1, ref, { os: 'linux', architecture: 'arm64' }],
+    ]);
+    const evaluated = { ref, indexDigest: INDEX, platformDigest: OTHER_DIGEST };
+    expect(result.evaluatedCandidates).toEqual([
+      { ...evaluated, platform: 'linux/amd64', services: ['web'] },
+      { ...evaluated, platform: 'linux/arm64', services: ['tools'] },
+      { ref, pullByReference: true, platform: 'linux/amd64' },
+      { ref, pullByReference: true, platform: 'linux/arm64' },
+    ]);
+    expect(result.pullServices).toEqual(['web', 'tools']);
   });
 
   it.each([
-    ['compose', ''],
     ['compose', 'never'],
-    ['compose', 'missing'],
-    ['compose', 'daily'],
     ['compose', 'build'],
     ['registry', 'never'],
     ['registry', 'missing'],
