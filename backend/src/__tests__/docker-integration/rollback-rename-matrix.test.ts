@@ -26,6 +26,8 @@ import type { Express } from 'express';
 import request from 'supertest';
 import '../helpers/allowLoopbackTargets';
 import { startHttpsGitRepo, type HttpsGitRepo } from '../helpers/httpsGitRepo';
+import { buildPreflightEvidence } from '../../services/gitops/preflight';
+import { setEvaluateRegistryReadinessForTests } from '../../services/gitops/registryReadiness';
 import { cleanupTestDb, loginAsTestAdmin, setupTestDb } from '../helpers/setupTestDb';
 
 const run = promisify(execFile);
@@ -41,7 +43,7 @@ const hasDocker = (() => {
   }
 })();
 const RUN = `rnm${process.pid.toString(36)}`;
-/** From a mirror: applying a commit asks the registry, and Docker Hub allows an address 100 requests an hour. */
+/** From a mirror, because Docker Hub allows an address 100 requests an hour. */
 const V1 = 'mirror.gcr.io/library/busybox:1.36.1';
 const V2 = 'mirror.gcr.io/library/busybox:1.36.0';
 /**
@@ -53,8 +55,9 @@ const BUILT = { v1: `${RUN}:v1`, v2: `${RUN}:v2`, crash: `${RUN}:crash` };
 type Version = 'v1' | 'v2' | 'crash';
 /** `null` is the stack's own name. */
 type Name = 'a' | 'b' | 'c' | 'hand' | null;
-/** What the web service has besides its volume. */
-type Extra = 'fixed name' | 'restart policy' | 'port and restart' | 'database that starts late';
+/** What the stack has besides a web service with a volume and a database. */
+type Extra = 'fixed name' | 'restart policy' | 'port and restart' | 'database that starts late'
+  | 'fixed name and slow stop' | 'app in the network of another' | 'build of its own';
 type Step =
   | { save: Name; version: Version }
   | { commit: Name; version: Version; deploy: boolean }
@@ -122,8 +125,14 @@ function specialSequences(): Sequence[] {
   const again: Step[] = [{ damage: 'a' }, ROLLBACK, { repair: 'a' }, ROLLBACK];
   const edited = [save('a', 'v1'), DEPLOY, save('b', 'v2')];
   all.push(
-    { git: true, extra: 'database that starts late', steps: [commit('a', 'v1', true), commit('b', 'v2', true), ROLLBACK] },
+    ...(['database that starts late', 'build of its own'] as const).map((extra) => (
+      { git: true, extra, steps: [commit('a', 'v1', true), commit('b', 'v2', true), ROLLBACK, commit('b', 'v1', true), ROLLBACK] }
+    )),
     { git: false, extra: 'database that starts late', steps: [save('a', 'v1'), DEPLOY, save('a', 'v2'), DEPLOY, ROLLBACK] },
+    { git: false, extra: 'database that starts late', steps: [save('a', 'v1'), DEPLOY, save('a', 'crash'), DEPLOY] },
+    { git: true, extra: 'app in the network of another', steps: [commit('a', 'v1', true), commit('b', 'v2', true), ...again] },
+    { git: true, extra: 'fixed name and slow stop', steps: [commit('a', 'v1', true), commit('b', 'v2', true), save('a', 'v1'), ROLLBACK] },
+    { git: false, steps: [save('a', 'v1'), DEPLOY, DEPLOY, HAND, ...again] },
     { git: true, extra: 'restart policy', steps: [...a, ...again] },
     { git: true, extra: 'port and restart', steps: [...port, ...again] },
     { git: true, extra: 'port and restart', steps: [...port, save('a', 'v1'), ROLLBACK] },
@@ -205,6 +214,9 @@ const UNHEALTHY = [
 ];
 /** The web service exits until the database accepts connections, and then stays up. */
 const NEEDS_DATABASE = '["sh", "-c", "nc -z -w1 db 5432 || exit 1; exec sleep 3600"]';
+/** Docker kills it only after the grace period. */
+const SLOW_STOP_SECONDS = 8;
+const IGNORES_STOP = '["sh", "-c", "trap : TERM; while :; do sleep 1; done"]';
 const LATE_DATABASE = '["sh", "-c", "sleep 0.8; exec nc -lk -p 5432 -e true"]';
 
 describe.skipIf(!hasDocker)('a rollback around a change of the Compose project name', () => {
@@ -216,6 +228,13 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     tmpDir = await setupTestDb();
     ({ app } = await import('../../index'));
     cookie = await loginAsTestAdmin(app);
+    // The registry lookup cannot be completed for an image that is only built here.
+    setEvaluateRegistryReadinessForTests(async ({ artifactSetId, requiredNodeIds }) => buildPreflightEvidence({
+      artifactSetId,
+      targets: requiredNodeIds.map((nodeId) => ({
+        nodeId, sourceClass: 'public' as const, readiness: 'not_required' as const, hosts: [], expired: false,
+      })),
+    }));
     for (const image of [V1, V2]) await docker('pull', '-q', image);
     const id = await docker('create', V1, 'true');
     for (const [version, image] of Object.entries(BUILT)) {
@@ -226,6 +245,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
   afterAll(async () => {
     const holds = lines(await docker('image', 'ls', '--format', '{{.Repository}}:{{.Tag}}')).filter((ref) => ref.startsWith('sencho-rb/') || ref.startsWith(`${RUN}:`));
     if (holds.length > 0) await docker('rmi', '-f', ...holds);
+    setEvaluateRegistryReadinessForTests(null);
     cleanupTestDb(tmpDir);
   });
 
@@ -253,29 +273,44 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       return path.join(process.env.COMPOSE_DIR!, this.name);
     }
 
+    private get fixedName(): boolean {
+      return this.extra?.startsWith('fixed name') ?? false;
+    }
+
     private command(service: string, runs: Version): string[] {
-      if (this.extra === 'database that starts late') return [`    command: ${service === 'web' ? NEEDS_DATABASE : LATE_DATABASE}`];
+      if (this.extra === 'fixed name and slow stop' && service !== 'web') return [`    command: ${IGNORES_STOP}`];
+      if (this.extra === 'database that starts late' && runs !== 'crash') return [`    command: ${service === 'web' ? NEEDS_DATABASE : LATE_DATABASE}`];
       if (service === 'web' && this.extra?.includes('restart')) return [];
       return this.git ? [`    command: ${runs === 'crash' ? '["false"]' : STARTS}`] : [];
     }
 
     private text(name: Name, version: Version): string {
-      // Applying a commit looks its images up in the registry, so a stack from Git names public ones.
       const service = (key: string, runs: Version) => [
-        `  ${key}:`, `    image: ${this.git ? (version === 'v1' ? V1 : V2) : BUILT[runs]}`,
-        '    pull_policy: never', '    stop_grace_period: 1s', '    init: true',
+        `  ${key}:`,
+        ...(this.extra === 'build of its own'
+          ? ['    build: .']
+          : [`    image: ${this.git ? (version === 'v1' ? V1 : V2) : BUILT[runs]}`, '    pull_policy: never']),
+        `    stop_grace_period: ${this.extra === 'fixed name and slow stop' && key === 'db' ? SLOW_STOP_SECONDS : 1}s`, '    init: true',
         ...this.command(key, runs),
       ];
       const extra = {
         'fixed name': [`    container_name: ${this.name}-web`],
         'restart policy': UNHEALTHY,
         'port and restart': [`    ports: ["${this.port}:80"]`, ...UNHEALTHY],
+        // It is created, and fails on its name, while Compose is still stopping the database.
+        'fixed name and slow stop': [`    container_name: ${this.name}-web`, '    depends_on: [queue]'],
         'database that starts late': ['    restart: unless-stopped'],
+        'app in the network of another': [],
+        'build of its own': [],
       };
       return [
         ...(name === null ? [] : [`name: ${this.project(name)}`]),
         'services:', ...service('web', version), '    volumes: ["data:/data"]', ...(this.extra ? extra[this.extra] : []),
         ...service('db', version === 'crash' ? 'v2' : version),
+        ...(this.extra === 'fixed name and slow stop' ? service('queue', version) : []),
+        ...(this.extra === 'app in the network of another'
+          ? [...service('tunnel', version), ...service('app', version), '    network_mode: "service:tunnel"']
+          : []),
         'volumes:', '  data: {}', '',
       ].join('\n');
     }
@@ -367,10 +402,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const { body } = await request();
       const after = await this.containers();
       const answer = JSON.stringify(body);
-      expect(body.registryPreflightBlocked, `the registry did not answer: ${answer}`).toBeUndefined();
       this.remember(project);
       const nameless = !before.some((c) => c.project === project);
-      this.expectKept(before, after, (c) => c.project === project || (nameless && (c.project === this.name || (this.extra === 'fixed name' && c.service === 'web'))), answer);
+      this.expectKept(before, after, (c) => c.project === project || (nameless && (c.project === this.name || (this.fixedName && c.service === 'web'))), answer);
+      if (this.extra === 'database that starts late' && this.version === 'crash') expect(body.rolledBack, answer).toBe(true);
       if (body.rolledBack === true) await this.expectComplete(after, project, answer);
       await this.mark();
     }
@@ -399,7 +434,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const inTheWay = before.filter((c) => c.service === 'web' && c.project !== target && !(this.replaces && c.project === current));
       return this.damaged.has(target)
         || (this.extra === 'port and restart' && inTheWay.some((c) => c.running))
-        || (this.extra === 'fixed name' && inTheWay.length > 0);
+        || (this.fixedName && inTheWay.length > 0);
     }
 
     private get nameOnDisk(): string {
@@ -411,8 +446,9 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const { target } = this.point!;
       const expected = this.mustRefuse(before) ? 409 : this.mustFail(before) ? 500 : 200;
       const res = await call('post', `/${this.name}/rollback`);
-      // The engine can finish creating a container after the start that asked for it has failed.
-      if (expected === 500) await new Promise((resolve) => { setTimeout(resolve, 1000); });
+      // The engine can finish creating or stopping a container after the start that asked for it has failed.
+      const settle = this.extra === 'fixed name and slow stop' ? (SLOW_STOP_SECONDS + 2) * 1000 : 1000;
+      if (expected === 500) await new Promise((resolve) => { setTimeout(resolve, settle); });
       const after = await this.containers();
       const answer = `${res.status} ${JSON.stringify(res.body)}`;
       expect(res.status, answer).toBe(expected);
@@ -424,7 +460,9 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       }
       if (expected === 500) {
         this.expectUndone(before, after, answer);
-        this.expectListed(others.filter((c) => !(this.replaces && c.project === current)), answer);
+        // The restored project is then another one than that of the files again.
+        const beside = after.filter((c) => c.running && (c.project !== target || c.project !== current));
+        this.expectListed(beside.filter((c) => !(this.replaces && c.project === current)), answer);
         expect(answer.includes('were started again'), answer).toBe(this.replaces && before.some((c) => c.running && c.project === current));
         return;
       }
@@ -489,7 +527,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     }
 
     private async applyCommit(step: { commit: Name; version: Version; deploy: boolean }): Promise<void> {
-      const files = { 'compose.yaml': this.text(step.commit, step.version) };
+      const files = {
+        'compose.yaml': this.text(step.commit, step.version),
+        ...(this.extra === 'build of its own' ? { Dockerfile: `FROM ${V1}\nLABEL version=${step.version}\n` } : {}),
+      };
       if (!this.repo) {
         const root = path.join(tmpDir, `git-${this.name}`);
         fs.mkdirSync(root, { recursive: true });
