@@ -11,6 +11,7 @@ import { getLatestVersionInfo } from '../utils/version-check';
 import { readLocalHostSample, hostCgroupRoot } from '../helpers/hostSample';
 import { isDebugEnabled } from '../utils/debug';
 import { sanitizeForLog } from '../utils/safeLog';
+import { isServiceNamedScan } from '../utils/serviceNamedScan';
 import { withTimeout, TimeoutError } from '../utils/withTimeout';
 import SelfUpdateService from './SelfUpdateService';
 import SelfIdentityService from './SelfIdentityService';
@@ -573,9 +574,10 @@ export class MonitorService {
      * prefixes), and both RepoTags and RepoDigests feed the live set so a
      * digest-pinned scan ref still matches a present image. A ref that names an
      * image by content (an ID or a digest) is matched by content alone, because
-     * Docker lists a held image under its hold name only. Erring toward
-     * "matches, keep" is the safe direction: the cost of a miss is a stale scan,
-     * not a wrongly deleted one.
+     * Docker lists a held image under its hold name only. A scan named by its
+     * service says nothing about the image, so its stored digest is matched.
+     * Erring toward "matches, keep" is the safe direction: the cost of a miss
+     * is a stale scan, not a wrongly deleted one.
      */
     private async reconcileOrphanedScans(
         db: DatabaseService,
@@ -628,6 +630,9 @@ export class MonitorService {
                 if (!liveStackSet.has(ref.slice('stack:'.length))) {
                     purgedStackScans += db.deleteScansByImageRef(nodeId, ref);
                 }
+            } else if (isServiceNamedScan(ref) && (db.isImageBeingScanned(nodeId, ref)
+                || db.getScanDigests(nodeId, ref).some((digest) => liveContent.has(digest)))) {
+                continue;
             } else if (!liveImageRefs.has(normalizeImageRef(ref))) {
                 purgedImageScans += db.deleteScansByImageRef(nodeId, ref);
             }

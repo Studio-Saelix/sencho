@@ -159,6 +159,19 @@ describe('POST /api/security/scan hold refs', () => {
   });
 });
 
+describe('a stored scan that names a service', () => {
+  it.each(['scan', 'sbom'])('is refused by /%s with what to do instead', async (route) => {
+    const { default: TrivyService } = await import('../services/TrivyService');
+    vi.spyOn(TrivyService.getInstance(), 'isTrivyAvailable').mockReturnValue(true);
+    const res = await request(app)
+      .post(`/api/security/${route}`)
+      .set('Cookie', adminCookie)
+      .send({ imageRef: '(image of service web in stack app)', format: 'cyclonedx' });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('This scan names a service, not an image. Open the image under Resources and scan it there.');
+  });
+});
+
 describe('POST /api/security/scan cache reuse', () => {
   it('answers with the stored row id and opens no placeholder when the cache answers', async () => {
     const { default: TrivyService } = await import('../services/TrivyService');

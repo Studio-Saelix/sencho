@@ -25,6 +25,12 @@ function db() {
   return DatabaseService.getInstance();
 }
 
+/** Stored scan names that are not an image an operator scans: its scan is stored under the name of the image. */
+const NOT_IMAGES = [
+  ['a rollback-hold tag', 'sencho-rb/aaaaaaaaaaaa/web:hold'],
+  ['a scan named by its service', '(image of service web in stack app)'],
+];
+
 function reset(): void {
   const raw = (db() as unknown as { db: { prepare: (s: string) => { run: () => void } } }).db;
   raw.prepare('DELETE FROM vulnerability_scans').run();
@@ -221,9 +227,9 @@ describe('getImageScanSummaries', () => {
     expect(summary.scan_id).toBe(secretScan);
   });
 
-  it('excludes Sencho rollback-hold image refs from Security summaries', () => {
+  it.each(NOT_IMAGES)('excludes %s from Security summaries', (_name, imageRef) => {
     seedScan({
-      imageRef: 'sencho-rb/aaaaaaaaaaaa/web:hold',
+      imageRef,
       scannersUsed: 'vuln',
       scannedAt: 1000,
       critical: 9,
@@ -231,12 +237,12 @@ describe('getImageScanSummaries', () => {
     });
     seedScan({ imageRef: 'app:1', scannersUsed: 'vuln', scannedAt: 1000, critical: 1 });
     const summaries = db().getImageScanSummaries(1);
-    expect(summaries['sencho-rb/aaaaaaaaaaaa/web:hold']).toBeUndefined();
+    expect(Object.keys(summaries)).toEqual(['app:1']);
     expect(summaries['app:1']?.critical).toBe(1);
   });
 });
 
-describe('rollback-hold exclusion from posture helpers', () => {
+describe('exclusion of names that are not images from posture helpers', () => {
   function rawDbHold() {
     return (db() as unknown as { db: { prepare: (s: string) => { run: () => void } } }).db;
   }
@@ -246,11 +252,11 @@ describe('rollback-hold exclusion from posture helpers', () => {
     rawDbHold().prepare('DELETE FROM vulnerability_scans').run();
   });
 
-  it('omits hold Crit/High, KEV, and risk-trend contributions while keeping registry-tag findings', () => {
+  it.each(NOT_IMAGES)('omits Crit/High, KEV, and risk-trend contributions of %s while keeping registry-tag findings', (_name, imageRef) => {
     const now = Date.now();
     const holdScan = db().createVulnerabilityScan({
       node_id: 1,
-      image_ref: 'sencho-rb/aaaaaaaaaaaa/web:hold',
+      image_ref: imageRef,
       image_digest: 'sha256:hold',
       scanned_at: now,
       total_vulnerabilities: 2,

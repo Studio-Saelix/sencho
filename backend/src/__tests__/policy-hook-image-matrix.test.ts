@@ -362,6 +362,8 @@ async function expectDecision(operation: Operation): Promise<Outcome> {
   if (outcome === 'started') expect(ran.filter((content) => refused.has(content))).toEqual([]);
   if (outcome.startsWith('refused')) {
     expect((await unchecked(operation, gate, before)).filter((content) => refused.has(content))).not.toEqual([]);
+    // An image no pull and no build changes is refused before either.
+    if (outcome === 'refused after the pull' && operation !== 'update of web') expect(node.get(X)).not.toEqual(before.get(X));
   }
   expect(outcome).not.toBe('failed');
   return outcome;
@@ -375,6 +377,7 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
     ['the tag moved away from a refused image', () => { refused.add(`${OLD} ${NODE}`); }],
     ['the tag moved and an interval is due', () => { refused.add(`${NEW} ${NODE}`); intervalDue = true; }],
     ['the tag did not move', () => { registry.set(X, { index: OLD, variants: [NODE, OTHER] }); }],
+    ['the tag did not move and the image is refused', () => { registry.set(X, { index: OLD, variants: [NODE, OTHER] }); refused.add(`${OLD} ${NODE}`); }],
     ['web is not on the node', () => { refused.add(`${NEW} ${NODE}`); node.delete(WEB); }],
     ['the other service also builds the image', () => { refused.add(`${NEW} ${NODE}`); services[1].build = true; }],
     ['the other service names its own platform', () => {
@@ -400,6 +403,19 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
         return;
       }
       await expectDecision(operation);
+    });
+
+    it.each(cells.filter(({ operation }) => operation === 'deploy'))('answers a dry run as the deploy with web "$web" and api "$api"', async ({ operation, web, api }) => {
+      services[0].policy = web;
+      services[1].policy = api;
+      arrange();
+      const before = new Map(node);
+      const { outcome } = await run(operation);
+      node = before;
+      // Whether an image that is built now is refused is not known before the build.
+      if (outcome === 'failed' || (services[1].build && api === 'build')) return;
+      const dry = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose', recordAllowedEvidence: false });
+      expect(dry.ok).toBe(outcome === 'started');
     });
   });
 
@@ -507,7 +523,7 @@ describe('single cases', () => {
   it.each([
     ['none', 'started'],
     [`${NEW} ${NODE}`, 'started'],
-    [`${OLD} ${NODE}`, 'refused after the pull'],
+    [`${OLD} ${NODE}`, 'refused before the pull'],
     [`${OLD} ${OTHER}`, 'refused before the pull'],
   ])('pulls nothing when the node holds the variant of a service that never pulls and the one of the hook (%s refused)', async (bad, outcome) => {
     services[1] = { name: 'api', image: X, policy: 'never', platform: OTHER };
@@ -528,12 +544,14 @@ describe('single cases', () => {
     expect((await run('deploy')).outcome).toBe('refused before the pull');
   });
 
-  it('fetches an image named by digest for a service with another hook that names a local ID', async () => {
+  it.each(['never', 'daily'])('fetches an image named by digest for a service with another hook that names a local ID, beside a service with "%s"', async (beside) => {
     const pinned = `registry.example.com/tool@${NEW}`;
     services = [
       { name: 'web', image: WEB, policy: '', hook: OLD, moreHooks: [pinned] },
       { name: 'api', image: X, policy: 'always' },
+      { ...BESIDE, policy: beside },
     ];
+    node.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
     node.set(OLD, { index: OLD, variants: [NODE] });
     registry.set(pinned, { index: NEW, variants: [NODE] });
     const before = new Map(node);
@@ -544,9 +562,53 @@ describe('single cases', () => {
     expect((await run('deploy')).outcome).toMatch(/^refused/);
   });
 
+  describe.each([
+    ['names a local image ID', OLD],
+    ['runs an image another service builds', 'myapp:local'],
+  ])('a service whose image is named by digest and whose hook %s', (_name, hook) => {
+    const pinned = `registry.example.com/web@${WEB_INDEX}`;
+    const beside = ['daily', 'weekly', 'missing', 'never'];
+    beforeEach(() => {
+      services = [{ name: 'web', image: pinned, policy: '', hook }, BESIDE, ...(hook === OLD ? [] : [{ name: 'api', image: hook, policy: '', build: true }])];
+      node = new Map([[BESIDE.image, { index: WEB_INDEX, variants: [NODE] }], [hook, { index: hook === OLD ? OLD : BUILT, variants: [NODE] }]]);
+      registry.set(pinned, { index: WEB_INDEX, variants: [NODE, OTHER] });
+    });
+
+    it.each(beside)('starts when the node lacks the image and another service has the pull policy "%s"', async (policy) => {
+      services[1] = { ...BESIDE, policy };
+      expect((await run('deploy')).outcome).toBe('started');
+    });
+
+    it.each(beside)('starts it on the platform it names beside "%s"', async (policy) => {
+      services[1] = { ...BESIDE, policy };
+      services[0].platform = OTHER;
+      expect((await run('deploy')).outcome).toBe('started');
+      expect(started).toContain(`${WEB_INDEX} ${OTHER}`);
+    });
+
+    it.each(beside)('starts after a failed scan is accepted beside "%s"', async (policy) => {
+      services[1] = { ...BESIDE, policy };
+      state.settings = { security_scan_failure: 'allow' };
+      const scan = stubs.scan.getMockImplementation();
+      stubs.scan.mockImplementation(async (ref: string, ...rest: unknown[]) => {
+        if (ref === pinned) throw new Error('the scan failed');
+        return scan?.(ref, ...rest);
+      });
+      expect((await run('deploy')).outcome).toBe('started');
+    });
+
+    it.each([[`${WEB_INDEX} ${NODE}`], ['hook']])('is still refused beside "daily" (%s refused)', async (bad) => {
+      services[1] = { ...BESIDE, policy: 'daily' };
+      if (bad === 'hook') node.set(BESIDE.image, { index: NEW, variants: [NODE] });
+      refused.add(bad === 'hook' ? `${hook === OLD ? OLD : BUILT} ${NODE}` : bad);
+      if (bad !== 'hook') node.set(BESIDE.image, { index: NEW, variants: [NODE] });
+      expect((await run('deploy')).outcome).toBe('refused before the pull');
+    });
+  });
+
   it.each([
     ['the deploy pulls the service of the hook only', NODE, 'refused after the pull'],
-    ['the variant of the other service is the refused one', OTHER, 'refused after the pull'],
+    ['the variant of the other service is the refused one', OTHER, 'refused before the pull'],
     ['both are clean', 'none', 'started'],
   ] as const)('judges what the pull of a service leaves for its hook: %s', async (_name, variant, outcome) => {
     services[1].platform = OTHER;
@@ -584,7 +646,7 @@ describe('single cases', () => {
   });
 
   it.each([
-    ['deploy', '', 'refused after the pull'],
+    ['deploy', '', 'refused before the pull'],
     ['deploy', 'never', 'refused before the pull'],
     ['stack update', 'never', 'refused before the pull'],
     ['update of web', 'never', 'refused after the pull'],
