@@ -38,7 +38,14 @@ import { HealthGateService } from './HealthGateService';
 import type { HealthRunReservation } from './gitops/transitions';
 import { assessGenerationEligibility } from './rollbackEligibility';
 import { checkHeldImages, resolveHeldImageTargets } from './capturedImageTarget';
-import { enforcePolicyForCapturedImages, type PolicyEnforcementOptions } from './PolicyEnforcement';
+import {
+  enforcePolicyForCapturedImages,
+  enforcePolicyForUncapturedServices,
+  type PolicyEnforcementOptions,
+  type PolicyEnforcementResult,
+} from './PolicyEnforcement';
+import { allowedPolicyEvidence, mergeAllowedPolicyEvidence } from './allowedPolicyEvidence';
+import type { ProjectPlatforms } from './candidateImage';
 import { describePolicyBlock } from '../helpers/policyGate';
 import type { GitSourceAppliedSpec } from './DatabaseService';
 import {
@@ -105,6 +112,33 @@ function formatImagePlatform(inspect: {
 /** New content-store generations always set content_path. Never infer from UUID shape. */
 function expectsGenerationContent(row: StackUpdateRecoveryGenerationRow): boolean {
   return typeof row.content_path === 'string' && row.content_path.length > 0;
+}
+
+function assertRollbackAllowed(gate: PolicyEnforcementResult): void {
+  if (gate.ok) return;
+  throw Object.assign(
+    new Error(describePolicyBlock(gate.policy, gate.violations, 'rollback', gate.evidence)),
+    { code: 'ROLLBACK_PROHIBITED', policy: gate.policy, violations: gate.violations, evidence: gate.evidence },
+  );
+}
+
+/** The services the up of a rollback starts from its decrypted copy, read with the files and env selection it uses. */
+async function readRollbackProject(
+  row: StackUpdateRecoveryGenerationRow,
+  invocation: RollbackInvocationRecord | null,
+  overlayDir: string,
+): Promise<ProjectPlatforms> {
+  const { ComposeService } = await import('./ComposeService');
+  const compose = ComposeService.getInstance(row.node_id);
+  const args = await compose.buildComposeArgsWithRecoveryOverride(
+    row.stack_name,
+    [],
+    row.override_path,
+    // The Mesh layer adds no service, and regenerating it writes live state.
+    invocation ? { ...invocation, meshEnabled: false } : null,
+    overlayDir,
+  );
+  return compose.projectPlatforms(row.stack_name, { cwd: overlayDir, args: args.slice(1) });
 }
 
 async function generationContentPresent(
@@ -1391,20 +1425,16 @@ export class StackUpdateRecoveryService {
       // Evaluate current policy against the exact captured images rollback will
       // launch, not the opaque held tags or the restored authored moving tags. This
       // runs before any file moves, so a refusal changes nothing.
-      const gate = await enforcePolicyForCapturedImages(row.stack_name, row.node_id, held.images, {
+      const gateOptions: PolicyEnforcementOptions = {
         bypass: policyOptions?.bypass ?? false,
         actor: policyOptions?.actor ?? 'recovery-compensate',
         ip: policyOptions?.ip,
         auditMethod: policyOptions?.auditMethod ?? 'POST',
         auditPath: policyOptions?.auditPath ?? '/api/stacks/rollback',
         onAllowed: policyOptions?.onAllowed,
-      });
-      if (!gate.ok) {
-        throw Object.assign(
-          new Error(describePolicyBlock(gate.policy, gate.violations, 'rollback', gate.evidence)),
-          { code: 'ROLLBACK_PROHIBITED', policy: gate.policy, violations: gate.violations, evidence: gate.evidence },
-        );
-      }
+      };
+      const capturedGate = await enforcePolicyForCapturedImages(row.stack_name, row.node_id, held.images, gateOptions);
+      assertRollbackAllowed(capturedGate);
 
       const context = await resolveRestoreContext(row);
       const restoredManifest = await context.restoreFromContext(transactionMeta);
@@ -1436,6 +1466,23 @@ export class StackUpdateRecoveryService {
       // on that would claim a workload nobody launched.
       let composeResult: ComposeMutationResult | void;
       try {
+        if (recoveryOverlay) {
+          // The decrypted copy exists only now. A refusal here puts the files back.
+          const { overlayDir } = recoveryOverlay;
+          assertRollbackAllowed(await enforcePolicyForUncapturedServices(
+            row.stack_name,
+            row.node_id,
+            new Set(servicesParsed.services.map(({ serviceName }) => serviceName)),
+            () => readRollbackProject(row, restoredInvocation, overlayDir),
+            {
+              ...gateOptions,
+              // The caller keeps one report, so it has to cover both decisions.
+              onAllowed: (evidence) => policyOptions?.onAllowed?.(
+                mergeAllowedPolicyEvidence(allowedPolicyEvidence(capturedGate).policyEvidence, evidence),
+              ),
+            },
+          ));
+        }
         composeResult = await composeUp(
           row.override_path,
           restoredInvocation,

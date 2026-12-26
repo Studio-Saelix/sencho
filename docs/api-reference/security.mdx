@@ -220,7 +220,7 @@ curl -X POST https://your-sencho-instance:1852/api/security/scan \
 
 **Response:** `202 Accepted` `{ "scanId": 142 }`. The scan continues in the background.
 
-**Errors:** `400 imageRef is required`, `400 Invalid imageRef format`, `409 Already scanning this image`, `503 Trivy is not available on this host`.
+**Errors:** `400 imageRef is required`, `400 Invalid imageRef format`, `409 Already scanning this image`, `503 Trivy is not available on this host`. A stored scan can carry the name of a service, such as `(image of service web in stack app)`. That name is not an image reference, so it answers `400` too: scan the image under its own name.
 
 ### List scans
 
@@ -297,6 +297,8 @@ HTTP 409 Conflict. The response body is parseable JSON so CI pipelines can branc
 ```
 
 A violation's `scanId` can name a scan another stack wrote first, because Sencho reuses a recent scan of the same image. Read it with [`?stack=<stackName>`](#get-a-scan) to see the verdict of the policy that blocked your stack.
+
+An image that could not be evaluated is also a violation. It carries an `error` with the reason. For a stack from Git, `imageRef` can hold the name of a service in parentheses, such as `(image of service web)`, when the image takes its name from an encrypted value or its reference cannot be read. Do not parse such a value as an image reference. See [Which project the policy reads](/features/deploy-enforcement#which-project-the-policy-reads).
 
 ### Bypassing a block
 

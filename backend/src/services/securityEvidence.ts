@@ -79,6 +79,16 @@ export type SecurityEvidenceSource = (typeof SECURITY_EVIDENCE_SOURCES)[number];
  */
 export const NODE_WIDE_EVIDENCE_TARGET = '(node)';
 
+/**
+ * Starts the reason of an image whose reference is not one Sencho can scan. The
+ * operator's next step follows it. A block message repeats the reason, because
+ * on an unattended path that message is all the operator gets.
+ */
+export const UNREADABLE_IMAGE_REFERENCE = 'Sencho could not read the image reference, so the image was not scanned.';
+
+/** The same for a version from Git whose project does not render, so no image of it is known. */
+export const UNREADABLE_PROJECT = 'Sencho could not read the Compose project of this version, so its images were not scanned. Try again, or apply another version from Git Source.';
+
 /** What an operator-configured rule decided to do about one evidence state. */
 export type EvidenceAvailabilityOutcome = 'allow' | 'warn' | 'block';
 

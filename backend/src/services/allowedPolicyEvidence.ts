@@ -7,7 +7,12 @@
  * other.
  */
 import type { PolicyEnforcementResult } from './PolicyEnforcement';
-import { isCleanEvidenceDecision, type EvidenceGateDecision } from './securityEvidence';
+import {
+    isCleanEvidenceDecision,
+    mostRestrictiveOutcome,
+    summarizeEvidenceApplications,
+    type EvidenceGateDecision,
+} from './securityEvidence';
 
 /**
  * What an allowed operation reports about the evidence it was allowed on. Only
@@ -33,6 +38,22 @@ export function allowedPolicyEvidence(
     if (!gate.ok || !policy || !evidence) return {};
     if (!gate.bypassed && isCleanEvidenceDecision(evidence)) return {};
     return { policyEvidence: { policy: { id: policy.id, name: policy.name }, bypassed: gate.bypassed, evidence } };
+}
+
+/** One report for an operation that two gate calls allowed, such as a rollback that also starts services its point does not hold. */
+export function mergeAllowedPolicyEvidence(first: AllowedPolicyEvidence | undefined, second: AllowedPolicyEvidence): AllowedPolicyEvidence {
+    if (!first) return second;
+    const applications = [...first.evidence.applications, ...second.evidence.applications];
+    return {
+        policy: second.policy,
+        bypassed: first.bypassed || second.bypassed,
+        evidence: {
+            outcome: mostRestrictiveOutcome([first.evidence.outcome, second.evidence.outcome]),
+            records: [...first.evidence.records, ...second.evidence.records],
+            applications,
+            summary: summarizeEvidenceApplications(applications),
+        },
+    };
 }
 
 /**

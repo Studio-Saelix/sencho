@@ -85,8 +85,8 @@ import {
   type FsWorkLeaseLike,
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { HIDDEN_PLATFORM, hookImages, isKnownPlatform, type ProjectPlatforms, type ProjectPlatformSource } from './candidateImage';
 import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
-import type { CapturedProject } from '../helpers/capturedProject';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -1625,6 +1625,19 @@ export class ComposeService {
   }
 
   /**
+   * Why an operation that runs the stack folder is refused for this stack, or
+   * null when it is not: its encrypted files run only from a decrypted copy.
+   */
+  public async directRunRefusal(stackName: string): Promise<string | null> {
+    try {
+      await this.assertSopsOverlayOrRefuse(stackName);
+      return null;
+    } catch (error) {
+      return getErrorMessage(error, 'unknown');
+    }
+  }
+
+  /**
    * Refuse a direct mutation on a git-linked stack when the live `.env`
    * or a configured project env file is still age-encrypted. The caller
    * uses this when the applied generation recorded no required recipients.
@@ -3009,7 +3022,7 @@ export class ComposeService {
           // letting `up` fetch again would reopen the window the verification
           // closed. Only services the gate evaluated as candidates are pulled,
           // so a service with no pull_policy is not re-fetched here.
-          if (verification) upAction.push('--pull', 'never');
+          if (verification && verification.imagesFirst !== 'pull') upAction.push('--pull', 'never');
           let args: string[];
           if (digestPins && Object.keys(digestPins).length > 0) {
             const pinned = await this.withDigestPinOverlay(
@@ -3053,20 +3066,25 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
-            const hidesRefs = verification.pullRefs.length > 0 && await hidesPulls(stackName, this.nodeId);
-            for (const ref of verification.pullRefs) {
+            const hidesRefs = verification.pullRefs.length > 0
+              && (decryptedComposeOutputWithheld() || await hidesPulls(stackName, this.nodeId));
+            for (const { ref, platform } of verification.pullRefs) {
               sendOutput(hidesRefs ? '=== Pulling an image ===\n' : `=== Pulling ${ref} ===\n`);
               await this.execute(
-                'docker', ['pull', ref], stackDir, ws, true, env, getComposeStallTimeoutMs(),
+                'docker', ['pull', ...(platform ? ['--platform', platform] : []), ref],
+                stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
-            if (verification.verifyPulled) await verification.verifyPulled();
+            if (!verification.imagesFirst) await verification.verifyPulled?.();
           }
           // The images the up would still pull or build itself are fetched
           // here, so the claim check below runs after the slow part and not
           // before it.
           sendOutput('=== Preparing images ===\n');
           args.push(...await this.acquireImagesForUp(stackName, args, stackDir, ws, env));
+          // Nothing fetches or builds after this, so what the node holds now is
+          // what the services and their hooks start.
+          if (verification?.imagesFirst) await verification.verifyPulled?.();
           // The up's own files are admitted against a data restore's directory
           // fences here, after the pulls and the verification and before the
           // first irreversible step (orphan removal, retiring the gates), and
@@ -3620,33 +3638,48 @@ export class ComposeService {
   }
 
   /**
-   * The platform each service of a project runs as: its own `platform`, or the
+   * The image and platform of each service of a project, and the platform of an
+   * image that is not a service's own: the service's `platform`, or the
    * project-wide `DOCKER_DEFAULT_PLATFORM`. `up` applies that default and
    * `config` does not show it, so a layer added to the render asks Compose for
    * the value; the environment `config` can print is not parsed, because a
    * value that spans lines can look like another variable there. Null leaves the
-   * choice to the daemon. `source` reads a captured project, through the
-   * invocation it was captured with, instead of the live one. A failure names
-   * missing variables at most: Compose errors can quote file content, and
-   * callers record and show the message. For a captured project from Git it
-   * names none, because Compose reads the copy without the rules a stack from
-   * Git has, and a file outside the repository can name them.
+   * choice to the daemon. Without `source` this reads the project a deploy of
+   * the stack runs, with the same files, env files and project directory. A
+   * failure names missing variables at most: Compose errors can quote file
+   * content, and callers record and show the message. For a captured project
+   * from Git it names none, because Compose reads the copy without the rules a
+   * stack from Git has, and a file outside the repository can name them. For a
+   * decrypted copy or a prepared invocation it names none either. For those and
+   * for every project from Git, a platform that is not a known name is replaced
+   * by one that says only that.
    */
-  public async servicePlatforms(
-    stackName: string,
-    source?: { project: CapturedProject; invocation: RollbackInvocationRecord | null },
-  ): Promise<Map<string, string | null>> {
-    const captured = source?.project;
-    const dir = captured?.dir ?? this.resolveValidatedStackDir(stackName);
+  public async projectPlatforms(stackName: string, source?: ProjectPlatformSource): Promise<ProjectPlatforms> {
+    const captured = source && 'project' in source ? source.project : undefined;
+    const overlayDir = source && 'overlayDir' in source ? source.overlayDir : undefined;
+    const prepared = source && 'args' in source ? source : undefined;
+    const dir = captured?.dir ?? overlayDir ?? prepared?.cwd ?? this.resolveValidatedStackDir(stackName);
     // The Mesh layer names no platform, and regenerating it writes live state.
-    const invocation = source?.invocation ? { ...source.invocation, meshEnabled: false } : null;
-    let model: { services?: Record<string, { platform?: string } | null>; [PLATFORM_LAYER_KEY]?: unknown };
+    const invocation = source && 'project' in source && source.invocation
+      ? { ...source.invocation, meshEnabled: false }
+      : null;
+    const fromGit = await isGitProject(stackName, this.nodeId);
+    let model: {
+      name?: string;
+      services?: Record<string, {
+        platform?: string; image?: string; pre_start?: unknown; scale?: number; deploy?: { replicas?: number };
+      } | null>;
+      jobs?: Record<string, { platform?: string; image?: string; pull_policy?: string } | null>;
+      [PLATFORM_LAYER_KEY]?: unknown;
+    };
     let inputs: string[] = [];
     const layerDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), PLATFORM_LAYER_TEMP_PREFIX));
     try {
       const layer = path.join(layerDir, 'platform.yml');
       await fs.promises.writeFile(layer, `${PLATFORM_LAYER_KEY}: "\${DOCKER_DEFAULT_PLATFORM:-}"\n`, { flag: 'wx', mode: 0o600 });
-      const [, ...args] = await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, invocation, captured?.dir);
+      const args = prepared
+        ? [...prepared.args]
+        : (await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, invocation, captured?.dir ?? overlayDir)).slice(1);
       // A rollback always names its files. A capture that did not record them
       // gets the ones it holds under the names Compose looks for.
       if (captured && !args.includes('-f')) {
@@ -3664,9 +3697,10 @@ export class ComposeService {
       }
       args.push('config', '--format', 'json', '--no-env-resolution');
       if (captured) inputs = await composeModelInputPaths({ cwd: dir, invocation: args });
+      if (prepared) await assertComposeInputsWithinExpansionLimits({ cwd: dir, invocation: args });
       model = JSON.parse(await this.captureCompose(args, dir, 20_000, env ?? undefined));
     } catch (error) {
-      const missing = captured && await isGitProject(stackName, this.nodeId)
+      const missing = overlayDir || prepared || (captured && fromGit)
         ? []
         : parseMissingRequiredVars(getErrorMessage(error, ''));
       throw new Error(missing.length > 0
@@ -3678,8 +3712,66 @@ export class ComposeService {
     await captured?.assertInputs(inputs);
     const fallback = model[PLATFORM_LAYER_KEY];
     if (typeof fallback !== 'string') throw new Error('the default platform of the project could not be read');
-    return new Map(Object.entries(model.services ?? {})
-      .map(([name, service]) => [name, service?.platform || fallback || null]));
+    const hides = Boolean(overlayDir || prepared || fromGit);
+    const shown = (platform: string | undefined) =>
+      (platform && hides && !isKnownPlatform(platform) ? HIDDEN_PLATFORM : platform || null);
+    // Compose names an image it builds for a service or a job that names none.
+    const imageOf = (name: string, spec: { image?: string } | null) => spec?.image || `${model.name ?? stackName}-${name}`;
+    return {
+      services: Object.entries(model.services ?? {}).map(([name, service]) => {
+        const image = imageOf(name, service);
+        return {
+          name,
+          image,
+          platform: shown(service?.platform || fallback),
+          ...(service?.image ? {} : { generated: true as const }),
+          ...((service?.scale ?? service?.deploy?.replicas) === 0 ? { zeroReplicas: true as const } : {}),
+          hooks: hookImages(service?.pre_start, image),
+        };
+      }),
+      jobs: Object.entries(model.jobs ?? {}).map(([name, job]) => ({
+        image: imageOf(name, job), platform: shown(job?.platform || fallback), pullPolicy: job?.pull_policy ?? null,
+      })),
+      fallback: shown(fallback),
+    };
+  }
+
+  /** The platform of each service, by service name, and whether a hook of the project runs its image too, from `projectPlatforms`. */
+  public async servicePlatforms(
+    stackName: string,
+    source?: ProjectPlatformSource,
+  ): Promise<Map<string, { platform: string | null; hook: boolean }>> {
+    const { services } = await this.projectPlatforms(stackName, source);
+    // A rollback starts every service of a captured project, a restore from the live files only one.
+    return new Map(services.map(({ name, image, platform }) => [name, {
+      platform,
+      hook: services.some((other) => (source || other.name === name) && other.hooks.includes(image)),
+    }]));
+  }
+
+  /**
+   * `projectPlatforms` for a compose file that is not in the stack folder yet.
+   * It is read as if it were there: with the override file, the `.env` and the
+   * project env files the folder has now.
+   */
+  public async projectPlatformsForContent(stackName: string, content: string): Promise<ProjectPlatforms> {
+    const stackDir = this.resolveValidatedStackDir(stackName);
+    const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), PLATFORM_LAYER_TEMP_PREFIX));
+    try {
+      const file = path.join(workDir, 'compose.yaml');
+      await fs.promises.writeFile(file, content, { flag: 'wx', mode: 0o600 });
+      const exists = fs.existsSync(stackDir);
+      const cwd = exists ? stackDir : workDir;
+      const args = ['-f', file, '--project-directory', cwd];
+      if (exists) {
+        const override = await FileSystemService.getInstance(this.nodeId).getOverrideFilename(stackName);
+        if (override) args.push('-f', path.join(stackDir, override));
+        args.push(...await authoredComposeEnvFileArgs(stackName, this.nodeId));
+      }
+      return await this.projectPlatforms(stackName, { cwd, args });
+    } finally {
+      await fs.promises.rm(workDir, { recursive: true, force: true });
+    }
   }
 
   /**
@@ -4269,8 +4361,9 @@ export class ComposeService {
       // abandoned. A fence recorded after it either refuses the update at the
       // orphan classification's own `compose ps`, still before any container
       // is removed, or waits for this lease, which is held until the up has
-      // exited.
-      const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never']);
+      // exited. `--no-build` for the same reason as `--pull never`: an image
+      // removed since the check is an error, not a new build nobody checked.
+      const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build']);
       upLease = await admitComposeProcess({ cwd: stackDir, args: upArgs });
 
       const dockerController = DockerController.getInstance(this.nodeId);
@@ -4583,10 +4676,11 @@ export class ComposeService {
       if (beforeUp) await beforeUp();
       // A project can also have started under this name in the meantime.
       await this.assertUpProjectClaimSafe(stackName);
-      // The pull or build this update needs already ran above. A `pull_policy:
-      // always` service would otherwise fetch again here, after the gate checked
-      // the image that pull or build produced.
-      await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
+      // The pull or build this update needs already ran above, and the gate
+      // checked the image it produced. This `up` therefore fetches nothing, also
+      // for `pull_policy: always`, and builds nothing: an image removed since
+      // that check is an error.
+      await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
     }, sendOutput);
   }
 
@@ -4898,25 +4992,42 @@ export class ComposeService {
    * `docker compose up` runs. Path traversal is guarded against the node's
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
-   * block the deploy rather than silently allow it.
+   * block the deploy rather than silently allow it. An image named by a local
+   * ID is left out unless `keepIds` asks for it.
+   *
+   * `overlayDir` is the decrypted copy a deploy from Git runs. The images are
+   * then those of that copy, listed with the arguments the deploy uses, and an
+   * error of Compose can quote a decrypted value.
    */
   public async listStackImages(
     stackName: string,
     invocation?: RollbackInvocationRecord | null,
+    keepIds = false,
+    overlayDir?: string,
   ): Promise<string[]> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
     }
-    const stackDir = this.resolveValidatedStackDir(stackName);
+    let stackDir = this.resolveValidatedStackDir(stackName);
+    if (overlayDir) {
+      const overlayRoot = path.resolve(gitSecretsAreaBase());
+      stackDir = path.resolve(overlayDir);
+      if (!stackDir.startsWith(overlayRoot + path.sep)) throw new Error('Invalid stack path');
+    }
     // Prefer a generation-captured invocation so restored-target policy does not
     // scan with the live deploy-spec / project-env selection.
-    const useCaptured = hasUsableCapturedInvocation(invocation);
-    const fileAndEnvPrefix = useCaptured
-      ? await this.composePrefixFromCapturedInvocation(stackName, invocation)
-      : [
+    const useCaptured = !overlayDir && hasUsableCapturedInvocation(invocation);
+    let fileAndEnvPrefix: string[];
+    if (overlayDir) {
+      fileAndEnvPrefix = (await this.buildComposeArgsWithRecoveryOverride(stackName, [], null, null, stackDir)).slice(1);
+    } else if (useCaptured) {
+      fileAndEnvPrefix = await this.composePrefixFromCapturedInvocation(stackName, invocation);
+    } else {
+      fileAndEnvPrefix = [
         ...authoredComposeFileArgs(stackName, this.nodeId),
         ...(await authoredComposeEnvFileArgs(stackName, this.nodeId)),
       ];
+    }
     if (useCaptured && invocation.meshEnabled) {
       await this.appendCapturedMeshLayer(stackName, fileAndEnvPrefix);
     }
@@ -4930,7 +5041,7 @@ export class ComposeService {
     for (const raw of stdout.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
-      if (line.startsWith('sha256:')) continue;
+      if (!keepIds && line.startsWith('sha256:')) continue;
       if (seen.has(line)) continue;
       seen.add(line);
       images.push(line);

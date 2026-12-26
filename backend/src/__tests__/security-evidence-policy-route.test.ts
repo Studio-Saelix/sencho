@@ -304,6 +304,7 @@ describe('evidence policy on the deploy gate, end to end', () => {
   it('keeps a missing scanner allowing the deploy until an operator says otherwise', async () => {
     const { ComposeService } = await import('../services/ComposeService');
     const listImages = vi.spyOn(ComposeService.prototype, 'listStackImages').mockResolvedValue(['nginx:bad']);
+    const platforms = vi.spyOn(ComposeService.prototype, 'projectPlatforms').mockResolvedValue({ services: [], fallback: null });
     // The route's Docker endpoint check renders the stack's Compose config; this test is about the policy gate that follows it.
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
     const deploy = vi
@@ -341,6 +342,7 @@ describe('evidence policy on the deploy gate, end to end', () => {
     expect(blocked.body.evidence.applications[0].rule).toBe('security_scanner_unavailable=block');
 
     listImages.mockRestore();
+    platforms.mockRestore();
     deploy.mockRestore();
     available.mockRestore();
   });

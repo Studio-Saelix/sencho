@@ -282,6 +282,39 @@ describe('SourceController automatic acceptance', () => {
         );
     });
 
+    it('gives the policy the platforms of the staged candidate', async () => {
+        stageCandidate('app-platforms', 'platforms-web', 'gen-platforms');
+        mockDue([armDuePoll('app-platforms')]);
+        evaluateCandidatePolicy.mockResolvedValue({ status: 'allowed' });
+        spyOnReconcile().mockResolvedValue({ outcome: 'candidate_already_fetched', reason: 'ok', nextAction: 'none' });
+        spyOnDispatch();
+        const platforms = { services: [{ name: 'web', image: 'web:1', platform: 'linux/arm64', hooks: [] }], fallback: 'linux/arm64' };
+        const read = vi.spyOn(GitSourceService.getInstance(), 'stagedCandidatePlatforms').mockResolvedValue(platforms);
+
+        controller.start();
+        await advanceOneTick();
+
+        await expect(evaluateCandidatePolicy.mock.calls[0][3].projectPlatforms?.()).resolves.toEqual(platforms);
+        expect(read).toHaveBeenCalledWith(
+            'platforms-web', expect.objectContaining({ id: 'app-platforms' }), expect.objectContaining({ id: 'gen-platforms' }),
+        );
+    });
+
+    it('gives the policy the images its files name in plain text, those of hooks included', async () => {
+        stageCandidate('app-names', 'names-web', 'gen-names', 'automatic', {
+            compose: 'services:\n  web:\n    image: nginx:1.27\n    pre_start:\n      - image: hook:${HOOK_TAG:-2}\n      - command: ["true"]\n',
+        });
+        mockDue([armDuePoll('app-names')]);
+        evaluateCandidatePolicy.mockResolvedValue({ status: 'allowed' });
+        spyOnReconcile().mockResolvedValue({ outcome: 'candidate_already_fetched', reason: 'ok', nextAction: 'none' });
+        spyOnDispatch();
+
+        controller.start();
+        await advanceOneTick();
+
+        expect(evaluateCandidatePolicy.mock.calls[0][2]).toEqual(['nginx:1.27', 'hook:2']);
+    });
+
     it('logs the refusal when the dispatch boundary blocks an accepted generation', async () => {
         stageCandidate('app-dispatch-blocked', 'dispatch-blocked-web', 'gen-dispatch-blocked');
         mockDue([armDuePoll('app-dispatch-blocked')]);

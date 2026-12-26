@@ -852,6 +852,10 @@ async function runStackBulkOp(
     if (err instanceof UpdatePolicyChangedError || err instanceof UpdatePolicyRefusedError) {
       return { stackName, ok: false, error: err.message, code: 'update_policy_blocked' };
     }
+    // The images the update fetched were refused before any container was recreated.
+    if (err instanceof PulledCandidateBlockedError) {
+      return { stackName, ok: false, error: err.message, code: 'policy_blocked' };
+    }
     if (action !== 'start') notifyActionFailure(action, stackName, err, user, { nodeId: req.nodeId });
     return { stackName, ok: false, error: getErrorMessage(err, `${action} failed`), code: 'op_failed' };
   } finally {
