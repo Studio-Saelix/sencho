@@ -50,6 +50,7 @@ import {
 import { hostRootEngineDeps, storageAccessTargetFor, storageAdapterFor } from './storageAdapters';
 import { StackOpLockService } from '../StackOpLockService';
 import {
+  checkRecordedVolumeDeclarations,
   describeVolumeLocator,
   knownStacksFor,
   mapLimited,
@@ -571,6 +572,13 @@ export class RecoveryEngineService {
         if (settled > 0) console.log('[Recovery] Settled %d overwrite operations the reconciler proved', settled);
       } catch (err) {
         console.warn('[Recovery] Overwrite operations could not be settled:', errorMessageForLog(err));
+      }
+      // Before the gate opens, so no capture writes a row back that this removes.
+      try {
+        const removed = await checkRecordedVolumeDeclarations(this.nodeId);
+        if (removed > 0) console.log('[Recovery] Removed %d saved volume declarations no Compose file confirms', removed);
+      } catch (err) {
+        console.warn('[Recovery] Saved volume declarations could not be checked:', errorMessageForLog(err));
       }
       await this.refreshHealth();
     } catch (err) {
