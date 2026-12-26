@@ -1795,7 +1795,7 @@ export class StackUpdateRecoveryService {
       return { rolledBack: true, ...(notRestored ? { notRestored } : {}) };
     } catch (error) {
       const code = (error as { code?: string }).code;
-      const runtimeNote = await currentVersion?.putBack() ?? null;
+      const runtimeNote = await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED') ?? null;
       // Classified by whether the files had already moved. Only a failure
       // before that leaves the previous workload provably intact. The same
       // classification rides the error to the rollback caller (this node's

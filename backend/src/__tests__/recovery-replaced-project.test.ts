@@ -201,6 +201,24 @@ describe('ReplacedProject', () => {
     expect(docker.stopContainer).not.toHaveBeenCalled();
   });
 
+  it('removes a copy that the engine finishes only after the start has failed', async () => {
+    vi.useFakeTimers();
+    try {
+      docker.listProjectMembers.mockResolvedValue([member('db-old', 'one', { service: 'db' }), member('new-1', 'two')]);
+      const project = replaced('two');
+      await project.stepAside('one');
+      setTimeout(() => docker.listProjectMembers.mockResolvedValue([
+        member('db-old', 'one', { service: 'db' }), member('db-copy', 'one', { service: 'db', live: false }), member('new-1', 'two'),
+      ]), 1000);
+      const undone = project.putBack(true);
+      await vi.advanceTimersByTimeAsync(5000);
+      await undone;
+      expect(docker.removeContainers.mock.calls).toEqual([[['db-copy']]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('starts a container again even when it cannot have its name back', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { name: 'fixed', fixedName: true })]);

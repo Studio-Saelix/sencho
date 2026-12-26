@@ -46,6 +46,12 @@ const shortIds = (members: readonly ProjectMember[]): string =>
 /** Compose keeps both when it recreates a container. */
 const slotOf = ({ service, number }: ProjectMember): string => `${service}/${number}`;
 
+/**
+ * The engine finishes creating a container after the `up` that asked for it has
+ * failed and ended: measured at 0.1 to 0.2 seconds, so a busy host has room.
+ */
+const ENGINE_SETTLE_MS = 2_000;
+
 /** The start of `leftRunningNote`. */
 export const LEFT_RUNNING =
   'Containers from this stack\'s folder still run under another project name, and Sencho left them alone';
@@ -194,10 +200,12 @@ export class ReplacedProject {
   /**
    * The previous version does not run: take away what the rollback started and
    * start the replaced containers again. Answers what happened and what else
-   * still runs, or null when there is nothing to say.
+   * still runs, or null when there is nothing to say. `upFailed` when the start
+   * itself failed, so that the engine can still be creating a container.
    */
-  public async putBack(): Promise<string | null> {
+  public async putBack(upFailed = false): Promise<string | null> {
     if (this.before === null) return null;
+    if (upFailed) await new Promise((resolve) => { setTimeout(resolve, ENGINE_SETTLE_MS); });
     await this.undoStart(this.before);
     // The restore was recorded as the last deploy; without this the next
     // rollback would not take these containers for the version to replace.
