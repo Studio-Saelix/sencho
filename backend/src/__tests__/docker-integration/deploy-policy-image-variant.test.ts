@@ -43,12 +43,14 @@ function composeReads(project: string): boolean {
 const DIGEST = `sha256:${'d'.repeat(64)}`;
 /** The variant of each image the gate asked the registry for, as `ref platform`. */
 const resolved = vi.hoisted(() => [] as string[]);
+/** The variant of the image the node holds. */
+const heldPlatform = vi.hoisted(() => ({ value: 'linux/amd64' }));
 vi.mock('../../services/candidateImage', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../services/candidateImage')>(),
   nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
   localImageExists: async () => true,
   localImagePlatform: async () => 'linux/amd64',
-  heldImage: async () => ({ platform: 'linux/amd64', digests: [DIGEST], keepsVariant: true }),
+  heldImage: async () => ({ platform: heldPlatform.value, digests: [DIGEST], severalVariants: false }),
   resolveCandidateImage: async (_nodeId: number, ref: string, platform: { os: string; architecture: string }) => {
     const label = `${platform.os}/${platform.architecture}`;
     resolved.push(`${ref} ${label}`);
@@ -113,6 +115,7 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
 
   beforeEach(async () => {
     count += 1;
+    heldPlatform.value = 'linux/amd64';
     stack = `variant${count}`;
     const TrivyService = (await import('../../services/TrivyService')).default;
     vi.spyOn(TrivyService.getInstance(), 'isTrivyAvailable').mockReturnValue(true);
@@ -184,12 +187,15 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
     });
   });
 
-  it('is the one of the project for an image it builds', async () => {
-    write('compose.yaml', 'services:\n  web:\n    build: .\n');
-    write('.env', SETTING);
-    await gate('registry');
-    expect({ resolved: [...resolved], scanned }).toEqual({ resolved: [], scanned: ['linux/arm64'] });
-  });
+  it.each([['is the one of the project', 'linux/arm64', 'linux/arm64'], ['is the held one until the build brings the one of the project', 'linux/amd64', null]])(
+    '%s for an image it builds', async (_name, platform, expected) => {
+      heldPlatform.value = platform;
+      write('compose.yaml', 'services:\n  web:\n    build: .\n');
+      write('.env', SETTING);
+      await gate('registry');
+      expect({ resolved: [...resolved], scanned }).toEqual({ resolved: [], scanned: [expected] });
+    },
+  );
 
   describe('for a hook', () => {
     const hook = (...lines: string[]) => ['pre_start:', '  - command: ["true"]', ...lines.map((line) => `    ${line}`)];
@@ -231,18 +237,20 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
       }
     });
 
-    it.skipIf(!composeKnowsJobs())('is the one of a job too when a job runs the image of the hook', async () => {
+    // What a job pulls when its image is missing is judged later, just before the stack comes up.
+    it.skipIf(!composeKnowsJobs())('is the one of a job too when a job always pulls the image of the hook', async () => {
       const project = web('pull_policy: never', ...hook(...own));
       for (const [content, asked] of [
         [project, ['linux/amd64']],
         [project + JOB, ['linux/amd64']],
-        [`${project}${JOB}    platform: linux/386\n`, ['linux/386', 'linux/amd64']],
+        [`${project}${JOB}    platform: linux/386\n`, ['linux/amd64']],
+        [`${project}${JOB}    platform: linux/386\n    pull_policy: always\n`, ['linux/386', 'linux/amd64']],
         [`${project}${JOB}    platform: linux/386\n    pull_policy: never\n`, ['linux/amd64']],
-        [`${web('pull_policy: never')}${JOB}    platform: linux/386\n`, ['linux/386']],
+        [`${web('pull_policy: never')}${JOB}    platform: linux/386\n`, ['linux/amd64']],
       ] as const) {
         write('compose.yaml', content);
         await gate('compose');
-        expect([...resolved].sort()).toEqual(asked.map((platform) => `hook:1 ${platform}`));
+        expect([...new Set(resolved)].sort()).toEqual(asked.map((platform) => `hook:1 ${platform}`));
       }
     });
 

@@ -17,7 +17,7 @@ const enforcement = vi.hoisted(() => ({
   enforcePolicyPreDeploy: vi.fn(),
   evaluateRemoteCandidateSupport: vi.fn(),
 }));
-const docker = vi.hoisted(() => ({ repoDigests: [] as string[], architecture: 'amd64' }));
+const docker = vi.hoisted(() => ({ id: undefined as string | undefined, repoDigests: [] as string[], architecture: 'amd64' }));
 
 vi.mock('../services/PolicyEnforcement', async () => {
   const actual = await vi.importActual<typeof import('../services/PolicyEnforcement')>('../services/PolicyEnforcement');
@@ -27,7 +27,7 @@ vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
       getDocker: () => ({
-        getImage: () => ({ inspect: async () => ({ RepoDigests: docker.repoDigests, Os: 'linux', Architecture: docker.architecture }) }),
+        getImage: () => ({ inspect: async () => ({ Id: docker.id, RepoDigests: docker.repoDigests, Os: 'linux', Architecture: docker.architecture }) }),
       }),
     }),
   },
@@ -55,6 +55,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   docker.repoDigests = [`registry.example.com/web@${INDEX}`];
   docker.architecture = 'amd64';
+  docker.id = undefined;
 });
 
 describe('verifyPulledCandidates', () => {
@@ -86,6 +87,47 @@ describe('verifyPulledCandidates', () => {
       // The pulled image is installed by then, so it is evaluated as one.
       expect.objectContaining({ imageSource: 'installed' }),
     );
+  });
+
+  it('re-evaluates the moved image of a service when only a job names it as well', async () => {
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    const job = { image: CANDIDATES[0].ref, platform: null, ownPlatform: false, pullPolicy: 'never' };
+    await verifyPulledCandidates('web', 1, [...CANDIDATES, { ref: CANDIDATES[0].ref, variants: [], decided: [{ digests: [MOVED], platform: 'linux/amd64' }], jobs: [job] }], OPTIONS);
+    expect(enforcement.enforcePolicyForImageRefs).toHaveBeenCalledWith('web', 1, [CANDIDATES[0].ref], expect.objectContaining({ imageSource: 'installed' }));
+  });
+
+  // The classic image store keeps one variant per tag, and the digest stays with the variant pulled first.
+  it.each([
+    ['386', 'linux/amd64', 'linux/386'], ['arm', 'linux/arm64', 'linux/arm'],
+    ['amd64', 'linux/386', 'linux/386'], ['amd64', 'linux/arm64', 'linux/arm64'], ['arm64', 'linux/arm/v7', 'linux/arm/v7'],
+  ])('evaluates the variant Docker starts when the node holds %s and the service names %s', async (architecture, platform, evaluated) => {
+    docker.repoDigests = [];
+    docker.architecture = architecture;
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    await verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform }], OPTIONS);
+    const { projectPlatforms } = enforcement.enforcePolicyForImageRefs.mock.calls[0][3];
+    expect((await projectPlatforms()).services).toEqual([expect.objectContaining({ platform: evaluated })]);
+  });
+
+  it('evaluates the variant a service names when the image store can hold several', async () => {
+    docker.id = MOVED;
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    docker.architecture = '386';
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    await verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform: 'linux/amd64' }], OPTIONS);
+    const { projectPlatforms } = enforcement.enforcePolicyForImageRefs.mock.calls[0][3];
+    expect((await projectPlatforms()).services).toEqual([expect.objectContaining({ platform: 'linux/amd64' })]);
+  });
+
+  it('refuses the variant Docker starts instead when it is blocked', async () => {
+    docker.repoDigests = [];
+    docker.architecture = '386';
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({
+      ok: false, bypassed: false, policy: { name: 'prod-gate' }, violations: [], evidence: { outcome: 'block', records: [], applications: [], summary: '' },
+    });
+    await expect(verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform: 'linux/amd64' }], OPTIONS))
+      .rejects.toBeInstanceOf(PulledCandidateBlockedError);
   });
 
   it('lets the re-gate through when an admin bypass is in play', async () => {

@@ -3,7 +3,7 @@ import {
   enforcePolicyForImageRefs,
   enforcePolicyPreDeploy,
   evaluateRemoteCandidateSupport,
-  jobImage,
+  jobImages,
   type EvaluatedCandidate,
   type PolicyEnforcementOptions,
   type PolicyViolation,
@@ -14,7 +14,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { heldImage } from '../services/candidateImage';
+import { heldImage, startedVariant } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
@@ -352,13 +352,12 @@ export async function verifyPulledCandidates(
     const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
     if (hook) {
       const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
-      const variants = [...hook.variants];
-      for (const job of hook.jobs) {
-        const starts = await jobImage(nodeId, job, held);
+      const variants = hook.variants.map((variant) => variant && startedVariant(held, variant));
+      for (const [index, starts] of (await jobImages(nodeId, hook.jobs, held)).entries()) {
         if (starts.held) variants.push(null);
         const decided = hook.decided.some(({ platform, digests }) =>
           platform === starts.pulled?.platform && digests.some((digest) => starts.pulled?.digests.includes(digest)));
-        if (starts.pulled && !decided) pulledForJobs.push({ ref, platform: job.platform });
+        if (starts.pulled && !decided) pulledForJobs.push({ ref, platform: hook.jobs[index].platform });
       }
       const undecided = [...new Set(variants)].filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
         decided.platform === variantOf(variant) && holds(decided.digests)));
@@ -366,11 +365,11 @@ export async function verifyPulledCandidates(
       checks.push(...undecided
         .filter((variant) => variant || !undecided.some((other) => other && variantOf(other) === variantOf(null)))
         .map((platform) => ({ ref, platform })));
-      continue;
+      if (hook.variants.length > 0) continue;
     }
     for (const candidate of ofRef) {
       if ('indexDigest' in candidate && !holds([candidate.indexDigest, candidate.platformDigest])) {
-        checks.push({ ref, platform: candidate.platform ?? null });
+        checks.push({ ref, platform: candidate.platform ? startedVariant(held, candidate.platform) : null });
       }
     }
   }
@@ -468,7 +467,8 @@ export function evaluatedDeployCandidateVerification(
       : registryCandidates.flatMap((candidate) => candidate.services ?? []),
   )];
   const byReference = plainUp ? [] : (candidates ?? []).filter((candidate) => 'pullByReference' in candidate);
-  const pullRefs = [...new Map([...registryCandidates.filter((candidate) => !candidate.services?.length), ...byReference]
+  // The plan orders the pulls of one image, so they go before the candidates that name no service.
+  const pullRefs = [...new Map([...byReference, ...registryCandidates.filter((candidate) => !candidate.services?.length)]
     .map(({ ref, platform }) => [`${ref} ${platform ?? ''}`, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
   const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
   return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };
