@@ -225,6 +225,30 @@ describe('StackUpdateRecoveryService', () => {
     spyInsert.mockRestore();
   });
 
+  it('does not store a name Compose gave a built image of a Git stack, which can show an earlier project name', async () => {
+    vi.spyOn(DatabaseService.prototype, 'getGitSource').mockReturnValue({ stack_name: 'my-stack' } as never);
+    vi.spyOn(DatabaseService.prototype, 'getGlobalSettings').mockReturnValue({});
+    const { buildEffectiveServiceModel } = await import('../services/effectiveServiceModel');
+    const digests = async (hasBuild: boolean, digest: string) => {
+      vi.mocked(buildEffectiveServiceModel).mockResolvedValueOnce({
+        renderable: true, services: [{ name: 'web', declaredImage: null, hasBuild, expectedReplicas: 1 }],
+      } as never);
+      mockGetImage.mockImplementation((ref: string) => ({
+        tag: mockTag, remove: mockRemove, _ref: ref,
+        inspect: vi.fn().mockResolvedValue({ Id: 'sha256:abc', RepoDigests: [digest], Os: 'linux', Architecture: 'amd64' }),
+      }));
+      const insert = vi.spyOn(DatabaseService.prototype, 'insertStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
+      await StackUpdateRecoveryService.getInstance().captureCandidate({ nodeId: 1, stackName: 'my-stack', createdBy: 'test' });
+      const [{ services_json: stored }] = insert.mock.calls[0];
+      insert.mockRestore();
+      return JSON.parse(stored)[0].replicas[0].repoDigest;
+    };
+
+    expect(await digests(true, 'hidden-web@sha256:digest')).toBeNull();
+    expect(await digests(true, 'registry.example.com/web@sha256:digest')).toBe('registry.example.com/web@sha256:digest');
+    expect(await digests(false, 'nginx@sha256:digest')).toBe('nginx@sha256:digest');
+  });
+
   it('fails, and records nothing, when nothing is in the project and other project names cannot be listed', async () => {
     mockListContainers.mockResolvedValue([]);
     mockListProjectMembers.mockRejectedValueOnce(new Error('daemon timeout'));
