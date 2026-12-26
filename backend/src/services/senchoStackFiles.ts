@@ -1,0 +1,55 @@
+import type { Dirent } from 'fs';
+import { BLUEPRINT_MARKER_FILENAME, buildBlueprintMarker, parseBlueprintMarker } from '../helpers/blueprintMarker';
+import { getErrorMessage } from '../utils/errors';
+import { sanitizeForLog } from '../utils/safeLog';
+import { DatabaseService } from './DatabaseService';
+import { FileSystemService } from './FileSystemService';
+import { recoveryDb } from './recovery/recoveryDb';
+import { RECOVERY_WORK_DIR_PREFIX, isRecoveryWorkDirName } from './recovery/restoreIntents';
+
+const RECOVERY_FILE_NAME = /^\.sencho-recovery-([0-9a-f]{12})\.yml$/;
+
+/**
+ * Whether Sencho put this entry of a stack folder there, as opposed to the
+ * operator or the repository. The name alone never decides:
+ *
+ * - a recovery file (`.sencho-recovery-<id>.yml`, top of the folder) counts when
+ *   its id is that of a recovery point recorded for this stack;
+ * - the work directory of an overwrite restore counts when its id is that of a
+ *   recorded restore;
+ * - the Blueprint marker (top of the folder) has no record on a node that
+ *   receives the Blueprint, so it counts when it is byte for byte what Sencho
+ *   writes for the values it holds.
+ *
+ * A link or a special file never counts. Evidence that cannot be read is no
+ * evidence, so the entry keeps the protection of a file Sencho does not know.
+ */
+export async function isWrittenBySencho(
+    nodeId: number,
+    stackName: string,
+    stackRelPath: string,
+    entry: Pick<Dirent, 'name' | 'isFile' | 'isDirectory'>,
+): Promise<boolean> {
+    try {
+        if (entry.isDirectory()) {
+            return isRecoveryWorkDirName(entry.name)
+                && recoveryDb().prepare("SELECT 1 FROM recovery_restore_intents WHERE id = ? AND target_mode = 'staged_overwrite'")
+                    .get(entry.name.slice(RECOVERY_WORK_DIR_PREFIX.length)) !== undefined;
+        }
+        if (!entry.isFile() || stackRelPath !== entry.name) return false;
+        const recoveryId = RECOVERY_FILE_NAME.exec(entry.name)?.[1];
+        if (recoveryId !== undefined) {
+            return DatabaseService.getInstance().hasStackUpdateRecoveryGeneration(nodeId, stackName, recoveryId);
+        }
+        if (entry.name !== BLUEPRINT_MARKER_FILENAME) return false;
+        const { content } = await FileSystemService.getInstance(nodeId).readStackFile(stackName, BLUEPRINT_MARKER_FILENAME);
+        const marker = content === undefined ? null : parseBlueprintMarker(content);
+        return marker !== null && JSON.stringify(buildBlueprintMarker(marker), null, 2) === content;
+    } catch (error) {
+        console.warn(
+            '[GitManifest] Could not tell whether Sencho wrote %s in %s: %s',
+            sanitizeForLog(stackRelPath), sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')),
+        );
+        return false;
+    }
+}

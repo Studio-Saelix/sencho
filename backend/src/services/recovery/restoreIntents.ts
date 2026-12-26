@@ -206,9 +206,11 @@ function parseStackList(raw: string | null): string[] {
 }
 
 /**
- * The stacks closed only because Sencho cannot compare their volume with the
- * directory. They stay in `dependent_stacks_json`, which the deploy lock reads,
- * and are named again beside the directory's paths, the only target that has any.
+ * The stacks that are closed without using the target: one whose volume Sencho
+ * cannot compare with the directory, or one whose project name a container on the
+ * target carries without being its own. They stay in `dependent_stacks_json`,
+ * which the deploy lock reads, and are named again beside the directory's paths.
+ * A volume has no paths, so its row holds only the names.
  */
 function parseLockOnlyStacks(raw: string | null): string[] {
   if (!raw) return [];
@@ -218,6 +220,14 @@ function parseLockOnlyStacks(raw: string | null): string[] {
   } catch {
     return [];
   }
+}
+
+function targetPathsJson(paths: FsTargetPaths | undefined, lockOnlyStacks: readonly string[]): string | null {
+  if (!paths && lockOnlyStacks.length === 0) return null;
+  return JSON.stringify({
+    ...(paths ? { senchoPath: paths.senchoPath, hostPath: paths.hostPath, aliases: [...paths.aliases].sort() } : {}),
+    ...(lockOnlyStacks.length > 0 ? { lockOnlyStacks } : {}),
+  });
 }
 
 function stringsOf(value: unknown): string[] {
@@ -236,7 +246,7 @@ export interface OverwriteIntentInput extends RestoreIntentInput {
   expectedGenerationToken: string;
   /** Every stack whose model declares the target volume. */
   dependentStacks?: string[];
-  /** The members of `dependentStacks` that are only closed to a deploy; only a host directory has any. */
+  /** The members of `dependentStacks` that are only closed to a deploy. */
   lockOnlyStacks?: string[];
   /** A host directory target's paths; required when `targetVolume` is an `fs:` key. */
   targetPaths?: FsTargetPaths;
@@ -321,14 +331,7 @@ export class RestoreIntentStore {
         extra.dependentStacks && extra.dependentStacks.length > 0
           ? JSON.stringify([...new Set(extra.dependentStacks)].sort())
           : null,
-        extra.targetPaths
-          ? JSON.stringify({
-            senchoPath: extra.targetPaths.senchoPath,
-            hostPath: extra.targetPaths.hostPath,
-            aliases: [...extra.targetPaths.aliases].sort(),
-            ...(extra.lockOnlyStacks && extra.lockOnlyStacks.length > 0 ? { lockOnlyStacks: extra.lockOnlyStacks } : {}),
-          })
-          : null,
+        targetPathsJson(extra.targetPaths, extra.lockOnlyStacks ?? []),
         input.actor,
         input.processEpoch,
         now,

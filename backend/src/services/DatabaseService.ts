@@ -6898,6 +6898,13 @@ stmt.run('gitops_schema_version', '1');
         ).get(nodeId, stackName) as StackUpdateRecoveryGenerationRow | undefined;
     }
 
+    /** Whether `shortId` (the leading hex digits of an id, no dashes) names a recovery generation of this stack. */
+    public hasStackUpdateRecoveryGeneration(nodeId: number, stackName: string, shortId: string): boolean {
+        return this.db.prepare(
+            "SELECT 1 FROM stack_update_recovery_generations WHERE node_id = ? AND stack_name = ? AND replace(id, '-', '') LIKE ? || '%' LIMIT 1"
+        ).get(nodeId, stackName, shortId) !== undefined;
+    }
+
     public listStackUpdateRecoveryForStack(nodeId: number, stackName: string): StackUpdateRecoveryGenerationRow[] {
         return this.db.prepare(
             'SELECT * FROM stack_update_recovery_generations WHERE node_id = ? AND stack_name = ? ORDER BY created_at DESC'

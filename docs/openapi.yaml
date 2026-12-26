@@ -4607,8 +4607,40 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: No backup available for this stack.
+        "409":
+          description: The rollback was refused. With the code `restore_link_refused`, a link would have carried a restored file into another stack, out of the compose directory or into a folder that does not exist, and no files were written. When a refused rollback could not put every file back, `failureClass` is `post_mutation` and the error says so.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                  failureClass:
+                    type: string
+                    enum: [pre_mutation, post_mutation]
+              example:
+                error: '"compose.yaml" is reached through a link into another stack, so no files were written. Replace the link with a regular file or folder, then try again. To share a file between stacks, use include: instead of a link.'
+                code: restore_link_refused
+                failureClass: pre_mutation
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: The rollback failed. When a file backup was restored and the rollback failed before Compose started the containers, the previous files are put back and `failureClass` is `pre_mutation`, or `post_mutation` when a file was changed meanwhile and is kept as it is, or could not be put back.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                  failureClass:
+                    type: string
+                    enum: [pre_mutation, post_mutation]
 
   /api/stacks/{stackName}/backup:
     get:
@@ -8525,10 +8557,12 @@ paths:
         When a volume has recovery points and no stack is found using it now, browsing its
         point contents always needs global `system:settings`. Reading its coverage and
         history, protecting, restoring, verifying or releasing its lock needs it when no
-        existing stack is on record for the volume either, and all of these except reading
-        also need it when a Compose model on the node does not render. Otherwise they need
-        access to every existing stack on record. A live volume no stack owns that never
-        held a point keeps the node-wide `stack:read`/`stack:edit` rule.
+        existing stack is on record for the volume either, when a container that carries a
+        stack's project name without being that stack's own mounts it, or when a container is
+        all that ever tied a stack to it. All of these except reading also need it when a
+        Compose model on the node does not render. Otherwise they need access to every
+        existing stack on record. A live volume no stack owns that never held a point keeps
+        the node-wide `stack:read`/`stack:edit` rule.
       parameters:
         - $ref: "#/components/parameters/nodeId"
         - name: stack
@@ -8651,7 +8685,8 @@ paths:
         It creates no operation, takes no lock and writes no audit entry.
 
         It needs `stack:read` on every stack that uses the volume, recorded or found
-        now, or `stack:read` across the node when a Compose model does not render.
+        now, or `stack:read` across the node when a Compose model does not render or a
+        container that carries a stack's project name without being that stack's own mounts it.
         A point whose volume no stack uses now is readable only with
         `system:settings`. A denial names no stack.
       parameters:
@@ -8910,9 +8945,11 @@ paths:
         When no stack is found using the storage now, this needs global `system:settings` if
         no existing stack is on record for it or reaches it through a named volume that mounts
         a directory, or if the full set of stacks cannot be known (a Compose model does not
-        render, or, for a directory, a container no stack owns binds it or reaches it through
-        such a volume, Sencho cannot place it, or a container or a stack uses a named volume
-        that Sencho cannot compare with it); node-scoped `stack:edit` does not satisfy it.
+        render, a container that carries a stack's project name without being that stack's own
+        uses it, a container is all that ever tied a stack to it, or, for a directory, a
+        container no stack owns binds it or reaches it through such a volume, Sencho cannot
+        place it, or a container or a stack uses a named volume that Sencho cannot compare
+        with it); node-scoped `stack:edit` does not satisfy it.
         Otherwise it needs `stack:edit` on every stack that uses the storage, reaches it
         through such a volume or is still on record for it, or across the node when the full
         set of stacks cannot be known.
@@ -8994,9 +9031,11 @@ paths:
         When no stack is found using the storage now, this needs global `system:settings` if
         no existing stack is on record for it or reaches it through a named volume that mounts
         a directory, or if the full set of stacks cannot be known (a Compose model does not
-        render, or, for a directory, a container no stack owns binds it or reaches it through
-        such a volume, Sencho cannot place it, or a container or a stack uses a named volume
-        that Sencho cannot compare with it); node-scoped `stack:edit` does not satisfy it.
+        render, a container that carries a stack's project name without being that stack's own
+        uses it, a container is all that ever tied a stack to it, or, for a directory, a
+        container no stack owns binds it or reaches it through such a volume, Sencho cannot
+        place it, or a container or a stack uses a named volume that Sencho cannot compare
+        with it); node-scoped `stack:edit` does not satisfy it.
         Otherwise it needs `stack:edit` on every stack that uses the storage, reaches it
         through such a volume or is still on record for it, or across the node when the full
         set of stacks cannot be known.
