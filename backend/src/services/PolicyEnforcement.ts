@@ -1170,8 +1170,12 @@ async function planCandidates(
             && (!held?.severalVariants || keyOf(spec.platform) === keyOf(null)));
         const fetched = [next, ...entries.map((entry) => (entry.kind === 'candidate' ? entry.resolution : null))]
             .flatMap((resolution) => (resolution?.kind === 'candidate' ? [resolution] : []));
-        const sameImage = pinned || ((held?.severalVariants || !pickChanges) && fetched.length > 0 && fetched.every(({ indexDigest, platformDigest }) =>
+        const sameTag = pinned || (fetched.length > 0 && fetched.every(({ indexDigest, platformDigest }) =>
             [held?.id, ...held?.digests ?? []].some((digest) => digest === indexDigest || digest === platformDigest)));
+        const sameImage = pinned || ((held?.severalVariants || !pickChanges) && sameTag);
+        // A job pulls after the check, so it can bring back the held variant that the pull of a service replaced.
+        const jobRestores = sameTag && jobs.some((job) => job.image === ref && keyOf(job.platform) === held?.platform
+            && (job.policy === 'always' || (job.platform !== null && job.policy !== 'never')));
         const samePick = sameImage && (!held?.id || (pulled !== null && held.platform === platformCacheKey(pulled))
             || (held.severalVariants === true && held.platform === keyOf(null)));
         const ownersPull = owners.some((spec) => normalizedPullPolicy(spec.pullPolicy) !== 'never');
@@ -1180,9 +1184,9 @@ async function planCandidates(
         // The held image is no evidence for what a pull of another one brings.
         const judges = (key: string) => kept.some((entry) => (entry.kind === 'candidate'
             ? platformCacheKey(entry.resolution.platform) === platformCacheKey(key)
-            : entry.kind === 'installed' && sameImage && platformCacheKey(entry.platform ?? held?.platform ?? key) === platformCacheKey(key)));
+            : entry.kind === 'installed' && (sameImage || jobRestores) && platformCacheKey(entry.platform ?? held?.platform ?? key) === platformCacheKey(key)));
         // The variant the hook starts stays the held one, also when only services of another platform run the image.
-        if (samePick && !pickChanges && held?.id && held.platform && !judges(held.platform)) kept.push({ kind: 'installed', why: 'not_pulled' });
+        if (((samePick && !pickChanges) || jobRestores) && held?.id && held.platform && !judges(held.platform)) kept.push({ kind: 'installed', why: 'not_pulled' });
         if (preview && !samePick && next?.kind === 'candidate') {
             kept.push({ kind: 'candidate', resolution: next, services: [] });
         }
