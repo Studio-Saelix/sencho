@@ -21,6 +21,7 @@ import YAML from 'yaml';
 import { NodeRegistry } from './NodeRegistry';
 import { FileSystemService, type DeclarationSetPublication } from './FileSystemService';
 import { StackFileRootsService } from './StackFileRootsService';
+import { isWrittenBySencho } from './senchoStackFiles';
 import { DatabaseService } from './DatabaseService';
 import { ComposeInputDiscoveryService, type ContextCopyPlan, type CopyEntry } from './ComposeInputDiscoveryService';
 import { authoredComposeFileArgs, authoredComposeEnvFileArgs } from '../utils/authoredComposeArgs';
@@ -504,14 +505,16 @@ export class GitProjectManifestService {
      * Public projection of refusals for every API surface (summary, pull, and
      * abort messages): high-sensitivity refusals lose their source path and
      * the path text is scrubbed (case-insensitively) from the reason so
-     * secret file names never cross the API.
+     * secret file names never cross the API. The declaration is added after
+     * that, or a short path such as `env` would be scrubbed out of it too.
      */
     toPublicRefusals(refusals: RefusalInfo[]): RefusalInfo[] {
         return refusals.map((r) => {
             if (r.sensitivity !== 'high' || r.sourcePath === null) return r;
             const pattern = r.sourcePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const scrubbedReason = r.reason.replace(new RegExp(pattern, 'gi'), '[redacted]');
-            return { ...r, sourcePath: null, reason: scrubbedReason };
+            const { declaredBy, ...rest } = r;
+            return { ...rest, sourcePath: null, reason: declaredBy ? `${scrubbedReason} (${declaredBy})` : scrubbedReason };
         });
     }
 
@@ -725,6 +728,8 @@ export class GitProjectManifestService {
      * following, and owned descendants beneath them are not inspected.
      * Scan limits count every visited entry (files and directories), plus
      * depth and on-disk bytes, and fail closed with `. (scan limit exceeded)`.
+     * An entry Sencho itself wrote into the stack folder is neither reported nor
+     * counted, unless the repository claims its path.
      * `boundsOverride` is for tests.
      */
     async verifyContextOnDisk(
@@ -749,7 +754,8 @@ export class GitProjectManifestService {
         if (!isValidStackName(stackName) || !isSafeRelPath(context.repoPath)) {
             throw new Error('Invalid stack file path');
         }
-        const composeDir = NodeRegistry.getInstance().getComposeDir(NodeRegistry.getInstance().getDefaultNodeId());
+        const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+        const composeDir = NodeRegistry.getInstance().getComposeDir(nodeId);
         const diverged: string[] = [];
         const expectedByPath = new Map(context.files.map((f) => [f.path, f.sha256]));
         const symlinkPrefixes: string[] = [];
@@ -782,6 +788,9 @@ export class GitProjectManifestService {
                 if (limitExceeded) return;
                 const childRel = rel ? `${rel}/${entry.name}` : entry.name;
                 if (!isSafeRelPath(childRel)) continue;
+                const stackRel = context.repoPath ? `${context.repoPath}/${childRel}` : childRel;
+                const claimed = expectedByPath.has(childRel) || managedInputPaths?.has(stackRel) === true;
+                if (!claimed && await isWrittenBySencho(nodeId, stackName, stackRel, entry)) continue;
                 filesSeen += 1;
                 if (filesSeen > bounds.maxFiles) {
                     exceedLimit();
@@ -800,7 +809,6 @@ export class GitProjectManifestService {
                     diverged.push(`${childRel} (special file node)`);
                     continue;
                 }
-                const stackRel = context.repoPath ? `${context.repoPath}/${childRel}` : childRel;
                 if (!expectedByPath.has(childRel)) {
                     if (managedInputPaths?.has(stackRel)) continue;
                     diverged.push(`${childRel} (locally added, not in the managed context)`);
@@ -1046,6 +1054,9 @@ export class GitProjectManifestService {
             //    without a recursive directory delete; their owned files are
             //    removed one path at a time. A failed unlink fails the promotion.
             const newPaths = new Set(managed.map((i) => i.materializedPath!));
+            // A file can move between a build context and the inputs; what the
+            // new generation wrote above stays, whichever of them owned it before.
+            const written = new Set(incomingFiles);
             const removed: ComposeInputEntry[] = [];
             const fsSvc = FileSystemService.getInstance();
             // Context files are reconciled file-level for both retained and
@@ -1059,7 +1070,7 @@ export class GitProjectManifestService {
                 for (const entry of priorManifest.inputs) {
                     if (entry.ownership !== 'managed' || entry.state !== 'present' || entry.materializedPath === null) continue;
                     if (entry.deletionAuthority !== 'sencho') continue;
-                    if (newPaths.has(entry.materializedPath)) continue;
+                    if (newPaths.has(entry.materializedPath) || written.has(entry.materializedPath)) continue;
                     if (entry.dependencyKind === 'build-context' || entry.dependencyKind === 'build-additional-context') {
                         removed.push({ ...entry, state: 'tombstoned', contentSha256: null, sizeBytes: null });
                         continue;
@@ -1072,6 +1083,7 @@ export class GitProjectManifestService {
                     for (const priorFile of priorCtx.files) {
                         if (newFiles.has(priorFile.path)) continue;
                         const rel = priorCtx.repoPath ? `${priorCtx.repoPath}/${priorFile.path}` : priorFile.path;
+                        if (written.has(rel)) continue;
                         await fsSvc.deleteStackPath(stackName, rel, false, { protectedEnabled: false });
                         await this.tryRemoveEmptyParents(stackName, rel, fsSvc);
                     }

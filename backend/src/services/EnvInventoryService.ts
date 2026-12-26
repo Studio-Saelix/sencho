@@ -137,7 +137,7 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
   // Env-file provenance: each physical file contributes ONE source label and ONE
   // location, so the project `.env` doubling as `env_file: .env` is not a duplicate.
   for (const file of sources.envFiles) {
-    if (!file.resolvedPath || file.existence !== 'present') continue;
+    if (!file.resolvedPath || file.existence !== 'present' || file.linkedOutside) continue;
     const { keys, unverifiable } = await readEnvFileKeys(file.resolvedPath, sources.baseDir);
     if (unverifiable) {
       // The existence probe said present, but the key read failed (a permission
@@ -233,6 +233,7 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
     isInterpolationSource: f.isInterpolationSource,
     isInjectionSource: f.isInjectionSource,
     declaringServices: f.declaringServices,
+    ...(f.linkedOutside ? { outsideRepository: true as const } : {}),
   }));
   for (const { path: file, service } of outsideEnvFiles) {
     const named = envFiles.find(({ rawPaths }) => rawPaths.some((raw) => path.resolve(sources.stackDir, raw) === file));
