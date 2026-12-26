@@ -12,7 +12,6 @@ import {
 import {
   abandonRestoreFence,
   applyRestoreFence,
-  fenceIdentityFor,
   releaseRestoreFence,
   RestoreFenceStore,
   runAsFenceOwner,
@@ -331,16 +330,15 @@ function containerName(container: { Names?: string[] }): string {
   return typeof first === 'string' ? first.replace(/^\//, '') : '';
 }
 
-async function projectToStackMap(nodeId: number, knownStackNames: readonly string[]): Promise<Map<string, string>> {
-  // Imported lazily: DockerController imports the recovery fence, and this
-  // module is loaded by the engine that imports the controller.
-  const { default: DockerController } = await import('../DockerController');
-  const { FileSystemService } = await import('../FileSystemService');
-  return DockerController.resolveProjectNameMap(
-    [...knownStackNames],
-    FileSystemService.getInstance(nodeId).getBaseDir(),
-    { nodeId },
-  );
+/** The containers that mount an overwrite target. */
+interface MountingContainers {
+  containers: OverwriteContainerFact[];
+  /**
+   * The stacks whose project name one of them carries without being that stack's
+   * own. The container belongs to no stack, so it decides no access for them, but
+   * a deploy of the stack would act on it: the overwrite closes them too.
+   */
+  sharedProjectStacks: string[];
 }
 
 async function inspectContainer(
@@ -438,7 +436,7 @@ const FS_VOLUME_UNKNOWN_DETAIL =
  * volumes cannot be listed: at the preview and the admission that refuses the
  * overwrite, and on a later check it settles the restore as a rollback.
  */
-async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarget | string): Promise<OverwriteContainerFact[]> {
+async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarget | string): Promise<MountingContainers> {
   const resolved: OverwriteTarget = typeof target === 'string' ? { kind: 'named_volume', volumeName: target } : target;
   const listed = await deps.docker.listContainers({ all: true }) as Array<{
     Id: string;
@@ -447,11 +445,15 @@ async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarg
     Labels?: Record<string, string>;
     Mounts?: Array<{ Type?: string; Name?: string; Source?: string; RW?: boolean }>;
   }>;
-  const projectToStack = await projectToStackMap(deps.nodeId, deps.knownStackNames);
+  // Imported lazily: DockerController imports the recovery fence, and this
+  // module is loaded by the engine that imports the controller.
+  const { default: DockerController } = await import('../DockerController');
+  const ownershipOf = await DockerController.getInstance(deps.nodeId).containerOwnershipResolver(deps.knownStackNames);
   const ownMounts = resolved.kind === 'bind_root' ? await readOwnMounts() : null;
   const volumeBinds: VolumeBindSources = resolved.kind === 'bind_root' ? await readVolumeBindSources(deps.docker) : new Map();
   if (volumeBinds === 'unreadable') throw new RecoveryError('identity_unknown', { detail: FS_VOLUMES_UNREADABLE_DETAIL });
   const facts: OverwriteContainerFact[] = [];
+  const sharedProjectStacks = new Set<string>();
   for (const container of listed) {
     if (resolved.kind === 'named_volume') {
       if (!(container.Mounts ?? []).some((m) => m.Type === 'volume' && m.Name === resolved.volumeName)) continue;
@@ -478,17 +480,19 @@ async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarg
     }
     const inspect = await inspectContainer(deps, container.Id);
     if (!inspect) continue;
-    const identity = fenceIdentityFor(container, projectToStack, deps.knownStackNames);
+    const { owner, claimed } = await ownershipOf(container.Labels);
+    if (claimed !== null && owner === null) sharedProjectStacks.add(claimed);
     facts.push({
       id: container.Id,
       name: containerName(container) || inspect.name,
-      stack: identity.stackName,
-      project: identity.projectName,
+      stack: owner,
+      // Kept whatever the stack is: a caller can key the workload by either name.
+      project: container.Labels?.['com.docker.compose.project'] || null,
       running: inspect.running,
       restartPolicy: inspect.restartPolicy,
     });
   }
-  return facts;
+  return { containers: facts, sharedProjectStacks: [...sharedProjectStacks] };
 }
 
 /**
@@ -538,13 +542,16 @@ async function observeTarget(deps: OverwriteDeps, pointId: string): Promise<Targ
     render: true,
     docker: deps.docker,
   });
-  const containers = await listMountingContainers(deps, storage.locator);
+  const { containers, sharedProjectStacks } = await listMountingContainers(deps, storage.locator);
   const stacks = new Set<string>();
   for (const dependent of resolution.dependents) stacks.add(dependent.stackName);
   for (const container of containers) if (container.stack) stacks.add(container.stack);
+  // Closed too, and kept apart, because none of them uses the volume.
+  const lockOnlyStacks = sharedProjectStacks.filter((stackName) => !stacks.has(stackName));
+  for (const stackName of lockOnlyStacks) stacks.add(stackName);
   // A model that cannot be rendered may own the volume, so the operator is held
   // to the node-wide check rather than a narrower set.
-  if (resolution.kind === 'unrenderable') {
+  if (resolution.kind === 'unrenderable' || resolution.unownedContainer) {
     if (!deps.authorizeGlobal()) throw new RecoveryError('permission_denied');
   }
   for (const stackName of stacks) {
@@ -655,7 +662,7 @@ async function observeTarget(deps: OverwriteDeps, pointId: string): Promise<Targ
     observers: [],
     nestedMounts: [],
     liveGenerationToken: null,
-    lockOnlyStacks: [],
+    lockOnlyStacks,
     eligible,
     ineligibleReason,
     generationToken: storage.generationToken,
@@ -722,15 +729,19 @@ async function observeFsTarget(
     })
     : null;
   if (resolution?.volumesUnlisted) throw new RecoveryError('identity_unknown', { detail: FS_VOLUMES_UNREADABLE_DETAIL });
-  const containers = location ? await listMountingContainers(deps, { kind: 'bind_root', location }) : [];
+  const { containers, sharedProjectStacks }: MountingContainers = location
+    ? await listMountingContainers(deps, { kind: 'bind_root', location })
+    : { containers: [], sharedProjectStacks: [] };
   const stacks = new Set<string>();
   for (const dependent of resolution?.dependents ?? StorageIdentityStore.getInstance().listDependents(storage.storageKey)) {
     stacks.add(dependent.stackName);
   }
   for (const container of containers) if (container.stack) stacks.add(container.stack);
-  // A deploy of one of these could reach the directory, so it is closed too. It
-  // is kept apart, because it does not count as using the directory.
-  const lockOnlyStacks = (resolution?.uncomparedStacks ?? []).filter((stackName) => !stacks.has(stackName));
+  // A deploy of one of these could reach the directory or a container that binds
+  // it, so it is closed too. It is kept apart, because it does not count as using
+  // the directory.
+  const lockOnlyStacks = [...new Set([...(resolution?.uncomparedStacks ?? []), ...sharedProjectStacks])]
+    .filter((stackName) => !stacks.has(stackName));
   for (const stackName of lockOnlyStacks) stacks.add(stackName);
   const unknownSet = location === null
     || declared.unrenderable !== null
@@ -1470,7 +1481,7 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
   }
   let current: OverwriteContainerFact[];
   try {
-    current = await listMountingContainers(deps, targetOfIntent(state.intent));
+    current = (await listMountingContainers(deps, targetOfIntent(state.intent))).containers;
   } catch (err) {
     logEngineThrow(state, 'Listing the containers that use the target', err);
     abandonRestoreFence(state.intent.id);
@@ -1653,7 +1664,7 @@ function settleFailedPoint(deps: OverwriteDeps, pointId: string, errorClass: Rec
  */
 async function containersStillFenced(ctx: OverwriteRunContext, state: PipelineState): Promise<boolean> {
   try {
-    const current = await listMountingContainers(ctx.deps, targetOfIntent(state.intent));
+    const { containers: current } = await listMountingContainers(ctx.deps, targetOfIntent(state.intent));
     const recorded = new Set(state.members.map((member) => member.containerId));
     if (current.length !== state.members.length) return false;
     for (const container of current) {
@@ -2049,7 +2060,7 @@ async function recheckDependents(
   // set comparison below is what proves it is still the same one. A container
   // that started depending on the directory since admission is not recorded,
   // so the comparison refuses it.
-  const current = await listMountingContainers(deps, target);
+  const { containers: current } = await listMountingContainers(deps, target);
   const recorded = new Set(state.members.map((member) => member.containerId));
   if (current.length !== state.members.length) return 'changed';
   if (current.some((container) => !recorded.has(container.id))) return 'changed';

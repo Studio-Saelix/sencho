@@ -409,6 +409,20 @@ describe('a deploy whose handoff cannot complete after its up was admitted', () 
     expect(String((error as { originalError?: unknown }).originalError)).toContain('Failed to mark recovery generation as reconciling');
     expect(String((error as Error).message)).toContain('from another folder');
   });
+
+  it('reports a compensation a link refused as a refused rollback, keeping the deploy\'s own failure', async () => {
+    const { svc, compensate } = harness();
+    vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute').mockResolvedValue(undefined);
+    vi.spyOn(m.StackUpdateRecoveryService.getInstance(), 'markReconciling').mockReturnValue(false);
+    const { ComposeRollbackError } = await import('../services/ComposeService');
+    const { RestoreLinkRefusedError } = await import('../helpers/restoreLinkRefusal');
+    compensate.mockRejectedValueOnce(new RestoreLinkRefusedError('compose.yaml', 'other_stack'));
+    const error = await refusal(svc.deployStack(STACK, undefined, true));
+    expect(error).toBeInstanceOf(ComposeRollbackError);
+    expect(error).toMatchObject({ rollbackAttempted: true, rolledBack: false });
+    expect(String((error as { originalError?: unknown }).originalError)).toContain('Failed to mark recovery generation as reconciling');
+    expect(String((error as Error).message)).toContain('Replace the link with a regular file or folder');
+  });
 });
 
 describe('a recovery up refused by what it mounts', () => {

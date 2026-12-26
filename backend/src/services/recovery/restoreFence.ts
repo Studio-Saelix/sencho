@@ -1156,22 +1156,3 @@ export async function waitForFsWorkOn(target: FsTargetPaths, timeoutMs = startDr
   const live = pending.filter((entry) => fsWorkInFlight.has(entry) && !cutOff.has(entry));
   return settledInTime(live, 'A file operation on the directory', timeoutMs);
 }
-
-/**
- * The stack and project names to record for a container. The stack is resolved
- * from the Compose project label through the same map the recovery routes use,
- * and the container's own project label is kept because a caller can key the
- * workload by either spelling.
- */
-export function fenceIdentityFor(
-  container: { Labels?: Record<string, string> },
-  projectToStack: ReadonlyMap<string, string>,
-  _knownStackNames: readonly string[],
-): { stackName: string | null; projectName: string | null } {
-  const projectName = container.Labels?.['com.docker.compose.project'] ?? null;
-  if (!projectName) return { stackName: null, projectName: null };
-  // Only a resolved project is ownership evidence. A raw directory-name
-  // fallback can attribute an explicit-named stack's alias to another project.
-  const stackName = projectToStack.get(projectName) ?? null;
-  return { stackName, projectName };
-}

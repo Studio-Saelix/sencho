@@ -175,7 +175,10 @@ describe.skipIf(isWindows)('FileSystemService symlink-escape: symlinked stack di
 
   it('snapshotStackFiles rejects and never captures the out-of-tree contents', async () => {
     const svc = FileSystemService.getInstance();
-    await expect(svc.snapshotStackFiles(STACK)).rejects.toMatchObject({ code: 'SYMLINK_ESCAPE' });
+    await expect(svc.snapshotStackFiles(STACK)).rejects.toMatchObject({
+      code: 'restore_link_refused',
+      destination: 'outside_compose',
+    });
   });
 
   it('getStackContentWithMtime rejects via the guarded getComposeFilePath', async () => {

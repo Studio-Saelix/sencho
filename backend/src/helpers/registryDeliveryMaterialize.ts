@@ -24,9 +24,22 @@ export async function copyPreparedPayloadDirectory(srcDir: string, destDir: stri
   }
 }
 
+/** Every file and folder a payload copy writes, relative to the payload. */
+async function listPayloadPaths(rootDir: string, relDir = ''): Promise<string[]> {
+  const paths: string[] = [];
+  for (const entry of await fsPromises.readdir(path.join(rootDir, relDir), { withFileTypes: true })) {
+    const rel = path.join(relDir, entry.name);
+    if (entry.isDirectory()) paths.push(rel, ...await listPayloadPaths(rootDir, rel));
+    else if (entry.isFile()) paths.push(rel);
+  }
+  return paths;
+}
+
 /**
  * Copy a prepared payload bundle into a stack directory before compose runs.
  * Used when hop-1 discovery stored the exact bytes the operation will execute.
+ * Refused before the first write when a link in the stack directory would carry
+ * any part of the payload into another stack or out of the compose directory.
  */
 export async function materializePreparedSourceToStack(
   prepId: string,
@@ -44,6 +57,7 @@ export async function materializePreparedSourceToStack(
   if (!stackDir.startsWith(baseResolved + path.sep)) {
     throw new Error('Invalid stack path');
   }
+  await fsSvc.assertRestoreLinksAllowed(stackName, await listPayloadPaths(payloadPath));
   await fsPromises.mkdir(stackDir, { recursive: true, mode: 0o700 });
 
   await copyPreparedPayloadDirectory(payloadPath, stackDir);

@@ -54,6 +54,22 @@ A restore reverts the managed inventory recorded in the generation, not an overl
 
 Before a restore overwrites anything, Sencho verifies generation integrity. If content no longer matches (for example, a truncated write), Sencho aborts the restore with a clear error and leaves the stack exactly as it was, rather than copying corrupt content back over a working configuration. Sencho also aborts the restore when a held image is no longer the one the generation captured. Both checks apply with or without a deploy policy, and an admin cannot bypass them.
 
+### Linked files
+
+A rollback follows links when it writes. Sencho checks where every file it is about to restore would land, at the moment you roll back, and stops before the first write when a link leads somewhere it must not go, such as another stack's folder. A link that is changed while the rollback is running is not covered by this check.
+
+| Where the file or folder links to | What a rollback does |
+|---|---|
+| Another place in the same stack folder | Restores the file through the link. |
+| A shared folder that is not a stack | A file backup is restored through the link. A recovery generation holds only files that live in the stack folder: a file that was already linked when it was captured is listed as not captured and keeps its current content, and a captured file that was replaced by a link since then stops the rollback. |
+| Another stack's folder | Stops, and no files are written. A link that was already there when a recovery generation was captured is not part of the generation, so the rollback leaves it alone and restores the rest. |
+| Out of the compose directory, for example a `.env` kept in `/etc` | Stops, and no files are written. Put a regular file in the stack folder first, or move the shared file into a folder inside the compose directory and link to it there. A recovery generation cannot be captured while the stack's `.env` or main Compose file is such a link; another env file that was already linked is left alone and the rest is restored. |
+| A folder that does not exist, or whose Compose files Sencho cannot read | Stops, and no files are written. |
+
+A chain of links counts as the place where it ends. Another stack is any folder directly under your compose directory that holds a `compose.yaml`, `compose.yml`, `docker-compose.yaml`, or `docker-compose.yml`, which is also how the sidebar lists stacks. A shared folder becomes a stack as soon as it holds one of those files, so give a shared Compose file another name, such as `base.yaml`, or share it with `include:`. A stack folder that is itself a link, and a folder whose files are chosen only through `COMPOSE_FILE`, are not listed as stacks, so a rollback treats them like any other folder.
+
+When a file backup has been restored and the rollback then stops before Compose starts the containers, for example because of a deploy policy, a missing external network, an image that cannot be downloaded or a required variable that is not set, Sencho puts the previous files back. A link that the restore replaced comes back as a link. A file that someone saved, removed or replaced with a link while the rollback ran is kept as it is. When that happens, or when a file cannot be put back for another reason, the error message says so and an alert names the file.
+
 ## Rollback readiness
 
 The **Stack Dossier** includes a **Rollback readiness** panel: a pre-flight read on whether rolling back will actually fix the problem. It carries an overall verdict (**Ready**, **Partial**, or **Not ready**) and reports managed-input coverage (with any inputs that are not captured listed in a warning), whether a current recovery generation exists, rollback policy eligibility, plus the existing disclosures for compose/env coverage, previous image identity, last successful deploy, and healthchecks. Application data is always marked not covered: named volumes and bind-mounted data (database rows, uploaded files, anything outside the managed authored files) stay outside the scope of any revert.
@@ -99,6 +115,13 @@ Check this panel in the dossier before rolling back a stack that has been runnin
     The recovery generation holds content whose integrity no longer matches what was recorded at capture, usually because the disk filled up or the write was interrupted. Sencho refuses to copy that content back, so your live stack is left untouched rather than overwritten with corrupt content.
 
     Edit the authored files directly in the editor to the configuration you want, then click **Deploy**. The next protected deploy writes a fresh, verified generation, and **Rollback** works again from that point.
+  </Accordion>
+  <Accordion title="Rollback stopped with 'is reached through a link'">
+    A file or folder the rollback would restore is a link, or sits behind one, that leads into another stack, out of the compose directory, out of the stack folder, or to something that is missing. The message names the path. No files were written, no container changed, and the recovery point is still there.
+
+    Replace the link with a regular file or folder inside the stack folder, then select **Rollback** again. To keep sharing a Compose file between stacks, use `include:` instead of a link.
+
+    If the link leads out of the compose directory, such as a `.env` or `compose.yaml` kept elsewhere on the host, copy the file into the stack folder in place of the link. To keep one shared copy of a `.env`, move it into a folder inside the compose directory that is not a stack, and link to it there: a file backup is restored through that link, and a recovery generation captured afterwards leaves the shared file as it is. See [Linked files](#linked-files).
   </Accordion>
   <Accordion title="Rollback ran but the stack still has the broken configuration">
     Manual rollback prefers the current recovery generation. If a later protected run already handed off a generation that captured the broken authored state, **Rollback** restores that state, because it is the generation Sencho treats as current.

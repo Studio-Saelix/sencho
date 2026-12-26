@@ -12,6 +12,7 @@ import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import { stackLabels } from './__helpers__/composeLabels';
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
@@ -686,7 +687,7 @@ describe('an id or state is not reported to a caller who may not act on it', () 
     // A running container mounts the ineligible volume, so the stack is a
     // current dependent and a caller who may protect it gets the specific 400.
     await stubDocker([ineligible], { [ineligible]: { 'com.docker.compose.project': 'alpha' } }, [{
-      Labels: { 'com.docker.compose.project': 'alpha', 'com.docker.compose.service': 'web' },
+      Labels: stackLabels('alpha', 'web'),
       Mounts: [{ Type: 'volume', Name: ineligible }],
     }]);
     const scoped = await loginNewUser('scoped-alpha', 'viewer');

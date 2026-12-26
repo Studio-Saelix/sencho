@@ -244,6 +244,24 @@ export class StorageIdentityStore {
     return Number(result.changes);
   }
 
+  /** Every stack recorded for a volume without a service: as declaring it, not through a container. */
+  listVolumeDeclarations(): Array<{ storageKey: string; volumeName: string; stackName: string }> {
+    const rows = recoveryDb().prepare(`
+      SELECT DISTINCT d.storage_key, i.locator, d.stack_name
+      FROM recovery_storage_dependents d
+      JOIN recovery_storage_identities i ON i.storage_key = d.storage_key
+      WHERE d.service_name = '' AND i.kind = 'named_volume'
+    `).all() as Array<{ storage_key: string; locator: string; stack_name: string }>;
+    return rows.map((r) => ({ storageKey: r.storage_key, volumeName: r.locator, stackName: r.stack_name }));
+  }
+
+  /** Forget that a stack declares a storage. A row written from one of its containers stays. */
+  removeDeclaration(storageKey: string, stackName: string): void {
+    recoveryDb()
+      .prepare("DELETE FROM recovery_storage_dependents WHERE storage_key = ? AND stack_name = ? AND service_name = ''")
+      .run(storageKey, stackName);
+  }
+
   private replaceDependents(storageKey: string, dependents: readonly StorageDependent[], now: number): void {
     const db = recoveryDb();
     db.prepare('DELETE FROM recovery_storage_dependents WHERE storage_key = ?').run(storageKey);
