@@ -67,7 +67,7 @@ export class SessionConnectionRegistry {
  * registers only when the node's headers arrive) cannot leave a connection
  * open under a session that is already over.
  */
-function sessionStillActive(sid: string): boolean {
+export function sessionStillActive(sid: string): boolean {
   try {
     const row = DatabaseService.getInstance().getUserSession(sid);
     return row !== undefined && row.revoked_at === null && row.expires_at >= Date.now();
