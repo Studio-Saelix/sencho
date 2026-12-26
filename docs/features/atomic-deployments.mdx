@@ -56,7 +56,7 @@ Before a restore overwrites anything, Sencho verifies generation integrity. If c
 
 ### Linked files
 
-A rollback follows links when it writes, but it never writes into another stack's folder. Sencho checks where every file it is about to restore would land, at the moment you roll back, and stops before the first write when a link leads somewhere it must not go.
+A rollback follows links when it writes. Sencho checks where every file it is about to restore would land, at the moment you roll back, and stops before the first write when a link leads somewhere it must not go, such as another stack's folder. A link that is changed while the rollback is running is not covered by this check.
 
 | Where the file or folder links to | What a rollback does |
 |---|---|
