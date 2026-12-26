@@ -182,6 +182,25 @@ describe('ReplacedProject', () => {
     expect(calls).toEqual(['removeContainers web-new,web-2', 'stopContainer job-new', 'startContainer new-1']);
   });
 
+  it('removes a half-made copy of a container that is still there, and starts one that Compose stopped', async () => {
+    docker.listProjectMembers.mockResolvedValueOnce([
+      member('db-old', 'one', { service: 'db' }), member('api-old', 'one', { service: 'api' }),
+      member('mq-old', 'one', { service: 'mq' }), member('new-1', 'two'),
+    ]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.stopContainer.mockClear();
+    docker.listProjectMembers.mockResolvedValue([
+      member('db-old', 'one', { service: 'db' }), member('db-copy', 'one', { service: 'db', live: false }),
+      member('api-old', 'one', { service: 'api', live: false }), member('api-copy', 'one', { service: 'api', live: false }),
+      member('mq-new', 'one', { service: 'mq', live: false }), member('new-1', 'two'),
+    ]);
+    await project.putBack();
+    expect(docker.removeContainers.mock.calls).toEqual([[['db-copy', 'api-copy']]]);
+    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['api-old', 'mq-new', 'new-1']);
+    expect(docker.stopContainer).not.toHaveBeenCalled();
+  });
+
   it('starts a container again even when it cannot have its name back', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { name: 'fixed', fixedName: true })]);

@@ -64,6 +64,8 @@ type Step =
   | { deployByLabel: true }
   | { startByHand: true }
   | { stop: Name }
+  /** By hand, and only the container of the web service. */
+  | { removeWeb: Name }
   /** Makes the web service crash at its next start under this name. */
   | { damage: Name }
   | { repair: Name }
@@ -83,7 +85,7 @@ const ROLLBACK: Step = { rollback: true };
 const show = (step: Step): string => {
   if ('save' in step) return `save ${step.save ?? 'own'} ${step.version}`;
   if ('commit' in step) return `commit ${step.commit ?? 'own'} ${step.version}${step.deploy ? ' and deploy' : ''}`;
-  for (const verb of ['stop', 'damage', 'repair'] as const) {
+  for (const verb of ['stop', 'removeWeb', 'damage', 'repair'] as const) {
     if (verb in step) return `${verb} ${(step as Record<string, Name>)[verb] ?? 'own'}`;
   }
   return Object.keys(step)[0];
@@ -113,8 +115,10 @@ function specialSequences(): Sequence[] {
     );
   }
   const a: Step[] = [commit('a', 'v1', true), commit('b', 'v2', true), { stop: 'a' }];
-  // The commit cannot start `b` while `a` holds the port; the second deploy keeps its recovery point.
-  const port = [...a, LABEL];
+  // The commit cannot start `b` while `a` holds the port. Some engines run a container whose first start
+  // failed without its port later, so a new one is made. A deploy by label keeps the recovery point.
+  const port = [...a, { removeWeb: 'b' } as Step, LABEL];
+  const partly: Step[] = [commit('a', 'v1', true), commit('b', 'v2', true), { removeWeb: 'a' }, { removeWeb: 'b' }, LABEL];
   const again: Step[] = [{ damage: 'a' }, ROLLBACK, { repair: 'a' }, ROLLBACK];
   const edited = [save('a', 'v1'), DEPLOY, save('b', 'v2')];
   all.push(
@@ -122,6 +126,8 @@ function specialSequences(): Sequence[] {
     { git: true, extra: 'port and restart', steps: [...port, ...again] },
     { git: true, extra: 'port and restart', steps: [...port, save('a', 'v1'), ROLLBACK] },
     { git: true, extra: 'port and restart', steps: [...port, save('c', 'v2'), ROLLBACK] },
+    { git: true, extra: 'port and restart', steps: [...partly, ...again] },
+    { git: true, extra: 'port and restart', steps: [...partly, save('a', 'v1'), ROLLBACK] },
     { git: true, extra: 'fixed name', steps: [commit('a', 'v1', true), commit('b', 'v2', true), save('a', 'v1'), ROLLBACK] },
     { git: false, steps: [save('a', 'v1'), DEPLOY, DEPLOY, save('b', 'v2'), LABEL, save('c', 'v1'), ROLLBACK] },
     { git: false, steps: [...edited, UPDATE, ROLLBACK] },
@@ -513,6 +519,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       }
       if ('deployByLabel' in step) return this.deployByLabel(before);
       if ('rollback' in step) return this.rollback(before);
+      if ('removeWeb' in step) {
+        await docker('rm', '-f', ...before.filter((c) => c.service === 'web' && c.project === this.project(step.removeWeb)).map((c) => c.id));
+        return;
+      }
       if ('stop' in step) {
         const ids = before.filter((c) => c.running && c.project === this.project(step.stop)).map((c) => c.id);
         if (ids.length > 0) await docker('stop', '-t', '1', ...ids);

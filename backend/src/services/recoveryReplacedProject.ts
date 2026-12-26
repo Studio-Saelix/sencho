@@ -15,7 +15,8 @@
  *
  * A failed rollback leaves the restored project as it found it: a deploy can have
  * removed only some of its containers, and one that the rollback created or
- * started would keep the name or port that a replaced container needs again.
+ * started would keep the name or port that a replaced container needs again. An
+ * `up` that is cut short can also leave one stopped, or a second copy of it.
  *
  * Only containers proven to be this stack's own are touched, and never their
  * volumes. A project name can come from a decrypted value, so messages name
@@ -228,21 +229,26 @@ export class ReplacedProject {
 
   /**
    * Leave the restored project as it was `before`: remove what it did not have,
-   * and stop what did not run. One that ran is left alone, recreated or not.
+   * stop what did not run and start what did. One that ran and still runs is
+   * left alone, recreated or not.
    */
   private async undoStart(before: readonly ProjectMember[]): Promise<void> {
+    const ids = new Set(before.map((member) => member.id));
     const had = new Set(before.map(slotOf));
     const ran = new Set(before.filter((member) => member.live).map(slotOf));
     try {
       const now = (await this.docker.listProjectMembers(this.stackName))
         .filter((member) => member.own && member.project === this.target);
-      const created = now.filter((member) => !had.has(slotOf(member)));
+      // An `up` that fails while it recreates a container leaves the new one beside the old one.
+      const original = new Set(now.filter((member) => ids.has(member.id)).map(slotOf));
+      const created = now.filter((member) => !had.has(slotOf(member)) || (!ids.has(member.id) && original.has(slotOf(member))));
       if (created.length > 0) await this.docker.removeContainers(created.map((member) => member.id));
-      for (const member of now.filter((one) => one.live && had.has(slotOf(one)) && !ran.has(slotOf(one)))) {
+      for (const member of now.filter((one) => !created.includes(one) && one.live !== ran.has(slotOf(one)))) {
         try {
-          await this.docker.stopContainer(member.id);
+          if (member.live) await this.docker.stopContainer(member.id);
+          else await this.docker.startContainer(member.id);
         } catch (error) {
-          this.report(withoutNames('stop', member, error));
+          this.report(withoutNames(member.live ? 'stop' : 'start again', member, error));
         }
       }
     } catch (error) {

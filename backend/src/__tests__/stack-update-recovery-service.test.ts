@@ -744,6 +744,28 @@ describe('StackUpdateRecoveryService', () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ['rejects a container that restarted during the wait', 2, 1000, false],
+    ['accepts one that restarted before the rollback', 2, -60_000, true],
+    ['accepts one that Compose started just now', 0, 1000, true],
+  ])('probeRecoveredStack %s', async (_name, RestartCount, startedAfterMs, answer) => {
+    vi.useFakeTimers();
+    try {
+      mockListContainers.mockResolvedValue([{ Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } }]);
+      mockInspectContainer.mockResolvedValue({
+        State: { Status: 'running', StartedAt: new Date(Date.now() + startedAfterMs).toISOString() }, Image: 'sha256:abc', RestartCount,
+      });
+      const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', JSON.stringify([{
+        serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest', referenceKind: 'moving_tag',
+        replicas: [{ containerId: 'c0', imageId: 'sha256:abc', repoDigest: null, state: 'running', rollbackTag: 'sencho-rb/x/web:hold' }],
+      }]));
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(await promise).toBe(answer);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('probeRecoveredStack rejects healthy containers running a mismatched image', async () => {
     const servicesJson = JSON.stringify([{
       serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest',
