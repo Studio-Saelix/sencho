@@ -4,6 +4,62 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.100.0](https://github.com/Studio-Saelix/sencho/compare/v0.99.0...v0.100.0) (2026-12-26)
+
+
+### Added
+
+* **operator-trust:** let a node learn a hub key retirement over its node credential ([#2538](https://github.com/Studio-Saelix/sencho/issues/2538)) ([57837e2](https://github.com/Studio-Saelix/sencho/commit/57837e24343da618b6d4feafb9729926736f973b))
+* **operator-trust:** send a retired hub key to proxy nodes and show whether they confirmed it ([#2537](https://github.com/Studio-Saelix/sencho/issues/2537)) ([c788573](https://github.com/Studio-Saelix/sencho/commit/c7885736909bc67b17e1537f1cf09fefe508e9f6))
+* **ui:** make the sidebar and Anatomy pane resizable by default ([#2587](https://github.com/Studio-Saelix/sencho/issues/2587)) ([a7a633a](https://github.com/Studio-Saelix/sencho/commit/a7a633a1fb1c4212773baf2b7edba29d5aa4a522))
+
+
+### Fixed
+
+* **auth:** end the session on the server when a user signs out ([#2562](https://github.com/Studio-Saelix/sencho/issues/2562)) ([16d877e](https://github.com/Studio-Saelix/sencho/commit/16d877e7a8063a96d038297876ea626030f60d6c))
+* **auth:** say the disk is full when a sign-in cannot be recorded ([#2621](https://github.com/Studio-Saelix/sencho/issues/2621)) ([6d09fc2](https://github.com/Studio-Saelix/sencho/commit/6d09fc23dcf4502608a73b92eeffc134fe4266c1))
+* **blueprints:** check deployments kept from before 0.98.0 again and resume enforcement after one Apply ([#2591](https://github.com/Studio-Saelix/sencho/issues/2591)) ([f678c21](https://github.com/Studio-Saelix/sencho/commit/f678c21e4c949999e4020117795ede781dbcad3f))
+* **blueprints:** keep deployment records when upgrading from before 0.98.0 ([#2584](https://github.com/Studio-Saelix/sencho/issues/2584)) ([9796cd4](https://github.com/Studio-Saelix/sencho/commit/9796cd432b593b9e0948ea2cbef1eec8e2babf19))
+* **blueprints:** let the hub read a remote Blueprint marker so deployed Blueprints update again ([#2570](https://github.com/Studio-Saelix/sencho/issues/2570)) ([7b0417d](https://github.com/Studio-Saelix/sencho/commit/7b0417d0d7c3ca0ec3333a91e7d7dfde8d885b34))
+* **deps:** update es-toolkit to the patched 1.53.2 release ([#2583](https://github.com/Studio-Saelix/sencho/issues/2583)) ([870d0c7](https://github.com/Studio-Saelix/sencho/commit/870d0c71803341d8470735bbea278ff818537958))
+* **docker:** raise grpc-gateway to v2.29.0 in the bundled Docker CLI ([#2577](https://github.com/Studio-Saelix/sencho/issues/2577)) ([38929ec](https://github.com/Studio-Saelix/sencho/commit/38929ec2608f4606bee24d6b7d1aa7dfed200393))
+* **fleet:** show which Pilots still accept a retired hub key and clear "Key retired" after a reconnect ([#2604](https://github.com/Studio-Saelix/sencho/issues/2604)) ([2424b8c](https://github.com/Studio-Saelix/sencho/commit/2424b8c7075525d28ed6fb4d423842c4357f6884))
+* **git-sources:** require compose files and include paths to have the expected shape ([#2586](https://github.com/Studio-Saelix/sencho/issues/2586)) ([f5c930d](https://github.com/Studio-Saelix/sencho/commit/f5c930d8cd7fd8b350c3d3916605ab590a1177f1))
+* **git-sources:** resolve repository paths one way across a Git source pull ([#2581](https://github.com/Studio-Saelix/sencho/issues/2581)) ([7b307b7](https://github.com/Studio-Saelix/sencho/commit/7b307b7f8249d16960e01aa0e219aa9884b492a7))
+* **gitops:** batch per-application drift reads in the portfolio aggregate ([#2557](https://github.com/Studio-Saelix/sencho/issues/2557)) ([371fa0c](https://github.com/Studio-Saelix/sencho/commit/371fa0cb5483a737fef413db203f1029cc4327ef))
+* **gitops:** clear stored Compose messages of Git stacks once at startup ([#2611](https://github.com/Studio-Saelix/sencho/issues/2611)) ([e6f2c95](https://github.com/Studio-Saelix/sencho/commit/e6f2c957969228449d81f6840908ae1191f661b3))
+* **gitops:** let a Git stack that builds its own folder take changes after a deploy ([#2620](https://github.com/Studio-Saelix/sencho/issues/2620)) ([1820f4e](https://github.com/Studio-Saelix/sencho/commit/1820f4e1a79c2ba3c520aef2bf94bd7e4c01549a))
+* **gitops:** let an encrypted env stack update over its own removed decrypt overlay ([#2576](https://github.com/Studio-Saelix/sencho/issues/2576)) ([71368df](https://github.com/Studio-Saelix/sencho/commit/71368df4f8cdad05c7b5a037202b70633bf47e55))
+* **gitops:** remove decrypted files at startup and when a stack is deleted ([#2590](https://github.com/Studio-Saelix/sencho/issues/2590)) ([1071c3e](https://github.com/Studio-Saelix/sencho/commit/1071c3e4d7ed1aebee7bfb9879ed044f6adaf7fd))
+* **gitops:** show labels and start errors of a corrected Git stack once it is deployed ([#2617](https://github.com/Studio-Saelix/sencho/issues/2617)) ([29fe790](https://github.com/Studio-Saelix/sencho/commit/29fe79096e7c0a8132ec0cb8bfb9156e93c2916c))
+* keep recovery and alerts working on the control instance when a remote node is the default ([#2592](https://github.com/Studio-Saelix/sencho/issues/2592)) ([13709b3](https://github.com/Studio-Saelix/sencho/commit/13709b3ae86e3c990a638d49b009960870bb9b32))
+* **logs:** open one log stream per visit to a multi-container stack ([#2588](https://github.com/Studio-Saelix/sencho/issues/2588)) ([a42489c](https://github.com/Studio-Saelix/sencho/commit/a42489c3cdba872642febc3797ed3acb42e9fe69)), closes [#2572](https://github.com/Studio-Saelix/sencho/issues/2572)
+* **logs:** stop Docker log followers when viewers disconnect ([#2573](https://github.com/Studio-Saelix/sencho/issues/2573)) ([dbb546a](https://github.com/Studio-Saelix/sencho/commit/dbb546abf944973c679aaeecf6776cd592da3eb4))
+* **nodes:** ask for the API token again when a node's address changes ([#2602](https://github.com/Studio-Saelix/sencho/issues/2602)) ([9fe0c81](https://github.com/Studio-Saelix/sencho/commit/9fe0c81f888239fd0afff4ffffa451b33f320c68))
+* **nodes:** return the node list shape from cordon and uncordon ([#2601](https://github.com/Studio-Saelix/sencho/issues/2601)) ([bc359ec](https://github.com/Studio-Saelix/sencho/commit/bc359ecdb6a5db0e2e1570e1f02e423250c4ee6b))
+* **recovery:** apply one storage access rule across the restore and verify routes ([#2578](https://github.com/Studio-Saelix/sencho/issues/2578)) ([8ca2778](https://github.com/Studio-Saelix/sencho/commit/8ca2778408048739d97175028c6cb1642818fed0))
+* **recovery:** check what a stack mounts before a deploy while a restore holds data ([#2593](https://github.com/Studio-Saelix/sencho/issues/2593)) ([f5a132e](https://github.com/Studio-Saelix/sencho/commit/f5a132e9e619b2d40d2013890d848e23551aec85))
+* **recovery:** count a container for a stack only when it is the stack's own ([#2618](https://github.com/Studio-Saelix/sencho/issues/2618)) ([0a2d6cd](https://github.com/Studio-Saelix/sencho/commit/0a2d6cd25e289ef45c3cdfe7bb6bc0a7ce6d840f))
+* **recovery:** include named volumes that mount a host directory in directory restore checks ([#2580](https://github.com/Studio-Saelix/sencho/issues/2580)) ([f69861a](https://github.com/Studio-Saelix/sencho/commit/f69861a140255ef578faf64fd2e8cda61cb7bd27))
+* **recovery:** keep a container stopped until every restore that holds it is settled ([#2589](https://github.com/Studio-Saelix/sencho/issues/2589)) ([d52f131](https://github.com/Studio-Saelix/sencho/commit/d52f1316436835abb2d16858451a4061b0e3a1a6))
+* **recovery:** read mount paths that hold unusual space characters ([#2612](https://github.com/Studio-Saelix/sencho/issues/2612)) ([a8324b3](https://github.com/Studio-Saelix/sencho/commit/a8324b3623d5d1aedbdad0d7e4cfca603489b2a5))
+* **recovery:** settle and roll back a restore one step at a time, and finish it on a repeat ([#2582](https://github.com/Studio-Saelix/sencho/issues/2582)) ([1ca1fea](https://github.com/Studio-Saelix/sencho/commit/1ca1feaf33dfe0a94e45b904c71e785123f3470a))
+* **release-tools:** enroll each scale benchmark remote with its own identity ([#2575](https://github.com/Studio-Saelix/sencho/issues/2575)) ([d6b1566](https://github.com/Studio-Saelix/sencho/commit/d6b1566afac7ff545ac8700b3012fa509c339dae))
+* **rollback:** judge a rollback by the image it will run ([#2610](https://github.com/Studio-Saelix/sencho/issues/2610)) ([a1f0376](https://github.com/Studio-Saelix/sencho/commit/a1f037629d4f845b46d5bc90daf64889420471ee))
+* **scheduling:** flag cron expressions the scheduler refuses before save ([#2566](https://github.com/Studio-Saelix/sencho/issues/2566)) ([9b91b3d](https://github.com/Studio-Saelix/sencho/commit/9b91b3d8f224eb3ca42b099103451cad4e68a881))
+* **stacks:** act only on containers and volumes a stack can show are its own ([#2594](https://github.com/Studio-Saelix/sencho/issues/2594)) ([8a45533](https://github.com/Studio-Saelix/sencho/commit/8a45533ef57a1e46c3900c69401abc86e1a30e12))
+* **stacks:** follow the deploy policy confirmation for Rollback in the stack menu ([#2609](https://github.com/Studio-Saelix/sencho/issues/2609)) ([685e323](https://github.com/Studio-Saelix/sencho/commit/685e3236c57076eaa09ea028bc80fef011456d1a))
+* **stacks:** give the right remedy when a shared Compose project is refused ([#2560](https://github.com/Studio-Saelix/sencho/issues/2560)) ([d8c1a86](https://github.com/Studio-Saelix/sencho/commit/d8c1a86094e8720bb217f5928b03659db44b9c17))
+* **stacks:** stop a rollback when a link leads into another stack or out of the compose folder ([#2615](https://github.com/Studio-Saelix/sencho/issues/2615)) ([9fe7292](https://github.com/Studio-Saelix/sencho/commit/9fe729246d188209c4181d326d1a32b417969fb4))
+* **ui:** bring remaining phone actions up to the 44px touch target ([#2606](https://github.com/Studio-Saelix/sencho/issues/2606)) ([00af525](https://github.com/Studio-Saelix/sencho/commit/00af5251cae7cdd5f477aa36160adfcb10149079))
+* **ui:** meet the phone hit target, name icon buttons, serialise appearance saves and load Monaco language workers ([#2567](https://github.com/Studio-Saelix/sencho/issues/2567)) ([ffbaf9c](https://github.com/Studio-Saelix/sencho/commit/ffbaf9cdeb54ef1427e371afb0cbd6761287a5f6))
+* **websocket:** handle socket errors while a WebSocket is being bridged ([#2579](https://github.com/Studio-Saelix/sencho/issues/2579)) ([521ca94](https://github.com/Studio-Saelix/sencho/commit/521ca944f48dda30d63fee19e5518deb2e6e5ec2))
+
+
+### Security
+
+* **release:** publish SBOM and VEX attestations with the recovery helper image ([#2608](https://github.com/Studio-Saelix/sencho/issues/2608)) ([8fbf013](https://github.com/Studio-Saelix/sencho/commit/8fbf01330a86b5ccb52ce8125ff09ac5e964e474))
+
 ## [0.99.0](https://github.com/Studio-Saelix/sencho/compare/v0.98.7...v0.99.0) (2026-12-17)
 
 
