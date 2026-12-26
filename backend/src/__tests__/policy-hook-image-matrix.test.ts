@@ -516,6 +516,54 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
     });
   });
 
+  // The service of another platform replaces the refused variant, and the pull of the job brings it back after the check.
+  describe.each<[string, Partial<Service>[]]>([
+    ['the other platform has a hook on a local image ID', [{ policy: 'missing' }, { policy: 'missing', hook: BUILT }]],
+    ['the other platform has no such hook', [{ policy: 'missing' }, { policy: 'missing' }]],
+    ['no service has a pull policy', [{}, {}]],
+    ['the hook belongs to a service that never pulls', [{}, {}, { policy: 'never' }]],
+    ['no hook runs the image', [{}, {}, { hook: undefined }]],
+  ])('a job uses the image of a service on two platforms, and %s', (_name, [api, third, web]) => {
+    beforeEach(() => {
+      services = [{ ...services[0], ...web }, { ...services[1], ...api }, { name: 'third', image: X, policy: '', platform: OTHER, ...third }];
+      node.set(BUILT, { index: BUILT, variants: [NODE] });
+      registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+    });
+
+    it.each([['always', undefined], ['always', NODE], ['missing', NODE], ['daily', NODE]])('refuses the image the job brings back with pull policy "%s" (own platform: %s)', async (policy, platform) => {
+      jobs = [{ image: X, policy, platform }];
+      // The check after the pull has no evidence for such a job here, so only this setting lets it start.
+      if (policy !== 'always') state.settings = { security_scan_failure: 'allow' };
+      expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
+      refused.add(`${OLD} ${NODE}`);
+      expect(await deployAndDryRun()).toEqual({ outcome: 'refused before the pull', dry: false });
+      expect((await run('deploy')).gate.violations).toHaveLength(1);
+    });
+
+    // Only this store loses the refused variant, and a hook that never pulls or no hook at all keeps its verdict.
+    if (!keeps && web === undefined) it.each<[string, Job[], boolean]>([
+      ['there is no job', [], false],
+      ['the job runs the other platform', [{ image: X, policy: 'always', platform: OTHER }], false],
+      ['the job never pulls', [{ image: X, policy: 'never', platform: NODE }], false],
+      ['the tag moved', [{ image: X, policy: 'always' }], true],
+    ])('starts when the refused image does not come back because %s', async (_reason, project, moved) => {
+      jobs = project;
+      if (moved) registry.set(X, { index: NEW, variants: [NODE, OTHER] });
+      refused.add(`${OLD} ${NODE}`);
+      expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
+    });
+  });
+
+  it('refuses the image a job of the node brings back in a project of another default platform', async () => {
+    fallback = OTHER;
+    jobs = [{ image: X, policy: 'always', platform: NODE }];
+    node.set(WEB, { index: WEB_INDEX, variants: [OTHER] });
+    registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+    expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
+    refused.add(`${OLD} ${NODE}`);
+    expect(await deployAndDryRun()).toEqual({ outcome: 'refused before the pull', dry: false });
+  });
+
   it.each(cells)('starts clean images in a $operation with web "$web" and api "$api"', async ({ operation, web, api }) => {
     services[0].policy = web;
     services[1].policy = api;
