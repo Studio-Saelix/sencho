@@ -852,6 +852,10 @@ async function runStackBulkOp(
     if (err instanceof UpdatePolicyChangedError || err instanceof UpdatePolicyRefusedError) {
       return { stackName, ok: false, error: err.message, code: 'update_policy_blocked' };
     }
+    // The images the update fetched were refused before any container was recreated.
+    if (err instanceof PulledCandidateBlockedError) {
+      return { stackName, ok: false, error: err.message, code: 'policy_blocked' };
+    }
     if (action !== 'start') notifyActionFailure(action, stackName, err, user, { nodeId: req.nodeId });
     return { stackName, ok: false, error: getErrorMessage(err, `${action} failed`), code: 'op_failed' };
   } finally {
@@ -3133,6 +3137,7 @@ function serviceFailureStatus(code: string): number {
     case 'update_policy_blocked':
     case 'recovery_not_restorable':
     case 'recovery_claim_failed':
+    case 'service_image_changed':
     case DOCKER_ENDPOINT_PROTECTED_CODE:
     case PROJECT_CLAIM_CONFLICT_CODE:
       return 409;
@@ -3266,6 +3271,9 @@ async function handleServiceScopedMutation(
         newImageId: result.newImageId,
         nodeId: req.nodeId,
       });
+    }
+    // A failure found by inspecting the new container comes after the old one was replaced.
+    if (ok || (result.kind === 'service_failed' && result.mutationStage === 'inspect')) {
       NotificationService.getInstance().broadcastEvent({
         type: 'state-invalidate',
         scope: 'image-updates',
@@ -3274,7 +3282,8 @@ async function handleServiceScopedMutation(
         action: 'stack-updated',
         ts: Date.now(),
       });
-    } else if (result.kind === 'service_failed' && result.code !== PROJECT_CLAIM_CONFLICT_CODE) {
+    }
+    if (result.kind === 'service_failed' && result.code !== PROJECT_CLAIM_CONFLICT_CODE) {
       // A project claim refusal replaced nothing, so it stays out of the
       // failure feed, as it does for a stack update.
       notifyActionFailure(

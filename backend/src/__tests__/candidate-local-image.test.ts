@@ -23,7 +23,7 @@ vi.mock('../services/DockerController', () => ({
   },
 }));
 
-import { localImageExists } from '../services/candidateImage';
+import { heldImage, holdsVariant, localImageExists } from '../services/candidateImage';
 
 const ARM64 = { os: 'linux', architecture: 'arm64' };
 const AMD64 = { os: 'linux', architecture: 'amd64' };
@@ -88,5 +88,33 @@ describe('localImageExists', () => {
     dockerStub.inspect.mockRejectedValue(new Error('no such image'));
 
     expect(await localImageExists(1, 'alpine:3.20', AMD64)).toBe(false);
+  });
+});
+
+describe('holdsVariant', () => {
+  const INDEX = `sha256:${'a'.repeat(64)}`;
+  const holds = async (info: object, platform: string) => {
+    dockerStub.inspect.mockResolvedValue({ Id: INDEX, Os: 'linux', Architecture: 'amd64', ...info });
+    return holdsVariant(1, await heldImage(1, 'alpine:3.20'), platform);
+  };
+
+  // The stubbed daemon lists no variants, as an older one does.
+  it.each([
+    ['an index descriptor', { Descriptor: { mediaType: 'application/vnd.oci.image.index.v1+json' } }],
+    ['a digest that is its ID', { RepoDigests: [`alpine@${INDEX}`] }],
+  ])('cannot rule out another variant of an image with %s', async (_name, info) => {
+    expect(await holds(info, 'linux/arm64')).toBeNull();
+    expect(await holds(info, 'linux/amd64')).toBe(true);
+  });
+
+  it('rules out another variant when the ID names one image', async () => {
+    expect(await holds({ RepoDigests: [`alpine@sha256:${'b'.repeat(64)}`] }, 'linux/arm64')).toBe(false);
+  });
+
+  it('cannot tell when the daemon does not answer, and holds nothing when the image is absent', async () => {
+    dockerStub.inspect.mockRejectedValue(new Error('no answer'));
+    expect(await holdsVariant(1, await heldImage(1, 'alpine:3.20'), 'linux/amd64')).toBeNull();
+    dockerStub.inspect.mockRejectedValue(Object.assign(new Error('no such image'), { statusCode: 404 }));
+    expect(await holdsVariant(1, await heldImage(1, 'alpine:3.20'), 'linux/amd64')).toBe(false);
   });
 });

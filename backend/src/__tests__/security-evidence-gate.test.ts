@@ -8,6 +8,7 @@
  */
 import util from 'node:util';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { ProjectPlatforms } from '../services/candidateImage';
 import type { ScanPolicy, VulnerabilityScan } from '../services/DatabaseService';
 
 interface TrivyStub {
@@ -16,6 +17,7 @@ interface TrivyStub {
 }
 interface ComposeStub {
     listStackImages: ReturnType<typeof vi.fn>;
+    projectPlatforms: () => Promise<ProjectPlatforms>;
 }
 interface DbStub {
     getMatchingPolicy: ReturnType<typeof vi.fn>;
@@ -30,7 +32,10 @@ interface NotificationStub {
 }
 
 const trivyStub: TrivyStub = { isTrivyAvailable: vi.fn(), scanImagePreflight: vi.fn() };
-const composeStub: ComposeStub = { listStackImages: vi.fn() };
+const composeStub: ComposeStub = {
+    listStackImages: vi.fn(),
+    projectPlatforms: vi.fn(async () => ({ services: [], fallback: null })),
+};
 const dbStub: DbStub = {
     getMatchingPolicy: vi.fn(),
     insertAuditLog: vi.fn(),

@@ -15,7 +15,7 @@
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
 import { withCapturedProject } from '../helpers/capturedProject';
-import { effectiveServicePlatform, nodePlatformFor } from './candidateImage';
+import { coversSeveralPlatforms, effectiveServicePlatform, heldVariants, nodePlatformFor, type LocalImage } from './candidateImage';
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './DatabaseService';
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
@@ -46,28 +46,11 @@ export interface CapturedImageTarget {
   unproven?: string;
 }
 
-/** The platform Compose gives each service; null when the daemon picks. */
-export type ServicePlatforms = Map<string, string | null>;
-
-interface LocalImage {
-  Id?: string;
-  RepoDigests?: string[];
-  Os?: string;
-  Architecture?: string;
-  Variant?: string;
-  Descriptor?: { mediaType?: string };
-}
-
-interface LocalManifest {
-  Kind?: string;
-  Available?: boolean;
-  ImageData?: { Platform?: { os?: string; architecture?: string; variant?: string } };
-}
-
-const INDEX_MEDIA_TYPES: ReadonlySet<string> = new Set([
-  'application/vnd.oci.image.index.v1+json',
-  'application/vnd.docker.distribution.manifest.list.v2+json',
-]);
+/**
+ * The platform Compose gives each service; null when the daemon picks. `hook`
+ * says that a `pre_start` hook runs the image too, where the daemon always picks.
+ */
+export type ServicePlatforms = Map<string, { platform: string | null; hook: boolean }>;
 
 /** The image a reference resolves to on the node, or null when the node does not hold it. */
 export async function inspectLocalImage(nodeId: number, ref: string): Promise<LocalImage | null> {
@@ -95,48 +78,6 @@ async function localScanRef(
   if (!repoDigest || isSenchoRollbackHoldRef(repoDigest)) return imageId;
   const resolved = await inspectLocalImage(nodeId, repoDigest).catch(() => null);
   return resolved?.Id === imageId ? repoDigest : imageId;
-}
-
-/**
- * Whether one ID can stand for several platform variants. A classic store's ID
- * names one image config. A multi-platform store's names whatever was pulled:
- * an index, whose digest is then the ID itself.
- */
-function coversSeveralPlatforms(image: LocalImage): boolean {
-  if (image.Descriptor?.mediaType) return INDEX_MEDIA_TYPES.has(image.Descriptor.mediaType);
-  return (image.RepoDigests ?? []).some((digest) => digest.endsWith(`@${image.Id}`));
-}
-
-/** The variants of an index this node really holds, or null when the daemon cannot list them. */
-async function heldVariants(nodeId: number, imageId: string): Promise<string[] | null> {
-  try {
-    // The client's `inspect()` drops query options, so the call is made directly.
-    const { modem } = DockerController.getInstance(nodeId).getDocker();
-    const detail = await new Promise<unknown>((resolve, reject) => {
-      modem.dial({
-        path: `/images/${imageId}/json?`,
-        method: 'GET',
-        options: { manifests: true },
-        statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
-      }, (error, data) => (error ? reject(error) : resolve(data)));
-    });
-    const manifests = (detail as { Manifests?: LocalManifest[] } | null)?.Manifests;
-    if (!Array.isArray(manifests)) return null;
-    const labels: string[] = [];
-    for (const manifest of manifests) {
-      if (manifest.Kind !== 'image' || manifest.Available !== true) continue;
-      const platform = manifest.ImageData?.Platform;
-      const label = imagePlatformLabel({
-        Os: platform?.os, Architecture: platform?.architecture, Variant: platform?.variant,
-      });
-      if (!label) return null;
-      labels.push(label);
-    }
-    return labels.sort();
-  } catch {
-    // An older daemon has no such list; the caller then proves the variant another way.
-    return null;
-  }
 }
 
 /** The reference a registry serves this multi-platform image under, or the ID when none is known. */
@@ -187,50 +128,51 @@ function provenNames(nodeId: number, image: CapturedImageIdentity): string[] {
 /**
  * Name one captured image for the gate. `servicePlatforms` answers for the
  * files the restore will start from; it is asked only when the node holds
- * several variants of this image, because one variant is its own proof.
+ * several variants of this image, because one variant is its own proof. A
+ * second target is the variant a hook of the service runs, when it is another.
  */
 export async function describeCapturedImage(
   nodeId: number,
   image: CapturedImageIdentity,
   servicePlatforms: () => Promise<ServicePlatforms>,
-): Promise<CapturedImageTarget> {
+): Promise<CapturedImageTarget[]> {
   const names = provenNames(nodeId, image);
   const target: CapturedImageTarget = {
     ref: await localScanRef(nodeId, image.imageId, image.repoDigest),
     platform: null,
     names,
   };
+  let requested: { platform: string | null; hook: boolean } | undefined;
   try {
     const local = await inspectLocalImage(nodeId, image.imageId);
-    if (!local || !coversSeveralPlatforms(local)) return target;
+    if (!local || !coversSeveralPlatforms(local)) return [target];
     const held = await heldVariants(nodeId, image.imageId);
-    if (held && held.length <= 1) return target;
+    if (held && held.length <= 1) return [target];
 
     const platforms = await servicePlatforms();
-    const requested = platforms.get(image.serviceName);
+    requested = platforms.get(image.serviceName);
     if (requested === undefined) throw new Error('the service is not in the project being restored');
     // With no platform named, the daemon starts the variant it also reads by default.
-    if (!requested) return target;
-    const effective = effectiveServicePlatform(requested, await nodePlatformFor(nodeId));
+    if (!requested.platform) return [target];
+    const effective = effectiveServicePlatform(requested.platform, await nodePlatformFor(nodeId));
     if (!effective.ok) throw new Error(effective.reason);
     const { platform } = effective;
     const wanted = platform
       ? platformCacheKey([platform.os, platform.architecture, platform.variant].filter(Boolean).join('/'))
       : null;
     if (!wanted) throw new Error('this node did not report its platform');
-    if (wanted === imagePlatformLabel(local)) return target;
+    if (wanted === imagePlatformLabel(local)) return [target];
     if (held && !held.includes(wanted)) throw new Error(`this node does not hold its ${wanted} variant`);
-    return {
-      ...target,
-      ref: registryRef(local, image.imageId, image.repoDigest, names),
-      platform: wanted,
-    };
+    return [
+      { ...target, ref: registryRef(local, image.imageId, image.repoDigest, names), platform: wanted },
+      ...(requested.hook ? [target] : []),
+    ];
   } catch (error) {
-    return {
+    return [{
       ...target,
       unproven: `The platform variant service "${image.serviceName}" would run could not be established: `
         + getErrorMessage(error, 'unknown'),
-    };
+    }, ...(requested?.hook ? [target] : [])];
   }
 }
 
@@ -362,10 +304,10 @@ export async function resolveHeldImageTargets(
   for (const { serviceName, declaredImageRef, replicas } of services) {
     for (const { imageId, repoDigest, imageRef } of replicas) {
       if (!imageId?.trim()) continue;
-      const image = await describeCapturedImage(
+      const described = await describeCapturedImage(
         row.node_id, { serviceName, imageId, repoDigest, imageRef, declaredImageRef }, servicePlatforms,
       );
-      images.set(JSON.stringify(image), image);
+      for (const image of described) images.set(JSON.stringify(image), image);
     }
   }
   if (images.size === 0 && services.some((s) => s.scale > 0)) {
