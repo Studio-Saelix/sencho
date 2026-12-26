@@ -564,6 +564,18 @@ describe('the image the Compose file names', () => {
     expect(run.started).toBe(true);
   });
 
+  it('goes on with an update when a hook runs the image just built and another service declares the other spelling of its name', async () => {
+    const model = files({ declaredImage: null, hasBuild: true, hookImages: ['project-socket-proxy'] });
+    state.model = { ...model, projectName: 'project' } as EffectiveServiceModelResult;
+    state.listStackImages.mockImplementation(async (_stack: string, _invocation: unknown, _keepIds: boolean, service?: string) =>
+      (service === 'socket-proxy' ? ['project-socket-proxy'] : ['project-socket-proxy', 'project_socket-proxy']));
+    const run = composeRuns(() => { state.tags['project-socket-proxy'] = 'sha256:built'; });
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(run.started).toBe(true);
+  });
+
   it.each([true, false])('goes on with an update when nothing changes (builds its image: %s)', async (hasBuild) => {
     state.model = files({ hasBuild, hookImages: ['hook:1'] });
     const run = composeRuns(() => undefined);
@@ -683,13 +695,29 @@ describe('the image the Compose file names', () => {
     it.each([
       ['the name with a hyphen', ['project-socket-proxy']],
       ['the name with an underscore, beside an older image with a hyphen', ['project_socket-proxy']],
-      ['a name another service declares too', ['project-socket-proxy', 'project_socket-proxy']],
+      ['a name that is not certain', ['project-socket-proxy', 'project_socket-proxy']],
     ])('reports an update of a service that builds its image as done when Compose gives it %s', async (_name, images) => {
       state.model = { ...files({ declaredImage: null, hasBuild: true }), projectName: 'project' } as EffectiveServiceModelResult;
       state.listStackImages.mockResolvedValue(images);
       state.tags['project-socket-proxy'] = 'sha256:older';
       composeRuns(() => {
         state.tags[images.at(-1) as string] = 'sha256:built';
+        state.running = ['sha256:built'];
+      });
+
+      expect(await orch().execute(ctx, { policyOptions })).toMatchObject({ kind: 'service_done', newImageId: 'sha256:built' });
+    });
+
+    it.each([
+      ['never', () => state.listStackImages.mockRejectedValue(new Error('timeout'))],
+      ['only after the build', () => state.listStackImages.mockRejectedValueOnce(new Error('timeout')).mockRejectedValueOnce(new Error('timeout'))],
+      ['only before the build', () => state.listStackImages.mockResolvedValueOnce(['project-socket-proxy']).mockRejectedValue(new Error('timeout'))],
+    ])('reports an update of a service that builds its image as done when the image names can be read %s', async (_name, unreadable) => {
+      state.model = { ...files({ declaredImage: null, hasBuild: true }), projectName: 'project' } as EffectiveServiceModelResult;
+      state.listStackImages.mockResolvedValue(['project-socket-proxy']);
+      unreadable();
+      composeRuns(() => {
+        state.tags['project-socket-proxy'] = 'sha256:built';
         state.running = ['sha256:built'];
       });
 

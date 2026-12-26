@@ -4905,9 +4905,10 @@ paths:
         of the service, or an image of its `pre_start` hooks, changes in the
         Compose file while the update runs. The same answer comes when a local
         image that a deploy policy evaluated is replaced by another one in the
-        meantime. When the image of a hook changes up to the end of the pull,
-        the policy evaluates the new one instead. The previous container keeps
-        running when an update stops.
+        meantime. One case goes on: when the update pulls the image of the
+        service and the tag of a hook image moves before the pull ends, the
+        policy evaluates the image the tag points to then. The previous
+        container keeps running when an update stops.
 
         Also refused with 409 and `project_claim_conflict`, before anything is
         pulled, when the stack's Compose project is claimed by another stack or

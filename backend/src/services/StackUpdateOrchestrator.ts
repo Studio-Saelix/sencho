@@ -214,7 +214,7 @@ interface ServiceStart {
   variant: { platform: string | null; hook: boolean } | null;
 }
 
-/** What only Compose can say about a service: its variant, and the images of the project when one has a generated name. */
+/** What only Compose can say about a service: its variant, and the images it lists for it when one has a generated name. */
 interface ComposeAnswers {
   variant: ServiceStart['variant'];
   images: string[];
@@ -225,7 +225,8 @@ function serviceStart(
   { variant, images }: ComposeAnswers,
 ): ServiceStart {
   // The separator depends on the compatibility mode of Compose. Both names are
-  // listed when another service declares one of them, and then neither is certain.
+  // listed when a service it depends on or a hook names the other one, and then
+  // neither is certain.
   const generated = ['-', '_'].map((separator) => `${projectName}${separator}${spec.name}`).filter((name) => images.includes(name));
   return {
     image: spec.declaredImage ?? (generated.length === 1 ? generated[0] : null),
@@ -834,7 +835,7 @@ export class StackUpdateOrchestrator {
     const compose = ComposeService.getInstance(nodeId);
     const [platforms, images] = await Promise.all([
       readTwice('the platforms of the services', () => compose.servicePlatforms(stackName)),
-      declared ? null : readTwice('the image names of the project', () => compose.listStackImages(stackName)),
+      declared ? null : readTwice('the image names of the service', () => compose.listStackImages(stackName, null, false, serviceName)),
     ]);
     return { variant: platforms?.get(serviceName) ?? null, images: images ?? [] };
   }
@@ -866,9 +867,11 @@ export class StackUpdateOrchestrator {
       this.localImageId(nodeId, judged.image),
       this.localImageIds(nodeId, judged.hooks),
     ]);
+    const starts = loaded.ok ? serviceStart(loaded, answers) : null;
+    // Only a generated name can be open. It is no change then, and is not compared.
+    if (starts && (!starts.image || !judged.image)) starts.image = judged.image;
     if (
-      loaded.ok
-      && isDeepStrictEqual(serviceStart(loaded, answers), judged)
+      isDeepStrictEqual(starts, judged)
       && (images.own === undefined || own === images.own)
       && hooks.every((id, index) => id === images.hooks[index] || (id !== null && id === images.built))
     ) return;

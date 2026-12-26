@@ -401,6 +401,31 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
     });
 
     it.each([
+      ['a hyphen', '-', '_', ''],
+      ['an underscore', '_', '-', 'COMPOSE_COMPATIBILITY=true\n'],
+    ])('updates a service whose hook runs the image it builds, named with %s, when another service has the other name', async (_name, own, other, env) => {
+      const name = `${stack}${own}web`;
+      docker(['tag', OTHER, `${stack}${other}web`]);
+      fs.writeFileSync(path.join(base, stack, '.env'), env);
+      const file = path.join(base, stack, 'compose.yaml');
+      const save = (version: string) => {
+        write('', ...built(version), ...hook(name));
+        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(`image: ${OTHER}`, `image: ${stack}${other}web`));
+      };
+      save('1');
+      docker(['compose', 'build'], path.join(base, stack));
+      up();
+      const previous = container().image;
+      save('2');
+      const res = await post('update');
+      expect(res.body).not.toHaveProperty('code');
+      expect(res.status).toBe(200);
+      expect(container().image).not.toBe(previous);
+      expect(container().image).toBe(imageId(name));
+      docker(['rmi', '-f', name, `${stack}${other}web`]);
+    });
+
+    it.each([
       ['the platform of the node', false],
       ['another platform', true],
     ])('updates a service whose hook runs its image to the image the registry has, on %s', async (_name, other) => {
