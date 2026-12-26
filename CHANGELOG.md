@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.100.0](https://github.com/Studio-Saelix/sencho/compare/v0.99.0...v0.100.0) (2026-12-26)
 
 
+### Highlights
+
+<!-- highlights-hash: 39f7ace1fb7674b2 -->
+
+Nodes can now learn about a retired hub key by authenticating with their own node credential. Previously that trust update depended on the hub key still being valid, which left a gap during key rotation. If you rotate hub keys, nodes should pick up the retirement on their next check-in without manual intervention.
+
 ### Added
 
 * **operator-trust:** let a node learn a hub key retirement over its node credential ([#2538](https://github.com/Studio-Saelix/sencho/issues/2538)) ([57837e2](https://github.com/Studio-Saelix/sencho/commit/57837e24343da618b6d4feafb9729926736f973b))
