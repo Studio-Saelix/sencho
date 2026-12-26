@@ -241,6 +241,29 @@ sudo rm -rf /path/to/your/compose/dir/stack-name
 
 ---
 
+## Sign-in says "Sencho's disk is full"
+
+**Symptom:** Signing in with a correct password, with your identity provider or with a two-factor code fails with `Sencho's disk is full, so it cannot sign you in or save account changes.` Creating the first account, changing your password, and turning two-factor off can fail with the same message. Turning two-factor on fails with `Failed to start enrolment`, or with the same message if the disk fills before you enter the code. Signing out can fail too, with `Sencho's disk is full, so it cannot sign you out.`, and you stay signed in until it succeeds.
+
+**Cause:** Sencho records every sign-in so that signing out can end it. The disk that holds Sencho's data folder (the volume you mounted to `/app/data`) has no space left, so the record cannot be saved and no one new is signed in.
+
+Nothing is half done. A two-factor or backup code from the refused attempt can still be used while it is valid, your password is unchanged, and no account is created. Browsers that are already signed in keep working until their session expires.
+
+**Fix:**
+
+1. On the host, find what fills the disk:
+
+```bash
+# Example, adjust the path to match your data volume mount
+df -h /path/to/data
+docker system df
+```
+
+2. Free up space, for example with `docker builder prune` and `docker image prune` (without `-a`, which also deletes the images Sencho keeps for rollback), or by moving large files off the disk. Do not delete files inside Sencho's data folder.
+3. Sign in again. No restart is needed. Attempts made while the disk was full count toward the sign-in limit, so if you see `Too many attempts`, wait 15 minutes.
+
+---
+
 ## Forgotten admin password
 
 Sencho has no password recovery flow. To regain access:
