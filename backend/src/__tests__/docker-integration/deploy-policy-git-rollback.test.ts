@@ -228,6 +228,28 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
     await expectNothingMoved(point);
   });
 
+  it('is refused before any file is written, and reads no further service, when a file is a link into another stack', async () => {
+    const point = await rollbackPoint(WEB + JOB, { COMPOSE_PROFILES: 'extra' });
+    critical = ['job:1'];
+    const other = `${stackDir}-other`;
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'compose.yaml'), 'services:\n  web:\n    image: web:9\n');
+    fs.writeFileSync(path.join(other, '.env'), 'OTHER=1\n');
+    const env = path.join(stackDir, '.env');
+    const encrypted = fs.readFileSync(env);
+    fs.rmSync(env);
+    fs.symlinkSync(path.join(other, '.env'), env);
+    expect(await rollback(point)).toMatchObject({ code: 'restore_link_refused', failureClass: 'pre_mutation' });
+    expect(scanned).toEqual([WEB_ID]);
+    await expectNothingMoved(point);
+    expect(fs.readFileSync(path.join(other, '.env'), 'utf8')).toBe('OTHER=1\n');
+    // With a file in its place, the finding on the further service decides again.
+    fs.rmSync(env);
+    fs.writeFileSync(env, encrypted);
+    expect(await rollback(point)).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    await expectNothingMoved(point);
+  });
+
   it('judges only what its point holds when the decrypted copy starts nothing else', async () => {
     const point = await rollbackPoint(WEB + JOB, { OTHER: 'x' });
     critical = ['job:1'];
