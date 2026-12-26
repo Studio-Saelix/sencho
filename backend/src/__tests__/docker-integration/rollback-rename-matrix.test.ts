@@ -133,6 +133,7 @@ function specialSequences(): Sequence[] {
     { git: true, extra: 'app in the network of another', steps: [commit('a', 'v1', true), commit('b', 'v2', true), ...again] },
     { git: true, extra: 'fixed name and slow stop', steps: [commit('a', 'v1', true), commit('b', 'v2', true), save('a', 'v1'), ROLLBACK] },
     { git: false, steps: [save('a', 'v1'), DEPLOY, DEPLOY, HAND, ...again] },
+    { git: false, steps: [save('a', 'v1'), DEPLOY, HAND, { damage: 'a' }, save('a', 'crash'), DEPLOY] },
     { git: true, extra: 'restart policy', steps: [...a, ...again] },
     { git: true, extra: 'port and restart', steps: [...port, ...again] },
     { git: true, extra: 'port and restart', steps: [...port, save('a', 'v1'), ROLLBACK] },
@@ -299,7 +300,8 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         'port and restart': [`    ports: ["${this.port}:80"]`, ...UNHEALTHY],
         // It is created, and fails on its name, while Compose is still stopping the database.
         'fixed name and slow stop': [`    container_name: ${this.name}-web`, '    depends_on: [queue]'],
-        'database that starts late': ['    restart: unless-stopped'],
+        // With a restart policy, a version that crashes at once can pass for one that runs.
+        'database that starts late': version === 'crash' ? [] : ['    restart: unless-stopped'],
         'app in the network of another': [],
         'build of its own': [],
       };
@@ -378,7 +380,8 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       for (const { service, image, data } of previous) {
         const now = after.find((c) => c.running && c.project === project && c.service === service);
         expect(now?.image, `${service} is not back: ${answer}`).toBe(image);
-        if (this.extra === 'database that starts late' && service === 'web') {
+        // After a crash the database can be up again before the web service starts.
+        if (this.extra === 'database that starts late' && this.version !== 'crash' && service === 'web') {
           expect(Number(await docker('inspect', '--format', '{{.RestartCount}}', now!.id)), 'it never had to restart').toBeGreaterThan(0);
         }
         if (!otherVolumes) expect(now?.data, `${service} has other data: ${answer}`).toBe(data);
@@ -407,6 +410,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       this.expectKept(before, after, (c) => c.project === project || (nameless && (c.project === this.name || (this.fixedName && c.service === 'web'))), answer);
       if (this.extra === 'database that starts late' && this.version === 'crash') expect(body.rolledBack, answer).toBe(true);
       if (body.rolledBack === true) await this.expectComplete(after, project, answer);
+      if (this.version === 'crash' && this.damaged.has(this.point!.target)) {
+        expect(answer).toContain('The rollback did not bring the previous version back.');
+        this.expectListed(after.filter((c) => c.running && c.project !== project), answer);
+      }
       await this.mark();
     }
 

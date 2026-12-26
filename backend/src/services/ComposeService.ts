@@ -250,7 +250,7 @@ export function getComposeRollbackInfo(error: unknown): { attempted: boolean; ro
 
 function isNonFatalCompensationError(error: unknown): boolean {
   const code = (error as { code?: string }).code;
-  return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
+  return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED' || code === 'RECOVERY_UP_FAILED';
 }
 
 /** The rollback ran, but it did not bring back all that ran before. */
@@ -292,6 +292,9 @@ async function compensateOrSwallow(
       return false;
     }
     if (!isNonFatalCompensationError(compError)) throw compError;
+    // The caller sees the error of the failed operation, and with it what this left running or stopped.
+    const { runtimeNote } = compError as { runtimeNote?: string };
+    if (runtimeNote) onNotRestored?.(`The rollback did not bring the previous version back. ${runtimeNote}`);
     return false;
   }
 }

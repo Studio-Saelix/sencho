@@ -2754,6 +2754,28 @@ describe('ComposeService - deployStack', () => {
     expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
   });
 
+  it.each(['RECOVERY_PROBE_FAILED', 'RECOVERY_UP_FAILED', 'HELD_IMAGE_MISSING'])('says after the original error what a rollback that failed with %s left running', async (code) => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([{
+      Id: 'crashed-c1',
+      State: 'exited',
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+    }]);
+    mockContainerInspect.mockResolvedValue({ State: { ExitCode: 1 } });
+    mockCompensateWithCandidate.mockRejectedValueOnce(
+      Object.assign(new Error('a value from the project'), { code, runtimeNote: 'Containers still run (container ids: c2).' }),
+    );
+
+    const svc = ComposeService.getInstance(1);
+    const result = svc.deployStack('my-stack', undefined, true).then(() => null, (e: Error) => e);
+
+    await vi.runAllTimersAsync();
+    const error = await result;
+    expect(error!.message).toMatch(/^CONTAINER_CRASHED[^]* The rollback did not bring the previous version back\. Containers still run \(container ids: c2\)\.$/);
+    expect(error!.message).not.toContain('a value from the project');
+    expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
+  });
+
   it('keeps the original error and says why when the Docker endpoint guard refused the rollback', async () => {
     const { DockerEndpointProtectedError } = await import('../helpers/dockerEndpointError');
     setupAutoCloseSpawn();

@@ -541,6 +541,7 @@ describe('StackUpdateRecoveryService', () => {
 
         await expect(outcome).resolves.toEqual({
           rolledBack: false, failureClass: 'post_mutation', reason: expect.stringMatching(/from another folder.* could not be started again\.$/),
+          runtimeNote: 'Some containers could not be started again.',
         });
         expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
         expect(failed).toHaveBeenCalledWith('post_mutation');
@@ -594,7 +595,7 @@ describe('StackUpdateRecoveryService', () => {
     });
   });
 
-  it('throws HELD_IMAGE_MISSING when compensation compose-up cannot find the hold tag', async () => {
+  it('throws HELD_IMAGE_MISSING when compensation compose-up cannot find the hold tag, and says what another failed start left', async () => {
     const servicesJson = JSON.stringify([{
       serviceName: 'web',
       scale: 1,
@@ -639,6 +640,15 @@ describe('StackUpdateRecoveryService', () => {
       ),
     ).rejects.toMatchObject({ code: 'HELD_IMAGE_MISSING', message: 'Held recovery image is missing' });
     expect(update).toHaveBeenCalledWith('gen-missing-hold', expect.objectContaining({ status: 'recovery_required' }));
+
+    // The error of the start can quote a value from the project, so only Sencho's own words go with it.
+    const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack').mockResolvedValue('Containers still run.');
+    const failed = await StackUpdateRecoveryService.getInstance()
+      .compensateWithCandidate('gen-missing-hold', async () => { throw new Error('port 80 is taken'); })
+      .catch((error: unknown) => error);
+    expect(failed).toMatchObject({ code: 'RECOVERY_UP_FAILED', runtimeNote: 'Containers still run.', failureClass: 'post_mutation' });
+    expect((failed as Error).message).not.toContain('port 80');
+    putBack.mockRestore();
   });
 
   it('fails closed when content_path is set but generation dir is missing', async () => {

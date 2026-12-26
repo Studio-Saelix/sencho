@@ -364,7 +364,8 @@ function opaqueRollbackTag(generationId: string, serviceName: string): string {
 export type CompensationOutcome =
   /** `notRestored` says what the previous version had and lacks now (services its files do not define, or its volumes), and what still runs beside it. */
   | { rolledBack: true; notRestored?: string }
-  | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string };
+  /** `runtimeNote` is the part of `reason` about the containers: what the undo did or could not do, and what still runs. */
+  | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string; runtimeNote?: string };
 
 /**
  * What asks for a restore, which decides what it may leave undone.
@@ -1881,11 +1882,11 @@ export class StackUpdateRecoveryService {
       if (isHeldRecoveryImageMissing(error)) {
         throw Object.assign(
           new Error(withRuntimeNote('Held recovery image is missing', runtimeNote)),
-          { code: 'HELD_IMAGE_MISSING', failureClass },
+          { code: 'HELD_IMAGE_MISSING', failureClass, ...(runtimeNote ? { runtimeNote } : {}) },
         );
       }
       const reason = getErrorMessage(error, '');
-      return { rolledBack: false, failureClass, ...(reason ? { reason } : {}) };
+      return { rolledBack: false, failureClass, ...(reason ? { reason } : {}), ...(runtimeNote ? { runtimeNote } : {}) };
     }
   }
 
@@ -1927,7 +1928,8 @@ export class StackUpdateRecoveryService {
    * stack running beside it, throws `SERVICES_NOT_RESTORED` for the same reason,
    * with the rest of the previous version running. One that left
    * the previous version running under its earlier project name throws
-   * `PREVIOUS_VERSION_RUNS`.
+   * `PREVIOUS_VERSION_RUNS`. One whose start failed throws `RECOVERY_UP_FAILED` when
+   * there is something to say about the containers, as `runtimeNote`.
    */
   public async compensateWithCandidate(
     generationId: string,
@@ -1945,6 +1947,10 @@ export class StackUpdateRecoveryService {
         new Error(others.length > 0 ? noneUnderThisName(others, !outcome.notRestored) : NO_PREVIOUS_VERSION),
         { code: 'NO_PREVIOUS_VERSION' },
       );
+    }
+    if (!outcome.rolledBack && outcome.runtimeNote) {
+      const { runtimeNote, failureClass } = outcome;
+      throw Object.assign(new Error('The previous version could not be started'), { code: 'RECOVERY_UP_FAILED', runtimeNote, failureClass });
     }
     if (outcome.rolledBack && outcome.notRestored) {
       throw Object.assign(new Error(outcome.notRestored), { code: 'SERVICES_NOT_RESTORED' });
