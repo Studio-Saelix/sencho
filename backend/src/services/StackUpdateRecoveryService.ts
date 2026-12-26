@@ -69,6 +69,7 @@ import {
   earlierVersionLeftRunning,
   earlierVersionRefusal,
   findEarlierVersion,
+  isSetAside,
   recordDeployedProject,
   removeRenamedVersion,
   projectsAtCapture,
@@ -678,10 +679,10 @@ export class StackUpdateRecoveryService {
     let overridePath: string | null = null;
 
     try {
-      const inProject = await docker.listContainers({
+      const inProject = (await docker.listContainers({
         all: true,
         filters: { label: [`com.docker.compose.project=${project}`] },
-      });
+      })).filter((info) => !isSetAside({ name: info.Names?.[0] ?? '', live: info.State !== 'exited' && info.State !== 'created' }));
       // Nothing runs under the name the files select: a stack whose name was
       // just changed still runs the previous one. A capture that cannot look for
       // it fails, because it would record that nothing was running.
@@ -928,9 +929,10 @@ export class StackUpdateRecoveryService {
     }
   }
 
-  /** The stack's own containers under every project name. */
+  /** The stack's own containers under every project name, without those a rollback kept. */
   private async listOwnContainers(nodeId: number, stackName: string): Promise<ProjectMember[]> {
-    return (await DockerController.getInstance(nodeId).listProjectMembers(stackName)).filter((member) => member.own);
+    return (await DockerController.getInstance(nodeId).listProjectMembers(stackName))
+      .filter((member) => member.own && !isSetAside(member));
   }
 
   /** `listOwnContainers`, or null when they could not be listed. */
@@ -1763,6 +1765,7 @@ export class StackUpdateRecoveryService {
         // files while recovered containers stay running.
         throw Object.assign(new Error('Recovery health probe failed'), { code: 'RECOVERY_PROBE_FAILED' });
       }
+      await replaced.notePassedCheck();
 
       if (restoredManifest) {
         if (generationContentPath) {
@@ -1789,13 +1792,14 @@ export class StackUpdateRecoveryService {
         is_current: 1,
         artifact_expires_at: null,
       });
-      await replaced.remove();
+      // A failed run's own version is not one to keep.
+      const kept = cause === 'failed_run' ? await replaced.remove() : await replaced.removeUnlessRestarting();
       const reservation = gitopsRecovery?.succeeded(
         restoredManifest ?? null,
         composeResult?.mutatedByCompose ? 'bound' : 'unbound',
       ) ?? null;
       this.armReservedRecoveryRun(reservation, row);
-      notRestored = [notRestored, await replaced.leftRunningNote(cause === 'manual')].filter(Boolean).join(' ');
+      notRestored = [notRestored, kept, await replaced.leftRunningNote(cause === 'manual')].filter(Boolean).join(' ');
       return { rolledBack: true, ...(notRestored ? { notRestored } : {}) };
     } catch (error) {
       const code = (error as { code?: string }).code;

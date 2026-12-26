@@ -659,6 +659,33 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
   });
 });
 
+describe('a rollback whose previous version restarts after the check', () => {
+  it.each([
+    ['manual', { rolledBack: true, notRestored: 'Kept.' }],
+    ['rollout', { rolledBack: true, notRestored: 'Kept.' }],
+    // The version it replaces is the one that failed, so it is not kept.
+    ['failed_run', true],
+  ] as const)('is a success for a %s restore', async (cause, outcome) => {
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    const noted = vi.spyOn(ReplacedProject.prototype, 'notePassedCheck');
+    const removed = vi.spyOn(ReplacedProject.prototype, 'remove');
+    const kept = vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockResolvedValue('Kept.');
+    try {
+      local.set(HOLD_WEB, PASSING);
+      insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
+      const up = async () => ({ mutatedByCompose: true as const });
+      expect(await (cause === 'failed_run'
+        ? m.recovery.compensateWithCandidate(GEN, up)
+        : m.recovery.compensateWithCandidateOutcome(GEN, up, undefined, cause))).toEqual(outcome);
+      expect(noted).toHaveBeenCalledOnce();
+      expect(kept).toHaveBeenCalledTimes(cause === 'failed_run' ? 0 : 1);
+      expect(removed).toHaveBeenCalledTimes(cause === 'failed_run' ? 1 : 0);
+    } finally {
+      for (const spy of [noted, removed, kept]) spy.mockRestore();
+    }
+  });
+});
+
 describe('a rollback to files that do not define a service that ran', () => {
   const ran = () => service('worker', [replica(PASSING, HOLD_WEB)]);
   const added = () => service('site', []);

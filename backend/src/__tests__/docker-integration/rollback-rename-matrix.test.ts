@@ -6,7 +6,8 @@
  * 1. A deploy or rollback stops or removes a container only when it belongs to
  *    the project it runs, when the deploy replaces leftovers named after the
  *    stack, or when a rollback replaces the project that Sencho deployed last
- *    and that had no containers when the recovery point was taken.
+ *    and that had no containers when the recovery point was taken. It only stops
+ *    them when a container of the restored version restarted after the check.
  * 2. An answer reports a complete rollback only when every service of the
  *    previous version runs again with the volume it had, and it lists every
  *    other container of the stack that still runs.
@@ -17,7 +18,7 @@
  * The expected state is worked out from the steps alone, not from what Sencho
  * recorded. Skipped when Docker is unavailable.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFile, execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
@@ -57,7 +58,8 @@ type Version = 'v1' | 'v2' | 'crash';
 type Name = 'a' | 'b' | 'c' | 'hand' | null;
 /** What the stack has besides a web service with a volume and a database. */
 type Extra = 'fixed name' | 'restart policy' | 'port and restart' | 'database that starts late'
-  | 'fixed name and slow stop' | 'app in the network of another' | 'build of its own';
+  | 'fixed name and slow stop' | 'app in the network of another' | 'build of its own'
+  | 'fixed name and crash loop' | 'port and crash loop' | 'database that starts late, after the check';
 type Step =
   | { save: Name; version: Version }
   | { commit: Name; version: Version; deploy: boolean }
@@ -69,7 +71,7 @@ type Step =
   | { stop: Name }
   /** By hand, and only the container of the web service. */
   | { removeWeb: Name }
-  /** Makes the web service crash, or unhealthy with a restart policy, at its next start under this name. */
+  /** Makes the web service crash, or unhealthy with a restart policy, at its next start under this name. With a crash loop it crashes after a while, each time. */
   | { damage: Name }
   | { repair: Name }
   /** As if a version of Sencho that kept no record had made every deploy so far. */
@@ -132,6 +134,19 @@ function specialSequences(): Sequence[] {
     { git: false, extra: 'database that starts late', steps: [save('a', 'v1'), DEPLOY, save('a', 'crash'), DEPLOY] },
     { git: true, extra: 'app in the network of another', steps: [commit('a', 'v1', true), commit('b', 'v2', true), ...again] },
     { git: true, extra: 'fixed name and slow stop', steps: [commit('a', 'v1', true), commit('b', 'v2', true), save('a', 'v1'), ROLLBACK] },
+    { git: true, extra: 'database that starts late, after the check', steps: [commit('a', 'v1', true), commit('b', 'v2', true), ROLLBACK] },
+    {
+      git: true,
+      extra: 'port and crash loop',
+      steps: [commit(null, 'v1', true), commit('b', 'v2', true), { damage: null }, ROLLBACK, { repair: null }, commit('b', 'v1', true), ROLLBACK],
+    },
+    {
+      git: true,
+      extra: 'fixed name and crash loop',
+      steps: [
+        commit('a', 'v1', true), commit('b', 'v2', true), { damage: 'a' }, ROLLBACK, { repair: 'a' }, UPDATE, ROLLBACK, commit('b', 'v1', true), ROLLBACK,
+      ],
+    },
     { git: false, steps: [save('a', 'v1'), DEPLOY, DEPLOY, HAND, ...again] },
     { git: false, steps: [save('a', 'v1'), DEPLOY, HAND, { damage: 'a' }, save('a', 'crash'), DEPLOY] },
     { git: true, extra: 'restart policy', steps: [...a, ...again] },
@@ -218,6 +233,11 @@ const NEEDS_DATABASE = '["sh", "-c", "nc -z -w1 db 5432 || exit 1; exec sleep 36
 /** Docker kills it only after the grace period. */
 const SLOW_STOP_SECONDS = 8;
 const IGNORES_STOP = '["sh", "-c", "trap : TERM; while :; do sleep 1; done"]';
+/** Up at the check three seconds after the start, and restarted at the look five seconds later. */
+const CRASHES_LATE = '{ sleep 6; exit 1; }';
+const LOOPS = `["sh", "-c", "test -f /data/bad && ${CRASHES_LATE}; exec sleep 3600"]`;
+const NEEDS_LATER_DATABASE = `["sh", "-c", "nc -z -w1 db 5432 || ${CRASHES_LATE}; exec sleep 3600"]`;
+const LATER_DATABASE = '["sh", "-c", "sleep 4; exec nc -lk -p 5432 -e true"]';
 const LATE_DATABASE = '["sh", "-c", "sleep 0.8; exec nc -lk -p 5432 -e true"]';
 
 describe.skipIf(!hasDocker)('a rollback around a change of the Compose project name', () => {
@@ -260,6 +280,8 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     private version: Version = 'v1';
     private readonly deployed: string[] = [];
     private readonly damaged = new Set<string>();
+    /** Ids of the stopped containers that a rollback kept. */
+    private kept = new Set<string>();
     private label: number | null = null;
     /** Taken from the steps when a recovery point is captured. */
     private point: RecoveryPoint | null = null;
@@ -274,6 +296,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       return path.join(process.env.COMPOSE_DIR!, this.name);
     }
 
+    private get loops(): boolean {
+      return this.extra?.endsWith('crash loop') ?? false;
+    }
+
     private get fixedName(): boolean {
       return this.extra?.startsWith('fixed name') ?? false;
     }
@@ -281,6 +307,8 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     private command(service: string, runs: Version): string[] {
       if (this.extra === 'fixed name and slow stop' && service !== 'web') return [`    command: ${IGNORES_STOP}`];
       if (this.extra === 'database that starts late' && runs !== 'crash') return [`    command: ${service === 'web' ? NEEDS_DATABASE : LATE_DATABASE}`];
+      if (this.extra === 'database that starts late, after the check') return [`    command: ${service === 'web' ? NEEDS_LATER_DATABASE : LATER_DATABASE}`];
+      if (service === 'web' && this.loops) return [`    command: ${LOOPS}`];
       if (service === 'web' && this.extra?.includes('restart')) return [];
       return this.git ? [`    command: ${runs === 'crash' ? '["false"]' : STARTS}`] : [];
     }
@@ -302,6 +330,9 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         'fixed name and slow stop': [`    container_name: ${this.name}-web`, '    depends_on: [queue]'],
         // With a restart policy, a version that crashes at once can pass for one that runs.
         'database that starts late': version === 'crash' ? [] : ['    restart: unless-stopped'],
+        'database that starts late, after the check': ['    restart: unless-stopped'],
+        'fixed name and crash loop': [`    container_name: ${this.name}-web`, '    restart: unless-stopped'],
+        'port and crash loop': [`    ports: ["${this.port}:80"]`, '    restart: unless-stopped'],
         'app in the network of another': [],
         'build of its own': [],
       };
@@ -348,12 +379,18 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
 
     /** Put a value into every volume that has none, so each project's data can be told apart. */
     private async mark(): Promise<void> {
+      if (this.extra === 'database that starts late, after the check') {
+        const { id } = (await this.containers()).find((c) => c.running && c.project === this.project(this.files) && c.service === 'web')!;
+        const settled = async () => await docker('inspect', '--format', '{{.State.Status}} {{.RestartCount}}', id) === 'running 1';
+        await vi.waitFor(async () => expect(await settled()).toBe(true), { timeout: 30_000, interval: 500 });
+      }
       for (const { id, project, data } of await this.containers()) {
         if (data === 'empty') await docker('exec', id, 'sh', '-c', `echo ${project} > /data/marker`);
       }
     }
 
-    private capture(before: Container[]): void {
+    private capture(all: Container[]): void {
+      const before = all.filter((c) => !this.kept.has(c.id));
       const target = this.project(this.files);
       const running = before.filter((c) => c.running);
       const names = before.some((c) => c.project === target)
@@ -381,7 +418,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
         const now = after.find((c) => c.running && c.project === project && c.service === service);
         expect(now?.image, `${service} is not back: ${answer}`).toBe(image);
         // After a crash the database can be up again before the web service starts.
-        if (this.extra === 'database that starts late' && this.version !== 'crash' && service === 'web') {
+        if (this.extra?.startsWith('database that starts late') && this.version !== 'crash' && service === 'web') {
           expect(Number(await docker('inspect', '--format', '{{.RestartCount}}', now!.id)), 'it never had to restart').toBeGreaterThan(0);
         }
         if (!otherVolumes) expect(now?.data, `${service} has other data: ${answer}`).toBe(data);
@@ -406,7 +443,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const after = await this.containers();
       const answer = JSON.stringify(body);
       this.remember(project);
-      const nameless = !before.some((c) => c.project === project);
+      const nameless = !before.some((c) => c.project === project && !this.kept.has(c.id));
+      // What a rollback kept of this project makes way, so nothing runs under the name it was set aside with.
+      expect(after.filter((c) => c.project === project && this.kept.has(c.id)), answer).toEqual([]);
+      if (this.fixedName && body.deployed) expect(await docker('inspect', '--format', '{{.State.Running}}', `${this.name}-web`)).toBe('true');
       this.expectKept(before, after, (c) => c.project === project || (nameless && (c.project === this.name || (this.fixedName && c.service === 'web'))), answer);
       if (this.extra === 'database that starts late' && this.version === 'crash') expect(body.rolledBack, answer).toBe(true);
       if (body.rolledBack === true) await this.expectComplete(after, project, answer);
@@ -424,6 +464,11 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       return recorded && current !== target && current === this.deployed.at(-1) && !projects.has(current);
     }
 
+    /** Whether a rollback only stops that project, because the restored web service restarts after the check. */
+    private get keeps(): boolean {
+      return this.replaces && (this.extra === 'database that starts late, after the check' || (this.loops && this.damaged.has(this.point!.target)));
+    }
+
     /** The only reasons for a refusal: nothing to go back to, the version still runs, or no record of what may be replaced. */
     private mustRefuse(before: Container[]): boolean {
       const { target, previous, recorded } = this.point!;
@@ -439,9 +484,9 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const { target } = this.point!;
       const current = this.project(this.files);
       const inTheWay = before.filter((c) => c.service === 'web' && c.project !== target && !(this.replaces && c.project === current));
-      return this.damaged.has(target)
+      return (this.damaged.has(target) && !this.loops)
         || (this.extra === 'port and restart' && inTheWay.some((c) => c.running))
-        || (this.fixedName && inTheWay.length > 0);
+        || (this.fixedName && inTheWay.some((c) => !this.kept.has(c.id)));
     }
 
     private get nameOnDisk(): string {
@@ -475,7 +520,15 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       }
       expect(this.nameOnDisk).toBe(target);
       this.expectKept(before, after, (c) => c.project === target || (this.replaces && c.project === current), answer);
-      if (this.replaces) expect(after.filter((c) => c.project === current), answer).toEqual([]);
+      expect(answer.includes('Sencho kept the stopped containers'), answer).toBe(this.keeps);
+      if (this.keeps) {
+        const of = (list: Container[]) => list.filter((c) => c.project === current).map((c) => c.id).sort();
+        expect(of(after), answer).toEqual(of(before));
+        expect(after.filter((c) => c.project === current && (c.running || !answer.includes(c.id.slice(0, 12)))), answer).toEqual([]);
+        this.kept = new Set(of(after));
+      } else if (this.replaces) {
+        expect(after.filter((c) => c.project === current), answer).toEqual([]);
+      }
       this.expectListed(others, answer);
       if (others.length > 0) expect(res.body.notRestored, answer).toContain('still run');
       await this.expectComplete(after, target, answer);
@@ -531,6 +584,10 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       await docker('run', '--rm', '-v', `${project}_data:/data`, V1, ...(damaged ? ['touch', '/data/bad'] : ['rm', '/data/bad']));
       if (damaged) this.damaged.add(project);
       else this.damaged.delete(project);
+      if (!damaged && this.loops) {
+        const web = (await this.containers()).filter((c) => c.project === project && c.service === 'web').map((c) => c.id);
+        await docker('restart', '-t', '1', ...web);
+      }
     }
 
     private async applyCommit(step: { commit: Name; version: Version; deploy: boolean }): Promise<void> {

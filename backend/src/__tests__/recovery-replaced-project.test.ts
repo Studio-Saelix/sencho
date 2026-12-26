@@ -12,6 +12,7 @@ const docker = {
   stopContainer: vi.fn(),
   startContainer: vi.fn(),
   removeContainers: vi.fn(),
+  getContainerRestartCount: vi.fn(),
 };
 vi.mock('../services/DockerController', () => ({ default: { getInstance: () => docker } }));
 vi.mock('../services/ComposeService', () => ({
@@ -22,6 +23,7 @@ vi.mock('../services/recoveryEarlierProject', () => ({
   replacementVerdict: () => deployed.verdict,
   lastDeployedProject: () => deployed.last,
   projectFingerprint: (_stack: string, project: string) => project,
+  setAsideName: (name: string, suffix: string) => `${name}-replaced-${suffix}`,
   restoreLastDeployedProject: (_node: number, _stack: string, project: string) => { deployed.restored.push(project); },
 }));
 
@@ -110,6 +112,80 @@ describe('ReplacedProject', () => {
     expect(docker.stopContainer).not.toHaveBeenCalled();
   });
 
+  describe('when the previous version passed the check', () => {
+    const KEPT = 'Sencho kept the stopped containers of the replaced version, because ';
+    const RESTARTED = 'a container of the previous version restarted or stopped shortly after the start';
+    const UNCHECKED = 'it could not check whether the previous version keeps running';
+    const restored = [member('old-1', 'one'), member('old-db', 'one', { service: 'db' })];
+    const current = [member('new-1', 'two', { name: 'fixed', fixedName: true }), member('new-db', 'two', { service: 'db', name: 'two-db-1' })];
+
+    /** `after` changes what Docker answers once the check has passed. */
+    async function secondLook(after: () => void): Promise<{ project: ReplacedProject; answer: string | null }> {
+      vi.useFakeTimers();
+      try {
+        docker.listProjectMembers.mockResolvedValue([...restored, ...current]);
+        docker.getContainerRestartCount.mockResolvedValue(2);
+        const project = replaced('two');
+        await project.stepAside('one');
+        await project.notePassedCheck();
+        after();
+        const looked = project.removeUnlessRestarting();
+        await vi.advanceTimersByTimeAsync(5_000);
+        return { project, answer: await looked };
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    it('removes the replaced version when nothing restarted since, whatever restarted before', async () => {
+      expect((await secondLook(() => undefined)).answer).toBeNull();
+      expect(docker.removeContainers.mock.calls).toEqual([[['new-1', 'new-db']]]);
+    });
+
+    it.each([
+      ['a container restarted', RESTARTED, () => docker.getContainerRestartCount.mockImplementation(async (id: string) => (id === 'old-1' ? 3 : 2))],
+      ['a container stopped', RESTARTED, () => docker.listProjectMembers.mockResolvedValue([restored[0], { ...restored[1], live: false }])],
+      ['Docker does not answer', UNCHECKED, () => docker.listProjectMembers.mockRejectedValue(new Error('no answer'))],
+      ['a container cannot be read', UNCHECKED, () => docker.getContainerRestartCount.mockRejectedValue(new Error('no answer'))],
+    ])('keeps it, stopped and set aside, when %s', async (_what, why, after) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { project, answer } = await secondLook(after);
+      expect(answer).toBe(`${KEPT}${why} (kept container ids: new-1, new-db). If the previous version does not work, `
+        + 'deploy the replaced version again. If it works, remove the kept containers on the host.');
+      expect(docker.removeContainers).not.toHaveBeenCalled();
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      expect(docker.renameContainer.mock.calls).toEqual([['new-1', 'fixed-replaced-abc123'], ['new-db', 'two-db-1-replaced-abc123']]);
+      expect(incompleteRollbackNote(answer!)).toBe(`The rollback is incomplete. ${KEPT}${why}.`);
+      expect(project.changedContainers).toBe(true);
+    });
+
+    it('keeps it when the first check could not be noted', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      docker.listProjectMembers.mockResolvedValueOnce(current).mockRejectedValueOnce(new Error('no answer'));
+      const project = replaced('two');
+      await project.stepAside('one');
+      await project.notePassedCheck();
+      docker.listProjectMembers.mockResolvedValue([...restored, ...current]);
+      vi.useFakeTimers();
+      try {
+        const looked = project.removeUnlessRestarting();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await looked).toContain(UNCHECKED);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(docker.removeContainers).not.toHaveBeenCalled();
+    });
+
+    it('does not wait when no container was replaced', async () => {
+      const project = replaced('app');
+      await project.stepAside('app');
+      await project.notePassedCheck();
+      expect(await project.removeUnlessRestarting()).toBeNull();
+      expect(docker.listProjectMembers).not.toHaveBeenCalled();
+    });
+  });
+
   it('says in a stored note that containers were left running', () => {
     expect(incompleteRollbackNote(`${LEFT_RUNNING} (container ids: kept-1).`))
       .toBe('The rollback is incomplete. Containers from this stack\'s folder still run under another project name.');
@@ -149,7 +225,9 @@ describe('ReplacedProject', () => {
 
     docker.listProjectMembers.mockResolvedValueOnce([member('old-1', 'one'), member('new-1', 'two')])
       .mockResolvedValue([member('new-1', 'two')]);
-    expect(await project.putBack()).toBe('The containers that the rollback had stopped were started again.');
+    expect(await project.putBack()).toBe(
+      'The containers that the rollback had stopped were started again. Sencho did not check that they keep running.',
+    );
     expect(docker.removeContainers).toHaveBeenCalledWith(['old-1']);
     expect(docker.renameContainer).toHaveBeenLastCalledWith('new-1', 'two-fixed');
     expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1']);

@@ -36,6 +36,30 @@ beforeEach(() => {
   docker.getLegacyOrphanContainersByStack.mockResolvedValue([]);
 });
 
+describe('removeSetAside', () => {
+  const aside = (id: string, project: string, over: Partial<ProjectMember> = {}) =>
+    member(id, project, { name: earlier.setAsideName(`${project}-web-1`, 'abcdef012345'), live: false, ...over });
+
+  it('removes only the stopped containers a rollback kept of the project that is deployed', async () => {
+    docker.removeContainers.mockResolvedValue([]);
+    docker.listProjectMembers.mockResolvedValue([
+      aside('kept', 'two'), aside('other', 'one'), aside('started again', 'two', { live: true }), aside('foreign', 'two', { own: false }),
+      member('stopped', 'two', { live: false }), member('named alike', 'two', { name: 'web-replaced-by-hand', live: false }),
+    ]);
+    await earlier.removeSetAside(1, 'app', 'two');
+    expect(docker.removeContainers.mock.calls).toEqual([[['kept']]]);
+  });
+
+  it('lets the deploy go on, without the project name in the log, when that fails', async () => {
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    docker.listProjectMembers.mockResolvedValue([aside('kept', 'secretname')]);
+    docker.removeContainers.mockResolvedValue([{ id: 'kept', success: false, error: 'secretname-web-1 is busy' }]);
+    await expect(earlier.removeSetAside(1, 'app', 'secretname')).resolves.toBeUndefined();
+    expect(JSON.stringify(logged.mock.calls)).toContain('1 of 1 could not be removed');
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('secretname');
+  });
+});
+
 describe('findEarlierVersion', () => {
   it('ignores a project that Sencho did not deploy the stack under', async () => {
     docker.listProjectMembers.mockResolvedValue([member('s1', 'staging')]);

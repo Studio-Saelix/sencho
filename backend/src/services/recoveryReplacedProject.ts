@@ -5,7 +5,8 @@
  * Compose only replaces containers of the project it runs, so an `up` of the
  * previous version under its own name leaves the renamed version running beside
  * it. This stops the renamed version just before that `up`, removes it once the
- * previous version is proven to run, and starts it again when it is not.
+ * previous version is proven to run, and starts it again when it is not. It
+ * stays stopped when the previous version passed the check but then restarted.
  *
  * The files on disk do not prove which project that version is: a save or an
  * applied commit can name one that still runs an earlier version, or a copy
@@ -24,7 +25,7 @@
  */
 import { ComposeProjectClaimError } from './ComposeService';
 import DockerController, { type ProjectMember } from './DockerController';
-import { lastDeployedProject, projectFingerprint, replacementVerdict, restoreLastDeployedProject } from './recoveryEarlierProject';
+import { lastDeployedProject, projectFingerprint, replacementVerdict, restoreLastDeployedProject, setAsideName } from './recoveryEarlierProject';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 
@@ -52,6 +53,15 @@ const slotOf = ({ service, number }: ProjectMember): string => `${service}/${num
  */
 const ENGINE_SETTLE_MS = 2_000;
 
+/**
+ * The check after a start looks once, and a version that crashes in a loop can be
+ * up at that moment. Longer than most loops take to come round again.
+ */
+const SECOND_LOOK_MS = 5_000;
+
+/** The start of what is said when the replaced version is not removed. A stored note repeats it (`helpers/rollbackNote`). */
+export const KEPT_REPLACED = 'Sencho kept the stopped containers of the replaced version, because ';
+
 /** The start of `leftRunningNote`. */
 export const LEFT_RUNNING =
   'Containers from this stack\'s folder still run under another project name, and Sencho left them alone';
@@ -69,6 +79,8 @@ export class ReplacedProject {
   /** Fingerprint of the project Sencho deployed last before this rollback. */
   private lastDeployed: string | undefined;
   private stoppedAny = false;
+  /** Restart counts of the restored containers at the check after the start, by id; null when they could not be read. */
+  private restartsAtCheck: Map<string, number> | null = null;
 
   /** `current` is the project the current files select, or null when it could not be read. */
   constructor(
@@ -106,8 +118,7 @@ export class ReplacedProject {
       try {
         // A fixed `container_name` would block the previous version from taking it.
         if (member.name && member.fixedName) {
-          await this.docker.renameContainer(member.id, `${member.name}-replaced-${this.suffix}`);
-          member.renamed = true;
+          await this.giveSetAsideName(member);
         }
         if (member.live) await this.docker.stopContainer(member.id, { endpointGuard: 'batch-checked' });
       } catch (error) {
@@ -116,6 +127,11 @@ export class ReplacedProject {
     }));
     const failed = stops.find((stop) => stop.status === 'rejected');
     if (failed) throw failed.reason;
+  }
+
+  private async giveSetAsideName(member: ProjectMember & { renamed: boolean }): Promise<void> {
+    await this.docker.renameContainer(member.id, setAsideName(member.name, this.suffix));
+    member.renamed = true;
   }
 
   /** The containers this rollback replaces; none when they are left alone. Throws when it must not go ahead. */
@@ -158,7 +174,59 @@ export class ReplacedProject {
     return own;
   }
 
-  /** The previous version runs: remove the containers it replaced. Volumes are kept. */
+  /** Call when the check after the start has passed, for `remove` to compare with. */
+  public async notePassedCheck(): Promise<void> {
+    if (this.aside.length > 0) this.restartsAtCheck = await this.restartCounts();
+  }
+
+  /** The running restored containers and how often each has restarted, or null when that could not be read. */
+  private async restartCounts(): Promise<Map<string, number> | null> {
+    try {
+      const running = (await this.docker.listProjectMembers(this.stackName))
+        .filter((member) => member.own && member.live && member.project === this.target);
+      return new Map(await Promise.all(running.map(
+        async ({ id }) => [id, await this.docker.getContainerRestartCount(id)] as const,
+      )));
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not check whether the restored containers of "%s" keep running: %s',
+        sanitizeForLog(this.stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return null;
+    }
+  }
+
+  /**
+   * The previous version runs: remove the containers it replaced. Volumes are kept.
+   * They stay, stopped, when a restored container restarted or stopped after the
+   * check: the version that worked may then be the replaced one. Answers that.
+   */
+  public async removeUnlessRestarting(): Promise<string | null> {
+    if (this.aside.length === 0) return null;
+    await new Promise((resolve) => { setTimeout(resolve, SECOND_LOOK_MS); });
+    const now = await this.restartCounts();
+    const known = this.restartsAtCheck && now;
+    if (known && [...this.restartsAtCheck!].every(([id, restarts]) => now.get(id) === restarts)) {
+      await this.remove();
+      return null;
+    }
+    // The name tells a later deploy that these are not containers of a running version.
+    for (const member of this.aside.filter(({ renamed }) => !renamed)) {
+      try {
+        await this.giveSetAsideName(member);
+      } catch (error) {
+        this.report(withoutNames('rename', member, error));
+      }
+    }
+    const why = known
+      ? 'a container of the previous version restarted or stopped shortly after the start'
+      : 'it could not check whether the previous version keeps running';
+    return `${KEPT_REPLACED}${why} (kept container ids: ${shortIds(this.aside)}). `
+      + 'If the previous version does not work, deploy the replaced version again. If it works, remove the kept containers on the host.';
+  }
+
+  /** Remove the replaced containers without a second look. */
   public async remove(): Promise<void> {
     if (this.aside.length === 0) return;
     const results = await this.docker.removeContainers(this.aside.map((member) => member.id));
@@ -239,7 +307,7 @@ export class ReplacedProject {
     if (down.length > 0) {
       notes.push(`Some containers that the rollback had stopped could not be started again (container ids: ${shortIds(down)}).`);
     } else if (stopped.length > 0) {
-      notes.push('The containers that the rollback had stopped were started again.');
+      notes.push('The containers that the rollback had stopped were started again. Sencho did not check that they keep running.');
     }
     // The restored project is the other one again, so what ran there before counts too.
     const named = new Set([...this.aside, ...undone.stayed].map((member) => member.id));
@@ -321,7 +389,7 @@ export class ReplacedProject {
 
   private report(error: unknown): void {
     console.error(
-      '[StackUpdateRecovery] Could not fully undo a failed rollback of "%s": %s',
+      '[StackUpdateRecovery] A container step in the rollback of "%s" failed: %s',
       sanitizeForLog(this.stackName),
       sanitizeForLog(getErrorMessage(error, 'unknown')),
     );

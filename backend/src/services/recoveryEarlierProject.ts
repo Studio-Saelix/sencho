@@ -72,6 +72,39 @@ export function restoreLastDeployedProject(nodeId: number, stackName: string, fi
   }
 }
 
+/** The name of a container that a rollback stopped to replace it; `suffix` is 12 hex digits. */
+export const setAsideName = (name: string, suffix: string): string => `${name}-replaced-${suffix}`;
+
+/**
+ * Whether a rollback stopped this container and then kept it. It is a spare
+ * copy: a capture does not count it, and a deploy of its project removes it.
+ * One that somebody started again is a container like any other.
+ */
+export const isSetAside = ({ name, live }: Pick<ProjectMember, 'name' | 'live'>): boolean =>
+  !live && /-replaced-[0-9a-f]{12}$/.test(name);
+
+/**
+ * Remove what a rollback kept of `project`, just before it is deployed again.
+ * Compose would start those containers under the name they were set aside with,
+ * and take the project for one that is already there. Volumes are kept.
+ */
+export async function removeSetAside(nodeId: number, stackName: string, project: string): Promise<void> {
+  try {
+    const docker = DockerController.getInstance(nodeId);
+    const kept = (await docker.listProjectMembers(stackName))
+      .filter((member) => member.own && member.project === normalizeComposeProjectName(project) && isSetAside(member));
+    if (kept.length === 0) return;
+    const left = (await docker.removeContainers(kept.map((member) => member.id))).filter((result) => !result.success);
+    if (left.length > 0) throw new Error(`${left.length} of ${kept.length} could not be removed`);
+  } catch (error) {
+    console.warn(
+      '[StackUpdateRecovery] Could not remove the containers a rollback of %s had kept: %s',
+      sanitizeForLog(stackName),
+      sanitizeForLog(getErrorMessage(error, 'unknown')),
+    );
+  }
+}
+
 /** The projects that have containers of this stack, for the recovery point to keep. */
 export function projectsAtCapture(stackName: string, own: readonly ProjectMember[]): string {
   return JSON.stringify([...new Set(own.map((member) => member.project))].map((project) => projectFingerprint(stackName, project)));

@@ -51,7 +51,7 @@ import {
   ComposeExpansionRefusal,
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
-import { recordDeployedProject } from './recoveryEarlierProject';
+import { recordDeployedProject, removeSetAside } from './recoveryEarlierProject';
 import { INCOMPLETE_ROLLBACK_CODES } from '../helpers/rollbackNote';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import {
@@ -3137,6 +3137,7 @@ export class ComposeService {
           // as the refusal, before the handoff and before the GitOps record,
           // instead of being logged as a Compose error and read as no orphans.
           let legacyOrphans: Array<{ Id: string }> = [];
+          await removeSetAside(this.nodeId, stackName, project);
           try {
             legacyOrphans = await DockerController.getInstance(this.nodeId)
               .getLegacyOrphanContainersByStack(stackName);
@@ -4334,6 +4335,7 @@ export class ComposeService {
 
       const dockerController = DockerController.getInstance(this.nodeId);
       sendOutput('=== Classifying legacy orphans ===\n');
+      await removeSetAside(this.nodeId, stackName, project);
       const classified = await dockerController.classifyLegacyOrphansForUpdate(stackName);
       if (classified.status === 'classification_failed') {
         await recoverySvc.abandon(candidate.id);

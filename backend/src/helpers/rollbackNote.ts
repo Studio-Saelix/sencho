@@ -84,6 +84,12 @@ const OTHER_VOLUMES = 'The previous version runs under the changed project name,
 /** What a restore says first about containers it left running under another project name. */
 const LEFT_RUNNING = 'Containers from this stack\'s folder still run under another project name';
 
+/** What a restore says when it kept the containers of the version it replaced. */
+const KEPT_REPLACED = 'Sencho kept the stopped containers of the replaced version, because '
+  + 'a container of the previous version restarted or stopped shortly after the start';
+const KEPT_UNCHECKED = 'Sencho kept the stopped containers of the replaced version, because '
+  + 'it could not check whether the previous version keeps running';
+
 /** Text beyond this is not looked at: some 900 images named by digest. */
 const MAX_MESSAGE = 100_000;
 /** What is stored and notified. A longer refusal names fewer images. */
@@ -125,10 +131,10 @@ export function rollbackNote(failure: { code?: unknown; error?: string } | null,
     : 'It may not have started the previous version.'}`;
 }
 
-/** The note for a restore that left services or volumes out, or other containers running; `message` says which. */
+/** The note for a restore that left services or volumes out, or other containers in place; `message` says which. */
 export function incompleteRollbackNote(message: string): string {
   const leftOut = message.length > MAX_REASON ? undefined : message.match(LEFT_OUT)?.[0];
-  const missing = [leftOut, ...[OTHER_VOLUMES, LEFT_RUNNING].filter((known) => message.includes(known))].filter(Boolean);
+  const missing = [leftOut, ...[OTHER_VOLUMES, KEPT_REPLACED, KEPT_UNCHECKED, LEFT_RUNNING].filter((known) => message.includes(known))].filter(Boolean);
   return `${INCOMPLETE_START}. ${missing.join('. ') || 'The previous version is back without one or more services that ran before'}.`;
 }
 
