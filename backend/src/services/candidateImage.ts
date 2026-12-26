@@ -366,19 +366,28 @@ export async function heldImage(nodeId: number, ref: string): Promise<HeldImage 
   }
 }
 
-/** The 32-bit architecture whose image Docker also starts for a 64-bit platform. */
-const RUNS_AS_WELL: ReadonlyMap<string, string> = new Map([['amd64', '386'], ['arm64', 'arm']]);
+/** Where a platform stands among those one processor family runs: a higher one also runs the images of the lower ones. */
+function platformRank(platform: string): { family: string; rank: number } {
+  const [os, architecture, variant] = platform.split('/');
+  const level = Number(variant?.replace(/^v/, '')) || null;
+  switch (architecture) {
+    case '386': return { family: `${os}/x86`, rank: 0 };
+    case 'amd64': return { family: `${os}/x86`, rank: level ?? 1 };
+    case 'arm': return { family: `${os}/arm`, rank: level ?? 7 };
+    case 'arm64': return { family: `${os}/arm`, rank: level ?? 8 };
+    default: return { family: platform, rank: 0 };
+  }
+}
 
 /**
  * The variant Docker starts from `held` for `platform`. A store that holds one
- * variant per tag can have the 32-bit one there, which Docker also starts for a
- * service of the 64-bit platform. The variant asked for is returned otherwise.
+ * variant per tag can have a lower one there, such as 386 for amd64 or arm/v6
+ * for arm/v7, which Docker also starts. The variant asked for is returned otherwise.
  */
 export function startedVariant(held: HeldImage | null, platform: string): string {
   if (!held?.platform || held.severalVariants) return platform;
-  const [os, architecture] = platform.split('/');
-  const [heldOs, heldArchitecture] = held.platform.split('/');
-  return os === heldOs && RUNS_AS_WELL.get(architecture) === heldArchitecture ? held.platform : platform;
+  const [asked, there] = [platformRank(platform), platformRank(held.platform)];
+  return asked.family === there.family && there.rank < asked.rank ? held.platform : platform;
 }
 
 interface LocalManifest {

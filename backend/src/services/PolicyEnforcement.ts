@@ -774,9 +774,9 @@ async function planCandidates(
     const heldHookImages = new Map(await Promise.all(
         [...hookRefs].map(async (ref) => [ref, await heldImage(nodeId, ref)] as const),
     ));
-    // A pull policy that fetches a missing image leaves one alone that the node holds.
+    // A pull policy that fetches a missing image leaves one alone that the node holds, but not a `latest` one.
     const pullFails = (spec: EffectiveServiceSpec): boolean => spec.hookImages?.some((image) => unpullable(image)
-        && !(['missing', 'if_not_present'].includes(normalizedPullPolicy(spec.pullPolicy)) && heldHookImages.get(image))) === true;
+        && !(!isLatestImageTag(image) && ['missing', 'if_not_present'].includes(normalizedPullPolicy(spec.pullPolicy)) && heldHookImages.get(image))) === true;
     const pulledByReference = new Set(registryMode ? [] : services?.filter(pullFails).map((spec) => spec.name));
     const resolveEntry = async (
         ref: string,
@@ -822,7 +822,11 @@ async function planCandidates(
         if (mode === 'installed' && running.length === 0 && jobs.some((job) => job.image === ref)) return [null];
         const named = [...new Set(running.map((service) => service.platform))];
         if (hook) return [...named.filter((platform) => platform !== null), ...(partial && registryMode && !named.includes(null) ? [] : [null])];
-        return named.length > 0 ? named : [platforms.fallback];
+        if (named.length > 0) return named;
+        // Jobs that all name the platform of the node pull that one, whatever the project's default is.
+        const ofRef = jobs.filter((job) => job.image === ref);
+        const ownNode = ofRef.length > 0 && ofRef.every((job) => job.ownPlatform && keyOf(job.platform) === keyOf(null));
+        return [ownNode ? ofRef[0].platform : platforms.fallback];
     };
     const installedEntries = async (
         ref: string,
@@ -928,7 +932,7 @@ async function planCandidates(
             const left = onlyJob && (registryMode || classifyReferenceKind(ref) === 'digest_pinned');
             const resolved = left ? [] : await resolvedEntries(ref);
             const held = onlyJob && !left ? await heldImage(nodeId, ref) : null;
-            const adds = held?.severalVariants === true && keyOf(platforms.fallback) !== keyOf(null) && resolved.every((entry) => entry.kind === 'candidate'
+            const adds = held?.severalVariants === true && keyOf(platformsFor(ref)[0]) !== keyOf(null) && resolved.every((entry) => entry.kind === 'candidate'
                 && [held.id, ...held.digests].some((digest) => digest === entry.resolution.indexDigest || digest === entry.resolution.platformDigest));
             if (left || adds) onlyJobs.add(ref);
             if (adds) referencePulls.push({ ref, pullByReference: true, ...(platforms.fallback ? { platform: platforms.fallback } : {}) });

@@ -23,7 +23,7 @@ vi.mock('../services/DockerController', () => ({
   },
 }));
 
-import { heldImage, holdsVariant, localImageExists } from '../services/candidateImage';
+import { heldImage, holdsVariant, localImageExists, startedVariant } from '../services/candidateImage';
 
 const ARM64 = { os: 'linux', architecture: 'arm64' };
 const AMD64 = { os: 'linux', architecture: 'amd64' };
@@ -88,6 +88,27 @@ describe('localImageExists', () => {
     dockerStub.inspect.mockRejectedValue(new Error('no such image'));
 
     expect(await localImageExists(1, 'alpine:3.20', AMD64)).toBe(false);
+  });
+});
+
+// What `docker create --platform` accepts from the classic image store of Docker 29.
+describe('startedVariant', () => {
+  const ASKED = ['386', 'amd64', 'amd64/v2', 'amd64/v3', 'arm/v5', 'arm/v6', 'arm/v7', 'arm', 'arm64', 'arm64/v8'];
+  it.each([
+    ['386', ['amd64', 'amd64/v2', 'amd64/v3']],
+    ['amd64', ['amd64/v2', 'amd64/v3']],
+    ['amd64/v2', ['amd64/v3']],
+    ['amd64/v3', []],
+    ['arm/v5', ['arm/v6', 'arm/v7', 'arm', 'arm64', 'arm64/v8']],
+    ['arm/v6', ['arm/v7', 'arm', 'arm64', 'arm64/v8']],
+    ['arm', ['arm64', 'arm64/v8']],
+    ['arm64', []],
+    ['s390x', []],
+  ])('is a held %s image for the higher platforms of its family', (there, higher) => {
+    const held = { id: null, platform: `linux/${there}`, digests: [], severalVariants: false };
+    expect(ASKED.filter((asked) => startedVariant(held, `linux/${asked}`) !== `linux/${asked}`).sort()).toEqual([...higher].sort());
+    expect(ASKED.every((asked) => startedVariant({ ...held, severalVariants: true }, `linux/${asked}`) === `linux/${asked}`)).toBe(true);
+    expect(startedVariant(held, 'windows/amd64')).toBe('windows/amd64');
   });
 });
 

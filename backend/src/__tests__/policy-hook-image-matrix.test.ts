@@ -951,6 +951,18 @@ it.each([['missing', undefined], ['never', undefined], ['always', undefined], ['
   },
 );
 
+it.each([true, false])('pulls the platform of the node in a deploy when the job names it and the project has another default (keeps variants: %s)', async (keeps) => {
+  for (const [bad, outcome] of [[OTHER, 'started'], [NODE, 'refused before the pull']] as const) {
+    keepsVariants = keeps;
+    fallback = OTHER;
+    services = [{ name: 'web', image: WEB, policy: '' }];
+    jobs = [{ image: X, policy: 'daily', platform: NODE }];
+    node = new Map([[WEB, { index: WEB_INDEX, variants: [OTHER] }]]);
+    refused = new Set([`${NEW} ${bad}`]);
+    expect((await run('deploy')).outcome).toBe(outcome);
+  }
+});
+
 it.each(['deploy', 'stack update'] as const)('judges the 386 image Docker starts for a service of amd64 that never pulls (%s)', async (operation) => {
   for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
     keepsVariants = false;
@@ -962,15 +974,15 @@ it.each(['deploy', 'stack update'] as const)('judges the 386 image Docker starts
   }
 });
 
-it.each([[true, { pullServices: ['web'], pullRefs: [] }], [false, { pullServices: [], pullRefs: [{ ref: X }] }]])(
-  'pulls for a service with pull policy "missing" by its own name while the node holds the local image of its hook (%s)', async (holds, expected) => {
-    const localHook = 'sha256:' + '5'.repeat(64);
-    services = [{ name: 'web', image: X, policy: 'missing', hook: localHook }];
-    node = new Map(holds ? [[localHook, { index: localHook, variants: [NODE] }]] : []);
+// `docker compose pull` fails for a hook image no registry has, except a held one that is not `latest`.
+it.each([['sha256:' + '5'.repeat(64), true, true], ['sha256:' + '5'.repeat(64), false, false], ['myapp:local', true, true], ['myapp:latest', true, false], ['myapp', true, false]])(
+  'pulls for a service with pull policy "missing" and the local hook image %s (held: %s) by its own name: %s', async (localHook, holds, byName) => {
+    services = [{ name: 'web', image: X, policy: 'missing', hook: localHook }, { name: 'maker', image: localHook, policy: 'never', build: true }];
+    node = new Map(holds ? [[localHook, { index: BUILT, variants: [NODE] }]] : []);
     describeProject();
     const gate = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose' });
     const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
-    expect(boundary).toMatchObject(expected);
+    expect(boundary).toMatchObject(byName ? { pullServices: ['web'], pullRefs: [] } : { pullServices: [], pullRefs: [{ ref: X }] });
   },
 );
 
