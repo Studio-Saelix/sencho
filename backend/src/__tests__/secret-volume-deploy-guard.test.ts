@@ -1717,8 +1717,8 @@ describe('ComposeService secret volume guard', () => {
     /** The exact lifecycle action each entry point hands to Compose. */
     const EXPECTED_UP: Record<string, string[]> = {
       deployStack: ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build'],
-      updateStack: ['up', '-d', '--remove-orphans', '--pull', 'never'],
-      updateService: ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', 'web'],
+      updateStack: ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build'],
+      updateService: ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', 'web'],
       recreateServiceFromLocal: ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', 'web'],
       composeUpWithRecoveryOverride: ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build'],
     };

@@ -1,5 +1,5 @@
 import { enforcePolicyPreDeploy, type PolicyEnforcementOptions } from './PolicyEnforcement';
-import { describePolicyBlock, verifyPulledCandidates } from '../helpers/policyGate';
+import { describePolicyBlock, PulledCandidateBlockedError, verifyPulledCandidates } from '../helpers/policyGate';
 import { StackOpLockService, stackOpSkipMessage } from './StackOpLockService';
 import { StackUpdateOrchestrator } from './StackUpdateOrchestrator';
 import { ComposeService } from './ComposeService';
@@ -96,18 +96,7 @@ export async function applyAutomaticStackUpdate(input: AutomaticStackUpdateInput
       if (!policy.ok) {
         // Same wording as every other path, so a scanner outage is not reported
         // as a matched finding on an unattended update.
-        const message = describePolicyBlock(policy.policy, policy.violations, 'update', policy.evidence);
-        // Prefixed with the action and stack, as the scheduler's copy of this
-        // same sentence is. Dispatching it bare made one operator-visible message
-        // have two shapes depending on which path blocked, so an alert filter
-        // written against the prefixed form silently missed these.
-        NotificationService.getInstance().dispatchAlert(
-            'warning',
-            'scan_finding',
-            `Auto-update blocked for "${stackName}": ${message}`,
-            { stackName, actor: 'system:image-update' },
-        );
-        return { result: 'policy_blocked' as const, applied: false, healthGateId: null, message: `Stack "${stackName}": ${message}` };
+        return policyBlockedUpdate(stackName, describePolicyBlock(policy.policy, policy.violations, 'update', policy.evidence));
       }
       // Before the observation is spent: a refused update leaves it usable for a
       // later attempt, and the caller is told why instead of seeing a failure.
@@ -128,14 +117,22 @@ export async function applyAutomaticStackUpdate(input: AutomaticStackUpdateInput
         return { result: 'rejected' as const, applied: false, healthGateId: null, message: triggerRefusal };
       }
       await input.observation?.consume();
-      const mutation = await StackUpdateOrchestrator.getInstance().execute(
-        { nodeId, stackName, target: { scope: 'stack' }, trigger, actor: input.policyOptions.actor, policy: updatePolicy },
-        {
-          atomic: true,
-          terminalWs: null,
-          verifyPulled: () => verifyPulledCandidates(stackName, nodeId, policy.evaluatedCandidates, input.policyOptions),
-        },
-      );
+      let mutation: Awaited<ReturnType<StackUpdateOrchestrator['execute']>>;
+      try {
+        mutation = await StackUpdateOrchestrator.getInstance().execute(
+          { nodeId, stackName, target: { scope: 'stack' }, trigger, actor: input.policyOptions.actor, policy: updatePolicy },
+          {
+            atomic: true,
+            terminalWs: null,
+            verifyPulled: () => verifyPulledCandidates(stackName, nodeId, policy.evaluatedCandidates, input.policyOptions),
+          },
+        );
+      } catch (error) {
+        // The images the update fetched were refused before any container was
+        // recreated: the same answer as a refusal before the pull.
+        if (error instanceof PulledCandidateBlockedError) return policyBlockedUpdate(stackName, error.message);
+        throw error;
+      }
       const healthGateId = HealthGateService.getInstance().beginStack(nodeId, stackName, 'update', input.policyOptions.actor, {
         deployedGenerationId: mutation && mutation.kind === 'stack_compose_done' ? mutation.deployedGenerationId : null,
       });
@@ -149,6 +146,21 @@ export async function applyAutomaticStackUpdate(input: AutomaticStackUpdateInput
     result: 'rejected', applied: false, healthGateId: null,
     message: stackOpSkipMessage(stackName, lock.existing.action),
   };
+}
+
+/** One answer and one alert for an update the deploy policy refused, before or after its images were fetched. */
+function policyBlockedUpdate(stackName: string, message: string): AutomaticStackUpdateResult {
+  // Prefixed with the action and stack, as the scheduler's copy of this
+  // same sentence is. Dispatching it bare made one operator-visible message
+  // have two shapes depending on which path blocked, so an alert filter
+  // written against the prefixed form silently missed these.
+  NotificationService.getInstance().dispatchAlert(
+    'warning',
+    'scan_finding',
+    `Auto-update blocked for "${stackName}": ${message}`,
+    { stackName, actor: 'system:image-update' },
+  );
+  return { result: 'policy_blocked', applied: false, healthGateId: null, message: `Stack "${stackName}": ${message}` };
 }
 
 async function finishAutomaticUpdate(input: AutomaticStackUpdateInput, healthGateId: string | null): Promise<AutomaticStackUpdateResult> {

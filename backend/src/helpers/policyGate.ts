@@ -304,8 +304,11 @@ export async function runPolicyGate(
 
 /** Thrown when the image the pull actually fetched is not the one the gate proved. */
 export class PulledCandidateBlockedError extends Error {
-  public constructor(public readonly gate: { policy?: ScanPolicy; violations: PolicyViolation[]; evidence?: EvidenceGateDecision }) {
-    super(describePolicyBlock(gate.policy, gate.violations, 'update', gate.evidence));
+  public constructor(
+    public readonly gate: { policy?: ScanPolicy; violations: PolicyViolation[]; evidence?: EvidenceGateDecision },
+    action: BlockableAction = 'update',
+  ) {
+    super(describePolicyBlock(gate.policy, gate.violations, action, gate.evidence));
     this.name = 'PulledCandidateBlockedError';
   }
 }
@@ -337,6 +340,7 @@ export async function verifyPulledCandidates(
   nodeId: number,
   candidates: readonly EvaluatedCandidate[] | undefined,
   options: PolicyEnforcementOptions,
+  action: BlockableAction = 'update',
 ): Promise<void> {
   if (!candidates || candidates.length === 0) return;
   const checks: Array<{ ref: string; platform: string | null }> = [];
@@ -390,7 +394,7 @@ export async function verifyPulledCandidates(
       fallback: null,
     }),
   });
-  if (!gate.ok) throw new PulledCandidateBlockedError(gate);
+  if (!gate.ok) throw new PulledCandidateBlockedError(gate, action);
 }
 
 /**
@@ -404,9 +408,10 @@ export function evaluatedCandidateVerifier(
   nodeId: number,
   candidates: readonly EvaluatedCandidate[] | undefined,
   options: PolicyEnforcementOptions,
+  action: BlockableAction = 'update',
 ): (() => Promise<void>) | undefined {
   if (!candidates || candidates.length === 0) return undefined;
-  return () => verifyPulledCandidates(stackName, nodeId, candidates, options);
+  return () => verifyPulledCandidates(stackName, nodeId, candidates, options, action);
 }
 
 /**
@@ -422,7 +427,8 @@ export interface DeployCandidateVerification {
    * Candidate refs no Compose service declares: references from Compose's own
    * image list that the rendered model does not attribute to a service. They
    * are pulled by ref so the boundary never refreshes an unrelated service, as
-   * the variant the project names when it names one.
+   * the variant the project names when it names one. The image of a service that
+   * `compose pull` cannot pull because of its hooks is pulled the same way.
    */
   pullRefs: Array<{ ref: string; platform?: string }>;
   /**
@@ -444,7 +450,7 @@ export function evaluatedDeployCandidateVerification(
   evaluatedPullServices?: readonly string[],
   noPullOnUp = false,
 ): DeployCandidateVerification | undefined {
-  const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options);
+  const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options, 'deploy');
   if (!verifyPulled && !noPullOnUp) return undefined;
   const registryCandidates = (candidates ?? []).filter((candidate) => 'indexDigest' in candidate);
   const plainUp = registryCandidates.length === 0 && !noPullOnUp;
@@ -453,8 +459,8 @@ export function evaluatedDeployCandidateVerification(
       ? evaluatedPullServices
       : registryCandidates.flatMap((candidate) => candidate.services ?? []),
   )];
-  const pullRefs = [...new Map(registryCandidates
-    .filter((candidate) => !candidate.services?.length)
+  const byReference = plainUp ? [] : (candidates ?? []).filter((candidate) => 'pullByReference' in candidate);
+  const pullRefs = [...new Map([...registryCandidates.filter((candidate) => !candidate.services?.length), ...byReference]
     .map(({ ref, platform }) => [ref, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
   // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
   const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
