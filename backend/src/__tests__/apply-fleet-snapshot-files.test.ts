@@ -219,6 +219,14 @@ describe('applyFleetSnapshotFiles', () => {
     expect(mocks.deleteStack).not.toHaveBeenCalled();
   });
 
+  it('answers a refused capture as a conflict and writes no file', async () => {
+    const refusal = Object.assign(new Error('No backup was taken'), { code: 'RECOVERY_POINT_UNCERTAIN' });
+    mocks.captureCurrentBackup.mockRejectedValue(refusal);
+    await expect(applyWeb()).rejects.toBe(refusal);
+    expect(fleetSnapshotApplyConflictCode(refusal)).toBe('RECOVERY_POINT_UNCERTAIN');
+    expect(mocks.saveStackContent).not.toHaveBeenCalled();
+  });
+
   it('aborts without writing when capture fails', async () => {
     mocks.captureCurrentBackup.mockRejectedValue(Object.assign(new Error('capture failed'), { code: 'CAPTURE_FAILED' }));
 

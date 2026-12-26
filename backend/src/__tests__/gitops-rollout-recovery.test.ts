@@ -11,6 +11,7 @@ import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import { emptyTargetRow, GitOpsStore } from '../services/gitops/store';
+import { insertHistory } from '../services/gitops/history';
 import { encodeGitOpsRequiredTargetsJson } from '../services/gitops/json';
 import {
   restoreFailureMutated,
@@ -20,7 +21,7 @@ import {
 } from '../services/gitops/rolloutRecovery';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { PROXY_SCOPED_STACK_ACTIONS_HEADER, PROXY_SCOPED_STACK_NAME_HEADER } from '../services/license-headers';
-import type { GitOpsApplicationRow, GitOpsIntentRevisionRow, GitOpsRolloutCandidateRow, GitOpsRolloutGenerationRow } from '../services/gitops/types';
+import type { GitOpsApplicationRow, GitOpsIntentRevisionRow, GitOpsRolloutCandidateRow, GitOpsRolloutGenerationRow, GitOpsTargetCurrentRow } from '../services/gitops/types';
 
 let tmpDir: string;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
@@ -155,7 +156,7 @@ describe('resolveRollbackTargets', () => {
     const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
     seedRolloutGeneration(app, [1, 2]);
     const resolved = resolveRollbackTargets(GitOpsStore.getInstance().getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore');
-    expect(resolved).toEqual({ ok: true, nodeIds: [1, 2] });
+    expect(resolved).toEqual({ ok: true, nodeIds: [1, 2], skipped: [] });
   });
 
   it('returns only the failing target for the failed scope', () => {
@@ -166,7 +167,7 @@ describe('resolveRollbackTargets', () => {
     store.upsertTarget({ ...failing, failure_stage: 'blueprint_deploy' });
 
     const resolved = resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'failed' }, 'gen-restore');
-    expect(resolved).toEqual({ ok: true, nodeIds: [2] });
+    expect(resolved).toEqual({ ok: true, nodeIds: [2], skipped: [] });
   });
 
   it('refuses the failed scope when nothing failed', () => {
@@ -206,19 +207,167 @@ describe('resolveRollbackTargets', () => {
     if (!resolved.ok) expect(resolved.code).toBe('ROLLBACK_UNAVAILABLE');
   });
 
+  /** Record that the target's last operation finished on `gen-restore`, with the row as given. */
+  function finishedOn(
+    app: GitOpsApplicationRow,
+    nodeId: number,
+    row: Partial<GitOpsTargetCurrentRow> = {},
+    last: { stage: Parameters<typeof insertHistory>[1]['stage']; proven: boolean; at?: number } = { stage: 'blueprint_ack_recorded', proven: true },
+  ): void {
+    const store = GitOpsStore.getInstance();
+    store.upsertTarget({ ...store.getTarget(app.id, nodeId)!, applied_generation_id: 'gen-restore', ...row });
+    insertHistory(DatabaseService.getInstance().getDb(), {
+      application: store.getApplication(app.id)!, nodeId, dedupeTarget: `node:${nodeId}`, operationId: `op-${nodeId}-${last.stage}`,
+      stage: last.stage, outcome: 'committed', trigger: 'test', actor: 'tester',
+      before: {}, after: { proven: last.proven }, commitSha: null, at: last.at ?? Date.now(),
+    });
+  }
+
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const historyOf = (app: GitOpsApplicationRow, nodeId: number) => DatabaseService.getInstance().getDb()
+    .prepare('SELECT stage FROM gitops_history WHERE application_id = ? AND node_id = ? ORDER BY created_at, rowid')
+    .pluck().all(app.id, nodeId);
+
   it('skips targets already running the selected generation', () => {
     const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
     seedRolloutGeneration(app, [1, 2]);
     const store = GitOpsStore.getInstance();
-    const current = store.getTarget(app.id, 1)!;
-    store.upsertTarget({ ...current, applied_generation_id: 'gen-restore' });
+    finishedOn(app, 1);
 
     const all = resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore');
-    expect(all).toEqual({ ok: true, nodeIds: [2] });
+    expect(all).toEqual({
+      ok: true,
+      nodeIds: [2],
+      skipped: [{ nodeId: 1, code: 'TARGET_ALREADY_CURRENT', reason: 'It already runs the selected generation.' }],
+    });
 
     const single = resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'target', nodeId: 1 }, 'gen-restore');
     expect(single.ok).toBe(false);
     if (!single.ok) expect(single.code).toBe('TARGET_ALREADY_CURRENT');
+  });
+
+  it('lists a target that is no longer active, and one that is unreachable but already current', () => {
+    const { app } = seedApplication({ nodeIds: [1, 2, 3], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1, 2, 3]);
+    const store = GitOpsStore.getInstance();
+    store.upsertTarget({ ...store.getTarget(app.id, 1)!, target_status: 'tombstoned' });
+    finishedOn(app, 2, { connectivity: 'unreachable' });
+    const row = store.getApplication(app.id)!;
+
+    expect(resolveRollbackTargets(row, { kind: 'all_changed' }, 'gen-restore')).toMatchObject({
+      nodeIds: [3],
+      skipped: [{ nodeId: 1, code: 'TARGET_NOT_ACTIVE' }, { nodeId: 2, code: 'TARGET_ALREADY_CURRENT' }],
+    });
+    expect(resolveRollbackTargets(row, { kind: 'failed' }, 'gen-restore')).toMatchObject({
+      ok: false,
+      code: 'NO_FAILED_TARGETS',
+      skipped: [{ nodeId: 2, code: 'TARGET_ALREADY_CURRENT' }],
+    });
+  });
+
+  it.each([
+    ['it finished on another version', { applied_generation_id: 'gen-other' }],
+    ['a deploy is still running', { active_operation_stage: 'blueprint_deploy_started' }],
+    ['a restore of it failed', { recovery_phase: 'failed' }],
+  ] as const)('does not take a target as current when %s', (_why, state) => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1]);
+    const store = GitOpsStore.getInstance();
+    finishedOn(app, 1, state);
+    const row = store.getApplication(app.id)!;
+    for (const scope of [{ kind: 'all_changed' }, { kind: 'target', nodeId: 1 }] as const) {
+      expect(resolveRollbackTargets(row, scope, 'gen-restore')).toEqual({ ok: true, nodeIds: [1], skipped: [] });
+    }
+  });
+
+  it.each([
+    'blueprint_ack_recorded',
+    'recovery_succeeded',
+  ] as const)('does not take a target as current when its last %s was recorded without proof', (stage) => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1]);
+    finishedOn(app, 1, {}, { stage, proven: false });
+    const row = GitOpsStore.getInstance().getApplication(app.id)!;
+    for (const scope of [{ kind: 'all_changed' }, { kind: 'target', nodeId: 1 }] as const) {
+      expect(resolveRollbackTargets(row, scope, 'gen-restore')).toEqual({ ok: true, nodeIds: [1], skipped: [] });
+    }
+  });
+
+  it('takes a target as current once a restore finished on it, whatever failed before', () => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1]);
+    finishedOn(app, 1, {}, { stage: 'blueprint_deploy_failed', proven: true });
+    finishedOn(app, 1, {}, { stage: 'recovery_succeeded', proven: true });
+    expect(resolveRollbackTargets(GitOpsStore.getInstance().getApplication(app.id)!, { kind: 'target', nodeId: 1 }, 'gen-restore'))
+      .toMatchObject({ ok: false, code: 'TARGET_ALREADY_CURRENT' });
+  });
+
+  it.each([
+    'blueprint_withdraw_started', 'blueprint_withdraw_failed', 'blueprint_withdrawn', 'target_tombstoned',
+  ] as const)('does not take a target as current when a %s came after its last deploy', (stage) => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1]);
+    finishedOn(app, 1);
+    finishedOn(app, 1, {}, { stage, proven: true });
+    expect(resolveRollbackTargets(GitOpsStore.getInstance().getApplication(app.id)!, { kind: 'target', nodeId: 1 }, 'gen-restore'))
+      .toEqual({ ok: true, nodeIds: [1], skipped: [] });
+  });
+
+  it('still skips a node that never left the selected version once its history is past the window', () => {
+    const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1, 2]);
+    const past = (days: number) => ({ proven: true, at: Date.now() - days * DAY_MS });
+    for (const nodeId of [1, 2]) {
+      finishedOn(app, nodeId, {}, { stage: 'blueprint_deploy_started', ...past(41) });
+      finishedOn(app, nodeId, {}, { stage: 'blueprint_ack_recorded', ...past(40) });
+    }
+    // Only the first node was sent the next version, and that was stopped.
+    finishedOn(app, 1, {}, { stage: 'blueprint_deploy_failed', proven: true });
+
+    DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
+
+    expect(historyOf(app, 1)).toEqual(['blueprint_deploy_failed']);
+    expect(historyOf(app, 2)).toEqual(['blueprint_ack_recorded']);
+    expect(resolveRollbackTargets(GitOpsStore.getInstance().getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore'))
+      .toMatchObject({ ok: true, nodeIds: [1], skipped: [{ nodeId: 2, code: 'TARGET_ALREADY_CURRENT' }] });
+  });
+
+  it('still asks a node that was withdrawn longer ago than the window and is a target again without a deploy', () => {
+    const { app } = seedApplication({ nodeIds: [1, 2], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1, 2]);
+    const store = GitOpsStore.getInstance();
+    const at = Date.now() - 40 * DAY_MS;
+    finishedOn(app, 2, {}, { stage: 'blueprint_ack_recorded', proven: true, at });
+    finishedOn(app, 2, { target_status: 'tombstoned' }, { stage: 'blueprint_withdrawn', proven: true, at: at + 1 });
+    finishedOn(app, 1);
+    DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
+    expect(historyOf(app, 2)).toEqual(['blueprint_withdrawn']);
+    store.upsertTarget({ ...store.getTarget(app.id, 2)!, target_status: 'active' });
+    expect(resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore'))
+      .toMatchObject({ ok: true, nodeIds: [2], skipped: [{ nodeId: 1, code: 'TARGET_ALREADY_CURRENT' }] });
+  });
+
+  it('keeps no history of a target past the window once its application is retired', () => {
+    const { app } = seedApplication({ nodeIds: [1], stackName: 'bp-stack' });
+    finishedOn(app, 1, {}, { stage: 'blueprint_ack_recorded', proven: true, at: Date.now() - 40 * DAY_MS });
+    DatabaseService.getInstance().getDb().prepare("UPDATE gitops_applications SET lifecycle_status = 'deleted' WHERE id = ?").run(app.id);
+    DatabaseService.getInstance().cleanupOldGitOpsHistory(30);
+    expect(historyOf(app, 1)).toEqual([]);
+  });
+
+  // An earlier release pruned these rows too, so after an update they can be missing.
+  it('goes by the target itself when its history was already pruned', () => {
+    const { app } = seedApplication({ nodeIds: [1, 2, 3], stackName: 'bp-stack' });
+    seedRolloutGeneration(app, [1, 2, 3]);
+    const store = GitOpsStore.getInstance();
+    const states: Array<Partial<GitOpsTargetCurrentRow>> = [
+      {}, { failure_stage: 'blueprint_deploy' }, { interruption_stage: 'blueprint_deploy_started' },
+    ];
+    states.forEach((state, i) => {
+      store.upsertTarget({ ...store.getTarget(app.id, i + 1)!, applied_generation_id: 'gen-restore', ...state });
+    });
+    expect(resolveRollbackTargets(store.getApplication(app.id)!, { kind: 'all_changed' }, 'gen-restore'))
+      .toMatchObject({ ok: true, nodeIds: [2, 3], skipped: [{ nodeId: 1, code: 'TARGET_ALREADY_CURRENT' }] });
   });
 
   it('returns no candidates for a Direct application or one with no rollout history', () => {
@@ -505,6 +654,34 @@ describe('restoreTargetToGeneration on a remote node', () => {
 });
 
 describe('restoreTargetToGeneration on a local node', () => {
+  const service = (extra: object) => JSON.stringify([{
+    serviceName: 'web', scale: 0, hasBuild: false, declaredImageRef: 'web', referenceKind: 'moving_tag', replicas: [], ...extra,
+  }]);
+  const ownRollback = /The stack's own Rollback can still restore it/;
+
+  it.each<[string, object, RegExp[]]>([
+    ['was taken by an earlier release', { gitops_generation_id: 'gen-restore', from_git: null }, [/an earlier version of Sencho/, ownRollback, /roll the Blueprint out/]],
+    ['names no version', { gitops_generation_id: null, from_git: 1 }, [/names no version, because it was not proven/, ownRollback, /roll the Blueprint out/]],
+    ['was taken while a service did not run', { gitops_generation_id: null, from_git: 1, services_json: service({ unsettled: true }) }, [/not running normally \(web\)/, ownRollback, /Rolling the Blueprint out again/]],
+    ['holds another version', { gitops_generation_id: 'gen-other', from_git: 1 }, [/holds another version/, /own Rollback restores the one it holds/, /roll it out again/]],
+  ])('says why and what to do when the point %s, and touches nothing', async (_what, point, says) => {
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const nodeId = DatabaseService.getInstance().getNodes().find(node => node.type === 'local')!.id;
+    const { app } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack' });
+    const recovery = StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-0', services_json: service({}), ...point } as never);
+    const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
+
+    const outcome = await restoreTargetToGeneration({
+      app: GitOpsStore.getInstance().getApplication(app.id)!, stackName: 'bp-stack', nodeId, generationId: 'gen-restore',
+      actor: 'operator', role: 'admin', scopedActions: ['stack:deploy'],
+    });
+
+    expect(outcome).toMatchObject({ ok: false, code: 'RECOVERY_POINT_MISMATCH' });
+    for (const text of says) expect((outcome as { error: string }).error).toMatch(text);
+    expect(compensate).not.toHaveBeenCalled();
+  });
+
   it('refuses a restore that would recreate the container carrying the Docker connection, before touching the stack', async () => {
     const { ComposeService } = await import('../services/ComposeService');
     const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
@@ -512,7 +689,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack' });
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-1', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-1', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     const { FileSystemService } = await import('../services/FileSystemService');
     const fenceCheck = vi.spyOn(FileSystemService.prototype, 'refuseIfComposeFenced').mockResolvedValue(undefined);
@@ -557,7 +734,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack-4' });
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-4', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-4', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue({
       reason: 'unresolved', service: null, message: 'could not render', renderFailed: true,
@@ -582,7 +759,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-5', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-5', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockRejectedValue(new Error('docker is not answering'));
 
@@ -602,7 +779,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack-3' });
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-3', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-3', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome');
     const fence = new DataRestoreFenceError('/srv/data', 'unproven', 'directory');
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockRejectedValue(fence);
@@ -631,7 +808,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-2', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-2', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
     vi.spyOn(recovery, 'compensateWithCandidateOutcome').mockRejectedValue(
       Object.assign(
@@ -665,7 +842,7 @@ describe('restoreTargetToGeneration on a local node', () => {
     const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack-6' });
     const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
     const recovery = StackUpdateRecoveryService.getInstance();
-    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-6', gitops_generation_id: 'gen-restore' } as never);
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-6', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
     const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride').mockResolvedValue({ mutatedByCompose: true });
     const confirmHeldImages = async () => undefined;

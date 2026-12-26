@@ -23,6 +23,13 @@ export interface StackRecoveryServiceCapture {
   declaredImageRef: string | null;
   referenceKind: ImageReferenceKind;
   replicas: StackRecoveryReplicaCapture[];
+  /**
+   * Set when a replica did not run and nobody is known to have stopped it: its
+   * container never started or kept restarting, it was stopped for a successor
+   * that had not started, or it was down while a Compose run of the stack had
+   * not finished. Absent on points of earlier releases.
+   */
+  unsettled?: true;
 }
 
 export type ParsedServicesJson =
@@ -98,6 +105,7 @@ function parseServiceCapture(raw: unknown): StackRecoveryServiceCapture | null {
     declaredImageRef: asNullableString(s.declaredImageRef),
     referenceKind: s.referenceKind as ImageReferenceKind,
     replicas,
+    ...(s.unsettled === true ? { unsettled: true as const } : {}),
   };
 }
 
@@ -122,6 +130,33 @@ export function parseServicesJsonStrict(raw: string): ParsedServicesJson {
 export function parseServicesJson(raw: string): StackRecoveryServiceCapture[] {
   const parsed = parseServicesJsonStrict(raw);
   return parsed.ok ? parsed.services : [];
+}
+
+/** States of a container that does not run although nobody stopped it. */
+export const UNSETTLED_STATES: ReadonlySet<string> = new Set(['created', 'restarting', 'removing']);
+
+/** The services that did not run at this capture although nobody is known to have stopped them. */
+export function unsettledServicesOf(servicesJson: string): string[] {
+  return parseServicesJson(servicesJson).filter((svc) => svc.unsettled).map((svc) => svc.serviceName);
+}
+
+/** Why a point names no version, for an answer that refuses it; null when its services were as they should be. */
+export function unsettledPointReason(servicesJson: string): string | null {
+  const names = unsettledServicesOf(servicesJson);
+  if (names.length === 0) return null;
+  return `The recovery point was taken while a service was not running normally (${names.join(', ')}), so it names no version. `
+    + 'The stack\'s own Rollback can still restore it, but leaves that service as it was. Rolling the Blueprint out again starts it.';
+}
+
+/**
+ * The services a restore of this capture leaves stopped, because none of their
+ * containers ran. One with neither an image nor a build is run by a provider
+ * program and never has a container.
+ */
+export function stoppedServicesOf(servicesJson: string): string[] {
+  return parseServicesJson(servicesJson)
+    .filter((svc) => svc.scale === 0 && (svc.hasBuild || svc.declaredImageRef !== null))
+    .map((svc) => svc.serviceName);
 }
 
 export function collectImageIds(services: StackRecoveryServiceCapture[]): string[] {

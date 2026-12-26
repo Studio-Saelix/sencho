@@ -1,5 +1,9 @@
 import type { GitOpsApplicationRow, GitOpsTargetCurrentRow } from './types';
+import type { StackUpdateRecoveryGenerationRow } from '../DatabaseService';
+import { DatabaseService } from '../DatabaseService';
+import { isGitGeneration } from './generationSource';
 import { GitOpsStore } from './store';
+import { unsettledPointReason } from '../recoveryServicesJson';
 
 export type GitOpsRecoveryCapture = {
   gitops_generation_id: string | null;
@@ -12,6 +16,42 @@ export const EMPTY_GITOPS_RECOVERY_CAPTURE: GitOpsRecoveryCapture = {
   gitops_artifact_set_id: null,
   gitops_source_acceptance_ref: null,
 };
+
+/**
+ * Whether the project a recovery point holds is one from Git, which decides what
+ * is shown of Compose's output when it is restored. Not the same as naming a
+ * version: a point of an uncertain state names none, and one of an Inline
+ * Blueprint can. What was recorded counts, a no included; a point of an earlier
+ * release recorded nothing and is judged by its version.
+ */
+export function isPointFromGit(row: StackUpdateRecoveryGenerationRow): boolean {
+  if (typeof row.from_git === 'number') return row.from_git === 1;
+  return isGitGeneration(DatabaseService.getInstance().getDb(), row.gitops_generation_id);
+}
+
+const OWN_ROLLBACK = 'The stack\'s own Rollback can still restore it. '
+  + 'To be able to go back by version again, roll the Blueprint out: the next recovery point then names what ran.';
+
+/**
+ * Why this recovery point does not answer a rollback to a generation by name,
+ * and what to do instead, or null when it does. A point of an earlier release
+ * never does: what it names was not proven.
+ */
+export function namedRollbackRefusal(point: StackUpdateRecoveryGenerationRow, generationId: string): string | null {
+  if (typeof point.from_git !== 'number') {
+    return 'The recovery point on this node was taken by an earlier version of Sencho, which did not check which version of the stack ran. '
+      + OWN_ROLLBACK;
+  }
+  if (point.gitops_generation_id === generationId) return null;
+  if (point.gitops_generation_id) {
+    return 'The recovery point on this node holds another version than the one selected. '
+      + 'The stack\'s own Rollback restores the one it holds. To get the selected version back, roll it out again.';
+  }
+  return unsettledPointReason(point.services_json)
+    ?? 'The recovery point on this node names no version, because it was not proven which one ran when it was taken. '
+      + 'The Compose file was edited on the node, an operation did not finish, containers were created outside Sencho, '
+      + `or no rollout had gone through since Sencho was updated. ${OWN_ROLLBACK}`;
+}
 
 /**
  * The generation a target is running, in the sense each mode can prove.

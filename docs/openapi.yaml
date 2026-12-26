@@ -4580,9 +4580,23 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SuccessMessage"
+                type: object
+                required: [message]
+                properties:
+                  message:
+                    type: string
+                  note:
+                    type: string
+                    description: What the restored files are. Present when a recovery generation was restored.
+                  stoppedServices:
+                    type: array
+                    items:
+                      type: string
+                    description: Services left stopped because they were not running when the recovery generation was captured. Omitted when there are none.
               example:
-                message: 'Stack rolled back: compose and env files restored.'
+                message: 'Stack rolled back from recovery generation. Not running when captured, so left stopped: worker.'
+                note: 'The restored files are the ones captured, including edits made on the node before the capture.'
+                stoppedServices: [worker]
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
@@ -7381,10 +7395,13 @@ paths:
           description: |
             The restore was refused. `SNAPSHOT_FILE_UNAVAILABLE`: one or more
             snapshot files for the stack could not be decrypted.
-            `project_claim_conflict`: the snapshot files were restored, but the
-            stack was not redeployed, because its Compose project is claimed by
-            another stack or holds containers that are not known to be this
-            stack's.
+            `RECOVERY_POINT_UNCERTAIN`: the backup taken before the restore
+            would replace the recovery point of a version while a deployment or
+            rollback did not finish or a service is not running normally;
+            nothing was changed. `project_claim_conflict`: the snapshot files
+            were restored, but the stack was not redeployed, because its Compose
+            project is claimed by another stack or holds containers that are not
+            known to be this stack's.
           content:
             application/json:
               schema:
@@ -7395,7 +7412,7 @@ paths:
                     type: string
                   code:
                     type: string
-                    enum: [SNAPSHOT_FILE_UNAVAILABLE, project_claim_conflict]
+                    enum: [SNAPSHOT_FILE_UNAVAILABLE, RECOVERY_POINT_UNCERTAIN, project_claim_conflict]
         "500":
           $ref: "#/components/responses/InternalError"
   /api/scheduled-tasks:

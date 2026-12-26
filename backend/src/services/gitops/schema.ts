@@ -6,6 +6,18 @@
  * pre-existing tables rather than creating GitOps ones.
  */
 
+/**
+ * The stages that say how the last deploy, withdrawal or restore of a target
+ * ended. One list for the lookup that reads them, the prune that keeps the
+ * newest of them for each target, and the partial index that serves
+ * both: SQLite uses that index only for a query that repeats its condition.
+ */
+export const TARGET_OPERATION_STAGE_SQL = `stage IN (
+  'blueprint_deploy_started','blueprint_deploy_failed','blueprint_ack_recorded',
+  'blueprint_withdraw_started','blueprint_withdraw_failed','blueprint_withdrawn',
+  'target_tombstoned','operation_interrupted','rollback_completed','recovery_succeeded'
+)`;
+
 export const GITOPS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS gitops_migration_checkpoints (
   scope TEXT PRIMARY KEY,
@@ -623,6 +635,8 @@ CREATE INDEX IF NOT EXISTS idx_gitops_history_blueprint ON gitops_history(bluepr
 CREATE INDEX IF NOT EXISTS idx_gitops_history_rollout ON gitops_history(rollout_candidate_id);
 CREATE INDEX IF NOT EXISTS idx_gitops_history_rollout_gen ON gitops_history(rollout_generation_id);
 CREATE INDEX IF NOT EXISTS idx_gitops_history_node ON gitops_history(node_id);
+CREATE INDEX IF NOT EXISTS idx_gitops_history_target_operation
+  ON gitops_history(application_id, node_id, created_at) WHERE ${TARGET_OPERATION_STAGE_SQL};
 CREATE INDEX IF NOT EXISTS idx_gitops_history_trigger ON gitops_history(trigger);
 CREATE INDEX IF NOT EXISTS idx_gitops_history_actor ON gitops_history(actor);
 CREATE INDEX IF NOT EXISTS idx_gitops_history_outcome ON gitops_history(outcome);

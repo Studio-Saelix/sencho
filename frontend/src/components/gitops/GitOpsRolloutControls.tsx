@@ -622,14 +622,19 @@ function RollbackRolloutDialog({
       const result = await rollbackGitOpsRollout(applicationId, { generationId: selectedGenerationId, scope });
       const restored = result.results.filter(entry => entry.status === 'restored').length;
       const failed = result.results.filter(entry => entry.status === 'failed');
+      // What the count alone would hide: services left stopped, targets left alone.
+      const notes = [
+        ...result.results.filter(entry => entry.stoppedServices?.length).map(entry => (
+          `Left stopped on ${label(entry.nodeId)}, as captured: ${entry.stoppedServices?.join(', ')}.`
+        )),
+        ...result.skipped.map(entry => `Skipped ${label(entry.nodeId)}: ${entry.reason}`),
+      ].map(note => ` ${note}`).join('');
       if (result.ok) {
-        toast.success(`Rolled back ${restored} target${restored === 1 ? '' : 's'}`);
+        toast.success(`Rolled back ${restored} target${restored === 1 ? '' : 's'}${notes && '.'}${notes}`);
       } else {
         const firstError = failed[0]?.error;
         toast.warning(
-          firstError
-            ? `Rollback failed on ${failed.length} of ${result.results.length} targets: ${firstError}`
-            : `Rollback failed on ${failed.length} of ${result.results.length} targets`,
+          `Rollback failed on ${failed.length} of ${result.results.length} targets${firstError ? `: ${firstError}` : notes && '.'}${notes}`,
         );
       }
       onOpenChange(false);
@@ -693,10 +698,11 @@ function RollbackRolloutDialog({
             </p>
           </div>
           <p className="font-mono text-[11px] text-stat-subtitle" data-testid="gitops-rollback-caveats">
-            Rollback restores the authored project captured on each node. It does not restore application data. A locally
-            built image is rebuilt from its authored inputs unless the node's recovery point still holds the previous
-            image; the per-target result reports what actually happened. Only the generation captured immediately before
-            each node's latest rollout can be restored there, so an older selection is reported as a failed target.
+            Rollback restores the authored project captured on each node, with any edits made there. A service that was
+            stopped then is left stopped. It does not restore application data. A locally built image is rebuilt from
+            its authored inputs unless the node's recovery point still holds the previous image; the per-target result
+            reports what actually happened. Only the generation captured immediately before each node's latest rollout
+            can be restored there, so an older selection is reported as a failed target.
           </p>
         </div>
       </ModalBody>
