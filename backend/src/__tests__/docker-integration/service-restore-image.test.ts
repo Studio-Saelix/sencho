@@ -384,6 +384,22 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
       docker(['rmi', '-f', name()]);
     });
 
+    it.each([
+      ['the platform of the node', false],
+      ['another platform', true],
+    ])('updates a service whose hook runs its image to the image the registry has, on %s', async (_name, other) => {
+      const platform = other ? [`platform: ${otherPlatform()}`] : [];
+      docker(['tag', other ? OTHER_PLATFORM_PREVIOUS : PREVIOUS, REGISTRY_TAG]);
+      write(REGISTRY_TAG, ...platform, 'pull_policy: always', 'pre_start:', '  - command: ["true"]');
+      up();
+      const previous = container().image;
+      const res = await post('update');
+      expect(res.body).not.toHaveProperty('code');
+      expect(res.status).toBe(200);
+      expect(container().image).not.toBe(previous);
+      expect(container().image).toBe(imageId(REGISTRY_TAG));
+    });
+
     it.each(['restore', 'update'])('leaves a service on another platform alone when a hook that runs its image is added during the %s', async (action) => {
       const platform = `platform: ${otherPlatform()}`;
       let body = {};
