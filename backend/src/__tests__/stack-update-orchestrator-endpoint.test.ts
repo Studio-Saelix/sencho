@@ -48,6 +48,12 @@ vi.mock('../services/effectiveServiceModel', () => ({
   buildEffectiveServiceModel: vi.fn(async () => state.model),
 }));
 
+// Reads the labels of the real project, which these tests do not have.
+vi.mock('../services/updatePolicy', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/updatePolicy')>(),
+  assertUpdatePolicyUnchanged: async () => undefined,
+}));
+
 vi.mock('../services/StackUpdateRecoveryService', () => ({
   StackUpdateRecoveryService: {
     getInstance: () => ({ isRestoredCurrentPinActive: () => false }),
@@ -413,11 +419,13 @@ describe('the image the Compose file names', () => {
   /** Runs the step before `up` once `change` happened, and records whether `up` came. */
   const composeRuns = (change: () => void) => {
     const run = { started: false };
-    state.recreateServiceFromLocal.mockImplementation(async (...args: unknown[]) => {
+    const compose = async (...args: unknown[]) => {
       change();
       await (args.at(-1) as () => Promise<void>)();
       run.started = true;
-    });
+    };
+    state.updateService.mockImplementation(compose);
+    state.recreateServiceFromLocal.mockImplementation(compose);
     return run;
   };
 
@@ -466,6 +474,27 @@ describe('the image the Compose file names', () => {
     expect(run.started).toBe(false);
     expect(state.tag).not.toHaveBeenCalled();
     expect(state.reactivate).toHaveBeenCalledWith('rec-1');
+  });
+
+  it.each<[string, boolean, () => void]>([
+    ['the image of a service it pulls', false, () => { state.model = files({ declaredImage: 'proxy:2', hookImages: ['hook:1'] }); }],
+    ['the platform of a service it pulls', false, () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: false }]])); }],
+    ['the image of a hook of a service it builds', true, () => { state.tags['hook:1'] = 'sha256:other'; }],
+  ])('starts nothing for an update when %s changes after the policy judged it', async (_name, hasBuild, change) => {
+    state.model = files({ hasBuild, hookImages: ['hook:1'] });
+    const run = composeRuns(change);
+
+    expect(await orch().execute(ctx, { policyOptions })).toMatchObject(refused);
+    expect(run.started).toBe(false);
+  });
+
+  it.each([true, false])('goes on with an update when nothing changes (builds its image: %s)', async (hasBuild) => {
+    state.model = files({ hasBuild, hookImages: ['hook:1'] });
+    const run = composeRuns(() => undefined);
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(run.started).toBe(true);
   });
 });
 

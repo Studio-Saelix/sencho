@@ -321,6 +321,9 @@ export class StackUpdateOrchestrator {
     if (updateClaim) return serviceFailed(updateClaim.code, updateClaim.message, { serviceName });
 
     const judged = await this.serviceStart(nodeId, stackName, spec);
+    // A build fetches no hook image, so the policy judges the ones the node holds now.
+    // For a service that pulls, `verifyPulledCandidates` judges what the pull left.
+    const judgedHookIds = spec.hasBuild ? await this.localImageIds(nodeId, judged.hooks) : null;
 
     AutoHealService.getInstance().suppress(nodeId, stackName, serviceName);
     let observing = false;
@@ -374,7 +377,7 @@ export class StackUpdateOrchestrator {
           async () => {
             await assertUpdatePolicyUnchanged(nodeId, ctx.policy);
             await verifyPulledCandidates(stackName, nodeId, evaluatedCandidates, options.policyOptions);
-            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged);
+            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged, judgedHookIds);
           },
         );
       } catch (composeError) {
@@ -545,8 +548,7 @@ export class StackUpdateOrchestrator {
       const image = await this.restoreImage(nodeId, spec, recovery);
       if (!image.ok) return serviceFailed(SERVICE_IMAGE_CHANGED_CODE, image.error, { serviceName, recoveryId });
 
-      const hookImageIds = () => Promise.all(judged.hooks.map((ref) => this.localImageId(nodeId, ref)));
-      const judgedHookIds = await hookImageIds();
+      const judgedHookIds = await this.localImageIds(nodeId, judged.hooks);
       const scanTargets = [
         ...await this.resolveRestoreScanTargets(nodeId, stackName, serviceName, recovery),
         // Its hooks run what the node holds under their own reference.
@@ -590,8 +592,7 @@ export class StackUpdateOrchestrator {
         await ComposeService.getInstance(nodeId).recreateServiceFromLocal(
           stackName, serviceName, options.terminalWs ?? undefined,
           async () => {
-            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged);
-            if (!isDeepStrictEqual(await hookImageIds(), judgedHookIds)) throw new ServiceImageChangedError(serviceName);
+            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged, judgedHookIds);
             if (!image.retag) {
               // Nothing is moved, so the name in the file has to mean the captured image still.
               if ((await this.restoreImage(nodeId, spec, recovery)).ok) return;
@@ -772,14 +773,20 @@ export class StackUpdateOrchestrator {
     stackName: string,
     serviceName: string,
     judged: Awaited<ReturnType<StackUpdateOrchestrator['serviceStart']>>,
+    judgedHookIds: Array<string | null> | null,
   ): Promise<void> {
     const loaded = await this.loadServiceSpec(nodeId, stackName, serviceName);
-    if (loaded.ok && isDeepStrictEqual(await this.serviceStart(nodeId, stackName, loaded.spec), judged)) return;
+    if (
+      loaded.ok
+      && isDeepStrictEqual(await this.serviceStart(nodeId, stackName, loaded.spec), judged)
+      && (!judgedHookIds || isDeepStrictEqual(await this.localImageIds(nodeId, judged.hooks), judgedHookIds))
+    ) return;
     throw new ServiceImageChangedError(serviceName);
   }
 
-  private async localImageId(nodeId: number, ref: string): Promise<string | null> {
-    return (await inspectLocalImage(nodeId, ref))?.Id ?? null;
+  /** The image each reference means on the node; null when the node does not hold it. */
+  private localImageIds(nodeId: number, refs: string[]): Promise<Array<string | null>> {
+    return Promise.all(refs.map(async (ref) => (await inspectLocalImage(nodeId, ref))?.Id ?? null));
   }
 
   /**
@@ -798,7 +805,7 @@ export class StackUpdateOrchestrator {
       if (isTag && isDeepStrictEqual(splitImageRef(declaredImage), splitImageRef(recovery.declared_image_ref))) {
         return { ok: true, retag: true };
       }
-      if (await this.localImageId(nodeId, declaredImage) === recovery.majority_image_id) return { ok: true, retag: false };
+      if ((await inspectLocalImage(nodeId, declaredImage))?.Id === recovery.majority_image_id) return { ok: true, retag: false };
     }
     return {
       ok: false,
