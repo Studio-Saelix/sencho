@@ -53,8 +53,8 @@ export interface StorageAdapter {
 
 /**
  * Whether a resolution leaves the caller to the node-wide check: a model that
- * would not render makes the dependent set unknown, and a container no stack
- * owns depends on a host directory.
+ * would not render makes the dependent set unknown, and a container that belongs
+ * to no stack uses the storage (see `unownedContainer`).
  */
 function requiresNodeWideCheck(resolution: DependentResolution): boolean {
   if (resolution.kind === 'unrenderable') return true;
@@ -64,12 +64,12 @@ function requiresNodeWideCheck(resolution: DependentResolution): boolean {
 /**
  * What an access to a stored storage is decided on, or null for the node-wide
  * check. Capture, restore, verify, overwrite, resolve, lock release, the point
- * history and the listing of a directory ask this, and so do the read and the
+ * history and the storage listing ask this, and so do the read and the
  * cancel of a directory's operation. Those two decide a volume's operation from
- * its recorded stacks and the ones its overwrite stopped, without Docker
- * (`authorizeOperation` in the recovery routes); a volume in the storage listing
- * is resolved without a render, so its set is never unknown and
- * `authorizeStorageAccess` alone decides it.
+ * the stacks recorded as declaring it and the ones its overwrite stopped, without
+ * Docker, and ask this only when no stack is recorded as declaring it: a
+ * container, or the overwrite alone, is all that names one (`authorizeOperation`
+ * in the recovery routes).
  *
  * A storage with points that no stack is found using now is detached, and that
  * is asked before the node-wide check: a container no stack owns, a directory

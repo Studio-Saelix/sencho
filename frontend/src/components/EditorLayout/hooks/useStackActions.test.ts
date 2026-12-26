@@ -2316,6 +2316,22 @@ describe('Rollback from the stack menu', () => {
     expect(overlayState.policyBlock).toBeNull();
   });
 
+  it.each([
+    ['says so when the blocked rollback could not put every file back', { failureClass: 'post_mutation', error: 'Blocked. Some stack files could not be put back as they were; check them before deploying again.' }, 'Blocked. Some stack files could not be put back as they were; check them before deploying again.'],
+    ['names the policy when every file is back', {}, 'Rollback blocked by policy "block-high"'],
+  ])('%s', async (_name, extra, message) => {
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => (
+      String(url) === '/stacks/web.yml/rollback'
+        ? new Response(JSON.stringify({ ...blockBody, ...extra }), { status: 409 })
+        : new Response('[]', { status: 200 })
+    ));
+    const { result, overlayState } = setup();
+    await clickMenuRollback(result.current.rollbackStack);
+    await waitFor(() => expect(overlayState.setPolicyBlock).toHaveBeenCalled());
+    expect(vi.mocked(toast.error).mock.calls.map(([text]) => text)).toEqual([message]);
+  });
+
   it('retries the stack named in the confirmation after another stack was opened', async () => {
     vi.mocked(apiFetch).mockImplementation(async () => new Response('restored: true', { status: 200 }));
     const { result, editorState } = setup({

@@ -2328,6 +2328,32 @@ describe('ComposeService - deployStack', () => {
     expect(ups[1]).toEqual(expect.arrayContaining(['--pull', 'never', '--no-build']));
   });
 
+  it.each([
+    ['the image step fails', 'image step', []],
+    ['the fetched image is refused', 'verify', []],
+    ['the fetched image is accepted', null, ['containers change', 'up']],
+  ])('says that containers change only after the fetched images are checked when %s', async (_name, fails, after) => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([]);
+    const order: string[] = [];
+    const step = (name: string) => { order.push(name); if (name === fails) throw new Error(`${name} failed`); };
+    const base = mockSpawn.getMockImplementation()!;
+    mockSpawn.mockImplementation((command: string, args: string[], opts: { cwd?: string }) => {
+      if (args.includes('up')) step(args.includes('--no-start') ? 'image step' : 'up');
+      return base(command, args, opts);
+    });
+
+    const outcome = ComposeService.getInstance(1).deployStack(
+      'my-stack', undefined, false, { source: 'rollback', actor: null, beforeUp: () => step('containers change') },
+      { pullServices: [], pullRefs: [], imagesFirst: 'pull', verifyPulled: async () => step('verify') },
+    ).then(() => null, (error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(3100);
+
+    // A rollback puts the previous files back for a failure before that signal.
+    expect(await outcome).toBe(fails && `${fails} failed`);
+    expect(order).toEqual([...(fails === 'image step' ? ['image step'] : ['image step', 'verify']), ...after]);
+  });
+
   it('runs up with pulls disabled when an interval policy is not due yet', async () => {
     setupAutoCloseSpawn();
     mockListContainers.mockResolvedValue([]);

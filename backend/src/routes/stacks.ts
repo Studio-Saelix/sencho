@@ -127,6 +127,7 @@ import { assertComposeSourceWithinExpansionLimits, ComposeExpansionRefusal, MAX_
 import { ComposeServiceListRefusal, listComposeServiceNames, MAX_COMPOSE_ALIAS_COUNT } from '../helpers/composeInputParse';
 import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '../helpers/dockerEndpointGuard';
 import { isDataRestoreFenceError, DATA_RESTORE_FENCE_CODE } from '../helpers/dataRestoreFenceError';
+import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import type { FsWorkLease } from '../services/recovery/restoreFence';
 import { RECOVERY_VOLUME_PROTECTED_CODE, sendIfRecoveryVolumeProtected } from '../helpers/recoveryVolumeGuard';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
@@ -3715,6 +3716,33 @@ function restoreFailureClassOf(error: unknown): { failureClass?: 'pre_mutation' 
   return failureClass ? { failureClass } : {};
 }
 
+/**
+ * Puts a stack's files back after its restore from a file backup was refused
+ * before Compose ran, and words the refusal: `message` alone when every file is
+ * back, or with a note and `post_mutation` when some are not. What is not back
+ * also goes to the alert feed, with the names, because the refusal itself is
+ * easy to dismiss and the next deploy would use those files. Never throws.
+ */
+async function undoRefusedRollback(
+  stackName: string,
+  revert: (() => Promise<void>) | null,
+  message: string,
+  actor: string,
+): Promise<{ error: string; failureClass?: 'post_mutation' }> {
+  if (!revert) return { error: message };
+  try {
+    await revert();
+    return { error: message };
+  } catch (revertError) {
+    console.error('[Stacks] Failed to revert files after a refused rollback: %s', sanitizeForLog(stackName), errorMessageForLog(revertError));
+    notifyActionFailure('rollback', stackName, revertError, actor);
+    return {
+      error: `${message} Some stack files could not be put back as they were; check them before deploying again.`,
+      failureClass: 'post_mutation',
+    };
+  }
+}
+
 stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) => {
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:deploy', 'stack', stackName)) return;
@@ -3758,7 +3786,14 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
   // finally fires.
   if (!tryAcquireStackOpLock(req, res, stackName, 'rollback')) return;
   let revertRestore: (() => Promise<void>) | null = null;
+  // Set once nothing can refuse the deploy any more: from then on the restored
+  // files are what the containers may run, so they stay.
+  let upStarted = false;
   let backupFileLease: { release(): void } | null = null;
+  // Undoes the restore a refusal leaves behind, then words the refusal.
+  const undoAndDescribe = (message: string) => (
+    undoRefusedRollback(stackName, revertRestore, message, req.user?.username ?? 'system')
+  );
   try {
     const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
     const recoverySvc = StackUpdateRecoveryService.getInstance();
@@ -3916,31 +3951,36 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     // instead of landing between the restore and its undo. A fence already
     // held refuses it here, with nothing moved.
     backupFileLease = await fsSvc.admitStackFileWork(stackName, [], [], { backupSlot: true });
-    revertRestore = await fsSvc.snapshotStackFiles(stackName);
-    const deliveryPrepId = getRegistryDeliveryContext()?.envelope.prepId;
-    if (deliveryPrepId) {
-      const { materializePreparedSourceToStack } = await import('../helpers/registryDeliveryMaterialize');
-      await materializePreparedSourceToStack(deliveryPrepId, req.nodeId, stackName);
-    } else {
-      await fsSvc.restoreStackFiles(stackName);
-    }
-    if (!(await runPolicyGate(req, res, stackName, req.nodeId, { imageSource: 'compose' }))) {
+    // A save does not wait for the rollback, so an edit can land while the
+    // images are fetched. The record of what the restore left is what lets the
+    // undo tell that edit from its own work. The compose lock makes a save wait
+    // for the restore and its record, and later for the undo, but not for the
+    // deploy between them.
+    await withStackComposeLock(req.nodeId, stackName, async () => {
+      const undo = await fsSvc.snapshotStackFiles(stackName);
+      revertRestore = () => withStackComposeLock(req.nodeId, stackName, () => undo.revert());
       try {
-        await revertRestore();
-      } catch (revertError) {
-        console.error('[Stacks] Failed to revert files after a policy-blocked rollback: %s', sanitizeForLog(stackName), revertError);
-        // The 409 is already sent and the on-disk config now diverges from the
-        // running stack; surface it on the persistent alert feed so the operator
-        // can repair it rather than discovering it on the next deploy.
-        notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
+        const deliveryPrepId = getRegistryDeliveryContext()?.envelope.prepId;
+        if (deliveryPrepId) {
+          const { materializePreparedSourceToStack } = await import('../helpers/registryDeliveryMaterialize');
+          await materializePreparedSourceToStack(deliveryPrepId, req.nodeId, stackName);
+        } else {
+          await fsSvc.restoreStackFiles(stackName);
+        }
+      } finally {
+        // Also after a restore that stopped part way, so that can be undone.
+        await undo.recordRestored();
       }
-      return;
-    }
+    });
+    if (!(await runPolicyGate(req, res, stackName, req.nodeId, { imageSource: 'compose' }, undoAndDescribe))) return;
     await ComposeService.getInstance(req.nodeId).deployStack(
       stackName,
       getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
       false,
-      req.deployContext ?? { source: 'rollback', actor: req.user?.username ?? null },
+      {
+        ...(req.deployContext ?? { source: 'rollback', actor: req.user?.username ?? null }),
+        beforeUp: () => { upStarted = true; },
+      },
       pulledDeployCandidateVerification(req, res, stackName, req.nodeId),
     );
     invalidateNodeCaches(req.nodeId);
@@ -3959,17 +3999,10 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // The pull landed an image the gate refused, so `up` never ran and the
       // previous containers are intact. The restored files are not what is
       // running, so put the stack back the way the block found it.
-      if (revertRestore) {
-        try {
-          await revertRestore();
-        } catch (revertError) {
-          console.error('[Stacks] Failed to revert files after a policy-blocked rollback: %s', sanitizeForLog(stackName), errorMessageForLog(revertError));
-          notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
-        }
-      }
+      const described = await undoAndDescribe(error.message);
       if (!res.headersSent) {
         res.status(409).json({
-          error: error.message,
+          ...described,
           code: 'policy_blocked',
           ...policyBlockPayload(error.gate.policy, error.gate.violations, error.gate.evidence),
         });
@@ -3984,76 +4017,47 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // its own files and rethrows only once they are back (pre_mutation). The
       // refusal ended none of the live gates: a generation's up ends them only
       // once it is admitted.
-      let failureClass: 'pre_mutation' | 'post_mutation' = 'pre_mutation';
-      if (revertRestore) {
-        try {
-          await revertRestore();
-        } catch (revertError) {
-          console.error('[Stacks] Failed to revert files after a fenced rollback: %s', sanitizeForLog(stackName), revertError);
-          notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
-          failureClass = 'post_mutation';
-        }
+      const described = await undoAndDescribe(error.message);
+      if (!res.headersSent) {
+        res.status(409).json({ failureClass: 'pre_mutation', ...described, code: DATA_RESTORE_FENCE_CODE });
       }
-      if (!res.headersSent) res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE, failureClass });
+      return;
+    }
+    if (isRestoreLinkRefusedError(error)) {
+      // Refused before the first write, so there is nothing to put back.
+      if (!res.headersSent) {
+        res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      }
       return;
     }
     if (isDockerEndpointProtectedError(error)) {
       // Refused before compose ran, so the restored files are put back.
-      if (revertRestore) {
-        try {
-          await revertRestore();
-        } catch (revertError) {
-          console.error('[Stacks] Failed to revert files after a refused rollback: %s', sanitizeForLog(stackName), revertError);
-          notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
-          // The files are a mix of the restore and what was there: say so, and
-          // let the hub treat the refusal as having moved something.
-          error.failureClass = 'post_mutation';
-          error.message += ' The restored files could not be put back; check the stack files before deploying again.';
-        }
-      }
+      const described = await undoAndDescribe(error.message);
+      error.message = described.error;
+      // Lets the hub treat the refusal as having moved something.
+      if (described.failureClass) error.failureClass = described.failureClass;
       sendIfDockerEndpointProtected(res, error);
       return;
     }
     if (isSecretVolumeProtectedError(error)) {
       // Refused before compose ran, so the restored files are put back.
-      if (revertRestore) {
-        try {
-          await revertRestore();
-        } catch (revertError) {
-          console.error('[Stacks] Failed to revert files after a refused rollback: %s', sanitizeForLog(stackName), revertError);
-          notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
-        }
-      }
-      sendIfSecretVolumeProtected(res, error);
+      const described = await undoAndDescribe(error.message);
+      sendIfSecretVolumeProtected(res, error, described);
       return;
     }
     if (error instanceof ComposeProjectClaimError) {
       // Refused before compose ran, so the restored files are put back.
-      if (revertRestore) {
-        try {
-          await revertRestore();
-        } catch (revertError) {
-          console.error('[Stacks] Failed to revert files after a refused rollback: %s', sanitizeForLog(stackName), revertError);
-          notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
-        }
-      }
-      if (!res.headersSent) res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      const described = await undoAndDescribe(error.message);
+      if (!res.headersSent) res.status(409).json({ failureClass: 'pre_mutation', ...described, code: error.code });
       return;
     }
     const { isMissingExternalNetworksError } = await import('../services/network/missingExternalNetworksError');
     if (isMissingExternalNetworksError(error)) {
-      if (revertRestore) {
-        try {
-          await revertRestore();
-        } catch (revertError) {
-          console.error('[Stacks] Failed to revert files after a network-blocked rollback: %s', sanitizeForLog(stackName), revertError);
-          notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
-        }
-      }
+      const described = await undoAndDescribe(error.message);
       const status = error.kind === 'unavailable' ? 503 : error.kind === 'create_failed' ? 500 : 409;
       if (!res.headersSent) {
         res.status(status).json({
-          error: error.message,
+          ...described,
           code: error.code,
           kind: error.kind,
           networks: error.networks,
@@ -4063,6 +4067,14 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     }
     const message = getErrorMessage(error, 'Rollback failed.');
     notifyActionFailure('rollback', stackName, error, req.user?.username ?? 'system');
+    if (revertRestore && !upStarted) {
+      // Failed before Compose ran (a required variable that is not set, a
+      // registry sign-in, a restore that stopped part way), so the containers
+      // still run the previous files and those are put back.
+      const described = await undoAndDescribe(message);
+      if (!res.headersSent) res.status(500).json({ failureClass: 'pre_mutation', ...described });
+      return;
+    }
     if (!res.headersSent) {
       // A compensation failure classified by the service rides out even on
       // this generic path: the hub restoring through this node must get the

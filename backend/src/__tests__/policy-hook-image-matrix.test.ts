@@ -366,10 +366,43 @@ async function expectDecision(operation: Operation): Promise<Outcome> {
   if (outcome.startsWith('refused')) {
     expect((await unchecked(operation, gate, before)).filter((content) => refused.has(content))).not.toEqual([]);
     // An image no pull and no build changes is refused before either.
-    if (outcome === 'refused after the pull' && operation !== 'update of web') expect(node.get(X)).not.toEqual(before.get(X));
+    if (outcome === 'refused after the pull' && operation !== 'update of web') expect(node.get(services[1].image)).not.toEqual(before.get(services[1].image));
   }
   expect(outcome).not.toBe('failed');
   return outcome;
+}
+
+/** The outcome of a deploy, and whether a dry run asked from the same state accepts it. */
+async function deployAndDryRun(): Promise<{ outcome: Outcome; dry: boolean }> {
+  const before = new Map(node);
+  const { outcome } = await run('deploy');
+  node = before;
+  const { ok } = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose', recordAllowedEvidence: false });
+  return { outcome, dry: ok };
+}
+
+const PINNED = `registry.example.com/tool@${OLD}`;
+const PINNED_WEB = `registry.example.com/web@${WEB_INDEX}`;
+
+/** The service and the hook name the image they share by digest. */
+function sharePinned(): void {
+  services[0].hook = PINNED;
+  services[1].image = PINNED;
+  registry.set(PINNED, { index: OLD, variants: [NODE, OTHER] });
+  node.set(PINNED, { index: OLD, variants: [NODE] });
+}
+
+/** The service that owns the hook names its own image by a digest the node does not hold. */
+function pinWeb(): void {
+  services[0].image = PINNED_WEB;
+  registry.set(PINNED_WEB, { index: WEB_INDEX, variants: [NODE] });
+}
+
+function failLookupOf(image: string): void {
+  const resolve = stubs.resolve.getMockImplementation()!;
+  stubs.resolve.mockImplementation(async (ref: string, platform: unknown) => (ref === image
+    ? { kind: 'unresolved', ref, state: 'unavailable', failureClass: 'network', reason: 'The registry did not answer' }
+    : resolve(ref, platform)));
 }
 
 describe.each([['keeps every variant', true], ['holds one variant', false]])('an image store that %s', (_store, keeps) => {
@@ -408,18 +441,66 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
       await expectDecision(operation);
     });
 
-    it.each(cells.filter(({ operation }) => operation === 'deploy'))('answers a dry run as the deploy with web "$web" and api "$api"', async ({ operation, web, api }) => {
+    it.each(cells.filter(({ operation }) => operation === 'deploy'))('answers a dry run as the deploy with web "$web" and api "$api"', async ({ web, api }) => {
       services[0].policy = web;
       services[1].policy = api;
       arrange();
-      const before = new Map(node);
-      const { outcome } = await run(operation);
-      node = before;
+      const { outcome, dry } = await deployAndDryRun();
       // Whether an image that is built now is refused is not known before the build.
       if (outcome === 'failed' || (services[1].build && api === 'build')) return;
-      const dry = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose', recordAllowedEvidence: false });
-      expect(dry.ok).toBe(outcome === 'started');
+      expect(dry).toBe(outcome === 'started');
     });
+  });
+
+  describe.each<[string, string, () => void]>([
+    ['the shared image is named by digest', OLD, sharePinned],
+    ['the shared image is named by digest and web is not on the node', OLD, () => { sharePinned(); node.delete(WEB); }],
+    ['the shared image is named by digest and is not on the node', OLD, () => { sharePinned(); node.delete(PINNED); }],
+    ['web is named by digest and not on the node, and the node holds the refused image', OLD, pinWeb],
+    ['web is named by digest and not on the node, and the registry holds the refused image', NEW, pinWeb],
+    ['the shared image is not on the node', NEW, () => { node.delete(X); }],
+    ['the shared image is not on the node beside a service that is pulled', NEW, () => { node.delete(X); services.push({ ...BESIDE, policy: 'always' }); registry.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] }); }],
+    ['the lookup of the shared image fails', OLD, () => { registry.set(X, { index: OLD, variants: [NODE] }); failLookupOf(X); }],
+  ])('when %s', (_name, index, arrange) => {
+    it.each(POLICIES.flatMap((web) => POLICIES.flatMap((api) => [true, false].map((bad) => ({ web, api, bad, image: bad ? 'refused' : 'clean' })))))(
+      'answers a dry run as the deploy of a $image image with web "$web" and api "$api"', async ({ web, api, bad }) => {
+        services[0].policy = web;
+        services[1].policy = api;
+        arrange();
+        if (bad) refused.add(`${index} ${NODE}`);
+        const { outcome, dry } = await deployAndDryRun();
+        if (outcome !== 'failed') expect(dry).toBe(outcome === 'started');
+        // No pull changes an image named by digest.
+        if (services[1].image === PINNED) expect(outcome).not.toBe('refused after the pull');
+      },
+    );
+  });
+
+  it.each<[string, string, () => void]>([
+    ['the node lacks an image whose lookup fails', 'never', () => failLookupOf(X)],
+    ['the node lacks an image the deploy builds', 'build', () => { services[1].build = true; }],
+  ])('does not accept a dry run without evidence when %s', async (_name, api, arrange) => {
+    services[0].policy = 'missing';
+    services[1].policy = api;
+    node.delete(X);
+    arrange();
+    expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: false });
+    state.settings = { security_scan_failure: 'allow' };
+    expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
+  });
+
+  it.each([true, false])('answers a dry run for the image the node holds when the deploy builds a new one (clean: %s)', async (clean) => {
+    services[1] = { ...services[1], policy: 'build', build: true };
+    if (!clean) refused.add(`${OLD} ${NODE}`);
+    expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: clean });
+  });
+
+  it('starts an image named by digest when the pull brings another variant than the refused one the node holds', async () => {
+    services = [{ name: 'web', image: WEB, policy: 'always', hook: PINNED }, { name: 'api', image: PINNED, policy: 'missing', platform: NODE }];
+    registry.set(PINNED, { index: OLD, variants: [NODE, OTHER] });
+    node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], [PINNED, { index: OLD, variants: [OTHER] }]]);
+    refused.add(`${OLD} ${OTHER}`);
+    expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
   });
 
   it.each(cells)('starts clean images in a $operation with web "$web" and api "$api"', async ({ operation, web, api }) => {

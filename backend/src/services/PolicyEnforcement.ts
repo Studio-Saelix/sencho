@@ -21,6 +21,7 @@ import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import TrivyService from './TrivyService';
 import { isSeverityAtLeast } from '../utils/severity';
 import { applySuppressions, mayDismissOnImage } from '../utils/suppression-filter';
+import { deployPulls } from '../utils/deployPulls';
 import { validateImageRef } from '../utils/image-ref';
 import { getErrorMessage } from '../utils/errors';
 import { isDebugEnabled } from '../utils/debug';
@@ -1122,6 +1123,11 @@ async function planCandidates(
     // of its own service. The held image is evaluated here when nothing replaces
     // it, so a refusal comes before any pull. One that is replaced is evaluated
     // once the new image is there.
+    const { plainUp, upPulls } = deployPulls(
+        [...plan.values()].flat().filter((entry) => entry.kind === 'candidate').length,
+        noPullOnUp,
+        services?.some((spec) => spec.hookImages?.some(unpullable)) === true,
+    );
     for (const ref of hookRefs) {
         const entries = plan.get(ref);
         const declared = services?.filter((spec) => spec.declaredImage === ref) ?? [];
@@ -1134,15 +1140,15 @@ async function planCandidates(
         const absent = !held?.id || variants.some((holds) => holds !== true);
         const pulls = (spec: EffectiveServiceSpec): boolean => {
             const policy = normalizedPullPolicy(spec.pullPolicy);
-            const explicit = registryMode || pullServices.has(spec.name);
-            // `up` pulls nothing beside an interval that is not due.
-            if (policy === 'never' || (!explicit && noPullOnUp)) return false;
+            const explicit = registryMode || (!plainUp && pullServices.has(spec.name));
+            if (policy === 'never' || (!explicit && !upPulls)) return false;
             if (policy === '') return explicit || absent;
             if (policy === 'missing' || policy === 'if_not_present') return absent || (explicit && isLatestImageTag(ref));
             return policy !== 'build' || absent;
         };
-        const replacedByService = declared.some((spec) =>
-            (spec.hasBuild && (registryMode || normalizedPullPolicy(spec.pullPolicy) === 'build')) || pulls(spec));
+        const builds = declared.some((spec) =>
+            spec.hasBuild && (registryMode || normalizedPullPolicy(spec.pullPolicy) === 'build'));
+        const replacedByService = builds || declared.some(pulls);
         if (!replacedByService && !owners.some(pulls)) {
             // The hook starts the variant Docker picks, which can be another one than its services run.
             const covered = entries.some((entry) => entry.kind !== 'installed'
@@ -1152,19 +1158,33 @@ async function planCandidates(
         }
         if (owners.every((spec) => normalizedPullPolicy(spec.pullPolicy) === 'never')) continue;
         const fallback = effectiveServicePlatform(platforms.fallback, nodePlatform);
-        const next = !replacedByService && held?.id && fallback.ok
+        // A dry run has no pull after which the new image is evaluated, so it
+        // evaluates what the hook would pull, unless a build provides the image.
+        const previewsPull = preview && !builds && !entries.some((entry) => entry.kind === 'candidate');
+        const next = ((!replacedByService && held?.id) || previewsPull) && fallback.ok
             ? await resolveCandidateImage(nodeId, ref, fallback.platform)
             : null;
-        // A pull of the image the node holds changes at most the variant Docker picks.
-        const sameImage = next?.kind === 'candidate' && [held?.id, ...held?.digests ?? []].some((digest) =>
-            digest === next.indexDigest || digest === next.platformDigest);
-        const samePick = sameImage && next?.kind === 'candidate' && (held?.platform === platformCacheKey(next.platform)
-            || (held?.severalVariants === true && held.platform === keyOf(null)));
-        const kept = entries.filter((entry) => entry.kind !== 'installed' || entry.unproven || entry.why === 'digest_pinned'
+        const pulled = fallback.ok && fallback.platform ? platformKey(fallback.platform) : null;
+        // A pull of the image the node holds changes at most the variant Docker
+        // picks, and so does every pull of an image named by digest.
+        const pinned = classifyReferenceKind(ref) === 'digest_pinned';
+        const sameImage = pinned || (next?.kind === 'candidate' && [held?.id, ...held?.digests ?? []].some((digest) =>
+            digest === next.indexDigest || digest === next.platformDigest));
+        const samePick = sameImage && (!held?.id || (pulled !== null && held.platform === platformCacheKey(pulled))
+            || (held.severalVariants === true && held.platform === keyOf(null)));
+        const kept = entries.filter((entry) => entry.kind !== 'installed' || entry.unproven
             || samePick || (sameImage && entry.platform));
-        // A dry run has no pull after which the new image is evaluated.
         if (preview && !samePick && next?.kind === 'candidate') {
             kept.push({ kind: 'candidate', resolution: next, services: [] });
+        }
+        if (preview && pinned && !replacedByService && pulled && !kept.some((entry) =>
+            entry.kind === 'installed' && platformCacheKey(entry.platform ?? held?.platform ?? pulled) === platformCacheKey(pulled))) {
+            kept.push({ kind: 'installed', why: 'digest_pinned', platform: pulled });
+        }
+        // With no registry image to evaluate, a dry run answers for the one the
+        // node holds, and has no evidence when there is none.
+        if (preview && !kept.some((entry) => entry.kind === 'candidate' || entry.kind === 'installed')) {
+            kept.push({ kind: 'installed', why: 'not_pulled' });
         }
         plan.set(ref, kept);
     }

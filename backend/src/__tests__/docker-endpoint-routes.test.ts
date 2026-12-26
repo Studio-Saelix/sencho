@@ -341,7 +341,7 @@ describe('a file-backup rollback whose redeploy the guard refuses', () => {
       vi.spyOn(StackUpdateRecoveryService.getInstance(), 'getCurrent').mockReturnValue(undefined),
       vi.spyOn(FileSystemService.prototype, 'getBackupInfo').mockResolvedValue({ exists: true } as never),
       restore,
-      vi.spyOn(FileSystemService.prototype, 'snapshotStackFiles').mockResolvedValue(revert),
+      vi.spyOn(FileSystemService.prototype, 'snapshotStackFiles').mockResolvedValue({ recordRestored: async () => {}, revert }),
       vi.spyOn(policyGate, 'runPolicyGate').mockResolvedValue(true),
     );
     const { DockerEndpointProtectedError } = await import('../helpers/dockerEndpointGuard');

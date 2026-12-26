@@ -311,14 +311,15 @@ describe('FileSystemService backup location', () => {
     await fsPromises.writeFile(path.join(stackDir, '.env'), 'TOKEN=current\n', 'utf-8');
 
     // Snapshot current, then restore the backup, mirroring the rollback route.
-    const revert = await service.snapshotStackFiles(stackName);
+    const undo = await service.snapshotStackFiles(stackName);
     await service.restoreStackFiles(stackName);
+    await undo.recordRestored();
     expect(await fsPromises.readFile(path.join(stackDir, 'compose.yaml'), 'utf-8')).toBe('name: old\n');
     await expect(fsPromises.access(path.join(stackDir, '.env'))).rejects.toMatchObject({ code: 'ENOENT' });
 
     // The policy gate blocks the restored target: revert must put the current
     // files back exactly (content restored, the removed .env recreated).
-    await revert();
+    await undo.revert();
     expect(await fsPromises.readFile(path.join(stackDir, 'compose.yaml'), 'utf-8')).toBe('name: current\n');
     expect(await fsPromises.readFile(path.join(stackDir, '.env'), 'utf-8')).toBe('TOKEN=current\n');
   });
@@ -337,11 +338,12 @@ describe('FileSystemService backup location', () => {
     await fsPromises.rm(path.join(stackDir, '.env'));
     await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), 'name: current\n', 'utf-8');
 
-    const revert = await service.snapshotStackFiles(stackName);
+    const undo = await service.snapshotStackFiles(stackName);
     await service.restoreStackFiles(stackName); // brings back the .env from the backup
+    await undo.recordRestored();
     await expect(fsPromises.access(path.join(stackDir, '.env'))).resolves.toBeUndefined();
 
-    await revert();
+    await undo.revert();
     // The current state had no .env, so revert must remove the restored one.
     await expect(fsPromises.access(path.join(stackDir, '.env'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await fsPromises.readFile(path.join(stackDir, 'compose.yaml'), 'utf-8')).toBe('name: current\n');

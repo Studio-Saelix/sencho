@@ -18,6 +18,7 @@ import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
 import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry';
+import { deployPulls } from '../utils/deployPulls';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
@@ -277,6 +278,9 @@ export async function assertPolicyGateAllows(
  * incomplete evidence the decision is kept on `res.locals` for
  * `policyEvidenceFor` to add to the success response, and the candidates it
  * evaluated are kept there for `pulledCandidateVerifier`.
+ *
+ * `describeRefusal` runs before the 409 is sent, for a caller that has to put
+ * something back first and say in the answer whether it could.
  */
 export async function runPolicyGate(
   req: Request,
@@ -287,11 +291,13 @@ export async function runPolicyGate(
     imageSource?: PolicyEnforcementOptions['imageSource'];
     unattended?: boolean;
   } = {},
+  describeRefusal: (message: string) => Promise<{ error: string; failureClass?: 'post_mutation' }> = async (message) => ({ error: message }),
 ): Promise<boolean> {
   const gate = await enforcePolicyPreDeploy(stackName, nodeId, buildPolicyGateOptions(req, overrides));
   if (!gate.ok) {
+    const described = await describeRefusal(describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence));
     res.status(409).json({
-      error: describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence),
+      ...described,
       ...policyBlockPayload(gate.policy, gate.violations, gate.evidence),
     });
     return false;
@@ -453,7 +459,9 @@ export function evaluatedDeployCandidateVerification(
   const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options, 'deploy');
   if (!verifyPulled && !noPullOnUp) return undefined;
   const registryCandidates = (candidates ?? []).filter((candidate) => 'indexDigest' in candidate);
-  const plainUp = registryCandidates.length === 0 && !noPullOnUp;
+  // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
+  const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
+  const { plainUp, upPulls } = deployPulls(registryCandidates.length, noPullOnUp, hookImages.some(({ unpullable }) => unpullable));
   const pullServices = [...new Set(
     evaluatedPullServices && evaluatedPullServices.length > 0
       ? evaluatedPullServices
@@ -461,10 +469,7 @@ export function evaluatedDeployCandidateVerification(
   )];
   const byReference = plainUp ? [] : (candidates ?? []).filter((candidate) => 'pullByReference' in candidate);
   const pullRefs = [...new Map([...registryCandidates.filter((candidate) => !candidate.services?.length), ...byReference]
-    .map(({ ref, platform }) => [ref, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
-  // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
-  const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
-  const upPulls = plainUp || (!noPullOnUp && hookImages.some(({ unpullable }) => unpullable));
+    .map(({ ref, platform }) => [`${ref} ${platform ?? ''}`, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
   const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
   return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };
 }

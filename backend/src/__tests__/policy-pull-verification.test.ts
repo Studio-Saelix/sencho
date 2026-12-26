@@ -204,6 +204,14 @@ describe('evaluatedDeployCandidateVerification', () => {
     expect(verification?.verifyPulled).toBeTypeOf('function');
   });
 
+  it('pulls one reference for each platform the services ask for', () => {
+    const pin = { ref: `registry.example.com/web@sha256:${'e'.repeat(64)}`, pullByReference: true as const };
+    const verification = evaluatedDeployCandidateVerification('web', 1, [
+      { ...pin, platform: 'linux/amd64' }, { ...pin, platform: 'linux/arm64' }, { ...pin, platform: 'linux/arm64' },
+    ], OPTIONS, undefined, true);
+    expect(verification?.pullRefs).toEqual([{ ref: pin.ref, platform: 'linux/amd64' }, { ref: pin.ref, platform: 'linux/arm64' }]);
+  });
+
   describe('with the image of a hook', () => {
     const hook = { ref: 'registry.example.com/tool:1', variants: [null], ifHeld: [], decided: [] };
     const localId = { ...hook, ref: `sha256:${'d'.repeat(64)}`, unpullable: true as const };
