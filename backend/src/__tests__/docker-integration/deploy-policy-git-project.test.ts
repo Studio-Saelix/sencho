@@ -27,19 +27,20 @@ function composeAccepts(content?: string): boolean {
 
 const DIGEST = `sha256:${'d'.repeat(64)}`;
 /** What the node and the registry answer, and what the gate asked the registry for. */
-const outside = vi.hoisted(() => ({ present: true, heldId: '', registry: 'resolves' as 'resolves' | 'fails' | 'real', resolved: [] as string[] }));
+const outside = vi.hoisted(() => ({ present: true, absent: '', heldId: '', registry: 'resolves' as 'resolves' | 'fails' | 'real', resolved: [] as string[] }));
 vi.mock('../../services/candidateImage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../services/candidateImage')>();
   return {
     ...actual,
     nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
-    localImageExists: async () => outside.present,
+    localImageExists: async (_nodeId: number, ref: string) => outside.present && ref !== outside.absent,
     localImagePlatform: async () => 'linux/amd64',
     heldImage: async () => (outside.present ? { id: outside.heldId, platform: 'linux/amd64', digests: [outside.heldId], severalVariants: true } : null),
     resolveCandidateImage: async (...args: Parameters<typeof actual.resolveCandidateImage>) => {
       const [, ref] = args;
       outside.resolved.push(ref);
-      if (outside.registry === 'real') return actual.resolveCandidateImage(...args);
+      // No registry is asked about a digest or a local ID.
+      if (outside.registry === 'real' || ref.includes('sha256:')) return actual.resolveCandidateImage(...args);
       if (outside.registry === 'fails') {
         return { kind: 'unresolved', ref, state: 'unavailable', failureClass: 'registry_unavailable', reason: `Registry unreachable for ${ref}` };
       }
@@ -115,7 +116,7 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     count += 1;
     stack = `gitstack${count}`;
     scanResult = 'clean';
-    Object.assign(outside, { present: true, heldId: DIGEST, registry: 'resolves' });
+    Object.assign(outside, { present: true, absent: '', heldId: DIGEST, registry: 'resolves' });
     const { gitSecretsAreaBase } = await import('../../services/gitops/managedPaths');
     overlayDir = path.join(gitSecretsAreaBase(), String(nodeId), stack, '00000000-0000-4000-8000-000000000001');
     const trivy = (await import('../../services/TrivyService')).default.getInstance();
@@ -210,6 +211,31 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
 
     scanResult = 'clean';
     await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
+  });
+
+  it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`))('pulls an image the node does not hold by the digest an encrypted value names, once it is judged', async () => {
+    const { evaluatedDeployCandidateVerification } = await import('../../helpers/policyGate');
+    // Compose cannot pull the image of a service whose hook names a local ID.
+    project(service('web', 'image: app@${SECRET}', 'pre_start:', `  - image: "${HELD_ID}"`, '    command: ["true"]')
+      + service('beside', 'image: web:1', 'pull_policy: daily'), `sha256:${'f'.repeat(64)}`);
+    const pinned = `app@sha256:${'f'.repeat(64)}`;
+    outside.absent = pinned;
+    const first = await gate();
+    expect(first.ok).toBe(true);
+    expect(scanned).toContain(pinned);
+    const boundary = evaluatedDeployCandidateVerification(
+      stack, nodeId, first.evaluatedCandidates, { bypass: false, actor: 'u' }, first.pullServices, first.noPullOnUp,
+    );
+    expect(boundary?.pullRefs).toEqual([{ ref: pinned }]);
+    expect(boundary?.pullServices).not.toContain('web');
+
+    scanResult = 'critical';
+    const blocked = await gate();
+    expect(blocked.ok).toBe(false);
+    expect(blocked.violations.map(({ imageRef }) => imageRef)).toContain('(image of service web)');
+    expect(JSON.stringify(blocked.violations)).not.toContain(pinned);
+    expect(await stored()).not.toContain(pinned);
+    expect(logged.join('\n')).not.toContain(pinned);
   });
 
   it.skipIf(!composeAccepts(`name: probe\nservices:\n${service('web', 'image: web:1')}${JOBS}`))('judges the image of a job, and shows its name only when the repository does', async () => {
