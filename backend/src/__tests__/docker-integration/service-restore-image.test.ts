@@ -160,7 +160,8 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
     cleanupTestDb(tmpDir);
   });
 
-  it('starts the previous image on a platform other than the one of the node', async () => {
+  /** Holds both images for a platform other than the one of the node, and returns it. */
+  function otherPlatform(): string {
     const platform = docker(['version', '--format', '{{.Server.Arch}}']) === 'amd64' ? 'linux/386' : 'linux/arm/v7';
     // Where the image store keeps several platforms, the node then holds both.
     for (const image of [OTHER_PLATFORM_PREVIOUS, OTHER_PLATFORM_UPDATED]) {
@@ -168,6 +169,11 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
       docker(['pull', '-q', '--platform', platform, image]);
     }
     docker(['tag', OTHER_PLATFORM_PREVIOUS, TAG]);
+    return platform;
+  }
+
+  it('starts the previous image on a platform other than the one of the node', async () => {
+    const platform = otherPlatform();
     const { recoveryId, previous } = await updated([`platform: ${platform}`], OTHER_PLATFORM_UPDATED);
     const res = await post('restore', { recoveryId });
     expect(res.body).toMatchObject({ newImageId: previous });
@@ -376,6 +382,25 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
       expect(container().image).not.toBe(previous);
       expect(container().image).toBe(imageId(name()));
       docker(['rmi', '-f', name()]);
+    });
+
+    it.each(['restore', 'update'])('leaves a service on another platform alone when a hook that runs its image is added during the %s', async (action) => {
+      const platform = `platform: ${otherPlatform()}`;
+      let body = {};
+      if (action === 'restore') {
+        body = { recoveryId: (await updated([platform], OTHER_PLATFORM_UPDATED)).recoveryId };
+      } else {
+        write(TAG, platform);
+        up();
+        docker(['tag', OTHER_PLATFORM_UPDATED, TAG]);
+      }
+      const { file, ...before } = state();
+      duringScan = () => write(TAG, platform, 'pre_start:', '  - command: ["true"]');
+      const res = await post(action, body);
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'service_image_changed' });
+      expect(state()).toMatchObject(before);
+      expect(state().file).not.toBe(file);
     });
 
     it('leaves a service it builds alone when the tag of a hook moves to another image during the update', async () => {

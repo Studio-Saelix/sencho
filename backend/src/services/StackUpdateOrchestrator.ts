@@ -209,18 +209,19 @@ interface ServiceStart {
   image: string | null;
   hasBuild: boolean;
   hooks: string[];
-  platform: string | null;
+  /** Its platform, and whether a hook runs its image too, for which the daemon picks the variant. */
+  variant: { platform: string | null; hook: boolean } | null;
 }
 
 function serviceStart(
   { spec, projectName }: { spec: EffectiveServiceSpec; projectName: string | null },
-  platform: string | null,
+  variant: ServiceStart['variant'],
 ): ServiceStart {
   return {
     image: spec.declaredImage ?? (projectName ? `${projectName}-${spec.name}` : null),
     hasBuild: spec.hasBuild,
     hooks: spec.hookImages ?? [],
-    platform,
+    variant,
   };
 }
 
@@ -362,7 +363,7 @@ export class StackUpdateOrchestrator {
     const updateClaim = await this.projectClaimRefusal(nodeId, stackName);
     if (updateClaim) return serviceFailed(updateClaim.code, updateClaim.message, { serviceName });
 
-    const judged = serviceStart(loaded, await this.servicePlatform(nodeId, stackName, serviceName));
+    const judged = serviceStart(loaded, await this.serviceVariant(nodeId, stackName, serviceName));
     const heldImageId = await this.localImageId(nodeId, judged.image);
     // A build fetches no hook image, so the policy judges the ones the node holds now.
     // For a service that pulls, `verifyPulledCandidates` judges what the pull left.
@@ -599,7 +600,7 @@ export class StackUpdateOrchestrator {
         );
       }
 
-      const judged = serviceStart(loaded, await this.servicePlatform(nodeId, stackName, serviceName));
+      const judged = serviceStart(loaded, await this.serviceVariant(nodeId, stackName, serviceName));
       const image = await this.restoreImage(nodeId, spec, recovery);
       if (!image.ok) return serviceFailed(SERVICE_IMAGE_CHANGED_CODE, image.error, { serviceName, recoveryId });
 
@@ -803,9 +804,9 @@ export class StackUpdateOrchestrator {
   }
 
   /** Null when it cannot be read: the policy gate decides that case itself. */
-  private async servicePlatform(nodeId: number, stackName: string, serviceName: string): Promise<string | null> {
+  private async serviceVariant(nodeId: number, stackName: string, serviceName: string): Promise<ServiceStart['variant']> {
     const platforms = await ComposeService.getInstance(nodeId).servicePlatforms(stackName).catch(() => null);
-    return platforms?.get(serviceName)?.platform ?? null;
+    return platforms?.get(serviceName) ?? null;
   }
 
   /**
@@ -827,7 +828,7 @@ export class StackUpdateOrchestrator {
       built?: string | null;
     },
   ): Promise<void> {
-    const platform = await this.servicePlatform(nodeId, stackName, serviceName);
+    const variant = await this.serviceVariant(nodeId, stackName, serviceName);
     const [loaded, own, hooks] = await Promise.all([
       this.loadServiceSpec(nodeId, stackName, serviceName),
       this.localImageId(nodeId, judged.image),
@@ -835,7 +836,7 @@ export class StackUpdateOrchestrator {
     ]);
     if (
       loaded.ok
-      && isDeepStrictEqual(serviceStart(loaded, platform), judged)
+      && isDeepStrictEqual(serviceStart(loaded, variant), judged)
       && (images.own === undefined || own === images.own)
       && hooks.every((id, index) => id === images.hooks?.[index] || (id !== null && id === images.built))
     ) return;

@@ -466,7 +466,9 @@ describe('the image the Compose file names', () => {
     ['hook image', () => { state.model = files({ hookImages: ['hook:2'] }); }],
     ['image a hook tag names', () => { state.tags['hook:1'] = 'sha256:other'; }],
     ['platform', () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: false }]])); }],
+    ['use of its own image by a hook', () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: null, hook: true }]])); }],
   ])('starts nothing when the %s changes after the policy judged it', async (_name, change) => {
+    state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: null, hook: false }]]));
     state.model = files({ hookImages: ['hook:1'] });
     const run = composeRuns(change);
 
@@ -479,9 +481,11 @@ describe('the image the Compose file names', () => {
   it.each<[string, boolean, () => void]>([
     ['the image of a service it pulls', false, () => { state.model = files({ declaredImage: 'proxy:2', hookImages: ['hook:1'] }); }],
     ['the platform of a service it pulls', false, () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: 'linux/386', hook: false }]])); }],
+    ['the use of its own image by a hook', false, () => { state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: null, hook: true }]])); }],
     ['the image of a hook of a service it builds', true, () => { state.tags['hook:1'] = 'sha256:other'; }],
   ])('starts nothing for an update when %s changes after the policy judged it', async (_name, hasBuild, change) => {
     state.model = files({ hasBuild, hookImages: ['hook:1'] });
+    state.servicePlatforms.mockResolvedValue(new Map([['socket-proxy', { platform: null, hook: false }]]));
     const run = composeRuns(change);
 
     expect(await orch().execute(ctx, { policyOptions })).toMatchObject(refused);
