@@ -741,18 +741,26 @@ describe.each<[string, Apply]>([
   });
 });
 
-describe.each<[string, Apply]>([
-  ['the control instance itself', onControlInstance],
-  ['a remote node', onRemoteNode],
-])('a failed apply on %s when .env links to a file several stacks share', (_where, apply) => {
-  const shared = () => path.join(world.stackDir, '..', 'shared.env');
+describe.each<[string, string, Apply, string]>([
+  ['the control instance itself', 'a file several stacks share', onControlInstance, '../shared.env'],
+  ['a remote node', 'a file several stacks share', onRemoteNode, '../shared.env'],
+  ['the control instance itself', 'the file of another stack', onControlInstance, '../neighbour/.env'],
+  ['a remote node', 'the file of another stack', onRemoteNode, '../neighbour/.env'],
+])('a rollout on %s when .env has always been a link to %s', (_where, _what, apply, link) => {
+  const shared = () => path.join(world.stackDir, link);
+  const neighbour = () => path.join(world.stackDir, '..', 'neighbour');
   beforeEach(async () => {
+    await fsPromises.mkdir(neighbour());
+    await fsPromises.writeFile(path.join(neighbour(), 'compose.yaml'), compose('neighbour'));
     await fsPromises.writeFile(shared(), 'MODE=shared\n');
     await fsPromises.rm(path.join(world.stackDir, '.env'));
-    await fsPromises.symlink('../shared.env', path.join(world.stackDir, '.env'));
+    await fsPromises.symlink(link, path.join(world.stackDir, '.env'));
     composeUp([]);
   });
-  afterEach(() => fsPromises.rm(shared()));
+  afterEach(async () => {
+    await fsPromises.rm(shared());
+    await fsPromises.rm(neighbour(), { recursive: true });
+  });
 
   it.each<[string, () => Promise<unknown>]>([
     ['the version it runs', async () => 'B'],
@@ -767,7 +775,15 @@ describe.each<[string, Apply]>([
     expect(outcome.error).not.toMatch(/nothing was put back/);
     expect(fileText('compose.yaml')).toBe(compose('B'));
     expect(world.containers).toMatchObject([{ image, state: 'running' }]);
-    expect(await fsPromises.readlink(path.join(world.stackDir, '.env'))).toBe('../shared.env');
+    expect(await fsPromises.readlink(path.join(world.stackDir, '.env'))).toBe(link);
+    expect(fileText('.env')).toBe('MODE=shared\n');
+  });
+
+  it('rolls back to the version before by name, and leaves the link and its file alone', async () => {
+    await applies(apply, 'A', 'A');
+    await applies(apply, 'B', 'A');
+    expect(await rollBackTo('A')).toMatchObject({ status: 200, compose: compose('A') });
+    expect(await fsPromises.readlink(path.join(world.stackDir, '.env'))).toBe(link);
     expect(fileText('.env')).toBe('MODE=shared\n');
   });
 });
@@ -3640,7 +3656,7 @@ describe('a rollback from the file backup of a stack that has a version', () => 
   it('names no version when Compose fails after it began, and keeps the restored files', async () => {
     world.up = async () => { throw new Error('up failed'); };
     const res = await rollBack();
-    expect(res.body.error).toContain('up failed');
+    expect(res.status, JSON.stringify(res.body)).toBe(500);
     expect(all()).toMatchObject({ compose: compose('A'), runOpen: true });
     expect(await backup()).toMatchObject({ gitops_generation_id: null });
   });
