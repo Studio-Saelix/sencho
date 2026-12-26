@@ -157,6 +157,8 @@ Sencho classifies every managed path against the last applied generation and the
 
 - **Matches the last applied content.** Applying writes files Sencho itself last wrote.
 - **Modified, missing, type-changed, or colliding unmanaged files.** The plan is blocked. Resolve them on disk, or commit them back to the repository, then pull again. A local edit blocks even when the live bytes already match the incoming commit, because classification compares disk to the last applied generation.
+- **Files you add to a build folder.** A file in a build folder that the repository does not hold blocks the plan.
+- **Files Sencho keeps in the stack folder.** The `.sencho-recovery-<id>.yml` files of the stack's own recovery points and the `.blueprint.json` marker of a Blueprint do not block the plan, and applying leaves them in place. A file of yours with a similar name still blocks, and so does a commit that adds a file with the same name.
 - **Compose invocation drift** (for example a root `.env` added or removed outside Git). The plan shows the change and stays applicable, and applying records it as the new baseline. Webhook auto-apply still refuses until you review that plan.
 
 The in-browser editor and the Git Source sheet write the same files, so you can always fall back to editing locally. Pulls, applies, and create-from-git operations on one stack are serialized by a per-stack lock, so a webhook that fires mid-apply waits instead of racing it.
@@ -280,7 +282,7 @@ Some read-only views, such as the dependency graph, drift snapshot, and networki
   </Accordion>
 
   <Accordion title="Local conflicts block apply">
-    A managed file was edited or removed on disk, or an unmanaged file sits on a path the incoming commit wants to add. Restore or relocate the local copy, or commit the change back to the repository, then pull again.
+    A managed file was edited or removed on disk, an unmanaged file sits on a path the incoming commit wants to add, or a build folder holds a file that the repository does not. Restore or relocate the local copy, or commit the change back to the repository, then pull again.
   </Accordion>
 
   <Accordion title="Live Compose invocation changed">
