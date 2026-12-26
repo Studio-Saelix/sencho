@@ -510,6 +510,47 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
   });
 });
 
+/** A third service that runs the image of the hook on another platform than the node. */
+describe.each([['keeps every variant', true], ['holds one variant', false]])('a service of another platform, on an image store that %s', (_store, keeps) => {
+  const policies = ['', 'always', 'missing', 'never', 'daily'];
+  const arrange = (image: string, web: string, side: string | null, third: string, variants: string[], moved: boolean, bad: string | null) => {
+    keepsVariants = keeps;
+    services = [
+      { name: 'web', image: WEB, policy: web, hook: image }, ...(side === null ? [] : [{ name: 'side', image, policy: side }]),
+      { name: 'third', image, policy: third, platform: OTHER },
+    ];
+    node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], ...(variants.length > 0 ? [[image, { index: OLD, variants }] as const] : [])]);
+    registry.set(image, { index: moved ? NEW : OLD, variants: [NODE, OTHER] });
+    refused = new Set(bad ? [bad] : []);
+  };
+
+  it.each(policies.flatMap((web) => policies.map((third) => ({ web, third }))))(
+    'answers a dry run as the deploy with web "$web" and the service "$third"', async ({ web, third }) => {
+      const wrong: string[] = [];
+      for (const image of [X, PINNED]) for (const side of [...policies, null]) for (const variants of [[NODE], [OTHER], ...(keeps ? [[NODE, OTHER]] : []), ...(image === X ? [[]] : [])]) {
+        for (const moved of image === X ? [false, true] : [false]) for (const bad of [null, ...[OLD, NEW].flatMap((index) => [NODE, OTHER].map((variant) => `${index} ${variant}`))]) {
+          arrange(image, web, side, third, variants, moved, bad);
+          const { outcome, dry } = await deployAndDryRun();
+          if (started.some((content) => refused.has(content)) || (outcome !== 'failed' && dry !== (outcome === 'started'))) {
+            wrong.push(JSON.stringify({ image, side, variants, moved, bad, outcome, dry }));
+          }
+        }
+      }
+      expect(wrong).toEqual([]);
+    },
+  );
+
+  // The pull of the third service only adds its variant to the image here.
+  it.skipIf(!keeps).each([['', X, ''], ['always', X, ''], ['', X, null], ['always', X, null], ['', PINNED, null], ['always', PINNED, null]])(
+    'refuses a held variant before the pull of the service "%s" of %s (beside another service: %s)', async (third, image, side) => {
+      arrange(image, '', side, third, [NODE], false, `${OLD} ${NODE}`);
+      expect(await deployAndDryRun()).toEqual({ outcome: 'refused before the pull', dry: false });
+      arrange(image, '', side, third, [NODE], false, null);
+      expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
+    },
+  );
+});
+
 /** Every variant the node can hold, with each image refused in turn: none starts, and no operation that starts only others is refused. */
 describe.each([['keeps every variant', true], ['holds one variant', false]])('the variants on an image store that %s', (_store, keeps) => {
   const held = keeps ? [[], [NODE], [OTHER], [NODE, OTHER]] : [[], [NODE], [OTHER]];
