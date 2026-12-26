@@ -8,7 +8,7 @@ import SelfIdentityService from '../SelfIdentityService';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
 import { RecoveryError } from './redaction';
 import { deriveStorageKey, isDockerVolumeName, StorageIdentityStore } from './storageIdentity';
-import { getRecoveryAuthorityId } from './recoveryDb';
+import { getRecoveryAuthorityId, recoveryDb } from './recoveryDb';
 import { HELPER_LABEL_REPOSITORY, RecoveryHelperRunner } from './restic/helperRunner';
 import { RECOVERY_RESERVED_PREFIX } from './reservedNames';
 import { RECOVERY_HELPER_PROBE_PATH } from './restic/helperImage';
@@ -356,14 +356,20 @@ export type DependentResolution =
       kind: 'resolved';
       dependents: StorageDependent[];
       /**
-       * The dependents found now: containers mounting the volume, the volume's
-       * own Compose project label, rendered models. The recorded rows are left
-       * out, so an empty list means no stack depends on the volume today.
+       * The dependents found now: the stacks whose own containers mount the
+       * volume, and rendered models. The recorded rows are left out, so an empty
+       * list means no stack depends on the volume today. Without a render, a
+       * recorded declaration stands in for the models that were not read.
        */
       current: StorageDependent[];
       /** True when a container currently mounts the volume, whatever its state. */
       mountedByContainer: boolean;
-      /** A host directory only: the node-wide check applies (see `FsDependentResolution`). */
+      /**
+       * The node-wide check applies. For a volume: a container that carries a
+       * stack's project name without being that stack's own mounts it, or only
+       * `unconfirmedRowsRemain` names a stack. For a host directory, see
+       * `FsDependentResolution`.
+       */
       unownedContainer?: boolean;
     }
   /** A stack's model could not be rendered, so the full set is unknown. */
@@ -396,13 +402,60 @@ export async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (
 }
 
 /**
- * Every stack that depends on a volume.
+ * Whether the recorded rows are all that names a stack, and each of them was
+ * written from a container. Such a row says what a container was taken for when
+ * it was last seen, so with nothing found now to confirm it, it gives its stack
+ * no access of its own. A recorded declaration carries no service name and still
+ * counts. A row of a stack that no longer exists never counts. Before the rows are
+ * held to be unconfirmed, `confirmRecordedRows` reads the models of their stacks.
+ */
+export function unconfirmedRowsRemain(
+  recorded: readonly StorageDependent[],
+  knownStackNames: readonly string[],
+): boolean {
+  const existing = recorded.filter((row) => knownStackNames.includes(row.stackName));
+  return existing.length > 0 && existing.every((row) => row.serviceName !== null);
+}
+
+/**
+ * Asks the models of the recorded stacks, with every profile on, when nothing
+ * found now names a stack: Compose leaves out what only a disabled profile uses.
+ *
+ * A declaration there keeps the recorded rows valid, but the stack does not use
+ * the storage now, so its rows are `current` only when a container that carries
+ * its project name uses the storage as well (`claimed`). `unconfirmed` is true
+ * when `unconfirmedRowsRemain` and no model names the storage.
+ */
+export async function confirmRecordedRows(input: {
+  recorded: readonly StorageDependent[];
+  knownStackNames: readonly string[];
+  claimed: ReadonlySet<string>;
+  /** `possible` when the model cannot be proven clear of the storage. */
+  declares: (stackName: string) => Promise<'yes' | 'possible' | 'no'>;
+}): Promise<{ current: StorageDependent[]; unconfirmed: boolean }> {
+  const { recorded, claimed } = input;
+  const unconfirmed = unconfirmedRowsRemain(recorded, input.knownStackNames);
+  const stackNames = [...new Set(recorded.map((row) => row.stackName))]
+    .filter((stackName) => input.knownStackNames.includes(stackName) && (unconfirmed || claimed.has(stackName)));
+  const answers = new Map(await mapLimited(stackNames, RENDER_CONCURRENCY, async (stackName) => (
+    [stackName, await input.declares(stackName)] as const
+  )));
+  return {
+    current: recorded.filter((row) => claimed.has(row.stackName) && answers.get(row.stackName) === 'yes'),
+    unconfirmed: unconfirmed && [...answers.values()].every((answer) => answer === 'no'),
+  };
+}
+
+/**
+ * Every stack that depends on a volume. A container counts for the stack it
+ * belongs to (see `DockerController.containerOwnershipResolver`), never for one
+ * whose project name it only shares.
  *
  * `render` is false for a listing read, which may not pay for a Compose render
- * per stack; the recorded dependents, the containers and the volume's own label
- * still describe the volume. A mutating route passes `true`, because it is about
- * to change the data and must cover an `external` volume that a stopped stack
- * still owns.
+ * per stack; the recorded dependents and the containers still describe the
+ * volume, and only the stacks of rows nothing else confirms are rendered. A
+ * mutating route passes `true`, because it is about to change the data and must
+ * cover an `external` volume that a stopped stack still owns.
  */
 export async function resolveVolumeDependents(input: {
   nodeId: number;
@@ -412,6 +465,8 @@ export async function resolveVolumeDependents(input: {
   /** Inspected labels. Deliberately not evidence of a dependent (see below). */
   volumeLabels: Record<string, string>;
   render: boolean;
+  /** Shares the models read to confirm recorded rows between the volumes of one request. */
+  everyProfile?: EveryProfileModels;
   docker: Pick<Docker, 'listContainers'>;
 }): Promise<DependentResolution> {
   const found = new Map<string, StorageDependent>();
@@ -428,26 +483,32 @@ export async function resolveVolumeDependents(input: {
   // Recorded dependents: the last observation's view, so a stack that dropped the
   // volume recently still appears once more.
   const storageKey = deriveStorageKey(getRecoveryAuthorityId(), input.ownerNodeKey, 'named_volume', input.volumeName);
-  for (const dependent of StorageIdentityStore.getInstance().listDependents(storageKey)) {
+  const recorded = StorageIdentityStore.getInstance().listDependents(storageKey);
+  for (const dependent of recorded) {
     record(dependent.stackName, dependent.serviceName, found);
+    if (!input.render && dependent.serviceName === null && input.knownStackNames.includes(dependent.stackName)) {
+      record(dependent.stackName, null, current);
+    }
   }
 
   // Containers that mount it now.
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
-  const projectToStack = await DockerController.resolveProjectNameMap(
-    [...input.knownStackNames],
-    FileSystemService.getInstance(input.nodeId).getBaseDir(),
-    { nodeId: input.nodeId },
-  );
+  const ownershipOf = await DockerController.getInstance(input.nodeId).containerOwnershipResolver(input.knownStackNames);
   let mountedByContainer = false;
+  let unownedContainer = false;
+  const claimedStacks = new Set<string>();
   for (const container of containers) {
     const mounts = container.Mounts ?? [];
     if (!mounts.some((m) => m.Type === 'volume' && m.Name === input.volumeName)) continue;
     mountedByContainer = true;
-    const project = container.Labels?.['com.docker.compose.project'];
-    if (!project) continue;
-    const stack = projectToStack.get(project) ?? null;
-    if (stack) add(stack, container.Labels?.['com.docker.compose.service'] ?? null);
+    const { owner, claimed } = await ownershipOf(container.Labels);
+    if (owner) add(owner, container.Labels?.['com.docker.compose.service'] ?? null);
+    // The default name of a volume comes from the project name, so this can be
+    // the other project's volume even when a stack declares one of that name.
+    else if (claimed) {
+      unownedContainer = true;
+      claimedStacks.add(claimed);
+    }
   }
 
   // The volume's own Compose project label is deliberately not read here. It
@@ -467,14 +528,25 @@ export async function resolveVolumeDependents(input: {
         unread ??= entry.stackName;
         continue;
       }
-      if (entry.model === null) continue;
-      for (const resource of Object.values(entry.model.volumes)) {
-        if (resource.name === input.volumeName) add(entry.stackName, null);
-      }
+      if (declaresVolume(entry.model, input.volumeName)) add(entry.stackName, null);
     }
   }
 
-  const known = { dependents: [...found.values()], current: [...current.values()], mountedByContainer };
+  if (current.size === 0) {
+    const models = input.everyProfile ?? new Map();
+    const rows = await confirmRecordedRows({
+      recorded,
+      knownStackNames: input.knownStackNames,
+      claimed: claimedStacks,
+      declares: async (stackName) => {
+        const model = await everyProfileModel(input.nodeId, stackName, models);
+        return model !== 'unrenderable' && declaresVolume(model, input.volumeName) ? 'yes' : 'no';
+      },
+    });
+    for (const row of rows.current) record(row.stackName, row.serviceName, current);
+    if (rows.unconfirmed) unownedContainer = true;
+  }
+  const known = { dependents: [...found.values()], current: [...current.values()], mountedByContainer, unownedContainer };
   return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }
 
@@ -522,6 +594,60 @@ export async function renderStackModel(
     console.warn('[Recovery] Could not render stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
     return 'unrenderable';
   }
+}
+
+/** One render per stack with every profile on, for the length of one request. */
+export type EveryProfileModels = Map<string, Promise<RenderResult>>;
+
+/** A stack's model with every profile on, read once per `models`. */
+export function everyProfileModel(nodeId: number, stackName: string, models: EveryProfileModels): Promise<RenderResult> {
+  let model = models.get(stackName);
+  if (!model) {
+    model = renderStackModel(nodeId, stackName, { allProfiles: true });
+    models.set(stackName, model);
+  }
+  return model;
+}
+
+function declaresVolume(model: Exclude<RenderResult, 'unrenderable'>, volumeName: string): boolean {
+  return model !== null && Object.values(model.volumes).some((volume) => volume.name === volumeName);
+}
+
+/** Set once every saved declaration has been compared with its stack's model. */
+const DECLARATIONS_CHECKED_STATE_KEY = 'recovery_volume_declarations_checked';
+
+/**
+ * Compare the saved volume declarations with the stacks' Compose models, once.
+ * Not every version wrote such a row from a model, so a row counts from here on
+ * only when its stack declares the volume, in any profile. A stack that is not
+ * there or does not render proves nothing: its rows stay, and the next start
+ * checks again. Returns how many rows were removed.
+ */
+export async function checkRecordedVolumeDeclarations(nodeId: number): Promise<number> {
+  const db = recoveryDb();
+  if (db.prepare('SELECT 1 FROM system_state WHERE key = ?').get(DECLARATIONS_CHECKED_STATE_KEY)) return 0;
+  const store = StorageIdentityStore.getInstance();
+  const declarations = store.listVolumeDeclarations();
+  const stackNames = [...new Set(declarations.map((row) => row.stackName))];
+  const models = new Map(await mapLimited(stackNames, RENDER_CONCURRENCY, async (stackName) => (
+    [stackName, await renderStackModel(nodeId, stackName, { allProfiles: true })] as const
+  )));
+  let removed = 0;
+  let settled = true;
+  for (const { storageKey, volumeName, stackName } of declarations) {
+    const model = models.get(stackName);
+    if (!model || model === 'unrenderable') {
+      settled = false;
+    } else if (!declaresVolume(model, volumeName)) {
+      store.removeDeclaration(storageKey, stackName);
+      removed += 1;
+    }
+  }
+  if (settled) {
+    db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)')
+      .run(DECLARATIONS_CHECKED_STATE_KEY, new Date().toISOString());
+  }
+  return removed;
 }
 
 /** Known stack names on a node, for the dependent resolution. */

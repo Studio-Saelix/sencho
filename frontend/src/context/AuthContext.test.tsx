@@ -163,4 +163,20 @@ describe('AuthContext sign out', () => {
     expect(result.current.appStatus).toBe('authenticated');
     expect(toastError).toHaveBeenCalledWith('Could not cancel the sign-in: the server could not confirm it. Try again.');
   });
+
+  it.each(['logout', 'cancelMfa'] as const)('%s shows the reason the server gives when its disk is full', async (action) => {
+    const reason = 'Sencho\'s disk is full, so it cannot sign you out. Free up space on the disk that holds Sencho\'s data, then try again.';
+    const { toast } = await import('@/components/ui/toast-store');
+    const toastError = vi.spyOn(toast, 'error');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const full = async () => new Response(JSON.stringify({ error: reason }), { status: 507 });
+    stubServer([full, full]);
+    const { result } = renderHook(() => useAuth(), { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.appStatus).toBe('authenticated'));
+
+    await act(async () => result.current[action]());
+
+    expect(result.current.appStatus).toBe('authenticated');
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(reason);
+  });
 });

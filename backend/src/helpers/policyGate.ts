@@ -18,6 +18,7 @@ import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
 import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry';
+import { deployPulls } from '../utils/deployPulls';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
@@ -262,6 +263,9 @@ export async function assertPolicyGateAllows(
  * incomplete evidence the decision is kept on `res.locals` for
  * `policyEvidenceFor` to add to the success response, and the candidates it
  * evaluated are kept there for `pulledCandidateVerifier`.
+ *
+ * `describeRefusal` runs before the 409 is sent, for a caller that has to put
+ * something back first and say in the answer whether it could.
  */
 export async function runPolicyGate(
   req: Request,
@@ -272,11 +276,13 @@ export async function runPolicyGate(
     imageSource?: PolicyEnforcementOptions['imageSource'];
     unattended?: boolean;
   } = {},
+  describeRefusal: (message: string) => Promise<{ error: string; failureClass?: 'post_mutation' }> = async (message) => ({ error: message }),
 ): Promise<boolean> {
   const gate = await enforcePolicyPreDeploy(stackName, nodeId, buildPolicyGateOptions(req, overrides));
   if (!gate.ok) {
+    const described = await describeRefusal(describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence));
     res.status(409).json({
-      error: describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence),
+      ...described,
       ...policyBlockPayload(gate.policy, gate.violations, gate.evidence),
     });
     return false;
@@ -289,8 +295,11 @@ export async function runPolicyGate(
 
 /** Thrown when the image the pull actually fetched is not the one the gate proved. */
 export class PulledCandidateBlockedError extends Error {
-  public constructor(public readonly gate: { policy?: ScanPolicy; violations: PolicyViolation[]; evidence?: EvidenceGateDecision }) {
-    super(describePolicyBlock(gate.policy, gate.violations, 'update', gate.evidence));
+  public constructor(
+    public readonly gate: { policy?: ScanPolicy; violations: PolicyViolation[]; evidence?: EvidenceGateDecision },
+    action: BlockableAction = 'update',
+  ) {
+    super(describePolicyBlock(gate.policy, gate.violations, action, gate.evidence));
     this.name = 'PulledCandidateBlockedError';
   }
 }
@@ -322,6 +331,7 @@ export async function verifyPulledCandidates(
   nodeId: number,
   candidates: readonly EvaluatedCandidate[] | undefined,
   options: PolicyEnforcementOptions,
+  action: BlockableAction = 'update',
 ): Promise<void> {
   if (!candidates || candidates.length === 0) return;
   const checks: Array<{ ref: string; platform: string | null }> = [];
@@ -357,9 +367,10 @@ export async function verifyPulledCandidates(
   }
   if (checks.length === 0) return;
   const checkedRefs = [...new Set(checks.map(({ ref }) => ref))];
+  const imageNames = new Map(candidates.flatMap(({ ref, shownAs }) => (shownAs ? [[ref, shownAs] as const] : [])));
   console.warn(
     '[Policy] The pull for %s left an image the gate did not evaluate; evaluating: %s',
-    sanitizeForLog(stackName), sanitizeForLog(checkedRefs.join(', ')),
+    sanitizeForLog(stackName), sanitizeForLog(checkedRefs.map((ref) => imageNames.get(ref) ?? ref).join(', ')),
   );
   const gate = await enforcePolicyForImageRefs(stackName, nodeId, checkedRefs, {
     ...options,
@@ -368,12 +379,13 @@ export async function verifyPulledCandidates(
     // rule that governs unattended evidence.
     imageSource: 'installed',
     pulledCandidate: true,
+    ...(imageNames.size > 0 ? { imageNames } : {}),
     projectPlatforms: async () => ({
       services: checks.map(({ ref, platform }) => ({ name: ref, image: ref, platform, hooks: [] })),
       fallback: null,
     }),
   });
-  if (!gate.ok) throw new PulledCandidateBlockedError(gate);
+  if (!gate.ok) throw new PulledCandidateBlockedError(gate, action);
 }
 
 /**
@@ -387,9 +399,10 @@ export function evaluatedCandidateVerifier(
   nodeId: number,
   candidates: readonly EvaluatedCandidate[] | undefined,
   options: PolicyEnforcementOptions,
+  action: BlockableAction = 'update',
 ): (() => Promise<void>) | undefined {
   if (!candidates || candidates.length === 0) return undefined;
-  return () => verifyPulledCandidates(stackName, nodeId, candidates, options);
+  return () => verifyPulledCandidates(stackName, nodeId, candidates, options, action);
 }
 
 /**
@@ -405,7 +418,8 @@ export interface DeployCandidateVerification {
    * Candidate refs no Compose service declares: references from Compose's own
    * image list that the rendered model does not attribute to a service. They
    * are pulled by ref so the boundary never refreshes an unrelated service, as
-   * the variant the project names when it names one.
+   * the variant the project names when it names one. The image of a service that
+   * `compose pull` cannot pull because of its hooks is pulled the same way.
    */
   pullRefs: Array<{ ref: string; platform?: string }>;
   /**
@@ -427,21 +441,20 @@ export function evaluatedDeployCandidateVerification(
   evaluatedPullServices?: readonly string[],
   noPullOnUp = false,
 ): DeployCandidateVerification | undefined {
-  const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options);
+  const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options, 'deploy');
   if (!verifyPulled && !noPullOnUp) return undefined;
   const registryCandidates = (candidates ?? []).filter((candidate) => 'indexDigest' in candidate);
-  const plainUp = registryCandidates.length === 0 && !noPullOnUp;
+  // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
+  const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
+  const { plainUp, upPulls } = deployPulls(registryCandidates.length, noPullOnUp, hookImages.some(({ unpullable }) => unpullable));
   const pullServices = [...new Set(
     evaluatedPullServices && evaluatedPullServices.length > 0
       ? evaluatedPullServices
       : registryCandidates.flatMap((candidate) => candidate.services ?? []),
   )];
-  const pullRefs = [...new Map(registryCandidates
-    .filter((candidate) => !candidate.services?.length)
-    .map(({ ref, platform }) => [ref, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
-  // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
-  const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
-  const upPulls = plainUp || (!noPullOnUp && hookImages.some(({ unpullable }) => unpullable));
+  const byReference = plainUp ? [] : (candidates ?? []).filter((candidate) => 'pullByReference' in candidate);
+  const pullRefs = [...new Map([...registryCandidates.filter((candidate) => !candidate.services?.length), ...byReference]
+    .map(({ ref, platform }) => [`${ref} ${platform ?? ''}`, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
   const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
   return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };
 }

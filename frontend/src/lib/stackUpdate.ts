@@ -236,6 +236,20 @@ export const parseStackActionError = (rawBody: string, fallback: string, status?
   return error;
 };
 
+/**
+ * What the server says when an operation it refused has still left files changed
+ * on disk, or null when the refusal left everything as it was.
+ */
+export const parseRefusalThatLeftChanges = (rawBody: string): string | null => {
+  try {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (!isRecord(parsed) || parsed.failureClass !== 'post_mutation') return null;
+    return typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : null;
+  } catch {
+    return null;
+  }
+};
+
 /** A stack update's result, classified once so every caller reacts to the same cases. */
 export type StackUpdateOutcome =
   | { kind: 'ok'; healthGateId: string | null; recheckWarning?: string }

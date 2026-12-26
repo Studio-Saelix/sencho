@@ -5,7 +5,7 @@ import {
   type UserSession,
   type UserSessionKind,
 } from '../services/DatabaseService';
-import { SessionConnectionRegistry } from '../services/SessionConnectionRegistry';
+import { SessionConnectionRegistry, sessionStillActive } from '../services/SessionConnectionRegistry';
 import { MAX_ACTIVE_SESSIONS_PER_USER } from './constants';
 
 /**
@@ -77,7 +77,9 @@ export function resolvePendingSession(claims: { user_id?: unknown; sid?: unknown
 /**
  * Record a new session or pending challenge and return its id. Every sign-in
  * gets a fresh, server-generated id. When the user is over the active-session
- * cap, the sessions this ends lose their live connections too.
+ * cap, the sessions this ends lose their live connections too. That waits for
+ * the caller's surrounding transaction, if any: when it rolls back, those
+ * sessions never ended and keep their connections.
  */
 export function startUserSession(userId: number, kind: UserSessionKind, remember: boolean, expiresAt: number): string {
   const id = crypto.randomBytes(16).toString('base64url');
@@ -85,8 +87,13 @@ export function startUserSession(userId: number, kind: UserSessionKind, remember
     { id, userId, kind, remember, expiresAt },
     MAX_ACTIVE_SESSIONS_PER_USER,
   );
-  const registry = SessionConnectionRegistry.getInstance();
-  for (const sid of evicted) registry.closeSession(sid);
+  const closeEnded = (): void => {
+    for (const sid of evicted) {
+      if (!sessionStillActive(sid)) SessionConnectionRegistry.getInstance().closeSession(sid);
+    }
+  };
+  if (DatabaseService.getInstance().getDb().inTransaction) queueMicrotask(closeEnded);
+  else closeEnded();
   return id;
 }
 

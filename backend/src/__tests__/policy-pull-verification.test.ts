@@ -129,6 +129,25 @@ describe('verifyPulledCandidates', () => {
       .toEqual(['linux/arm64', 'linux/386']);
   });
 
+  it.each([
+    ['an image of a service', CANDIDATES[0]],
+    ['an image of a hook', { ref: CANDIDATES[0].ref, variants: [null], decided: [], ifHeld: [] }],
+  ])('keeps the name %s is shown under', async (_name, candidate) => {
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await verifyPulledCandidates('web', 1, [{ ...candidate, shownAs: '(image of service web)' }], OPTIONS);
+
+    const [, , refs, options] = enforcement.enforcePolicyForImageRefs.mock.calls[0];
+    expect(refs).toEqual([CANDIDATES[0].ref]);
+    expect(options.imageNames.get(CANDIDATES[0].ref)).toBe('(image of service web)');
+    const logged = warn.mock.calls.flat().join(' ');
+    warn.mockRestore();
+    expect(logged).toContain('(image of service web)');
+    expect(logged).not.toContain(CANDIDATES[0].ref);
+  });
+
   it('treats an image that is not on the node after the pull as moved', async () => {
     docker.repoDigests = [];
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({
@@ -183,6 +202,14 @@ describe('evaluatedDeployCandidateVerification', () => {
     expect(verification?.pullServices).toEqual([]);
     expect(verification?.pullRefs).toEqual([{ ref: 'registry.example.com/web:latest' }]);
     expect(verification?.verifyPulled).toBeTypeOf('function');
+  });
+
+  it('pulls one reference for each platform the services ask for', () => {
+    const pin = { ref: `registry.example.com/web@sha256:${'e'.repeat(64)}`, pullByReference: true as const };
+    const verification = evaluatedDeployCandidateVerification('web', 1, [
+      { ...pin, platform: 'linux/amd64' }, { ...pin, platform: 'linux/arm64' }, { ...pin, platform: 'linux/arm64' },
+    ], OPTIONS, undefined, true);
+    expect(verification?.pullRefs).toEqual([{ ref: pin.ref, platform: 'linux/amd64' }, { ref: pin.ref, platform: 'linux/arm64' }]);
   });
 
   describe('with the image of a hook', () => {

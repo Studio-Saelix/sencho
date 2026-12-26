@@ -43,7 +43,7 @@ import TrivyService from './TrivyService';
 import type { ScanAllNodeImagesResult } from './TrivyService';
 import TrivyInstaller from './TrivyInstaller';
 import { CloudBackupService } from './CloudBackupService';
-import { buildSystemPolicyGateOptions, evaluatedDeployCandidateVerification, remoteCandidateGateRefusal, verifyPulledCandidates } from '../helpers/policyGate';
+import { buildSystemPolicyGateOptions, evaluatedDeployCandidateVerification, PulledCandidateBlockedError, remoteCandidateGateRefusal, verifyPulledCandidates } from '../helpers/policyGate';
 import {
     appendRegistryDeliveryCode,
     prepareOutboundRegistryDeliveryBody,
@@ -289,8 +289,26 @@ export class SchedulerService {
             action === 'Auto-update' ? 'update' : 'deploy',
             gate.evidence,
         );
-        this.safeDispatch('warning', 'scan_finding', `${action} blocked for "${stackName}": ${message}`, stackName);
+        this.dispatchPolicyBlock(stackName, action, message);
         throw new Error(message);
+    }
+
+    private dispatchPolicyBlock(stackName: string, action: 'Auto-start' | 'Auto-update', message: string): void {
+        this.safeDispatch('warning', 'scan_finding', `${action} blocked for "${stackName}": ${message}`, stackName);
+    }
+
+    /** Sends the same alert when the policy refuses the images once the run has fetched them, then lets the error stand. */
+    private async alertOnLateRefusal<T>(
+        stackName: string,
+        action: 'Auto-start' | 'Auto-update',
+        run: () => Promise<T>,
+    ): Promise<T> {
+        try {
+            return await run();
+        } catch (error) {
+            if (error instanceof PulledCandidateBlockedError) this.dispatchPolicyBlock(stackName, action, error.message);
+            throw error;
+        }
     }
 
     private async tick(): Promise<void> {
@@ -755,22 +773,23 @@ export class SchedulerService {
             `/api/scheduled-tasks/${task.id}/run`,
         );
         const localNodeId = task.node_id ?? NodeRegistry.getInstance().getDefaultNodeId();
+        const stackName = task.target_id;
         const lock = await StackOpLockService.getInstance().runExclusive(
-            localNodeId, task.target_id, 'deploy', 'system',
-            () => ComposeService.getInstance(localNodeId).deployStack(
-                task.target_id,
+            localNodeId, stackName, 'deploy', 'system',
+            () => this.alertOnLateRefusal(stackName, 'Auto-start', () => ComposeService.getInstance(localNodeId).deployStack(
+                stackName,
                 undefined,
                 undefined,
                 { source: 'scheduler', actor: 'system:scheduler' },
                 evaluatedDeployCandidateVerification(
-                    task.target_id,
+                    stackName,
                     localNodeId,
                     startGate.evaluatedCandidates,
                     startGate.options,
                     startGate.pullServices,
                     startGate.noPullOnUp,
                 ),
-            ),
+            )),
         );
         if (!lock.ran) throw new Error(skipMessage(task.target_id, lock.existing.action));
         return `Started stack "${task.target_id}"`;
@@ -1523,7 +1542,7 @@ export class SchedulerService {
                     nodeId, stackName, () => docker.getContainersByStack(stackName), check,
                 );
                 if (triggerRefusal) return { kind: 'trigger_suppressed', message: triggerRefusal };
-                return StackUpdateOrchestrator.getInstance().execute(
+                return this.alertOnLateRefusal(stackName, 'Auto-update', () => StackUpdateOrchestrator.getInstance().execute(
                     { nodeId, stackName, target: { scope: 'stack' }, trigger: 'scheduled', actor: 'system:scheduler', policy },
                     {
                         atomic,
@@ -1532,7 +1551,7 @@ export class SchedulerService {
                             stackName, nodeId, schedulerGate.evaluatedCandidates, schedulerGate.options,
                         ),
                     },
-                );
+                ));
             },
         );
         if (!lock.ran) return skipMessage(stackName, lock.existing.action);

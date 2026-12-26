@@ -86,6 +86,7 @@ import {
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { HIDDEN_PLATFORM, hookImages, isKnownPlatform, type ProjectPlatforms, type ProjectPlatformSource } from './candidateImage';
+import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -264,13 +265,14 @@ async function compensateOrSwallow(
     // The Docker endpoint guard, the project claim guard, or a data restore's
     // fence on a compose file the recovery up names, refused that up before
     // Compose ran, or the recovery service prohibited the rollback (policy,
-    // integrity, held images) before any file moved: the failed operation's own
-    // error is what the caller must see, with the reason the rollback did not
-    // happen.
+    // integrity, held images) before any file moved, or a link out of the stack
+    // refused the file restore: the failed operation's own error is what the
+    // caller must see, with the reason the rollback did not happen.
     if (
       compError instanceof DockerEndpointProtectedError
       || compError instanceof ComposeProjectClaimError
       || isDataRestoreFenceError(compError)
+      || isRestoreLinkRefusedError(compError)
       || isRollbackProhibitedError(compError)
     ) {
       onRefused?.(compError.message);
@@ -4336,8 +4338,9 @@ export class ComposeService {
       // abandoned. A fence recorded after it either refuses the update at the
       // orphan classification's own `compose ps`, still before any container
       // is removed, or waits for this lease, which is held until the up has
-      // exited.
-      const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never']);
+      // exited. `--no-build` for the same reason as `--pull never`: an image
+      // removed since the check is an error, not a new build nobody checked.
+      const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build']);
       upLease = await admitComposeProcess({ cwd: stackDir, args: upArgs });
 
       const dockerController = DockerController.getInstance(this.nodeId);
@@ -4650,10 +4653,11 @@ export class ComposeService {
       if (beforeUp) await beforeUp();
       // A project can also have started under this name in the meantime.
       await this.assertUpProjectClaimSafe(stackName);
-      // The pull or build this update needs already ran above. A `pull_policy:
-      // always` service would otherwise fetch again here, after the gate checked
-      // the image that pull or build produced.
-      await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
+      // The pull or build this update needs already ran above, and the gate
+      // checked the image it produced. This `up` therefore fetches nothing, also
+      // for `pull_policy: always`, and builds nothing: an image removed since
+      // that check is an error.
+      await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
     }, sendOutput);
   }
 
