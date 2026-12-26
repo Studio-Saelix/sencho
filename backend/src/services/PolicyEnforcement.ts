@@ -1139,6 +1139,9 @@ async function planCandidates(
             .map((spec) => holdsVariant(nodeId, held, keyOf(spec.platform ?? null))));
         const absent = !held?.id || variants.some((holds) => holds !== true);
         const pulls = (spec: EffectiveServiceSpec): boolean => {
+            // The deploy pulls the own image of a service by reference when `compose pull` cannot pull its hook.
+            if (!plainUp && spec.declaredImage === ref && referencePulls.some((pull) =>
+                pull.ref === ref && keyOf(pull.platform ?? null) === keyOf(spec.platform ?? null))) return true;
             const policy = normalizedPullPolicy(spec.pullPolicy);
             const explicit = registryMode || (!plainUp && pullServices.has(spec.name));
             if (policy === 'never' || (!explicit && !upPulls)) return false;

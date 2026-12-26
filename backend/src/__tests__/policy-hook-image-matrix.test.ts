@@ -503,6 +503,22 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
     expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
   });
 
+  // `compose pull` cannot pull the hook of api, so the image of api is pulled by reference, also beside an interval policy.
+  describe.each([['a local image ID', BUILT], ['an image another service builds', 'myapp:local']])('the other service has a hook that runs %s', (_name, hook) => {
+    it.each([['missing', OTHER], ['always', null], ['daily', null]])('replaces a refused image the node holds with pull policy "%s" (own platform: %s)', async (policy, platform) => {
+      services[1] = { ...services[1], policy, ...(platform ? { platform } : {}), hook };
+      services.push({ ...BESIDE, policy: 'daily' }, ...(hook === BUILT ? [] : [{ name: 'maker', image: hook, policy: '', build: true }]));
+      registry.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
+      node.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
+      node.set(hook, { index: BUILT, variants: [NODE] });
+      intervalDue = policy === 'daily';
+      refused.add(`${OLD} ${NODE}`);
+      expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
+      refused.add(`${NEW} ${platform ?? NODE}`);
+      expect(await deployAndDryRun()).toEqual({ outcome: 'refused before the pull', dry: false });
+    });
+  });
+
   it.each(cells)('starts clean images in a $operation with web "$web" and api "$api"', async ({ operation, web, api }) => {
     services[0].policy = web;
     services[1].policy = api;
