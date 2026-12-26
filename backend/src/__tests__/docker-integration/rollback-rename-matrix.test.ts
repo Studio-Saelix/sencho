@@ -388,6 +388,8 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       const { target } = this.point!;
       const expected = this.mustRefuse(before) ? 409 : this.mustFail(before) ? 500 : 200;
       const res = await call('post', `/${this.name}/rollback`);
+      // The engine can finish creating a container after the start that asked for it has failed.
+      if (expected === 500) await new Promise((resolve) => { setTimeout(resolve, 1000); });
       const after = await this.containers();
       const answer = `${res.status} ${JSON.stringify(res.body)}`;
       expect(res.status, answer).toBe(expected);
