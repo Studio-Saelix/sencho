@@ -3,7 +3,7 @@ import type { StackUpdateRecoveryGenerationRow } from '../DatabaseService';
 import { DatabaseService } from '../DatabaseService';
 import { isGitGeneration } from './generationSource';
 import { GitOpsStore } from './store';
-import { unsettledPointReason } from '../recoveryServicesJson';
+import { stopFirstAdvice, unsettledPointReason } from '../recoveryServicesJson';
 
 export type GitOpsRecoveryCapture = {
   gitops_generation_id: string | null;
@@ -29,7 +29,8 @@ export function isPointFromGit(row: StackUpdateRecoveryGenerationRow): boolean {
   return isGitGeneration(DatabaseService.getInstance().getDb(), row.gitops_generation_id);
 }
 
-const OWN_ROLLBACK = 'The stack\'s own Rollback can still restore it. '
+const ownRollback = (point: StackUpdateRecoveryGenerationRow): string => 'The stack\'s own Rollback can still restore it. '
+  + stopFirstAdvice(point.services_json)
   + 'To be able to go back by version again, roll the Blueprint out: the next recovery point then names what ran.';
 
 /**
@@ -40,7 +41,7 @@ const OWN_ROLLBACK = 'The stack\'s own Rollback can still restore it. '
 export function namedRollbackRefusal(point: StackUpdateRecoveryGenerationRow, generationId: string): string | null {
   if (typeof point.from_git !== 'number') {
     return 'The recovery point on this node was taken by an earlier version of Sencho, which did not check which version of the stack ran. '
-      + OWN_ROLLBACK;
+      + ownRollback(point);
   }
   if (point.gitops_generation_id === generationId) return null;
   if (point.gitops_generation_id) {
@@ -50,7 +51,7 @@ export function namedRollbackRefusal(point: StackUpdateRecoveryGenerationRow, ge
   return unsettledPointReason(point.services_json)
     ?? 'The recovery point on this node names no version, because it was not proven which one ran when it was taken. '
       + 'The Compose file was edited on the node, an operation did not finish, containers were created outside Sencho, '
-      + `or no rollout had gone through since Sencho was updated. ${OWN_ROLLBACK}`;
+      + `or no rollout had gone through since Sencho was updated. ${ownRollback(point)}`;
 }
 
 /**

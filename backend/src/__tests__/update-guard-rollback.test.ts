@@ -244,6 +244,7 @@ describe('buildRollbackItems', () => {
 
   it.each([
     ['recorded nothing running', { noContainers: true, allStopped: true }, /recorded no running containers/],
+    ['holds a stopped stack and the stack runs', { allStopped: true, runsNow: true, stoppedServices: ['web'] }, /no service was running.*stop the stack first, then roll back/],
     ['lacks a service that was running', { servicesNotInFiles: 'refused' as const }, /do not define a service that was running/],
     ['holds a version that still runs under an earlier project name', { earlierVersionRuns: true, otherVolumes: true }, /still runs under the name the project had before/],
   ])('is not ready when the generation %s', (_what, recorded, pattern) => {
@@ -262,6 +263,20 @@ describe('buildRollbackItems', () => {
     }), Date.now());
     const item = items.find((entry) => entry.id === 'recovery_generation')!;
     expect(item).toMatchObject({ state: 'warning', detail: expect.stringContaining('leaves the stack stopped') });
+    expect(aggregateRollbackOverall(items)).toBe('partial');
+  });
+
+  it.each([
+    ['', {}, /exact restore\. Not running when it was taken, so a rollback leaves stopped: job, web\.$/],
+    [' and leaves another one out', { servicesNotInFiles: 'left_out' as const }, /leaves that one out\. Not running .*: job, web\.$/],
+    [' and starts the rest under a changed name', { otherVolumes: true }, /its own volumes\. Not running .*: job, web\.$/],
+  ])('is partial, and names them, when a rollback leaves some services stopped%s', (_also, recorded, pattern) => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', stoppedServices: ['job', 'web'], ...recorded },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('warning');
+    expect(item.detail).toMatch(pattern);
     expect(aggregateRollbackOverall(items)).toBe('partial');
   });
 

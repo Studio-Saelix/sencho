@@ -478,11 +478,14 @@ export type RecoveryGenerationInfo =
     restoreCoverage: RestoreCoverage;
     /** Whether the generation holds the compose layers it selected. */
     composeCoverage?: StoredComposeCoverage;
-    /** The capture found no running container, so a rollback to it is refused. */
-    /** It recorded no container at all. */
+    /** It recorded no container at all, so a rollback to it is refused. */
     noContainers?: boolean;
     /** It recorded containers, and none of them ran. */
     allStopped?: boolean;
+    /** Containers run under the project the current files select, so a rollback to a stopped stack is refused. */
+    runsNow?: boolean;
+    /** The services a rollback leaves stopped. */
+    stoppedServices?: readonly string[];
     /** A service that ran at capture is not in the captured files: what a rollback does about it. */
     servicesNotInFiles?: 'refused' | 'left_out';
     /** The previous version still runs under an earlier project name, so a rollback is refused. */
@@ -613,6 +616,10 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
   } else if (recoveryInfo?.exists) {
     const short = recoveryInfo.shortId;
     const named = short ? `Current recovery generation ${short}` : 'A current recovery generation';
+    const stopped = recoveryInfo.stoppedServices ?? [];
+    const leftStopped = stopped.length > 0
+      ? ` Not running when it was taken, so a rollback leaves stopped: ${stopped.join(', ')}.`
+      : '';
     const detailByCoverage: Record<RestoreCoverage, string> = {
       complete: `${named} is available for exact restore.`,
       omits_inputs: `${named} is available. It does not hold every input, so a restore is partial (see Managed inputs).`,
@@ -645,25 +652,32 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
         id: 'recovery_generation',
         state: 'warning',
         label: 'Recovery generation',
-        detail: `${named} holds files that do not define a service that was running when it was taken. A rollback brings back the other services and leaves that one out.`,
+        detail: `${named} holds files that do not define a service that was running when it was taken. A rollback brings back the other services and leaves that one out.${leftStopped}`,
+      });
+    } else if (recoveryInfo.allStopped && recoveryInfo.runsNow) {
+      items.push({
+        id: 'recovery_generation',
+        state: 'blocked',
+        label: 'Recovery generation',
+        detail: `${named} was taken while no service was running, so a rollback is refused while the stack runs. To go back anyway, stop the stack first, then roll back.`,
       });
     } else if (recoveryInfo.allStopped) {
       items.push({
         id: 'recovery_generation',
         state: 'warning',
         label: 'Recovery generation',
-        detail: `${named} was taken while the stack was stopped. A rollback puts its files back and leaves the stack stopped.`,
+        detail: `${named} was taken while no service was running. A rollback puts its files back and leaves the stack stopped. It is refused while the stack runs.`,
       });
     } else if (recoveryInfo.otherVolumes) {
       items.push({
         id: 'recovery_generation',
         state: 'warning',
         label: 'Recovery generation',
-        detail: `${named} was taken before the project name changed. A rollback starts the previous version under the changed name, which has its own volumes.`,
+        detail: `${named} was taken before the project name changed. A rollback starts the previous version under the changed name, which has its own volumes.${leftStopped}`,
       });
     } else {
-      const detail = detailByCoverage[recoveryInfo.restoreCoverage];
-      items.push({ id: 'recovery_generation', state: 'ready', label: 'Recovery generation', detail });
+      const detail = `${detailByCoverage[recoveryInfo.restoreCoverage]}${leftStopped}`;
+      items.push({ id: 'recovery_generation', state: leftStopped ? 'warning' : 'ready', label: 'Recovery generation', detail });
     }
   } else {
     items.push({

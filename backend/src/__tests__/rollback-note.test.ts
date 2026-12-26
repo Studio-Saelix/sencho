@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { describePolicyBlock } from '../helpers/policyGate';
 import {
-  UNCONFIRMED_ROLLBACK_NOTE, incompleteRollbackNote, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
+  UNCONFIRMED_ROLLBACK_NOTE, completedRollbackNote, incompleteRollbackNote, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
 } from '../helpers/rollbackNote';
 import { decideEvidenceGate } from '../services/securityEvidence';
 import { VOLUMES_OF_EARLIER_NAME } from '../services/recoveryEarlierProject';
@@ -131,6 +131,17 @@ describe('the note about a failed automatic rollback', () => {
     }
     expect(withoutRollbackNote(text)).toBe(crash);
     expect(withoutRollbackNote(null)).toBeNull();
+  });
+
+  it('says of a rollback that worked what it left out and what it left stopped, on one line that comes off as a whole', () => {
+    const names = Array.from({ length: 22 }, (_, index) => `job-${index}`);
+    const note = completedRollbackNote({ notRestored: servicesNotRestored(['cache']), stoppedServices: names })!;
+    expect(note).toBe('The rollback is incomplete. The previous version is back without the service "cache", which ran before: its files do not define it. '
+      + `The automatic rollback left stopped what was not running when the recovery point was taken: ${names.slice(0, 20).join(', ')} and 2 more.`);
+    expect(withoutRollbackNote(withRollbackNote('crash', note))).toBe('crash');
+    const stopped = completedRollbackNote({ stoppedServices: ['web'] })!;
+    expect(withoutRollbackNote(withRollbackNote('crash', stopped))).toBe('crash');
+    expect(completedRollbackNote({ stoppedServices: [] })).toBeNull();
   });
 
   it('says that it is the earlier one under a newer failure, once, and not after that failure is gone', () => {

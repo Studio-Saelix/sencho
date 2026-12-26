@@ -4,7 +4,7 @@ import { restoreFailureMutated, restoreTargetToGeneration } from './rolloutRecov
 import { healthHoldReason } from './healthPolicy';
 import { targetRestoreInFlight } from './recoveryClaim';
 import { noteRollbackOnDeployment } from './blueprintDeploymentProducers';
-import { UNCONFIRMED_ROLLBACK_NOTE, incompleteRollbackNote, rollbackNote } from '../../helpers/rollbackNote';
+import { UNCONFIRMED_ROLLBACK_NOTE, completedRollbackNote, rollbackNote } from '../../helpers/rollbackNote';
 import { ROLE_PERMISSIONS, type PermissionAction } from '../../middleware/permissions';
 import { sanitizeForLog } from '../../utils/safeLog';
 
@@ -239,7 +239,7 @@ export async function executeHealthRolloutDecision(args: {
             noteRollbackOnDeployment(
               application.blueprint_id,
               args.nodeId,
-              outcome.notRestored ? incompleteRollbackNote(outcome.notRestored) : null,
+              completedRollbackNote(outcome),
             );
             return { action: 'rollback', reason: decision.reason };
           }

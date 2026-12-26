@@ -150,12 +150,20 @@ export function unsettledServicesOf(servicesJson: string): string[] {
   return parseServicesJson(servicesJson).filter((svc) => svc.unsettled).map((svc) => svc.serviceName);
 }
 
+/** What to do first when the stack's own Rollback is the way to a point at which nothing ran: it is refused while the stack runs. */
+export function stopFirstAdvice(servicesJson: string): string {
+  return recordedNothingRunning(servicesJson) && !recordedNoContainers(servicesJson)
+    ? 'Stop the stack before that, because no service was running when the recovery point was taken. '
+    : '';
+}
+
 /** Why a point names no version, for an answer that refuses it; null when its services were as they should be. */
 export function unsettledPointReason(servicesJson: string): string | null {
   const names = unsettledServicesOf(servicesJson);
   if (names.length === 0) return null;
   return `The recovery point was taken while a service was not running normally (${names.join(', ')}), so it names no version. `
-    + 'The stack\'s own Rollback can still restore it, but leaves that service as it was. Rolling the Blueprint out again starts it.';
+    + 'The stack\'s own Rollback can still restore it, but leaves that service as it was. '
+    + `${stopFirstAdvice(servicesJson)}Rolling the Blueprint out again starts it.`;
 }
 
 /**

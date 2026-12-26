@@ -13,3 +13,10 @@ export const setAsideName = (name: string, containerId: string): string => `${na
  */
 export const isSetAside = ({ name, live }: { name: string; live: boolean }): boolean =>
   !live && /-replaced-[0-9a-f]{12}$/.test(name);
+
+/** What a start, stop or restart of the stack acts on: a start would bring a kept container up beside the version that replaced it. */
+export function withoutSetAside<T extends { Names?: string[]; State?: string }>(containers: readonly T[]): T[] {
+  return containers.filter(({ Names, State }) => (
+    !isSetAside({ name: Names?.[0] ?? '', live: !['created', 'exited', 'dead'].includes((State ?? '').toLowerCase()) })
+  ));
+}

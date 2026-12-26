@@ -245,21 +245,70 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     expect(running(stack)).toEqual([]);
   });
 
-  it('puts the files of a stack that was stopped back, and leaves it stopped', async () => {
-    const stack = `${RUN}ds`;
-    await gitStack(stack, { 'compose.yaml': composeText(null, BASE_IMAGE, [STAY_UP]) }, false);
-    docker(['stop', running(stack)[0].id]);
-    await applyCommit(stack, { 'compose.yaml': composeText(null, NEXT_IMAGE, [STAY_UP]) });
-    expect(running(stack).map((c) => c.image)).toEqual([imageId(NEXT_IMAGE)]);
-    const ready = await call('get', `/${stack}/rollback-readiness`);
-    expect(JSON.stringify(ready.body)).toContain('leaves the stack stopped');
+  /** A Rollback to a point taken while nothing ran: refused until the stack is stopped, then it puts the files back. */
+  async function rollsBackOnceStopped(stack: string, files: string, isInReach = true): Promise<void> {
+    const file = path.join(process.env.COMPOSE_DIR!, stack, 'compose.yaml');
+    const [runs, saved] = [running(stack), fs.readFileSync(file, 'utf8')];
+    expect(runs).toHaveLength(1);
 
+    const refused = await call('post', `/${stack}/rollback`, {});
+
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect(refused.body.error).toContain(isInReach ? 'stop the stack first, then roll back' : `(container ids: ${runs[0].id.slice(0, 12)}), then roll back`);
+    expect(running(stack)).toEqual(runs);
+    expect(fs.readFileSync(file, 'utf8')).toBe(saved);
+
+    if (isInReach) {
+      const stopped = await call('post', `/${stack}/stop`, {});
+      expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+    } else {
+      docker(['stop', runs[0].id]);
+    }
+    expect(running(stack)).toEqual([]);
     const res = await call('post', `/${stack}/rollback`, {});
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.message).toContain('Not running when captured, so left stopped: web.');
-    expect(fs.readFileSync(path.join(process.env.COMPOSE_DIR!, stack, 'compose.yaml'), 'utf8')).toContain(BASE_IMAGE);
+    expect(fs.readFileSync(file, 'utf8')).toBe(files);
     expect(running(stack)).toEqual([]);
+  }
+
+  it('refuses to stop a running stack for a point at which nothing ran, and restores its files once the stack is stopped', async () => {
+    const stack = `${RUN}ds`;
+    const before = composeText(null, BASE_IMAGE, [STAY_UP]);
+    await gitStack(stack, { 'compose.yaml': before }, false);
+    docker(['stop', running(stack)[0].id]);
+    await applyCommit(stack, { 'compose.yaml': composeText(null, NEXT_IMAGE, [STAY_UP]) });
+    expect(running(stack).map((c) => c.image)).toEqual([imageId(NEXT_IMAGE)]);
+    const row = async () => (await call('get', `/${stack}/rollback-readiness`)).body.items
+      .find((item: { id: string }) => item.id === 'recovery_generation');
+    expect(await row()).toMatchObject({ state: 'blocked', detail: expect.stringContaining('stop the stack first, then roll back') });
+
+    await rollsBackOnceStopped(stack, before);
+
+    expect(await row()).toMatchObject({ state: 'warning', detail: expect.stringContaining('leaves the stack stopped') });
+  });
+
+  it('refuses it too after a commit that changed the project name and was deployed in the same step', async () => {
+    const stack = `${RUN}dr`;
+    const before = composeText(`${stack}-one`, BASE_IMAGE, [STAY_UP]);
+    await gitStack(stack, { 'compose.yaml': before }, false);
+    docker(['stop', running(stack)[0].id]);
+    await applyCommit(stack, { 'compose.yaml': composeText(`${stack}-two`, NEXT_IMAGE, [STAY_UP]) });
+
+    await rollsBackOnceStopped(stack, before);
+  });
+
+  it('refuses it too when a new project name was saved and not deployed', async () => {
+    const stack = `${RUN}du`;
+    const before = composeText(null, BASE_IMAGE, [STAY_UP]);
+    await gitStack(stack, { 'compose.yaml': before }, false);
+    docker(['stop', running(stack)[0].id]);
+    await applyCommit(stack, { 'compose.yaml': composeText(null, NEXT_IMAGE, [STAY_UP]) });
+    await save(stack, composeText(`${stack}-new`, NEXT_IMAGE, [STAY_UP]));
+
+    await rollsBackOnceStopped(stack, before, false);
   });
 
   it('brings the previous commit of a custom-named Git stack back up', async () => {

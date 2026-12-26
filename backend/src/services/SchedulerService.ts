@@ -52,6 +52,7 @@ import {
 } from '../helpers/registryDeliveryOutbound';
 import { filterContainersByComposeService } from '../helpers/composeServiceMatch';
 import { excludeSelfContainers } from '../helpers/excludeSelfContainers';
+import { withoutSetAside } from '../helpers/setAsideContainer';
 import { enforcePolicyPreDeploy, type EvaluatedCandidate, type PolicyEnforcementOptions } from './PolicyEnforcement';
 import { summarizeBlockReasons } from '../utils/policy-risk';
 import { describePolicyBlock } from '../helpers/policyGate';
@@ -579,8 +580,8 @@ export class SchedulerService {
                 await ComposeService.getInstance(task.node_id!)
                     .assertStackActionProjectClaimSafe(task.target_id!, 'restart');
                 const docker = DockerController.getInstance(task.node_id!);
-                const containers = await docker.getContainersByStack(task.target_id!);
-                if (!containers || containers.length === 0) {
+                const containers = withoutSetAside(await docker.getContainersByStack(task.target_id!) ?? []);
+                if (containers.length === 0) {
                     throw new Error(`No containers found for stack "${task.target_id}"`);
                 }
 

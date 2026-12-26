@@ -309,6 +309,8 @@ async function rollBack(expectedGitopsGenerationId?: string) {
     .send(expectedGitopsGenerationId ? { expectedGitopsGenerationId } : {});
 }
 
+const stopStack = () => { for (const container of world.containers) container.state = 'exited'; };
+
 /** The rollback an operator asks for returns version A: its file and its image. */
 async function expectRollbackReturnsA() {
   expect(current()).toMatchObject({ gitops_generation_id: 'A' });
@@ -876,6 +878,56 @@ it('says which services a rollback leaves stopped because they were stopped when
   expect(res.body.note).toMatch(/including edits made on the node before the capture/);
 });
 
+describe('a Rollback to a point taken while no service ran', () => {
+  beforeEach(async () => {
+    stopStack();
+    await applies(onRemoteNode, 'B', 'A');
+    expect(whatRuns()).toBe('B running');
+  });
+
+  it.each(['', '/rollback-readiness'])('is refused while the stack runs, and says what to do%s', async (panel) => {
+    const up = vi.fn(async () => undefined);
+    world.up = up;
+    const res = panel
+      ? await request(app).get(`/api/stacks/${STACK}${panel}`).set('Authorization', machineCredential())
+      : await rollBack();
+    expect(res.status).toBe(panel ? 200 : 409);
+    if (panel) expect(res.body.overall).toBe('not_ready');
+    else expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect(JSON.stringify(res.body)).toMatch(/no service was running.*stop the stack first, then roll back/i);
+    expect(up).not.toHaveBeenCalled();
+    expect(whatRuns()).toBe('B running');
+    expect(fileText('compose.yaml')).toBe(compose('B'));
+    expect(db.isComposeRunOpen(nodeId, STACK)).toBe(false);
+  });
+
+  it('puts the files back once the stack is stopped, and names the service it leaves stopped', async () => {
+    stopStack();
+    const res = await rollBack();
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ gitopsGenerationId: 'A', stoppedServices: ['web'] });
+    expect(fileText('compose.yaml')).toBe(compose('A'));
+    expect(whatRuns()).toBe('');
+  });
+
+  it('goes back to that version by name while the stack runs, and a second time', async () => {
+    for (const [next, before] of [['C', 'A'], ['D', 'A']]) {
+      expect(await rollBackTo('A')).toEqual({ status: 200, code: undefined, compose: compose('A') });
+      expect(world.containers).toEqual([]);
+      await applies(onRemoteNode, next, before);
+      expect(whatRuns()).toBe(`${next} running`);
+    }
+    expect(await rollBackTo('A')).toEqual({ status: 200, code: undefined, compose: compose('A') });
+  });
+
+  it('goes back by name to a version that Take down had left no container of', async () => {
+    world.containers = [];
+    await applies(onRemoteNode, 'C', 'B');
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+    expect(world.containers).toEqual([]);
+  });
+});
+
 const PROVIDER_REFUSED = 'A stack from Git cannot use it';
 const ordinaryStack = async () => {
   await fsPromises.rm(path.join(world.stackDir, '.blueprint.json'), { force: true });
@@ -1078,6 +1130,7 @@ describe.each<[string, (version: string) => Promise<unknown>, Apply]>([
     /** The Rollback, with everything Sencho answered, logged and streamed. */
     async function rollBackAndRead() {
       const logs = [vi.spyOn(console, 'warn'), vi.spyOn(console, 'error')];
+      stopStack();
       const res = await rollBack();
       return { status: res.status, written: JSON.stringify([res.body, ...logs.map((log) => log.mock.calls)]) };
     }
@@ -1691,6 +1744,29 @@ describe('naming the version a stack backup holds', () => {
     expect((await askBackup()).status).toBe(200);
   });
 
+  it("is refused after the stack's rollback was cut short while it stopped the replaced version, and the next point names none", async () => {
+    await applies(apply, 'B', 'A');
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    await new Promise<void>((reached) => {
+      vi.spyOn(ReplacedProject.prototype, 'stepAside').mockImplementationOnce(() => {
+        stopStack();
+        reached();
+        return new Promise(() => undefined);
+      });
+      void rollBack().then(() => undefined);
+    });
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    vi.spyOn(RollbackGenerationStore, 'isRestoreInFlight').mockReturnValue(false);
+    (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
+    await recovery.reconcileInterruptedRestoresAtStartup();
+    expect(whatRuns()).toBe('B exited');
+    expect((await askBackup()).status).toBe(409);
+    expect(current()).toMatchObject({ gitops_generation_id: 'A' });
+    await applies(apply, 'C', 'B');
+    expect(current()?.gitops_generation_id ?? 'none').not.toBe('B');
+    expect((await rollBackTo('B')).status).toBe(409);
+  });
+
   it('stays refused when a failed repeat apply put back a state in which a service was already down', async () => {
     await applies(apply, 'B', 'A');
     await stopDuringUp(apply, 'B', 'B', () => { world.containers[0].state = 'exited'; });
@@ -1751,7 +1827,11 @@ describe('naming the version a stack backup holds', () => {
     expect(refused.status).toBe(409);
     expect(refused.body).toMatchObject({ code: 'RECOVERY_POINT_MISMATCH' });
     expect(refused.body.error).toMatch(/while a service was not running normally \(web\).*stack's own Rollback/);
+    expect(refused.body.error).toMatch(/Stop the stack before that/);
+    expect(await rollBack()).toMatchObject({ status: 409, body: { code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' } });
+    expect(whatRuns()).toBe('C running');
     // Restoring it leaves the service down, so what follows is still uncertain.
+    stopStack();
     expect((await rollBack()).body).toMatchObject({ gitopsGenerationId: null, stoppedServices: ['web'] });
     await startAgainAndSweep();
     expect(await backup()).toMatchObject({ gitops_generation_id: null });
@@ -2980,6 +3060,7 @@ describe.each<[string, Apply]>([
     await editFile('compose.yaml', content);
     await applies(apply, version, 'A');
     expect(current()?.id).not.toBe(point);
+    stopStack();
     expect((await rollBack()).status).toBe(200);
     expect(fileText('compose.yaml')).toBe(content);
   });

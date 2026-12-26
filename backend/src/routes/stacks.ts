@@ -82,6 +82,7 @@ import { HealthGateService } from '../services/HealthGateService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 import { stoppedServicesOf } from '../services/recoveryServicesJson';
+import { withoutSetAside } from '../helpers/setAsideContainer';
 import { UNCERTAIN_BACKUP_CODE } from '../helpers/uncertainBackupError';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import type { FailureClassification } from '../services/updateGuard/types';
@@ -2932,8 +2933,8 @@ export async function containerActionForStack(
 ): Promise<ContainerActionOutcome> {
   try {
     const dockerController = DockerController.getInstance(nodeId);
-    const containers = await dockerController.getContainersByStack(stackName);
-    if (!containers || containers.length === 0) return { kind: 'no-containers' };
+    const containers = withoutSetAside(await dockerController.getContainersByStack(stackName) ?? []);
+    if (containers.length === 0) return { kind: 'no-containers' };
     // Before the op, and here rather than in each caller, because this is the one
     // function every stack-scoped container op runs through (the single-stack
     // route, the bulk route, and the fleet label stop). A stop runs containers
@@ -3060,8 +3061,8 @@ async function handleServiceAction(
   try {
     if (action !== 'start' && await refuseIfDockerEndpoint(req, res, stackName, { kind: 'service', service: serviceName, restart: action === 'restart', engineOnly: true })) return;
     const dockerController = DockerController.getInstance(req.nodeId);
-    const all = await dockerController.getContainersByStack(stackName);
-    if (!all || all.length === 0) {
+    const all = withoutSetAside(await dockerController.getContainersByStack(stackName) ?? []);
+    if (all.length === 0) {
       res.status(404).json({ error: 'No containers found for this stack.' });
       return;
     }

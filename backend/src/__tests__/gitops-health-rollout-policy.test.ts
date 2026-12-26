@@ -2093,6 +2093,21 @@ describe('retry, stop, and rollback', () => {
       expect(await notice()).toEqual([]);
     });
 
+    it('names on the node the services a rollback that worked left stopped, until the next one', async () => {
+      const { fixture, row, notice } = await deployed();
+      await proxyAnswers(fixture, 200, {
+        gitopsGenerationId: genId(fixture, 'pre-rollout'), stoppedServices: ['web', 'worker', 'not a name\nEarlier: x'],
+      });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(
+        'The automatic rollback left stopped what was not running when the recovery point was taken: web, worker.',
+      );
+      expect(await notice()).toEqual([]);
+      const { clearRollbackNoteForStack } = await import('../services/gitops/blueprintDeploymentProducers');
+      clearRollbackNoteForStack(fixture.nodeId, DatabaseService.getInstance().getBlueprint(row()!.blueprint_id)!.name);
+      expect(row()?.last_error).toBeNull();
+    });
+
     it('leaves nothing on the node when the rollback succeeds', async () => {
       const { fixture, row, notice } = await deployed();
       await mockRestore();

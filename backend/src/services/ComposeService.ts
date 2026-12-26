@@ -3644,8 +3644,9 @@ export class ComposeService {
       // step for a restore that is going ahead runs only once none did.
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
-        await beforeUp?.(project);
+        // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
         DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
+        await beforeUp?.(project);
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
         lease.release();

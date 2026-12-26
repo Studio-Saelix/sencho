@@ -1080,6 +1080,15 @@ describe('a rollback that the policy and the check of whose containers these are
       pointIsIntact();
     });
 
+    it('leaves a run that was open before as it was when it is refused', async () => {
+      m.db.openComposeRun(nodeId, STACK);
+      point(PASSING);
+      afterOwnership = () => { local.set(HOLD_WEB, BLOCKED); };
+      expect((await post()).body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      expect(m.db.isComposeRunOpen(nodeId, STACK)).toBe(true);
+      m.db.closeComposeRun(nodeId, STACK);
+    });
+
     it('leaves no trace of a Compose run when the held image moves before Compose starts', async () => {
       const record = JSON.stringify({
         version: { generationId: 'B', artifactSetId: 'artifacts-B', fromGit: true, composeSha256: 'b'.repeat(64) }, containers: ['1'.repeat(64)],

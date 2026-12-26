@@ -23,11 +23,13 @@ import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
 const NOTE_START = 'The automatic rollback failed';
 /** For a restore that worked, but that left out services the restored files do not define. */
 const INCOMPLETE_START = 'The rollback is incomplete';
+/** For a restore that worked, but that left services stopped, as they were when the recovery point was taken. */
+const LEFT_STOPPED_START = 'The automatic rollback left stopped what was not running when the recovery point was taken';
 /** For a restore that may have worked: its answer or the record of it was lost. */
 export const UNCONFIRMED_ROLLBACK_NOTE = 'Sencho could not confirm the automatic rollback.';
 /** Stands before a note that is older than the text above it. */
 const EARLIER = 'Earlier: ';
-const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:(?:${NOTE_START}|${INCOMPLETE_START})[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
+const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:(?:${NOTE_START}|${INCOMPLETE_START}|${LEFT_STOPPED_START})[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
 
 /** The code of a rollback that left the previous version running under its earlier project name. */
 export const PREVIOUS_VERSION_RUNS = 'PREVIOUS_VERSION_RUNS';
@@ -95,6 +97,7 @@ const MAX_MESSAGE = 100_000;
 /** What is stored and notified. A longer refusal names fewer images. */
 const MAX_REASON = 4000;
 const MAX_IMAGE_LIST = 1500;
+const MAX_SERVICES = 20;
 
 /** Keep the first images of each list, at least one, and count the others. */
 function shortenImageLists(text: string): string {
@@ -136,6 +139,22 @@ export function incompleteRollbackNote(message: string): string {
   const leftOut = message.length > MAX_REASON ? undefined : message.match(LEFT_OUT)?.[0];
   const missing = [leftOut, ...[OTHER_VOLUMES, KEPT_REPLACED, KEPT_UNCHECKED, LEFT_RUNNING].filter((known) => message.includes(known))].filter(Boolean);
   return `${INCOMPLETE_START}. ${missing.join('. ') || 'The previous version is back without one or more services that ran before'}.`;
+}
+
+/**
+ * The note for an automatic restore that went through, or null when it brought
+ * everything back. The names can come from another node, so only service names
+ * are repeated.
+ */
+export function completedRollbackNote(restore: { notRestored?: string; stoppedServices?: readonly string[] }): string | null {
+  const stopped = (restore.stoppedServices ?? []).filter((name) => name.length <= 255 && /^[\w.-]+$/.test(name));
+  const rest = stopped.length - MAX_SERVICES;
+  return [
+    restore.notRestored ? incompleteRollbackNote(restore.notRestored) : '',
+    stopped.length > 0
+      ? `${LEFT_STOPPED_START}: ${stopped.slice(0, MAX_SERVICES).join(', ')}${rest > 0 ? ` and ${rest} more` : ''}.`
+      : '',
+  ].filter(Boolean).join(' ') || null;
 }
 
 /** The note for the error a rollback on this node ended with. */
