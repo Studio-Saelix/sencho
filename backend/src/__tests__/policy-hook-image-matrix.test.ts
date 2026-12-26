@@ -102,9 +102,15 @@ let keepsVariants: boolean;
 let intervalDue: boolean;
 /** Whether the daemon lists the variants it holds. */
 let listsVariants: boolean;
+/**
+ * The variant that has the digest of an image, on a store that holds one variant
+ * per tag: the one pulled first, also once another has the tag. Null when unused.
+ */
+let digestOwner: Map<string, string> | null;
 
 const hooksOf = ({ hook, moreHooks }: Service) => [...(hook ? [hook] : []), ...moreHooks ?? []];
 const picked = (image: Image | undefined) => (image?.variants.includes(NODE) ? NODE : image?.variants[0]);
+const losesDigest = (image: Image | undefined) => image !== undefined && digestOwner !== null && digestOwner.get(image.index) !== picked(image);
 const contentOf = (image: Image, variant: string) => `${image.index} ${variant}`;
 
 /** What Compose and Docker do, reduced to the pulls and the images that start. */
@@ -118,6 +124,7 @@ const compose = {
     const held = node.get(ref);
     const kept = keepsVariants && held?.index === published.index ? held.variants : [];
     node.set(ref, { index: published.index, variants: [...new Set([...kept, variant])] });
+    if (digestOwner && !digestOwner.has(published.index)) digestOwner.set(published.index, variant);
   },
   pulls(policy: string, ref: string, explicit: boolean, absent: boolean) {
     if (policy === 'never') return false;
@@ -163,7 +170,8 @@ const compose = {
       const { image, platform } = service;
       for (const [ref, variant] of [...hooksOf(service).map((hook) => [hook, null] as const), [image, platform ?? fallback] as const]) {
         const held = node.get(ref);
-        const runs = variant ?? picked(held);
+        // Docker starts a 386 image for a service of amd64, but not the other way round.
+        const runs = variant === NODE && digestOwner && picked(held) === OTHER ? OTHER : variant ?? picked(held);
         if (!held || !runs || !held.variants.includes(runs)) throw new Error(`no ${runs} of ${ref}`);
         started.push(contentOf(held, runs));
       }
@@ -313,6 +321,7 @@ beforeEach(() => {
   keepsVariants = true;
   intervalDue = false;
   listsVariants = true;
+  digestOwner = null;
 
   stubs.held.mockImplementation(async (ref: string) => {
     const image = node.get(ref);
@@ -320,7 +329,7 @@ beforeEach(() => {
     const pulled = image.index !== BUILT && (keepsVariants || registry.get(ref)?.index === image.index || image.index === OLD);
     return {
       id: keepsVariants ? image.index : contentOf(image, picked(image) ?? ''), platform: picked(image) ?? null,
-      digests: pulled ? [image.index] : [], severalVariants: keepsVariants,
+      digests: pulled && !losesDigest(image) ? [image.index] : [], severalVariants: keepsVariants,
     };
   });
   // Docker describes one variant of an image, so another one it holds is not seen.
@@ -346,7 +355,7 @@ beforeEach(() => {
       const image = node.get(ref) ?? (ref.includes('@') ? registry.get(ref) : undefined);
       const variant = options?.platform ?? picked(image);
       // The scanner reads a variant the node lacks from the registry, by the digest of the held image.
-      const readable = image?.variants.includes(variant ?? '') || registry.get(ref)?.index === image?.index;
+      const readable = image?.variants.includes(variant ?? '') || (registry.get(ref)?.index === image?.index && !losesDigest(image));
       if (!image || !variant || !readable) throw new Error(`no ${variant} of ${ref} to scan`);
       content = contentOf(image, variant);
     }
@@ -723,6 +732,38 @@ describe('two services that run one image on two platforms', () => {
       const { gate } = await run('deploy');
       const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
       expect(boundary?.pullRefs).toEqual([{ ref: X, platform: NODE }, { ref: X, platform: OTHER }]);
+    });
+
+    describe.each([['nothing', null], ['the variant of the node', NODE], ['the other variant', OTHER]])('when both name a platform and the node holds %s', (_holding, variant) => {
+      const named = ['', 'always'].flatMap((first) => ['', 'always'].map((second) => ({ first, second })));
+      const arrangeNamed = (first: string, second: string) => {
+        arrangeOne([], first, second, variant ? { index: NEW, variants: [variant] } : null);
+        for (const service of services) if (service.name === 'first') service.platform = NODE;
+        digestOwner = new Map(variant ? [[NEW, variant]] : []);
+      };
+
+      it.each(named)('starts with "$first" and "$second", and again', async ({ first, second }) => {
+        arrangeNamed(first, second);
+        for (let attempt = 0; attempt < 3; attempt++) {
+          expect((await run('deploy')).outcome).toBe('started');
+          expect(started).toContain(`${NEW} ${OTHER}`);
+        }
+      });
+
+      it.each(named)('starts with "$first" and "$second" when a hook runs the image too', async ({ first, second }) => {
+        arrangeNamed(first, second);
+        services[2].hook = X;
+        expect((await run('deploy')).outcome).toBe('started');
+      });
+
+      it.each(named)('starts no refused variant with "$first" and "$second"', async ({ first, second }) => {
+        for (const bad of [NODE, OTHER]) {
+          arrangeNamed(first, second);
+          refused = new Set([`${NEW} ${bad}`]);
+          expect((await run('deploy')).outcome).toBe('refused before the pull');
+          expect(started).toEqual([]);
+        }
+      });
     });
 
     it.each(hooks)('starts no refused variant with %s', async (_name, withHook) => {

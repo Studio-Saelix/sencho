@@ -81,7 +81,7 @@ Every path that pulls is evaluated on the image it will pull:
 
 Nothing is pulled, tagged, or retagged to evaluate an image, and the tag on the node is untouched until the operation's own pull, so an update refused before that pull leaves the node exactly as it was. One refused after it, for example for the image of a `pre_start` hook, leaves the previous containers running and the pulled images on the node.
 
-After that pull and before the containers are replaced, Sencho compares the digest that was evaluated with the digest that actually landed. A tag can move between the two, so if they differ the pulled image (local by then, and not yet running) is evaluated on its own merits. A block at that point stops the operation with the previous containers still running. The platform variant is chosen before the pull, so the child that lands is the one the gate scanned, and an image that moved is evaluated again as that same variant.
+After that pull and before the containers are replaced, Sencho compares the digest that was evaluated with the digest that actually landed. A tag can move between the two, so if they differ the pulled image (local by then, and not yet running) is evaluated on its own merits. A block at that point stops the operation with the previous containers still running. The platform variant is chosen before the pull, so the child that lands is the one the gate scanned, and an image that moved is evaluated again as that same variant. Docker's classic image store keeps one platform per tag. When the tag then holds a 32-bit variant that Docker also runs for the platform the service names, such as `linux/386` for `linux/amd64`, Sencho evaluates that variant.
 
 ### Which project the policy reads
 

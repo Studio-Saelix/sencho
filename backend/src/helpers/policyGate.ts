@@ -13,7 +13,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { heldImage, holdsVariant } from '../services/candidateImage';
+import { heldImage, holdsVariant, startedVariant } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
@@ -362,7 +362,7 @@ export async function verifyPulledCandidates(
     const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
     if (hook) {
       const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
-      const variants = [...hook.variants];
+      const variants = hook.variants.map((variant) => variant && startedVariant(held, variant));
       for (const variant of hook.ifHeld) {
         if (await holdsVariant(nodeId, held, variantOf(variant)) !== false) variants.push(variant);
       }
@@ -376,7 +376,7 @@ export async function verifyPulledCandidates(
     }
     for (const candidate of ofRef) {
       if ('indexDigest' in candidate && !holds([candidate.indexDigest, candidate.platformDigest])) {
-        checks.push({ ref, platform: candidate.platform ?? null });
+        checks.push({ ref, platform: candidate.platform ? startedVariant(held, candidate.platform) : null });
       }
     }
   }

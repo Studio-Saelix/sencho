@@ -361,6 +361,21 @@ export async function heldImage(nodeId: number, ref: string): Promise<HeldImage 
   }
 }
 
+/** The 32-bit architecture whose image Docker also starts for a 64-bit platform. */
+const RUNS_AS_WELL: ReadonlyMap<string, string> = new Map([['amd64', '386'], ['arm64', 'arm']]);
+
+/**
+ * The variant Docker starts from `held` for `platform`. A store that holds one
+ * variant per tag can have the 32-bit one there, which Docker also starts for a
+ * service of the 64-bit platform. The variant asked for is returned otherwise.
+ */
+export function startedVariant(held: HeldImage | null, platform: string): string {
+  if (!held?.platform || held.severalVariants) return platform;
+  const [os, architecture] = platform.split('/');
+  const [heldOs, heldArchitecture] = held.platform.split('/');
+  return os === heldOs && RUNS_AS_WELL.get(architecture) === heldArchitecture ? held.platform : platform;
+}
+
 interface LocalManifest {
   Kind?: string;
   Available?: boolean;
