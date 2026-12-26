@@ -317,17 +317,17 @@ export class StackUpdateOrchestrator {
     try {
       // A registry image the update would pull for this service only; a
       // build-backed service has no registry image to evaluate, so the installed
-      // one is what runs.
+      // one is what runs. The images of its hooks run with it.
       const gate = await this.checkPolicyOrFail(
         stackName,
         nodeId,
         serviceName,
-        spec.declaredImage ? [spec.declaredImage] : [],
+        [...(spec.declaredImage ? [spec.declaredImage] : []), ...(spec.hookImages ?? [])],
         { ...options.policyOptions, imageSource: spec.hasBuild ? 'installed' : 'registry' },
         undefined,
-        // The service update pulls with its own pull policy, so the gate needs
-        // the same per-service model the stack-level paths render.
-        { renderable: true, services },
+        // The service update pulls with its own pull policy, and no other
+        // service starts, so the gate needs the model of this one.
+        { renderable: true, services: [spec] },
       );
       if (!gate.ok) return gate.failure;
       const evaluatedCandidates = gate.candidates;
@@ -525,9 +525,13 @@ export class StackUpdateOrchestrator {
         );
       }
 
-      const scanTarget = await this.resolveRestoreScanTarget(nodeId, stackName, serviceName, recovery);
+      const scanTargets = [
+        ...await this.resolveRestoreScanTargets(nodeId, stackName, serviceName, recovery),
+        // Its hooks run what the node holds under their own reference.
+        ...(spec.hookImages ?? []).map((ref) => ({ ref, platform: null, names: [ref] })),
+      ];
       const restoreGate = this.policyGateOrFail(
-        await enforcePolicyForCapturedImages(stackName, nodeId, [scanTarget], options.policyOptions),
+        await enforcePolicyForCapturedImages(stackName, nodeId, scanTargets, options.policyOptions),
         serviceName, 'rollback', recoveryId,
       );
       if (!restoreGate.ok) return restoreGate.failure;
@@ -902,17 +906,17 @@ export class StackUpdateOrchestrator {
   }
 
   /**
-   * Immutable restore scan target: the captured repo digest when it resolves
+   * Immutable restore scan targets: the captured repo digest when it resolves
    * locally to the majority image id, otherwise the majority image id directly.
    * Never the moving declared tag (RESTORE-POLICY-TARGET-2). The recreate runs
    * from the live files, so they say which platform variant it starts.
    */
-  private async resolveRestoreScanTarget(
+  private async resolveRestoreScanTargets(
     nodeId: number,
     stackName: string,
     serviceName: string,
     recovery: ServiceUpdateRecoveryRow,
-  ): Promise<CapturedImageTarget> {
+  ): Promise<CapturedImageTarget[]> {
     let replicas: ServiceReplicaSnapshot[] = [];
     try {
       const parsed: unknown = JSON.parse(recovery.replicas_json);

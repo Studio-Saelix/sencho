@@ -3,7 +3,7 @@
  * license gating, cron parsing, and error handling.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { ScheduledTask } from '../services/DatabaseService';
+import type { ScanPolicy, ScheduledTask } from '../services/DatabaseService';
 
 // ── Hoisted mocks ──────────────────────────────────────────────────────
 
@@ -1737,6 +1737,43 @@ describe('SchedulerService - executeUpdate', () => {
     expect(warn![2]).toContain('known-exploited CVE (KEV)');
     expect(warn![2]).not.toContain('HIGH');
     // Auto-start does not skip-and-continue; the run is recorded as a failure.
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(1, expect.objectContaining({ status: 'failure' }));
+  });
+
+  it.each([
+    ['auto_start', 'Auto-start', 'deploy', 'failure'],
+    ['update', 'Auto-update', 'update', 'success'],
+  ] as const)('warns that a scheduled %s was blocked when the images it fetched are refused', async (action, label, operation, status) => {
+    const { PulledCandidateBlockedError } = await import('../helpers/policyGate');
+    mockGetScheduledTask.mockReturnValue({
+      id: 90, name: 'blocked-late', action, cron_expression: '0 4 * * *', enabled: true,
+      target_id: 'web-app', node_id: 1, created_by: 'admin', last_status: null,
+    });
+    mockGetContainersByStack.mockResolvedValue([{ Id: 'c1', Image: 'nginx:1.14' }]);
+    mockCheckImage.mockResolvedValue({ hasUpdate: true, digestUpdate: true });
+    const refusal = new PulledCandidateBlockedError({
+      policy: { id: 1, name: 'block-high', max_severity: 'HIGH' } as ScanPolicy,
+      violations: [{ imageRef: 'nginx:1.14', severity: 'CRITICAL', criticalCount: 2, highCount: 5, kevCount: 0, fixableCount: 0, scanId: 7, reasons: ['severity'] }],
+    }, operation);
+    (action === 'update' ? mockUpdateStack : mockDeployStack).mockRejectedValueOnce(refusal);
+
+    await SchedulerService.getInstance().triggerTask(90, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    const warnings = mockDispatchAlert.mock.calls.filter((c) => c[0] === 'warning' && c[1] === 'scan_finding');
+    expect(warnings.map((c) => c[2])).toEqual([`${label} blocked for "web-app": ${refusal.message}`]);
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(1, expect.objectContaining({ status }));
+  });
+
+  it('sends no policy warning when a scheduled auto-start fails for another reason', async () => {
+    mockGetScheduledTask.mockReturnValue({
+      id: 91, name: 'failed-start', action: 'auto_start', cron_expression: '0 4 * * *', enabled: true,
+      target_id: 'web-app', node_id: 1, created_by: 'admin', last_status: null,
+    });
+    mockDeployStack.mockRejectedValueOnce(new Error('registry unavailable'));
+
+    await SchedulerService.getInstance().triggerTask(91, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(mockDispatchAlert.mock.calls.filter((c) => c[1] === 'scan_finding')).toEqual([]);
     expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(1, expect.objectContaining({ status: 'failure' }));
   });
 

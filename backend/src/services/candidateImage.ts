@@ -19,12 +19,16 @@
 import { classifyReferenceKind } from './imageReferenceKind';
 import DockerController from './DockerController';
 import { RegistryService } from './RegistryService';
-import { parseImageRef, resolveRegistryImageDigestForPlatform, type RegistryCredentials } from './registry-api';
+import {
+  configIdForLocalBuild, parseImageRef, resolveRegistryImageDigestForPlatform, selectLocalRepoDigests, type RegistryCredentials,
+} from './registry-api';
 import { mapRegistryFailure } from './gitops/registryFailure';
 import { evidenceStateForFailureClass } from './securityEvidence';
 import { readNodePlatform, type NodePlatform } from './gitops/effectiveArtifactContext';
-import { canonicalNodePlatform, DEFAULT_ARCHITECTURE_VARIANT, imagePlatformLabel } from './gitops/platformNames';
+import { canonicalNodePlatform, DEFAULT_ARCHITECTURE_VARIANT, imagePlatformLabel, toOciArchitecture } from './gitops/platformNames';
 import type { ArtifactServiceFailureClass } from './gitops/json';
+import type { CapturedProject } from '../helpers/capturedProject';
+import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 
 /**
  * Which image an operation will run.
@@ -60,6 +64,50 @@ export type CandidateResolution =
       failureClass: ArtifactServiceFailureClass;
       reason: string;
     };
+
+/** What Compose runs for a project, one entry per service. Null leaves the platform to the daemon. */
+export interface ProjectPlatforms {
+  services: Array<{
+    name: string;
+    image: string;
+    platform: string | null;
+    /** The images its `pre_start` hooks run, its own `image` included when a hook names none. */
+    hooks: string[];
+  }>;
+  /** Its jobs. `up` pulls the image of a scheduled one for the job itself, whatever the services declare. */
+  jobs?: ProjectJob[];
+  /**
+   * The platform an image that belongs to no service is pulled for. A hook's
+   * container does not run as it: Compose names no platform there, so Docker
+   * starts the variant it picks from those the node holds.
+   */
+  fallback: string | null;
+}
+
+export interface ProjectJob {
+  image: string;
+  /** The platform a pull for it asks for: its own, or the default of the project. */
+  platform: string | null;
+  /** Whether the job names that platform itself. */
+  ownPlatform: boolean;
+  pullPolicy: string | null;
+}
+
+/** The images the `pre_start` hooks of a rendered service run. A hook without one runs `ownImage`. */
+export function hookImages(preStart: unknown, ownImage: string): string[] {
+  if (!Array.isArray(preStart)) return [];
+  return [...new Set(preStart.map((hook: { image?: unknown } | null) =>
+    (typeof hook?.image === 'string' && hook.image ? hook.image : ownImage)))];
+}
+
+/** A project to read the platforms of, when it is not the one in the stack folder. */
+export type ProjectPlatformSource =
+  /** A captured project, through the invocation it was captured with. */
+  | { project: CapturedProject; invocation: RollbackInvocationRecord | null }
+  /** The decrypted copy a deploy from Git runs. */
+  | { overlayDir: string }
+  /** A prepared `docker compose` invocation, without its action. */
+  | { cwd: string; args: string[] };
 
 /** Everything the resolver reads from the outside, injected so it stays testable. */
 export interface CandidateDeps {
@@ -151,7 +199,27 @@ export async function nodePlatformFor(nodeId: number): Promise<NodePlatform | nu
   return readNodePlatform(nodeId);
 }
 
-const PLATFORM_OS_NAMES: ReadonlySet<string> = new Set(['linux', 'windows', 'darwin', 'freebsd']);
+const PLATFORM_OS_NAMES: ReadonlySet<string> = new Set(['linux', 'windows', 'darwin', 'freebsd', 'wasi']);
+
+const PLATFORM_ARCHITECTURES: ReadonlySet<string> = new Set([
+  'amd64', '386', 'arm', 'arm64', 'loong64', 'mips', 'mipsle', 'mips64', 'mips64le', 'ppc64', 'ppc64le', 'riscv64', 's390x', 'wasm',
+]);
+
+/** Stands for a platform that must not be shown. No platform is written like this. */
+export const HIDDEN_PLATFORM = '(hidden)';
+
+/**
+ * Whether every part of a platform is a name Sencho knows, so that showing it
+ * says nothing else. A decrypted value can stand where a platform belongs.
+ */
+export function isKnownPlatform(value: string): boolean {
+  const parts = value.trim().toLowerCase().split('/');
+  if (PLATFORM_OS_NAMES.has(parts[0])) parts.shift();
+  const [architecture, variant, ...rest] = parts;
+  return rest.length === 0
+    && (architecture === undefined || PLATFORM_ARCHITECTURES.has(toOciArchitecture(architecture)))
+    && (variant === undefined || /^v?\d$/.test(variant));
+}
 
 /**
  * The platform Compose will run a service as.
@@ -173,6 +241,7 @@ export function effectiveServicePlatform(
 ): { ok: true; platform: NodePlatform | null } | { ok: false; reason: string } {
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (value === '') return { ok: true, platform: nodePlatform };
+  if (value === HIDDEN_PLATFORM) return { ok: false, reason: 'the project names a platform Sencho does not know' };
   const parts = value.split('/').filter((part) => part !== '');
   if (parts.length === 0 || parts.length > 3) {
     return { ok: false, reason: `the service platform "${value}" is not a valid os/architecture label` };
@@ -188,7 +257,7 @@ export function effectiveServicePlatform(
   if (!os || !architecture) {
     return { ok: false, reason: `the service platform "${value}" has no operating system or architecture` };
   }
-  const platform = canonicalNodePlatform({ os, architecture, ...(variant ? { variant } : {}) });
+  const platform = canonicalNodePlatform({ os, architecture, ...(variant ? { variant: variant.replace(/^(?=\d$)/, 'v') } : {}) });
   if (!platform.os || !platform.architecture) {
     return { ok: false, reason: `the service platform "${value}" has no operating system or architecture` };
   }
@@ -240,6 +309,132 @@ export async function localImageExists(
   } catch {
     return false;
   }
+}
+
+/** What the daemon reports about an image it holds. */
+export interface LocalImage {
+  Id?: string;
+  RepoDigests?: string[];
+  Os?: string;
+  Architecture?: string;
+  Variant?: string;
+  Descriptor?: { mediaType?: string };
+}
+
+const INDEX_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'application/vnd.oci.image.index.v1+json',
+  'application/vnd.docker.distribution.manifest.list.v2+json',
+]);
+
+/**
+ * Whether one ID can stand for several platform variants. A classic store's ID
+ * names one image config. A multi-platform store's names whatever was pulled:
+ * an index, whose digest is then the ID itself.
+ */
+export function coversSeveralPlatforms(image: LocalImage): boolean {
+  if (image.Descriptor?.mediaType) return INDEX_MEDIA_TYPES.has(image.Descriptor.mediaType);
+  return (image.RepoDigests ?? []).some((digest) => digest.endsWith(`@${image.Id}`));
+}
+
+/** What a node holds under a reference. */
+export interface HeldImage {
+  id: string | null;
+  /** The variant Docker starts when no platform is named. */
+  platform: string | null;
+  /** The registry digests of the image. */
+  digests: string[];
+  /** The node can hold other variants of the image too. */
+  severalVariants: boolean;
+}
+
+/**
+ * What the node holds under `ref`; null when it holds none. A daemon that does
+ * not answer leaves all of it empty, which proves nothing.
+ */
+export async function heldImage(nodeId: number, ref: string): Promise<HeldImage | null> {
+  try {
+    const info = await DockerController.getInstance(nodeId).getDocker().getImage(ref).inspect();
+    const parsed = parseImageRef(ref);
+    return {
+      id: info.Id ?? null,
+      platform: imagePlatformLabel(info),
+      digests: parsed ? selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info)) : [],
+      severalVariants: coversSeveralPlatforms(info),
+    };
+  } catch (error) {
+    return (error as { statusCode?: number }).statusCode === 404 ? null : { id: null, platform: null, digests: [], severalVariants: true };
+  }
+}
+
+/** Where a platform stands among those one processor family runs: a higher one also runs the images of the lower ones. */
+function platformRank(platform: string): { family: string; rank: number } {
+  const [os, architecture, variant] = platform.split('/');
+  const level = Number(variant?.replace(/^v/, '')) || null;
+  switch (architecture) {
+    case '386': return { family: `${os}/x86`, rank: 0 };
+    case 'amd64': return { family: `${os}/x86`, rank: level ?? 1 };
+    case 'arm': return { family: `${os}/arm`, rank: level ?? 7 };
+    case 'arm64': return { family: `${os}/arm`, rank: level ?? 8 };
+    default: return { family: platform, rank: 0 };
+  }
+}
+
+/**
+ * The variant Docker starts from `held` for `platform`. A store that holds one
+ * variant per tag can have a lower one there, such as 386 for amd64 or arm/v6
+ * for arm/v7, which Docker also starts. The variant asked for is returned otherwise.
+ */
+export function startedVariant(held: HeldImage | null, platform: string): string {
+  if (!held?.platform || held.severalVariants) return platform;
+  const [asked, there] = [platformRank(platform), platformRank(held.platform)];
+  return asked.family === there.family && there.rank < asked.rank ? held.platform : platform;
+}
+
+interface LocalManifest {
+  Kind?: string;
+  Available?: boolean;
+  ImageData?: { Platform?: { os?: string; architecture?: string; variant?: string } };
+}
+
+/** The variants of an index this node really holds, or null when the daemon cannot list them. */
+export async function heldVariants(nodeId: number, imageId: string): Promise<string[] | null> {
+  try {
+    // The client's `inspect()` drops query options, so the call is made directly.
+    const { modem } = DockerController.getInstance(nodeId).getDocker();
+    const detail = await new Promise<unknown>((resolve, reject) => {
+      modem.dial({
+        path: `/images/${imageId}/json?`,
+        method: 'GET',
+        options: { manifests: true },
+        statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
+      }, (error, data) => (error ? reject(error) : resolve(data)));
+    });
+    const manifests = (detail as { Manifests?: LocalManifest[] } | null)?.Manifests;
+    if (!Array.isArray(manifests)) return null;
+    const labels: string[] = [];
+    for (const manifest of manifests) {
+      if (manifest.Kind !== 'image' || manifest.Available !== true) continue;
+      const platform = manifest.ImageData?.Platform;
+      const label = imagePlatformLabel({
+        Os: platform?.os, Architecture: platform?.architecture, Variant: platform?.variant,
+      });
+      if (!label) return null;
+      labels.push(label);
+    }
+    return labels.sort();
+  } catch {
+    // An older daemon has no such list; the caller then proves the variant another way.
+    return null;
+  }
+}
+
+/** Whether the node holds the variant `platform` of an image; null when the daemon does not say. */
+export async function holdsVariant(nodeId: number, held: HeldImage | null, platform: string | null): Promise<boolean | null> {
+  if (!held) return false;
+  const listed = held.id ? await heldVariants(nodeId, held.id) : null;
+  if (listed) return platform !== null && listed.includes(platform);
+  if (held.platform !== null && held.platform === platform) return true;
+  return held.severalVariants || held.platform === null ? null : false;
 }
 
 /**

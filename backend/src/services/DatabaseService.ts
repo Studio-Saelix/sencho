@@ -8,6 +8,7 @@ import { isSeverityAtLeast } from '../utils/severity';
 import { evaluatePolicyRisk, policyInputs, type PolicyBlockReason } from '../utils/policy-risk';
 import { applySuppressions } from '../utils/suppression-filter';
 import { SENCHO_ROLLBACK_HOLD_SQL_LIKE } from '../utils/senchoRollbackHold';
+import { SERVICE_NAMED_SCAN_SQL_LIKE } from '../utils/serviceNamedScan';
 import type { AuditStatsInput } from './AuditAnomalyService';
 import { EXPOSURE_INTENTS, type ExposureIntent } from './network/types';
 import { invalidateNodeNetworkingAggregate } from './network/networkingAggregateCache';
@@ -11193,6 +11194,17 @@ stmt.run('gitops_schema_version', '1');
         ).map((r) => r.image_ref);
     }
 
+    /** The digests of the images one stored name stands for on a node. */
+    public getScanDigests(nodeId: number, imageRef: string): string[] {
+        return (
+            this.db
+                .prepare(
+                    'SELECT DISTINCT image_digest FROM vulnerability_scans WHERE node_id = ? AND image_ref = ? AND image_digest IS NOT NULL',
+                )
+                .all(nodeId, imageRef) as Array<{ image_digest: string }>
+        ).map((r) => r.image_digest);
+    }
+
     /**
      * Delete every scan (and its findings) for one (node_id, image_ref). Used
      * to purge scans whose artifact is gone. The findings are deleted
@@ -11335,10 +11347,15 @@ stmt.run('gitops_schema_version', '1');
         nodeId: number,
         scannersUsed?: string,
         platform?: string,
+        storedAs?: string,
     ): VulnerabilityScan | null {
         if (!digest) return null;
-        const clauses = ["image_digest = ?", "node_id = ?", "status = 'completed'"];
-        const params: unknown[] = [digest, nodeId];
+        // A row stored under a service name instead of an image reference (the
+        // image of a project with decrypted values) answers only for a scan
+        // stored under that same name (`storedAs`): the image would otherwise
+        // never get a row under its own name.
+        const clauses = ["image_digest = ?", "node_id = ?", "status = 'completed'", `(image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}' OR image_ref = ?)`];
+        const params: unknown[] = [digest, nodeId, storedAs ?? null];
         if (scannersUsed) {
             clauses.push('scanners_used = ?');
             params.push(scannersUsed);
@@ -11672,7 +11689,8 @@ stmt.run('gitops_schema_version', '1');
                    WHERE v.node_id = ? AND v.status = 'completed' AND v.scanners_used IN (${placeholders})
                  ) vuln ON vuln.image_ref = base.image_ref
                  WHERE base.node_id = ? AND base.status = 'completed'
-                   AND base.image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'`,
+                   AND base.image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                   AND base.image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'`,
             )
             .all(nodeId, nodeId, ...VULN_BEARING_SCANNER_SETS, nodeId, ...VULN_BEARING_SCANNER_SETS, nodeId) as Array<{
                 image_ref: string;
@@ -11741,10 +11759,12 @@ stmt.run('gitops_schema_version', '1');
                    FROM vulnerability_scans
                    WHERE node_id = ? AND status = 'completed' AND scanners_used IN (${placeholders})
                      AND image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                     AND image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'
                    GROUP BY image_ref
                  ) latest ON latest.image_ref = vs.image_ref AND latest.max_scanned = vs.scanned_at
                  WHERE vs.node_id = ? AND vs.status = 'completed' AND vs.scanners_used IN (${placeholders})
                    AND vs.image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                   AND vs.image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'
                    AND vd.severity IN ('CRITICAL', 'HIGH')
                  LIMIT ?`,
             )
@@ -11785,10 +11805,12 @@ stmt.run('gitops_schema_version', '1');
                    FROM vulnerability_scans
                    WHERE node_id = ? AND status = 'completed' AND scanners_used IN (${placeholders})
                      AND image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                     AND image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'
                    GROUP BY image_ref
                  ) latest ON latest.image_ref = vs.image_ref AND latest.max_scanned = vs.scanned_at
                  WHERE vs.node_id = ? AND vs.status = 'completed' AND vs.scanners_used IN (${placeholders})
                    AND vs.image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                   AND vs.image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'
                  LIMIT ?`,
             )
             .all(nodeId, ...VULN_BEARING_SCANNER_SETS, nodeId, ...VULN_BEARING_SCANNER_SETS, limit + 1) as Array<{
@@ -11868,10 +11890,12 @@ stmt.run('gitops_schema_version', '1');
                    FROM vulnerability_scans
                    WHERE node_id = ? AND status = 'completed' AND scanners_used IN (${placeholders})
                      AND image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                     AND image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'
                    GROUP BY image_ref
                  ) latest ON latest.image_ref = vs.image_ref AND latest.max_scanned = vs.scanned_at
                  WHERE vs.node_id = ? AND vs.status = 'completed' AND vs.scanners_used IN (${placeholders})
                    AND vs.image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                   AND vs.image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'
                    AND (vd.severity IN ('CRITICAL', 'HIGH') OR ci.kev = 1)
                  -- Rank by the same exploitation-risk tiers the overview list
                  -- displays (SecurityCharts exploitTier, "assume it's automatable"):
@@ -12032,6 +12056,7 @@ stmt.run('gitops_schema_version', '1');
                    FROM vulnerability_scans
                    WHERE node_id = ? AND status = 'completed' AND scanned_at >= ?
                      AND image_ref NOT LIKE '${SENCHO_ROLLBACK_HOLD_SQL_LIKE}'
+                     AND image_ref NOT LIKE '${SERVICE_NAMED_SCAN_SQL_LIKE}'
                  )
                  SELECT day,
                         SUM(critical_count) AS critical,

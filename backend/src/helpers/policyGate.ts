@@ -3,6 +3,7 @@ import {
   enforcePolicyForImageRefs,
   enforcePolicyPreDeploy,
   evaluateRemoteCandidateSupport,
+  jobImages,
   type EvaluatedCandidate,
   type PolicyEnforcementOptions,
   type PolicyViolation,
@@ -13,9 +14,12 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from '../services/registry-api';
+import { heldImage, startedVariant } from '../services/candidateImage';
+import { platformCacheKey } from '../services/gitops/platformNames';
+import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
 import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry';
+import { deployPulls } from '../utils/deployPulls';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
@@ -203,7 +207,7 @@ export function buildPolicyGateOptions(
 export function buildSystemPolicyGateOptions(
   actor: string,
   overrides: Partial<Pick<PolicyEnforcementOptions,
-    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended'>> = {},
+    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended' | 'projectPlatforms'>> = {},
 ): PolicyEnforcementOptions {
   return {
     bypass: overrides.bypass ?? false,
@@ -213,6 +217,7 @@ export function buildSystemPolicyGateOptions(
     onAllowed: overrides.onAllowed,
     unattended: overrides.unattended ?? true,
     ...(overrides.imageSource ? { imageSource: overrides.imageSource } : {}),
+    ...(overrides.projectPlatforms ? { projectPlatforms: overrides.projectPlatforms } : {}),
   };
 }
 
@@ -291,8 +296,11 @@ export async function runPolicyGate(
 
 /** Thrown when the image the pull actually fetched is not the one the gate proved. */
 export class PulledCandidateBlockedError extends Error {
-  public constructor(public readonly gate: { policy?: ScanPolicy; violations: PolicyViolation[]; evidence?: EvidenceGateDecision }) {
-    super(describePolicyBlock(gate.policy, gate.violations, 'update', gate.evidence));
+  public constructor(
+    public readonly gate: { policy?: ScanPolicy; violations: PolicyViolation[]; evidence?: EvidenceGateDecision },
+    action: BlockableAction = 'update',
+  ) {
+    super(describePolicyBlock(gate.policy, gate.violations, action, gate.evidence));
     this.name = 'PulledCandidateBlockedError';
   }
 }
@@ -307,56 +315,91 @@ export class PulledCandidateBlockedError extends Error {
  * inspect per ref and no scan.
  *
  * The platform child is chosen before the pull, from each service's own
- * `platform:` override rather than the node's, so the variant Compose resolves is
- * the one the gate scanned. That is the only reliable boundary: after a pull the
+ * `platform:` or the project's default platform before the node's, so the variant
+ * Compose resolves is the one the gate scanned, and a moved image is evaluated
+ * again as that same variant. That is the only reliable boundary: after a pull the
  * image store can hold several children of one index, and it does not record
  * which one Compose will select.
+ *
+ * An image a `pre_start` hook runs is the exception: Compose names no platform
+ * for the hook, and pulls the image with rules of its own, so what Docker picks
+ * from the images the node holds now is what the hook starts. That variant, and
+ * the variant of each service that runs the same image, is evaluated here unless
+ * the gate decided on exactly that image.
+ *
+ * A job is another one: `up` pulls for it after this check. The image it then
+ * starts, held or still in the registry, is evaluated here too.
  */
 export async function verifyPulledCandidates(
   stackName: string,
   nodeId: number,
   candidates: readonly EvaluatedCandidate[] | undefined,
   options: PolicyEnforcementOptions,
+  action: BlockableAction = 'update',
 ): Promise<void> {
   if (!candidates || candidates.length === 0) return;
-  const docker = DockerController.getInstance(nodeId).getDocker();
-  const moved: string[] = [];
-  for (const candidate of candidates) {
-    const parsed = parseImageRef(candidate.ref);
-    if (!parsed) continue;
-    let digests: string[] = [];
-    try {
-      const info = (await docker.getImage(candidate.ref).inspect()) as {
-        RepoDigests?: string[];
-        Id?: string;
-        Identity?: unknown;
-        Descriptor?: unknown;
-        Parent?: unknown;
-      };
-      digests = selectLocalRepoDigests(info.RepoDigests ?? [], parsed, configIdForLocalBuild(info));
-    } catch {
-      // The image is not on the node after a pull that was supposed to fetch it,
-      // so it certainly is not provably the one that was scanned.
-      digests = [];
+  const checks: Array<{ ref: string; platform: string | null }> = [];
+  const pulledForJobs: Array<{ ref: string; platform: string | null }> = [];
+  for (const ref of new Set(candidates.map((candidate) => candidate.ref))) {
+    const ofRef = candidates.filter((candidate) => candidate.ref === ref);
+    const hook = ofRef.find((candidate) => 'variants' in candidate);
+    // A hook can name an image by its local ID, which is no reference of a registry.
+    if (!hook && !parseImageRef(ref)) continue;
+    // An image that is not on the node after a pull that was supposed to fetch
+    // it certainly is not provably the one that was scanned.
+    const held = await heldImage(nodeId, ref);
+    const digests = new Set([held?.id, ...held?.digests ?? []].map((digest) => digest?.toLowerCase()));
+    const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
+    if (hook) {
+      const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
+      const variants = hook.variants.map((variant) => variant && startedVariant(held, variant));
+      for (const [index, starts] of (await jobImages(nodeId, hook.jobs, held)).entries()) {
+        if (starts.held) variants.push(null);
+        const decided = hook.decided.some(({ platform, digests }) =>
+          platform === starts.pulled?.platform && digests.some((digest) => starts.pulled?.digests.includes(digest)));
+        if (starts.pulled && !decided) pulledForJobs.push({ ref, platform: hook.jobs[index].platform });
+      }
+      const undecided = [...new Set(variants)].filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
+        decided.platform === variantOf(variant) && holds(decided.digests)));
+      // What Docker picks is checked once when a service names that variant.
+      checks.push(...undecided
+        .filter((variant) => variant || !undecided.some((other) => other && variantOf(other) === variantOf(null)))
+        .map((platform) => ({ ref, platform })));
+      if (hook.variants.length > 0) continue;
     }
-    const expected = new Set([candidate.indexDigest.toLowerCase(), candidate.platformDigest.toLowerCase()]);
-    if (!digests.some((digest) => expected.has(digest.toLowerCase()))) moved.push(candidate.ref);
+    for (const candidate of ofRef) {
+      if ('indexDigest' in candidate && !holds([candidate.indexDigest, candidate.platformDigest])) {
+        checks.push({ ref, platform: candidate.platform ? startedVariant(held, candidate.platform) : null });
+      }
+    }
   }
-  if (moved.length === 0) return;
-  const movedRefs = [...new Set(moved)];
+  if (checks.length + pulledForJobs.length === 0) return;
+  const checkedRefs = [...new Set([...checks, ...pulledForJobs].map(({ ref }) => ref))];
+  const imageNames = new Map(candidates.flatMap(({ ref, shownAs }) => (shownAs ? [[ref, shownAs] as const] : [])));
   console.warn(
-    '[Policy] Pulled image digest differs from the evaluated candidate for %s; re-evaluating the pulled image(s): %s',
-    sanitizeForLog(stackName), sanitizeForLog(movedRefs.join(', ')),
+    '[Policy] The pull for %s left an image the gate did not evaluate; evaluating: %s',
+    sanitizeForLog(stackName), sanitizeForLog(checkedRefs.map((ref) => imageNames.get(ref) ?? ref).join(', ')),
   );
-  const gate = await enforcePolicyForImageRefs(stackName, nodeId, movedRefs, {
-    ...options,
+  for (const { images, ...source } of [
     // It lives on the node now, so it is scanned as one; `pulledCandidate` keeps
     // the candidate vocabulary, so an unattended update is still held by the
     // rule that governs unattended evidence.
-    imageSource: 'installed',
-    pulledCandidate: true,
-  });
-  if (!gate.ok) throw new PulledCandidateBlockedError(gate);
+    { images: checks, imageSource: 'installed' as const, pulledCandidate: true },
+    // What `up` pulls for a job is still in the registry.
+    { images: pulledForJobs, imageSource: 'registry' as const },
+  ]) {
+    if (images.length === 0) continue;
+    const gate = await enforcePolicyForImageRefs(stackName, nodeId, [...new Set(images.map(({ ref }) => ref))], {
+      ...options,
+      ...source,
+      ...(imageNames.size > 0 ? { imageNames } : {}),
+      projectPlatforms: async () => ({
+        services: images.map(({ ref, platform }) => ({ name: ref, image: ref, platform, hooks: [] })),
+        fallback: null,
+      }),
+    });
+    if (!gate.ok) throw new PulledCandidateBlockedError(gate, action);
+  }
 }
 
 /**
@@ -370,9 +413,10 @@ export function evaluatedCandidateVerifier(
   nodeId: number,
   candidates: readonly EvaluatedCandidate[] | undefined,
   options: PolicyEnforcementOptions,
+  action: BlockableAction = 'update',
 ): (() => Promise<void>) | undefined {
   if (!candidates || candidates.length === 0) return undefined;
-  return () => verifyPulledCandidates(stackName, nodeId, candidates, options);
+  return () => verifyPulledCandidates(stackName, nodeId, candidates, options, action);
 }
 
 /**
@@ -387,9 +431,18 @@ export interface DeployCandidateVerification {
   /**
    * Candidate refs no Compose service declares: references from Compose's own
    * image list that the rendered model does not attribute to a service. They
-   * are pulled by ref so the boundary never refreshes an unrelated service.
+   * are pulled by ref so the boundary never refreshes an unrelated service, as
+   * the variant the project names when it names one. The image of a service that
+   * `compose pull` cannot pull because of its hooks is pulled the same way.
    */
-  pullRefs: string[];
+  pullRefs: Array<{ ref: string; platform?: string }>;
+  /**
+   * Set when a hook or a job runs an image: the verifier waits until Compose has fetched
+   * and built what is left for `up`. `build` only builds, because the pulls above
+   * fetch the evaluated images. `pull` also fetches by the pull policies: the gate
+   * evaluated no registry image, or a service cannot be pulled above.
+   */
+  imagesFirst?: 'pull' | 'build';
   /** Absent when the boundary exists only to keep `up` from fetching. */
   verifyPulled?: () => Promise<void>;
 }
@@ -402,19 +455,23 @@ export function evaluatedDeployCandidateVerification(
   evaluatedPullServices?: readonly string[],
   noPullOnUp = false,
 ): DeployCandidateVerification | undefined {
-  const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options);
+  const verifyPulled = evaluatedCandidateVerifier(stackName, nodeId, candidates, options, 'deploy');
   if (!verifyPulled && !noPullOnUp) return undefined;
+  const registryCandidates = (candidates ?? []).filter((candidate) => 'indexDigest' in candidate);
+  // A service that `compose pull` cannot pull leaves the images of its hooks to `up`.
+  const hookImages = (candidates ?? []).filter((candidate) => 'variants' in candidate);
+  const { plainUp, upPulls } = deployPulls(registryCandidates.length, noPullOnUp, hookImages.some(({ unpullable }) => unpullable));
   const pullServices = [...new Set(
     evaluatedPullServices && evaluatedPullServices.length > 0
       ? evaluatedPullServices
-      : (candidates ?? []).flatMap((candidate) => candidate.services ?? []),
+      : registryCandidates.flatMap((candidate) => candidate.services ?? []),
   )];
-  const pullRefs = [...new Set(
-    (candidates ?? [])
-      .filter((candidate) => !candidate.services || candidate.services.length === 0)
-      .map((candidate) => candidate.ref),
-  )];
-  return { pullServices, pullRefs, ...(verifyPulled ? { verifyPulled } : {}) };
+  const byReference = plainUp ? [] : (candidates ?? []).filter((candidate) => 'pullByReference' in candidate);
+  // The plan orders the pulls of one image, so they go before the candidates that name no service.
+  const pullRefs = [...new Map([...byReference, ...registryCandidates.filter((candidate) => !candidate.services?.length)]
+    .map(({ ref, platform }) => [`${ref} ${platform ?? ''}`, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
+  const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
+  return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };
 }
 
 /**
