@@ -1877,7 +1877,6 @@ async function evaluateNamedImageRefs(
             targets.push({ ref, imageRef, planned: null });
         }
     }
-    evaluatedCandidates.push(...planned?.referencePulls ?? []);
     for (const { ref, imageRef, planned, captured } of targets) {
         const shownAs = opts.imageNames?.get(ref);
         let scan: VulnerabilityScan;
@@ -2174,6 +2173,7 @@ async function evaluateNamedImageRefs(
         }
     }
 
+    evaluatedCandidates.push(...planned?.referencePulls ?? []);
     // Built once, before any return below this point, so every exit carries the
     // same account of what the evidence said. A decision with no violation can
     // still have been made on `unavailable` evidence, and that is exactly the
