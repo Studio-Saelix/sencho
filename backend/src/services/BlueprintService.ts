@@ -29,7 +29,7 @@ import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { runAsGitProject } from '../helpers/gitComposeOutput';
-import { rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
+import { INCOMPLETE_ROLLBACK_CODES, rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -252,6 +252,12 @@ export type MarkerRead =
     | { kind: 'missing' }
     | { kind: 'present'; marker: BlueprintMarker }
     | { kind: 'failed'; error: string };
+
+/** Say in the failure of an apply that nothing was put back and why, and what the operator can do. */
+function noteNothingPutBack(error: unknown, why: string): void {
+    if (!(error instanceof Error)) return;
+    error.message += `\n${why}, so nothing was put back. Use the stack's Rollback to go back to its recovery point.`;
+}
 
 /**
  * BlueprintService is the orchestration layer between the reconciler and the
@@ -1675,7 +1681,7 @@ export class BlueprintService {
             digestPins?: DigestPinsMap;
             /** Capture a recovery generation of the pre-deploy state (atomic deploy). */
             captureRecovery?: boolean;
-            /** GitOps binding to record on that recovery generation, when known. */
+            /** What the control instance last saw the node run. The node decides what the recovery generation names. */
             recoveryBinding?: GitOpsRecoveryCapture;
         } = {},
     ): Promise<{ ran: true; policyEvidence?: AllowedPolicyEvidence } | { ran: false; existingAction: StackOpAction }> {
@@ -1693,6 +1699,7 @@ export class BlueprintService {
             nodeId, stackName, 'deploy', 'system',
             async () => {
                 let createdStack = false;
+                let onDisk: BlueprintMarker | null = null;
                 if (await this.stackDirExists(nodeId, stackName)) {
                     const existing = await this.readLocalMarkerFromDisk(nodeId, stackName);
                     if (existing.kind === 'failed') {
@@ -1705,6 +1712,7 @@ export class BlueprintService {
                             `A stack named "${stackName}" already exists on this node and is not managed by this blueprint.`,
                         );
                     }
+                    onDisk = existing.marker;
                 } else {
                     await fs.createStack(stackName);
                     createdStack = true;
@@ -1725,69 +1733,107 @@ export class BlueprintService {
                 // rollback to offer.
                 let recoveryId: string | null = null;
                 let handedOff = false;
-                let tookUpUnstarted = false;
+                let tookUpUnfinished = false;
+                let unfinishedId: string | null = null;
+                // Set for an apply that has no file to change.
+                let reapplies = false;
                 let handOffRecovery: (() => void) | undefined;
-                if (options.captureRecovery === true && !createdStack) {
-                    const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                    const recoverySvc = StackUpdateRecoveryService.getInstance();
-                    const unstarted = await recoverySvc.getUnstartedCurrent(
-                        nodeId, stackName, options.recoveryBinding?.gitops_generation_id ?? null,
-                    );
-                    if (unstarted) {
-                        // An earlier apply of this rollout ended before Compose
-                        // started and its point is the current one. This apply
-                        // takes it up with the up. Refused before that, it owns
-                        // no point and puts back only the compose file it found.
-                        handOffRecovery = () => {
-                            recoveryId = unstarted.id;
-                            handedOff = true;
-                            tookUpUnstarted = true;
-                            if (!recoverySvc.resumeUnstarted(unstarted.id)) {
-                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
-                            }
-                        };
-                    } else {
+                const { BLUEPRINT_ROLLOUT_CAPTURE, StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+                const recoverySvc = StackUpdateRecoveryService.getInstance();
+                if (options.captureRecovery === true && previousComposeContent !== null) {
+                    const compose = { onDisk: previousComposeContent, given: composeContent };
+                    const unfinished = await recoverySvc.getUnfinishedCurrent(nodeId, stackName, compose);
+                    unfinishedId = unfinished?.id ?? null;
+                    // With nothing to write, for the version the node had last
+                    // or one that did not finish: the earlier point stays the
+                    // current one.
+                    reapplies = compose.onDisk === compose.given
+                        && onDisk !== null
+                        && recoverySvc.getCurrent(nodeId, stackName) !== undefined
+                        && (unfinished !== null || recoverySvc.isLastProven(nodeId, stackName, onDisk, expected))
+                        && !await fs.hasAlternateRootComposeFiles(stackName);
+                    let candidate: { id: string } | null = null;
+                    if (!unfinished || (reapplies && !await recoverySvc.holdsWhatIsThere(unfinished))) {
                         // The capture reports what Compose says about the
                         // project it finds, so that project is checked first.
                         await gitSources?.assertDeployFilesReadable(stackName, nodeId);
-                        const candidate = await recoverySvc.captureCandidate({
+                        candidate = await recoverySvc.captureCandidate({
                             nodeId,
                             stackName,
-                            createdBy: 'blueprint-rollout',
+                            createdBy: BLUEPRINT_ROLLOUT_CAPTURE,
                             operationKind: 'deployment',
                             gitopsBinding: options.recoveryBinding,
+                        }).catch((error: unknown) => {
+                            // A run that was cut short can leave containers of
+                            // two images in one service, which no capture can
+                            // hold. Applying the version again repairs that.
+                            if (reapplies && (error as { code?: string }).code === 'MIXED_REPLICA_IMAGES'
+                                && (unfinished || DatabaseService.getInstance().isComposeRunOpen(nodeId, stackName))) return null;
+                            throw error;
                         });
-                        if (!recoverySvc.markAcquired(candidate.id)) {
-                            await recoverySvc.abandon(candidate.id);
+                    }
+                    if (unfinished && (!candidate || !recoverySvc.holdsRunningContainer(candidate.id))) {
+                        if (candidate) await recoverySvc.dropCandidate(candidate.id);
+                        reapplies = false;
+                        // An earlier apply never finished and its point is the
+                        // current one. This apply takes it up with the up.
+                        // Refused before that, it owns no point and puts back
+                        // only the compose file it found.
+                        handOffRecovery = () => {
+                            recoveryId = unfinished.id;
+                            handedOff = true;
+                            tookUpUnfinished = true;
+                            recoverySvc.resumeUnfinished(unfinished.id);
+                        };
+                    } else if (candidate) {
+                        const { id: candidateId } = candidate;
+                        if (!recoverySvc.markAcquired(candidateId)) {
+                            await recoverySvc.abandon(candidateId);
                             throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
                         }
-                        recoveryId = candidate.id;
+                        recoveryId = candidateId;
                         // The handoff supersedes the stack's previous rollback
                         // point, so the deploy runs it only when nothing can refuse
                         // it any more. Until then the row is a candidate the catch
                         // below abandons; after it, the row is the stack's current
-                        // point and the catch compensates it.
+                        // point and the catch compensates it. The candidate of a
+                        // repeat apply is never handed off: it only undoes this
+                        // apply if it fails, and is dropped either way.
                         handOffRecovery = () => {
-                            if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
+                            if (!reapplies && !recoverySvc.handoff(candidateId, nodeId, stackName)) {
                                 throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
                             }
                             handedOff = true;
-                            if (!recoverySvc.markReconciling(candidate.id)) {
+                            if (!reapplies && !recoverySvc.markReconciling(candidateId)) {
                                 throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
                             }
                         };
                     }
                 }
+                if (onDisk) {
+                    const handOff = handOffRecovery;
+                    handOffRecovery = () => {
+                        handOff?.();
+                        handedOff = true;
+                        // The point can be one of an apply that was cut short
+                        // before Compose, which starts now.
+                        const point = recoverySvc.getCurrent(nodeId, stackName);
+                        if (point) recoverySvc.markReconciling(point.id);
+                    };
+                }
+                let forgetApply: () => void = () => undefined;
                 let composeWritten = false;
                 try {
-                    if (recoveryId !== null) {
-                        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                        await StackUpdateRecoveryService.getInstance().markFilesReplaced(recoveryId);
+                    forgetApply = await recoverySvc.recordApply(
+                        nodeId, stackName, onDisk, expected, composeContent, unfinishedId ?? (reapplies ? null : recoveryId),
+                    );
+                    if (!reapplies) {
+                        if (recoveryId !== null) await recoverySvc.markFilesReplaced(recoveryId);
+                        await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
+                        composeWritten = true;
+                        // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
+                        await fs.removeAlternateRootComposeFiles(stackName);
                     }
-                    await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
-                    composeWritten = true;
-                    // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
-                    await fs.removeAlternateRootComposeFiles(stackName);
                     await gitSources?.assertDeployFilesReadable(stackName, nodeId);
                     if (options.digestPins) {
                         const model = await buildEffectiveServiceModel(nodeId, stackName);
@@ -1831,16 +1877,12 @@ export class BlueprintService {
                             applyGate.noPullOnUp,
                         ),
                     );
-                    if (recoveryId !== null) {
-                        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                        if (!StackUpdateRecoveryService.getInstance().markImmediateVerified(recoveryId)) {
-                            console.warn(
-                                '[BlueprintService] Could not mark recovery %s immediate_verified',
-                                sanitizeForLog(recoveryId),
-                            );
-                        }
-                    }
+                    // The marker goes first: a stop before the point is
+                    // verified then leaves an unfinished apply, which a repeat
+                    // takes up, and not a finished one under the old marker.
                     await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
+                    recoverySvc.settleAfterApply(nodeId, stackName);
+                    if (reapplies && recoveryId !== null) await this.settleUnusedRecovery(recoveryId, nodeId, stackName, true);
                 } catch (err) {
                     // An apply that fails once Compose may have started
                     // attempts to restore the project and the runtime the
@@ -1851,27 +1893,40 @@ export class BlueprintService {
                     // surfaces with the reason the previous version is not back.
                     let filesBack = !composeWritten;
                     let notRestored: string | null = null;
+                    let recovered = false;
+                    // An apply that wrote no file has none to put back.
+                    if (reapplies) previousComposeContent = null;
+                    // Files someone changed after the capture are not
+                    // overwritten without being asked for.
+                    const leftAsFound = recoveryId !== null && handedOff && (tookUpUnfinished || reapplies)
+                        && await this.filesChangedSinceCapture(recoveryId);
+                    if (leftAsFound) {
+                        previousComposeContent = null;
+                        noteNothingPutBack(err, 'The files of the stack were changed since its recovery point was taken');
+                    } else if (reapplies && recoveryId === null) {
+                        noteNothingPutBack(err, 'An earlier operation that did not finish had left containers of two images');
+                    }
                     if (recoveryId !== null && !handedOff) {
                         if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);
-                    } else if (recoveryId !== null) {
+                    } else if (recoveryId !== null && !leftAsFound) {
                         try {
                             // A data restore overwriting a compose file the
                             // restore's up names refuses it before any file
                             // moves (compensateWithCandidate asks).
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                            const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
+                            recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                async (overridePath, invocation, overlay, confirmHeldImages) => {
+                                async (overridePath, invocation, overlay, beforeUp) => {
                                     await ComposeService.getInstance(nodeId)
                                         .composeUpWithRecoveryOverride(
-                                            stackName, overridePath, undefined, invocation, overlay, confirmHeldImages,
+                                            stackName, overridePath, undefined, invocation, overlay, beforeUp,
                                         );
                                 },
                             );
                             if (recovered && err instanceof Error) Object.assign(err, { previousVersionRestored: true });
                             // The compose file this apply found is not the
                             // one a taken-up point has just put back.
-                            if (recovered && tookUpUnstarted) previousComposeContent = null;
+                            if (recovered && tookUpUnfinished) previousComposeContent = null;
                             if (!recovered) {
                                 notRestored = rollbackNote(null, false);
                                 console.warn(
@@ -1881,10 +1936,20 @@ export class BlueprintService {
                             }
                         } catch (compError) {
                             notRestored = rollbackErrorNote(compError);
+                            const compCode = (compError as { code?: unknown } | null)?.code;
+                            const cleanedUp = INCOMPLETE_ROLLBACK_CODES.has(compCode);
+                            // The earlier compose file is back all the same.
+                            if (cleanedUp && tookUpUnfinished) previousComposeContent = null;
                             // A data restore's fence or the project claim
                             // guard refusing the restore is a refusal, not a
                             // failed compensation: nothing was started.
-                            if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
+                            if (cleanedUp) {
+                                console.warn(
+                                    '[BlueprintService] The failed apply of "%s" was rolled back: %s',
+                                    sanitizeForLog(stackName),
+                                    sanitizeForLog(BlueprintService.formatError(compError)),
+                                );
+                            } else if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
                                 console.warn(
                                     isDataRestoreFenceError(compError)
                                         ? '[BlueprintService] Recovery compensation for "%s" was refused by a data restore: %s'
@@ -1904,6 +1969,7 @@ export class BlueprintService {
                     if (createdStack) {
                         try {
                             await fs.deleteStack(stackName);
+                            forgetApply();
                         } catch (cleanupErr) {
                             console.warn(
                                 '[BlueprintService] Failed to roll back newly created stack "%s" after apply error: %s',
@@ -1914,6 +1980,7 @@ export class BlueprintService {
                     } else if (previousComposeContent !== null) {
                         try {
                             await fs.writeStackFile(stackName, COMPOSE_FILENAME, previousComposeContent);
+                            if (!handedOff) forgetApply();
                         } catch (restoreErr) {
                             console.warn(
                                 '[BlueprintService] Failed to restore prior compose for "%s" after apply error: %s',
@@ -1922,7 +1989,8 @@ export class BlueprintService {
                             );
                         }
                     }
-                    if (recoveryId !== null && !handedOff) {
+                    if (reapplies && !handedOff) forgetApply();
+                    if (recoveryId !== null && (!handedOff || reapplies)) {
                         await this.settleUnusedRecovery(recoveryId, nodeId, stackName, filesBack);
                     }
                     // Added to the message, so the error keeps the type and code
@@ -1959,10 +2027,15 @@ export class BlueprintService {
         return false;
     }
 
+    private async filesChangedSinceCapture(recoveryId: string): Promise<boolean> {
+        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+        return StackUpdateRecoveryService.getInstance().hasFilesChangedSinceCapture(recoveryId);
+    }
+
     /**
-     * Settle the recovery point of an apply that stopped before Compose was
-     * handed the up. The runtime is still the one the stack had, so the point is
-     * dropped and the earlier one stays current. If not every captured file
+     * Settle a recovery point that must not become the current one: the apply
+     * that took it stopped before Compose was handed the up, or wrote no file.
+     * It is dropped and the earlier one stays current. If not every captured file
      * could be put back, the point holds the only copy of the rest and is kept
      * as the current one instead.
      */
@@ -1975,7 +2048,7 @@ export class BlueprintService {
         try {
             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
             const recoverySvc = StackUpdateRecoveryService.getInstance();
-            if (filesBack) await recoverySvc.abandon(recoveryId);
+            if (filesBack) await recoverySvc.dropCandidate(recoveryId);
             else recoverySvc.handoff(recoveryId, nodeId, stackName);
         } catch (error) {
             console.error(

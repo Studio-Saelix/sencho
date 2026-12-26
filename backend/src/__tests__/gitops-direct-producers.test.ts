@@ -22,7 +22,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { allowingPolicy } from './__helpers__/updatePolicyFixture';
 
-const { mockResolveRef, mockFetchAtCommit, mockVerifyFastForward, mockGitClone, mockGitLog, compose } = vi.hoisted(() => ({
+const { mockResolveRef, mockFetchAtCommit, mockVerifyFastForward, mockGitClone, mockGitLog, compose, recordDetachedProject } = vi.hoisted(() => ({
+  recordDetachedProject: vi.fn(async (_nodeId: number, _stackName: string) => undefined),
   mockResolveRef: vi.fn(),
   mockFetchAtCommit: vi.fn(),
   mockVerifyFastForward: vi.fn(),
@@ -127,6 +128,7 @@ vi.mock('../services/StackUpdateRecoveryService', () => ({
       get: vi.fn(() => ({ id: 'rec-producers-1', is_current: 1 })),
       linkGateOrRetain: vi.fn(),
       compensateWithCandidate: vi.fn(async () => true),
+      recordDetachedProject,
       start: vi.fn(),
     }),
   },
@@ -308,7 +310,15 @@ describe('Direct Git producers drive the revision state', () => {
     })).toBeNull();
 
     // ── detach ────────────────────────────────────────────────────────────
+    const { DatabaseService } = await import('../services/DatabaseService');
+    let sourceWhenRecorded: unknown;
+    recordDetachedProject.mockImplementation(async () => {
+      sourceWhenRecorded = DatabaseService.getInstance().getGitSource(stackName);
+    });
     await svc.detach(stackName);
+    // Asked while the source can still say that the project is from Git.
+    expect(recordDetachedProject).toHaveBeenCalledWith(1, stackName);
+    expect(sourceWhenRecorded).toMatchObject({ last_applied_commit_sha: 'bbbbbbb2' });
 
     expect(store.getLiveDirectApplication(stackName)).toBeUndefined();
     const tombstoned = store.getApplication(app.id)!;

@@ -363,10 +363,11 @@ const EXPLORER_PROTECTED_STACK_FILES = new Set([
   '.blueprint.json',
 ]);
 
-// Bookkeeping markers Sencho writes into the backup slot. They are never copied
+// What the backup slot holds besides the backed-up files. It is never copied
 // back into the stack directory on restore: `.timestamp` records when the backup
-// was taken; `.checksums` is the integrity manifest verified before a restore.
-const BACKUP_MARKER_FILES = new Set(['.timestamp', '.checksums']);
+// was taken; `.checksums` is the integrity manifest verified before a restore;
+// `generations` is the folder RollbackGenerationStore keeps recovery points in.
+const BACKUP_MARKER_FILES = new Set(['.timestamp', '.checksums', 'generations']);
 
 // Compose filenames Sencho recognizes as a managed stack, in the resolution
 // order Compose itself uses. Used by getStacks / hasComposeFile /
@@ -1986,6 +1987,31 @@ export class FileSystemService {
         );
       }
     }
+  }
+
+  /**
+   * Whether `removeAlternateRootComposeFiles` would find a file to remove. A
+   * name that cannot be checked counts as one.
+   */
+  async hasAlternateRootComposeFiles(stackName: string): Promise<boolean> {
+    const stackDir = this.resolveStackDir(stackName);
+    await this.assertRealWithinBase(stackDir);
+    const baseResolved = path.resolve(this.baseDir);
+    for (const file of COMPOSE_ROOT_FILENAMES) {
+      if (file === 'compose.yaml') continue;
+      // Containment barrier at the lstat sink.
+      const target = path.resolve(baseResolved, path.join(stackDir, file));
+      if (!target.startsWith(baseResolved + path.sep)) {
+        throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
+      }
+      try {
+        await fsPromises.lstat(target);
+        return true;
+      } catch (e: unknown) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+      }
+    }
+    return false;
   }
 
   public async deleteStack(stackName: string): Promise<void> {

@@ -279,12 +279,12 @@ describe('the output of Docker Compose for a Git project', () => {
     });
 
     /** A stack of an earlier rollout that names a host file. */
-    async function earlierRollout(): Promise<{ stackName: string; dir: string }> {
+    async function earlierRollout(application: { applicationId?: string } = { applicationId: 'app' }): Promise<{ stackName: string; dir: string }> {
         const stackName = `warn-replaced-${++counter}`;
         const dir = path.join(process.env.COMPOSE_DIR!, stackName);
         await fsp.mkdir(dir);
         await fsp.writeFile(path.join(dir, 'compose.yaml'), naming('env_file'));
-        await fsp.writeFile(path.join(dir, '.blueprint.json'), JSON.stringify({ blueprintId: 9000 + counter, revision: 1, lastApplied: 1 }));
+        await fsp.writeFile(path.join(dir, '.blueprint.json'), JSON.stringify({ blueprintId: 9000 + counter, revision: 1, lastApplied: 1, ...application }));
         return { stackName, dir };
     }
 
@@ -463,7 +463,7 @@ describe('the output of Docker Compose for a Git project', () => {
             nodeId, stackName, createdBy: 'blueprint-rollout', operationKind: 'deployment',
             gitopsBinding: { gitops_generation_id: 'earlier', gitops_artifact_set_id: null, gitops_source_acceptance_ref: null },
         });
-        vi.spyOn(recovery, 'getCurrent').mockReturnValue(candidate);
+        vi.spyOn(recovery, 'getCurrent').mockReturnValue({ ...candidate, gitops_generation_id: 'earlier' });
         await unreadable(async () => {
             const local = await restoreTargetToGeneration({
                 app: { id: 'app' } as never, stackName, nodeId, generationId: 'earlier', actor: 'test', role: 'admin', scopedActions: [],
@@ -1137,7 +1137,7 @@ describe('the output of Docker Compose for a Git project', () => {
     });
 
     it('knows a finished rollout by its marker', async () => {
-        const { stackName, dir } = await earlierRollout();
+        const { stackName, dir } = await earlierRollout({});
         const deploy = () => ComposeService.getInstance(nodeId).deployStack(stackName).then(() => '', (e: Error) => e.message);
         await unreadable(async () => {
             expect(await deploy()).toContain(NAME);

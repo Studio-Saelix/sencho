@@ -17,6 +17,7 @@ import {
   setGitOpsHealthRolloutPolicy,
   supersedeGitOpsRollout,
   type RolloutRollbackScope,
+  type RolloutRollbackTargetResult,
 } from '@/lib/gitopsAuthorityApi';
 import { HEALTH_ROLLOUT_POLICY_STATE, livePlacementFacet, liveRolloutFacet } from '@/lib/gitopsState';
 import { policyReadFor } from '@/lib/gitopsAuthorityPolicy';
@@ -113,6 +114,19 @@ const FAILED_RUNTIME_STATES: ReadonlySet<GitOpsRuntimeStatus> = new Set([
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.length > 0 ? error.message : fallback;
+}
+
+/** It names containers to act on, so it stays longer than an ordinary message. */
+const INCOMPLETE_ROLLBACK_TOAST = { duration: 30_000 };
+
+/** What the restored targets lack, each sentence once with the nodes it is about. Empty when they lack nothing. */
+function notRestoredSummary(results: RolloutRollbackTargetResult[], label: (nodeId: number) => string): string {
+  const nodesBySentence = new Map<string, string[]>();
+  for (const { nodeId, notRestored } of results) {
+    if (!notRestored) continue;
+    nodesBySentence.set(notRestored, [...(nodesBySentence.get(notRestored) ?? []), label(nodeId)]);
+  }
+  return [...nodesBySentence].map(([sentence, nodes]) => `${nodes.join(', ')}: ${sentence}`).join(' ');
 }
 
 function targetLooksFailed(target: GitOpsTargetProjection): boolean {
@@ -622,15 +636,25 @@ function RollbackRolloutDialog({
       const result = await rollbackGitOpsRollout(applicationId, { generationId: selectedGenerationId, scope });
       const restored = result.results.filter(entry => entry.status === 'restored').length;
       const failed = result.results.filter(entry => entry.status === 'failed');
+      const missing = notRestoredSummary(result.results, label);
+      // What the count alone would hide: services left stopped, targets left alone.
+      const notes = [
+        missing,
+        ...result.results.filter(entry => entry.stoppedServices?.length).map(entry => (
+          `Left stopped on ${label(entry.nodeId)}, as captured: ${entry.stoppedServices?.join(', ')}.`
+        )),
+        ...result.skipped.map(entry => `Skipped ${label(entry.nodeId)}: ${entry.reason}`),
+      ].filter(Boolean).join(' ');
       if (result.ok) {
-        toast.success(`Rolled back ${restored} target${restored === 1 ? '' : 's'}`);
+        const done = `Rolled back ${restored} target${restored === 1 ? '' : 's'}`;
+        if (missing) toast.warning(`${done}, but not completely. ${notes}`, INCOMPLETE_ROLLBACK_TOAST);
+        else toast.success(notes ? `${done}. ${notes}` : done);
       } else {
         const firstError = failed[0]?.error;
-        toast.warning(
-          firstError
-            ? `Rollback failed on ${failed.length} of ${result.results.length} targets: ${firstError}`
-            : `Rollback failed on ${failed.length} of ${result.results.length} targets`,
-        );
+        const summary = `Rollback failed on ${failed.length} of ${result.results.length} targets${firstError ? `: ${firstError}` : ''}`;
+        const text = notes ? `${summary.replace(/\.$/, '')}. ${notes}` : summary;
+        if (missing) toast.warning(text, INCOMPLETE_ROLLBACK_TOAST);
+        else toast.warning(text);
       }
       onOpenChange(false);
       onChanged();
@@ -693,10 +717,11 @@ function RollbackRolloutDialog({
             </p>
           </div>
           <p className="font-mono text-[11px] text-stat-subtitle" data-testid="gitops-rollback-caveats">
-            Rollback restores the authored project captured on each node. It does not restore application data. A locally
-            built image is rebuilt from its authored inputs unless the node's recovery point still holds the previous
-            image; the per-target result reports what actually happened. Only the generation captured immediately before
-            each node's latest rollout can be restored there, so an older selection is reported as a failed target.
+            Rollback restores the authored project captured on each node, with any edits made there. A service that was
+            stopped then is left stopped. It does not restore application data. A locally built image is rebuilt from
+            its authored inputs unless the node's recovery point still holds the previous image; the per-target result
+            reports what actually happened. Only the generation captured immediately before each node's latest rollout
+            can be restored there, so an older selection is reported as a failed target.
           </p>
         </div>
       </ModalBody>

@@ -13,6 +13,7 @@ const mockAdmitStackFileWork = vi.fn(async (..._args: unknown[]) => {
 });
 const mockRemove = vi.fn().mockResolvedValue(undefined);
 const mockListContainers = vi.fn().mockResolvedValue([]);
+const mockListProjectMembers = vi.fn().mockResolvedValue([]);
 const mockInspectContainer = vi.fn();
 const mockGetContainer = vi.fn((..._args: unknown[]) => ({ inspect: mockInspectContainer }));
 const mockGetImage = vi.fn((ref: string) => ({
@@ -30,6 +31,7 @@ const mockGetImage = vi.fn((ref: string) => ({
 vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
+      listProjectMembers: mockListProjectMembers,
       getDocker: () => ({
         listContainers: mockListContainers,
         getContainer: mockGetContainer,
@@ -45,6 +47,8 @@ vi.mock('../services/FileSystemService', () => ({
       getBaseDir: () => '/test/compose',
       backupStackFiles: vi.fn().mockResolvedValue(undefined),
       restoreStackFiles: vi.fn().mockResolvedValue(undefined),
+      // No stack here belongs to a Blueprint, so none has a marker.
+      readStackFile: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       refuseIfComposeFenced: (...args: unknown[]) => mockRefuseIfComposeFenced(...args),
       admitStackFileWork: (...args: unknown[]) => mockAdmitStackFileWork(...args),
     }),
@@ -82,6 +86,7 @@ vi.mock('../services/RollbackGenerationStore', () => ({
     hasPendingRestoreIntent: vi.fn().mockResolvedValue(false),
     isRestoreInFlight: vi.fn().mockReturnValue(false),
     attachImages: vi.fn().mockResolvedValue(undefined),
+    clearMark: vi.fn().mockResolvedValue(undefined),
     readVerifiedGeneration: vi.fn().mockRejectedValue(new Error('no content in this suite')),
   },
   getBackupBaseDir: () => '/tmp/backups',
@@ -110,6 +115,8 @@ vi.mock('../services/rollbackEligibility', () => ({
 }));
 
 vi.mock('../services/effectiveServiceModel', () => ({
+  // No profile hides a service unless a test says so.
+  readServiceNamesOfAllProfiles: vi.fn().mockResolvedValue([]),
   buildEffectiveServiceModel: vi.fn().mockResolvedValue({
     renderable: true,
     services: [{ name: 'web', declaredImage: 'nginx:latest', hasBuild: false, expectedReplicas: 1 }],
@@ -158,7 +165,14 @@ vi.mock('fs/promises', () => ({
 }));
 
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from '../services/DatabaseService';
+import { ReplacedProject } from '../services/recoveryReplacedProject';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
+
+/** What a capture records for one running service. */
+const RUNNING_WEB = JSON.stringify([{
+  serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest', referenceKind: 'moving_tag',
+  replicas: [{ containerId: 'c1', imageId: 'sha256:abc', repoDigest: null, state: 'running', rollbackTag: 'sencho-rb/aaaaaaaaaaaa/web:hold' }],
+}]);
 
 describe('StackUpdateRecoveryService', () => {
   beforeEach(() => {
@@ -168,7 +182,7 @@ describe('StackUpdateRecoveryService', () => {
     vi.spyOn(DatabaseService.prototype, 'listStackUpdateRecoveryGenerationsForNode')
       .mockReturnValue([]);
     mockListContainers.mockResolvedValue([
-      { Id: 'c1', State: 'running', Labels: {} },
+      { Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } },
     ]);
     mockInspectContainer.mockResolvedValue({
       State: { Status: 'running', ExitCode: 0 },
@@ -212,6 +226,43 @@ describe('StackUpdateRecoveryService', () => {
       gitops_source_acceptance_ref: null,
     });
     spyInsert.mockRestore();
+  });
+
+  it('does not store a name Compose gave a built image of a Git stack, which can show an earlier project name', async () => {
+    vi.spyOn(DatabaseService.prototype, 'getGitSource').mockReturnValue({ stack_name: 'my-stack' } as never);
+    vi.spyOn(DatabaseService.prototype, 'getGlobalSettings').mockReturnValue({});
+    const { buildEffectiveServiceModel } = await import('../services/effectiveServiceModel');
+    const digests = async (hasBuild: boolean, digest: string) => {
+      vi.mocked(buildEffectiveServiceModel).mockResolvedValueOnce({
+        renderable: true, services: [{ name: 'web', declaredImage: null, hasBuild, expectedReplicas: 1 }],
+      } as never);
+      mockGetImage.mockImplementation((ref: string) => ({
+        tag: mockTag, remove: mockRemove, _ref: ref,
+        inspect: vi.fn().mockResolvedValue({ Id: 'sha256:abc', RepoDigests: [digest], Os: 'linux', Architecture: 'amd64' }),
+      }));
+      const insert = vi.spyOn(DatabaseService.prototype, 'insertStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
+      await StackUpdateRecoveryService.getInstance().captureCandidate({ nodeId: 1, stackName: 'my-stack', createdBy: 'test' });
+      const [{ services_json: stored }] = insert.mock.calls[0];
+      insert.mockRestore();
+      return JSON.parse(stored)[0].replicas[0].repoDigest;
+    };
+
+    expect(await digests(true, 'hidden-web@sha256:digest')).toBeNull();
+    expect(await digests(true, 'registry.example.com/web@sha256:digest')).toBe('registry.example.com/web@sha256:digest');
+    expect(await digests(false, 'nginx@sha256:digest')).toBe('nginx@sha256:digest');
+  });
+
+  it('fails, and records nothing, when nothing is in the project and other project names cannot be listed', async () => {
+    mockListContainers.mockResolvedValue([]);
+    mockListProjectMembers.mockRejectedValueOnce(new Error('daemon timeout'));
+    const insert = vi.spyOn(DatabaseService.prototype, 'insertStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
+    vi.spyOn(DatabaseService.prototype, 'getGlobalSettings').mockReturnValue({});
+
+    await expect(StackUpdateRecoveryService.getInstance().captureCandidate({ nodeId: 1, stackName: 'my-stack', createdBy: 'test' }))
+      .rejects.toThrow('daemon timeout');
+
+    expect(insert).not.toHaveBeenCalled();
+    insert.mockRestore();
   });
 
   it('retires opaque tags and override on abandon', async () => {
@@ -296,6 +347,7 @@ describe('StackUpdateRecoveryService', () => {
 
     mockListContainers.mockResolvedValue([{ Id: 'c1', State: 'exited', Labels: { 'com.docker.compose.service': 'web' } }]);
     mockInspectContainer.mockResolvedValue({ State: { ExitCode: 0 } });
+    const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack');
 
     vi.useFakeTimers();
     const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(
@@ -312,6 +364,9 @@ describe('StackUpdateRecoveryService', () => {
       'gen-2',
       expect.objectContaining({ status: 'restored_current' }),
     );
+    // The up ended well, so there is no container the engine may still be creating.
+    expect(putBack.mock.calls).toEqual([[false]]);
+    putBack.mockRestore();
   });
 
   describe('a Docker endpoint guard refusal of the restore up', () => {
@@ -359,7 +414,7 @@ describe('StackUpdateRecoveryService', () => {
         content_path: opts.contentPath,
         operation_kind: opts.contentPath ? 'update' : null,
         override_path: '/test/compose/my-stack/.sencho-recovery-cccccccccccc.yml',
-        services_json: '[]',
+        services_json: RUNNING_WEB,
         health_gate_id: null,
         gate_retain_until: null,
         artifact_expires_at: null,
@@ -505,10 +560,30 @@ describe('StackUpdateRecoveryService', () => {
       expect(failed).toHaveBeenCalledWith('pre_mutation');
     });
 
+    it('holds a refusal of the up as post_mutation, with what the undo could not do, once containers were stopped for it', async () => {
+      const changed = vi.spyOn(ReplacedProject.prototype, 'changedContainers', 'get').mockReturnValue(true);
+      const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack').mockResolvedValue('Some containers could not be started again.');
+      try {
+        const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'clean', claim: true });
+
+        await expect(outcome).resolves.toEqual({
+          rolledBack: false, failureClass: 'post_mutation', reason: expect.stringMatching(/from another folder.* could not be started again\.$/),
+          runtimeNote: 'Some containers could not be started again.',
+        });
+        expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
+        expect(failed).toHaveBeenCalledWith('post_mutation');
+        // The up failed, so the engine may still be creating a container.
+        expect(putBack.mock.calls).toEqual([[true]]);
+      } finally {
+        changed.mockRestore();
+        putBack.mockRestore();
+      }
+    });
+
     it('holds a project claim refusal as post_mutation and marks recovery_required when the revert fails', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails', claim: true });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: expect.stringContaining('from another folder') });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('post_mutation');
     });
@@ -516,7 +591,7 @@ describe('StackUpdateRecoveryService', () => {
     it('holds a fence refusal as post_mutation and marks recovery_required when the revert fails', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails', fence: true });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: expect.stringContaining('data restore is overwriting') });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('post_mutation');
     });
@@ -532,7 +607,7 @@ describe('StackUpdateRecoveryService', () => {
     it('holds as post_mutation and marks recovery_required when the revert of the restored files fails', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails' });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: 'carries the Docker connection' });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledTimes(1);
       expect(failed).toHaveBeenCalledWith('post_mutation');
@@ -541,13 +616,13 @@ describe('StackUpdateRecoveryService', () => {
     it('holds as post_mutation when files were restored but there is no generation content to revert them from', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: null });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: 'carries the Docker connection' });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('post_mutation');
     });
   });
 
-  it('throws HELD_IMAGE_MISSING when compensation compose-up cannot find the hold tag', async () => {
+  it('throws HELD_IMAGE_MISSING when compensation compose-up cannot find the hold tag, and says what another failed start left', async () => {
     const servicesJson = JSON.stringify([{
       serviceName: 'web',
       scale: 1,
@@ -592,6 +667,15 @@ describe('StackUpdateRecoveryService', () => {
       ),
     ).rejects.toMatchObject({ code: 'HELD_IMAGE_MISSING', message: 'Held recovery image is missing' });
     expect(update).toHaveBeenCalledWith('gen-missing-hold', expect.objectContaining({ status: 'recovery_required' }));
+
+    // The error of the start can quote a value from the project, so only Sencho's own words go with it.
+    const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack').mockResolvedValue('Containers still run.');
+    const failed = await StackUpdateRecoveryService.getInstance()
+      .compensateWithCandidate('gen-missing-hold', async () => { throw new Error('port 80 is taken'); })
+      .catch((error: unknown) => error);
+    expect(failed).toMatchObject({ code: 'RECOVERY_UP_FAILED', runtimeNote: 'Containers still run.', failureClass: 'post_mutation' });
+    expect((failed as Error).message).not.toContain('port 80');
+    putBack.mockRestore();
   });
 
   it('fails closed when content_path is set but generation dir is missing', async () => {
@@ -679,6 +763,19 @@ describe('StackUpdateRecoveryService', () => {
     vi.useRealTimers();
   });
 
+  it.each([[true, true], [false, false]])('probeRecoveredStack expects a service outside the restored files: not when it is marked so (%s)', async (marked, answer) => {
+    const missing = {
+      serviceName: 'cache', scale: 1, hasBuild: false, declaredImageRef: null, referenceKind: 'none', replicas: [],
+      ...(marked ? { notInFiles: true } : {}),
+    };
+    mockListContainers.mockResolvedValue([]);
+    vi.useFakeTimers();
+    const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', JSON.stringify([missing]));
+    await vi.advanceTimersByTimeAsync(3100);
+    await expect(promise).resolves.toBe(answer);
+    vi.useRealTimers();
+  });
+
   it('probeRecoveredStack rejects restarting and unhealthy expected containers', async () => {
     const servicesJson = JSON.stringify([{
       serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest',
@@ -706,6 +803,25 @@ describe('StackUpdateRecoveryService', () => {
     await vi.advanceTimersByTimeAsync(3100);
     await expect(promise).resolves.toBe(false);
     vi.useRealTimers();
+  });
+
+  it('probeRecoveredStack accepts a container that restarted during the wait and runs now', async () => {
+    vi.useFakeTimers();
+    try {
+      mockListContainers.mockResolvedValue([{ Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } }]);
+      mockInspectContainer.mockResolvedValue({
+        State: { Status: 'running', StartedAt: new Date(Date.now() + 1000).toISOString() }, Image: 'sha256:abc', RestartCount: 2,
+      });
+      // An app that exits until its database accepts connections does this on every start.
+      const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', JSON.stringify([{
+        serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest', referenceKind: 'moving_tag',
+        replicas: [{ containerId: 'c0', imageId: 'sha256:abc', repoDigest: null, state: 'running', rollbackTag: 'sencho-rb/x/web:hold' }],
+      }]));
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(await promise).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('probeRecoveredStack rejects healthy containers running a mismatched image', async () => {
@@ -808,6 +924,24 @@ describe('StackUpdateRecoveryService', () => {
     const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', servicesJson);
     await vi.advanceTimersByTimeAsync(3100);
     await expect(promise).resolves.toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('probeRecoveredStack accepts a running service behind a profile that is off, which Compose leaves alone', async () => {
+    const { readServiceNamesOfAllProfiles } = await import('../services/effectiveServiceModel');
+    vi.mocked(readServiceNamesOfAllProfiles).mockResolvedValueOnce(['web', 'tool']);
+    mockListContainers.mockResolvedValue([
+      { Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } },
+      { Id: 'c2', State: 'running', Labels: { 'com.docker.compose.service': 'tool' } },
+    ]);
+    mockInspectContainer.mockResolvedValue({ Image: 'sha256:oldimg', State: { Status: 'running' } });
+    vi.useFakeTimers();
+    const promise = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', JSON.stringify([{
+      serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest',
+      referenceKind: 'moving_tag', replicas: [capturedWebReplica],
+    }]));
+    await vi.advanceTimersByTimeAsync(3100);
+    await expect(promise).resolves.toBe(true);
     vi.useRealTimers();
   });
 
@@ -933,15 +1067,16 @@ describe('StackUpdateRecoveryService', () => {
     mockListContainers.mockResolvedValue([]);
 
     vi.useFakeTimers();
-    const promise = StackUpdateRecoveryService.getInstance().compensateWithCandidate(
+    const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(
       'gen-legacy',
       async () => undefined,
-    );
+    ).catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(3100);
-    const ok = await promise;
+    const answer = await result;
     vi.useRealTimers();
 
-    expect(ok).toBe(true);
+    // The point recorded nothing running: the restore completes, but no version came back.
+    expect(answer).toMatchObject({ code: 'NO_PREVIOUS_VERSION' });
     expect(resolveComposeProjectContextForGeneration).not.toHaveBeenCalled();
     expect(resolveComposeProjectContext).toHaveBeenCalled();
     expect(restoreSpy).toHaveBeenCalled();
@@ -1087,7 +1222,7 @@ describe('StackUpdateRecoveryService', () => {
       content_path: genId,
       operation_kind: 'update',
       override_path: '/test/compose/my-stack/.sencho-recovery-dddddddddddd.yml',
-      services_json: '[]',
+      services_json: RUNNING_WEB,
       health_gate_id: null,
       gate_retain_until: null,
       artifact_expires_at: null,
@@ -1105,7 +1240,7 @@ describe('StackUpdateRecoveryService', () => {
 
     await expect(
       StackUpdateRecoveryService.getInstance().compensateWithCandidateOutcome(genId, async () => undefined),
-    ).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+    ).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: 'write failed mid-restore' });
     expect(restoreSpy).toHaveBeenCalled();
   });
 
@@ -1286,12 +1421,13 @@ describe('StackUpdateRecoveryService', () => {
     mockListContainers.mockResolvedValue([]);
 
     vi.useFakeTimers();
-    const promise = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined);
+    const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined)
+      .catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(3100);
-    const ok = await promise;
+    const answer = await result;
     vi.useRealTimers();
 
-    expect(ok).toBe(true);
+    expect(answer).toMatchObject({ code: 'NO_PREVIOUS_VERSION' });
     expect(setSpec).toHaveBeenCalledWith('my-stack', priorSpec);
     expect(markApplied).toHaveBeenCalledWith('my-stack', 'abc1234deadbeef', 'hash-prior');
     expect(setManifest).toHaveBeenCalledWith('my-stack', 3, 'active', 'generations/prior');
@@ -1366,12 +1502,13 @@ describe('StackUpdateRecoveryService', () => {
     vi.mocked(RollbackGenerationStore.commitRestoreTransaction).mockClear();
 
     vi.useFakeTimers();
-    const promise = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined);
+    const result = StackUpdateRecoveryService.getInstance().compensateWithCandidate(genId, async () => undefined)
+      .catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(3100);
-    const ok = await promise;
+    const answer = await result;
     vi.useRealTimers();
 
-    expect(ok).toBe(true);
+    expect(answer).toMatchObject({ code: 'NO_PREVIOUS_VERSION' });
     expect(setSpec).toHaveBeenCalledWith('my-stack', null);
     expect(RollbackGenerationStore.commitRestoreTransaction).toHaveBeenCalled();
   });

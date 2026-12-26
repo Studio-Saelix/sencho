@@ -2015,6 +2015,21 @@ describe('retry, stop, and rollback', () => {
       });
     });
 
+    it.each<[string, { gitops_generation_id: string | null; from_git: number | null }]>([
+      ['names no version', { gitops_generation_id: null, from_git: 1 }],
+      ['was taken by an earlier release', { gitops_generation_id: null, from_git: null }],
+      ['holds another version', { gitops_generation_id: 'gen-other', from_git: 1 }],
+    ])('claims no more than is known of a rollback point that %s', async (_name, point) => {
+      const { fixture, row, notice } = await deployed();
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.getInstance(), 'getCurrent').mockReturnValue({ id: 'rec-node', services_json: '[]', ...point } as never);
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      const note = 'The automatic rollback failed: the rollback point on the node is not proven to hold the version to go back to. '
+        + 'It did not restore the previous version.';
+      expect(row()).toMatchObject({ status: 'active', last_error: note });
+      expect(await notice()).toEqual([{ message: expect.stringContaining(note) }]);
+    });
+
     it('keeps the text of a proxy node that refuses without a code to itself', async () => {
       const { fixture, row } = await deployed();
       await proxyAnswers(fixture, 403, { error: RAW_ROLLBACK_ERROR });
@@ -2064,6 +2079,33 @@ describe('retry, stop, and rollback', () => {
       await decide(fixture, 'failed', spyExecutor(), 'rollback');
       expect(restore).not.toHaveBeenCalled();
       expect(row()?.last_error).toBe('The automatic rollback failed. It did not restore the previous version.');
+    });
+
+    it('says on the node which services a rollback that worked left out', async () => {
+      const { fixture, row, notice } = await deployed();
+      const said = 'The previous version is back without the service "cache", which ran before: its files do not define it.';
+      await proxyAnswers(fixture, 200, {
+        gitopsGenerationId: genId(fixture, 'pre-rollout'),
+        notRestored: `${said} To run it again, add it to the Compose files and deploy.`,
+      });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(`The rollback is incomplete. ${said}`);
+      expect(await notice()).toEqual([]);
+    });
+
+    it('names on the node the services a rollback that worked left stopped, until the next one', async () => {
+      const { fixture, row, notice } = await deployed();
+      await proxyAnswers(fixture, 200, {
+        gitopsGenerationId: genId(fixture, 'pre-rollout'), stoppedServices: ['web', 'worker', 'not a name\nEarlier: x'],
+      });
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      expect(row()?.last_error).toBe(
+        'The automatic rollback left stopped what was not running when the recovery point was taken: web, worker.',
+      );
+      expect(await notice()).toEqual([]);
+      const { clearRollbackNoteForStack } = await import('../services/gitops/blueprintDeploymentProducers');
+      clearRollbackNoteForStack(fixture.nodeId, DatabaseService.getInstance().getBlueprint(row()!.blueprint_id)!.name);
+      expect(row()?.last_error).toBeNull();
     });
 
     it('leaves nothing on the node when the rollback succeeds', async () => {

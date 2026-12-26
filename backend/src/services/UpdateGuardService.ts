@@ -437,6 +437,8 @@ export class UpdateGuardService {
     ]);
 
     const { StackUpdateRecoveryService, shortGenerationId } = await import('./StackUpdateRecoveryService');
+    const { recordedNoContainers, recordedNothingRunning, recordedServicesNotInFiles, stoppedServicesOf } = await import('./recoveryServicesJson');
+    const { earlierProjectOf, earlierVersionLeft } = await import('./recoveryEarlierProject');
     const { assessGenerationEligibility } = await import('./rollbackEligibility');
     const { RollbackGenerationStore } = await import('./RollbackGenerationStore');
     const recoverySvc = StackUpdateRecoveryService.getInstance();
@@ -458,8 +460,33 @@ export class UpdateGuardService {
       ? 'not_recorded'
       : storedComposeCoverage(storedManifest);
 
+    const earlierVersionRuns = currentGen
+      ? await this.collect('earlier project', stackName, async () => await earlierVersionLeft(currentGen) !== null)
+      : false;
+    const notInFiles = recordedServicesNotInFiles(currentGen?.services_json ?? '');
+    const allStopped = currentGen !== undefined && recordedNothingRunning(currentGen.services_json);
+    const wouldStop = currentGen && allStopped
+      ? await this.collect('running containers', stackName, async () => {
+        const { running, outOfReach } = await recoverySvc.stopsForNothing(currentGen);
+        return running.length > 0 ? { outOfReach: outOfReach(running) } : null;
+      })
+      : null;
     const recoveryGeneration = currentGen
-      ? { exists: true as const, shortId: shortGenerationId(currentGen.id), restoreCoverage, composeCoverage }
+      ? {
+        exists: true as const,
+        shortId: shortGenerationId(currentGen.id),
+        restoreCoverage,
+        composeCoverage,
+        noContainers: recordedNoContainers(currentGen.services_json),
+        allStopped,
+        wouldStop: wouldStop === 'error' ? null : wouldStop,
+        stoppedServices: stoppedServicesOf(currentGen.services_json),
+        servicesNotInFiles: notInFiles.noneLeft || notInFiles.looksRenamed
+          ? 'refused' as const
+          : notInFiles.names.length > 0 ? 'left_out' as const : undefined,
+        earlierVersionRuns: earlierVersionRuns === true,
+        otherVolumes: earlierProjectOf(currentGen)?.ownVolumes === true,
+      }
       : { exists: false as const };
 
     const policyEligibility = currentGen

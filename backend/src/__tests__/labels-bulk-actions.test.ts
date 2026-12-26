@@ -153,6 +153,17 @@ describe('Stack Labels bulk actions', () => {
     expect(invalidateNodeCaches).toHaveBeenCalledWith(label.node_id);
   });
 
+  it('does not restart a container that a rollback kept', async () => {
+    const label = await createAssignedLabel(['alpha']);
+    getContainersByStack.mockResolvedValue([
+      { Id: 'live', Names: ['/alpha-web-1'], State: 'running' },
+      { Id: 'kept', Names: ['/alpha-web-1-replaced-0123456789ab'], State: 'exited' },
+    ]);
+    const res = await request(app).post(`/api/labels/${label.id}/action`).set('Authorization', authHeader).send({ action: 'restart' });
+    expect(res.status).toBe(200);
+    expect(restartContainer.mock.calls.map(([id]) => id)).toEqual(['live']);
+  });
+
   it('refuses a stack whose containers include the Docker endpoint container before stopping any of them', async () => {
     const label = await createAssignedLabel(['alpha', 'beta']);
     getContainersByStack.mockImplementation(async (stackName: string) => [{ Id: `${stackName}-1` }, { Id: `${stackName}-proxy` }]);

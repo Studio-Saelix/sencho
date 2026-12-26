@@ -42,6 +42,8 @@ import {
 } from '../license-headers';
 import type { PolicyEnforcementOptions } from '../PolicyEnforcement';
 import { parseRemotePolicyEvidence, type AllowedPolicyEvidence } from '../allowedPolicyEvidence';
+import { stoppedServicesOf } from '../recoveryServicesJson';
+import { namedRollbackRefusal } from './recoveryCapture';
 import type { GitOpsApplicationRow, GitOpsTargetCurrentRow } from './types';
 import { GitOpsStore } from './store';
 import { decodeGitOpsRequiredTargetsJson } from './json';
@@ -57,16 +59,31 @@ export type RolloutRollbackTargetResult = {
   nodeId: number;
   status: 'restored' | 'failed';
   error?: string;
+  /** Services the restore left stopped, because they were not running when the point was captured. */
+  stoppedServices?: string[];
   /** Set on a restore whose policy gate allowed on evidence that was not a clean pass. */
   policyEvidence?: AllowedPolicyEvidence;
+  /** Set on a restore that left out services which ran before: a sentence on them. */
+  notRestored?: string;
+};
+
+/** A target of the requested scope the rollback leaves alone, and why. */
+export type RolloutRollbackSkippedTarget = {
+  nodeId: number;
+  code: 'TARGET_ALREADY_CURRENT' | 'TARGET_NOT_ACTIVE';
+  reason: string;
 };
 
 export type RestoreTargetOutcome =
   /**
    * `policyEvidence` is present when the restore's policy gate allowed on
    * evidence that was not a clean pass, so the rollback response can say so.
+   *
+   * `notRestored` says what the restored version lacks or what was left beside
+   * it. The restore is complete without them: a repeat brings back no more.
+   * `stoppedServices` names what the restore left stopped.
    */
-  | { ok: true; policyEvidence?: AllowedPolicyEvidence }
+  | { ok: true; policyEvidence?: AllowedPolicyEvidence; notRestored?: string; stoppedServices?: string[] }
   | {
       ok: false;
       code: string;
@@ -192,6 +209,23 @@ function isFailedTarget(target: GitOpsTargetCurrentRow): boolean {
 }
 
 /**
+ * Whether the target is known to run this generation: the control instance
+ * recorded it as applied, and the last thing it asked the node to do is known
+ * to have finished. The applied pointer alone is not enough. It keeps the
+ * version before a deploy that failed, was interrupted, or was answered after
+ * the request had been replaced, and the node may have finished that deploy.
+ * The row's failure and interruption outlive the restore that put the target
+ * back, so they count only when no history is left to say what came last.
+ */
+function isKnownToRun(target: GitOpsTargetCurrentRow, generationId: string): boolean {
+  return target.applied_generation_id === generationId
+    && target.active_operation_stage === null
+    && (target.recovery_phase === null || target.recovery_phase === 'complete')
+    && (GitOpsStore.getInstance().lastTargetOperationFinished(target.application_id, target.node_id)
+      ?? (target.failure_stage === null && target.interruption_stage === null));
+}
+
+/**
  * Prior application generations a rollback can select, from the hub's own
  * rollout-generation history.
  *
@@ -232,14 +266,17 @@ export function rollbackCandidatesForApplication(applicationId: string): Array<{
  * Resolve the requested scope against the frozen set.
  *
  * Returns the node ids in the order the frozen set lists them, so a sequential
- * restore follows the same order the rollout did. A target already running the
- * generation the rollback selects is not a recovery, so it is not in scope.
+ * restore follows the same order the rollout did. A target known to run the
+ * generation the rollback selects is not a recovery, so it is skipped and
+ * listed. One that only may run it is in scope, and its node answers.
  */
 export function resolveRollbackTargets(
   app: GitOpsApplicationRow,
   scope: RolloutRollbackScope,
   restoreGenerationId: string,
-): { ok: true; nodeIds: number[] } | { ok: false; code: string; error: string } {
+):
+  | { ok: true; nodeIds: number[]; skipped: RolloutRollbackSkippedTarget[] }
+  | { ok: false; code: string; error: string; skipped?: RolloutRollbackSkippedTarget[] } {
   const store = GitOpsStore.getInstance();
   const frozen = rolloutTargetSet(app);
   if (!frozen || frozen.nodeIds.length === 0) {
@@ -249,18 +286,21 @@ export function resolveRollbackTargets(
       error: 'There is no current rollout target set to recover.',
     };
   }
-  const live = frozen.nodeIds
+  const active = frozen.nodeIds
     .map((nodeId) => store.getTarget(app.id, nodeId))
-    .filter((target): target is GitOpsTargetCurrentRow => !!target
-      && target.target_status === 'active'
-      && target.applied_generation_id !== restoreGenerationId);
+    .filter((target): target is GitOpsTargetCurrentRow => target?.target_status === 'active');
+  const current = active.filter((target) => isKnownToRun(target, restoreGenerationId));
+  const live = active.filter((target) => !current.includes(target));
+  const alreadyCurrent = (target: GitOpsTargetCurrentRow): RolloutRollbackSkippedTarget => ({
+    nodeId: target.node_id,
+    code: 'TARGET_ALREADY_CURRENT',
+    reason: 'It already runs the selected generation.',
+  });
 
   if (scope.kind === 'target') {
     const match = live.find((target) => target.node_id === scope.nodeId);
     if (!match) {
-      const targetRow = store.getTarget(app.id, scope.nodeId);
-      const isActive = !!targetRow && targetRow.target_status === 'active';
-      if (isActive && frozen.nodeIds.includes(scope.nodeId)) {
+      if (current.some((target) => target.node_id === scope.nodeId)) {
         return {
           ok: false,
           code: 'TARGET_ALREADY_CURRENT',
@@ -273,30 +313,45 @@ export function resolveRollbackTargets(
         error: `Node ${scope.nodeId} is not an active target of the current rollout.`,
       };
     }
-    return { ok: true, nodeIds: [scope.nodeId] };
+    return { ok: true, nodeIds: [scope.nodeId], skipped: [] };
   }
 
   if (scope.kind === 'failed') {
     const failed = live.filter(isFailedTarget).map((target) => target.node_id);
+    const skipped = current.filter(isFailedTarget).map(alreadyCurrent);
     if (failed.length === 0) {
       return {
         ok: false,
         code: 'NO_FAILED_TARGETS',
-        error: 'No target in the current rollout is recorded as failed, unreachable, or stale.',
+        error: skipped.length > 0
+          ? 'Every target recorded as unreachable or stale already runs the selected generation.'
+          : 'No target in the current rollout is recorded as failed, unreachable, or stale.',
+        skipped,
       };
     }
-    return { ok: true, nodeIds: frozen.nodeIds.filter((nodeId) => failed.includes(nodeId)) };
+    return { ok: true, nodeIds: failed, skipped };
   }
 
-  const changed = frozen.nodeIds.filter((nodeId) => live.some((target) => target.node_id === nodeId));
+  const changed = live.map((target) => target.node_id);
+  const skipped = frozen.nodeIds
+    .filter((nodeId) => !changed.includes(nodeId))
+    .map((nodeId): RolloutRollbackSkippedTarget => {
+      const target = current.find((row) => row.node_id === nodeId);
+      return target ? alreadyCurrent(target) : {
+        nodeId,
+        code: 'TARGET_NOT_ACTIVE',
+        reason: 'It is not an active target of the rollout.',
+      };
+    });
   if (changed.length === 0) {
     return {
       ok: false,
       code: 'ROLLBACK_UNAVAILABLE',
       error: 'No live target in the current rollout needs the selected generation.',
+      skipped,
     };
   }
-  return { ok: true, nodeIds: changed };
+  return { ok: true, nodeIds: changed, skipped };
 }
 
 function policyOptions(
@@ -348,13 +403,8 @@ function restoreLocal(args: {
           error: `The node holds no recovery point for "${args.stackName}".`,
         };
       }
-      if (current.gitops_generation_id !== args.generationId) {
-        return {
-          ok: false as const,
-          code: 'RECOVERY_POINT_MISMATCH',
-          error: 'The recovery point on this node restores a different generation than the one selected.',
-        };
-      }
+      const refusal = namedRollbackRefusal(current, args.generationId);
+      if (refusal) return { ok: false as const, code: 'RECOVERY_POINT_MISMATCH', error: refusal };
       let policyEvidence: AllowedPolicyEvidence | undefined;
       try {
         // A restore pins every service to its recovery tag, which recreates the
@@ -398,21 +448,30 @@ function restoreLocal(args: {
         }
         const compensation = await recovery.compensateWithCandidateOutcome(
           current.id,
-          (overridePath, invocation, overlay, confirmHeldImages) => ComposeService.getInstance(args.nodeId)
+          (overridePath, invocation, overlay, beforeUp) => ComposeService.getInstance(args.nodeId)
             .composeUpWithRecoveryOverride(
-              args.stackName, overridePath, undefined, invocation, overlay, confirmHeldImages,
+              args.stackName, overridePath, undefined, invocation, overlay, beforeUp,
             ),
           policyOptions(args.actor, args.app.id, (allowed) => { policyEvidence = allowed; }),
+          'rollout',
         );
         if (!compensation.rolledBack) {
           return {
             ok: false as const,
             code: 'ROLLBACK_FAILED',
-            error: 'The restore did not complete.',
+            error: compensation.reason
+              ? `The restore did not complete: ${compensation.reason}`
+              : 'The restore did not complete.',
             failureClass: compensation.failureClass,
           };
         }
-        return { ok: true as const, ...(policyEvidence ? { policyEvidence } : {}) };
+        const stoppedServices = stoppedServicesOf(current.services_json);
+        return {
+          ok: true as const,
+          ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
+          ...(policyEvidence ? { policyEvidence } : {}),
+          ...(compensation.notRestored ? { notRestored: compensation.notRestored } : {}),
+        };
       } catch (error) {
         // A data restore's fence refusing the restore's up is a refusal with
         // its own code and class, not a failure to log.
@@ -505,6 +564,8 @@ async function restoreRemote(args: {
       code?: unknown;
       gitopsGenerationId?: unknown;
       failureClass?: unknown;
+      notRestored?: unknown;
+      stoppedServices?: unknown;
     } | null;
     if (res.status >= 200 && res.status < 300) {
       // The node must confirm the restored generation. A node that does not
@@ -521,7 +582,16 @@ async function restoreRemote(args: {
         };
       }
       const policyEvidence = parseRemotePolicyEvidence(body);
-      return policyEvidence ? { ok: true, policyEvidence } : { ok: true };
+      // Absent from an older node, and when nothing was left stopped.
+      const stoppedServices = Array.isArray(body.stoppedServices)
+        ? body.stoppedServices.filter((name): name is string => typeof name === 'string')
+        : [];
+      return {
+        ok: true,
+        ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
+        ...(policyEvidence ? { policyEvidence } : {}),
+        ...(typeof body.notRestored === 'string' && body.notRestored ? { notRestored: body.notRestored } : {}),
+      };
     }
     const code = typeof body?.code === 'string' && body.code.length > 0
       ? body.code

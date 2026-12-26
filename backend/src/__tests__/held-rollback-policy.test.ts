@@ -396,6 +396,20 @@ describe('services that share one image ID on different platforms', () => {
     expect(scanned).toEqual([`registry.example.com/api@${SHARED} linux/386`]);
   });
 
+  it.each([
+    ['leaves out the name Compose gave the image of another service built from the same content', true, 'demo-web', SHARED],
+    ['leaves out the name Compose gave the image before the service was renamed', true, 'demo-old', SHARED],
+    ['keeps the registry name of an image that a service builds', true, 'registry.example.com/api', `registry.example.com/api@${SHARED}`],
+    ['keeps the registry name of an image that no service builds', false, 'demo-api', `demo-api@${SHARED}`],
+  ])('%s', async (_name, hasBuild, repository, asked) => {
+    const api = { ...service('api', [replica(SHARED, HOLD_API, `${repository}@${SHARED}`)]), hasBuild };
+    local.set(HOLD_WEB, PASSING);
+    local.set(HOLD_API, SHARED);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)]), api], { content_path: '11111111-1111-4111-8111-111111111111' });
+    await rollback();
+    expect(scanned).toContain(`${asked} linux/386`);
+  });
+
   it('needs no project files when the node holds a single variant', async () => {
     variants.set(SHARED, { 'linux/amd64': 'clean' });
     project.fails = true;
@@ -522,7 +536,7 @@ describe('a held image that changes while the policy is being checked', () => {
     const error = await m.recovery.compensateWithCandidateOutcome(GEN, async (_path, _invocation, _overlay, confirm) => {
       change();
       revert.mockClear();
-      await confirm?.();
+      await confirm(STACK);
       started();
     }).then(() => null, (e: Error) => e);
     return { error, started, revert };
@@ -564,9 +578,9 @@ describe('a held image that changes while the policy is being checked', () => {
 });
 
 describe.each(['deploy', 'update'] as const)('the automatic rollback after a failed %s', (operation) => {
-  /** Start a version that crashes; `up` for the previous version is recorded instead of run. */
+  /** Start a version that crashes; `up` for the previous version is recorded instead of run. No `imageId`: nothing ran before. */
   async function failingOperation(
-    imageId: string,
+    imageId: string | null,
     up: typeof m.compose.composeUpWithRecoveryOverride = async () => ({ mutatedByCompose: true }),
   ) {
     const inner = m.compose as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
@@ -581,9 +595,9 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     vi.spyOn(m.docker, 'classifyLegacyOrphansForUpdate').mockResolvedValue({ status: 'none' });
     vi.spyOn(m.compose as unknown as { assertProjectClaimForUp: () => Promise<void> }, 'assertProjectClaimForUp').mockResolvedValue(undefined);
     const upPrevious = vi.spyOn(m.compose, 'composeUpWithRecoveryOverride').mockImplementation(up);
-    local.set(HOLD_WEB, imageId);
+    if (imageId) local.set(HOLD_WEB, imageId);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
-      [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0 },
+      [service('web', imageId ? [replica(imageId, HOLD_WEB)] : [])], { status: 'candidate', phase: 'captured', is_current: 0 },
     ) as never);
     const run = operation === 'deploy' ? m.compose.deployStack(STACK, undefined, true) : m.compose.updateStack(STACK);
     const error = await run.then(() => null, (e: Error) => e);
@@ -594,6 +608,15 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     const { error, upPrevious } = await failingOperation(PASSING);
     expect(error?.message).toContain(CRASH);
     expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: true });
+    expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  it('cleans up but reports no rollback when the stack had nothing running before', async () => {
+    const { error, upPrevious } = await failingOperation(null);
+    expect(error?.message).toContain(CRASH);
+    expect(error?.message).toContain('There was no previous version to bring back');
+    expect(error?.message).not.toContain('The rollback did not run');
+    expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
     expect(upPrevious).toHaveBeenCalledTimes(1);
   });
 
@@ -626,13 +649,204 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     const started = vi.fn();
     const { error } = await failingOperation(PASSING, async (...args) => {
       local.set(HOLD_WEB, BLOCKED);
-      await args[5]?.();
+      await args[5]?.(STACK);
       started();
       return { mutatedByCompose: true };
     });
     expect(error?.message).toContain('Deploy the version you want again.');
     expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
     expect(started).not.toHaveBeenCalled();
+  });
+});
+
+describe('a rollback whose previous version restarts after the check', () => {
+  it.each([
+    ['manual', { rolledBack: true, notRestored: 'Kept.' }],
+    ['rollout', { rolledBack: true, notRestored: 'Kept.' }],
+    // The version it replaces is the one that failed, so it is not kept.
+    ['failed_run', true],
+  ] as const)('is a success for a %s restore', async (cause, outcome) => {
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    const noted = vi.spyOn(ReplacedProject.prototype, 'notePassedCheck');
+    const removed = vi.spyOn(ReplacedProject.prototype, 'remove');
+    const kept = vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockResolvedValue(cause === 'failed_run' ? null : 'Kept.');
+    try {
+      local.set(HOLD_WEB, PASSING);
+      insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
+      const up = async () => ({ mutatedByCompose: true as const });
+      expect(await (cause === 'failed_run'
+        ? m.recovery.compensateWithCandidate(GEN, up)
+        : m.recovery.compensateWithCandidateOutcome(GEN, up, undefined, cause))).toEqual(outcome);
+      expect(noted).toHaveBeenCalledOnce();
+      expect(kept).toHaveBeenCalledOnce();
+      expect(removed).toHaveBeenCalledTimes(cause === 'failed_run' ? 1 : 0);
+    } finally {
+      for (const spy of [noted, removed, kept]) spy.mockRestore();
+    }
+  });
+});
+
+describe('once a restore is complete', () => {
+  const up = async (...args: unknown[]) => {
+    await (args[3] as (project: string) => Promise<void>)(STACK);
+    return { mutatedByCompose: true as const };
+  };
+  const isOpen = () => m.db.isComposeRunOpen(nodeId, STACK);
+
+  beforeEach(() => {
+    local.set(HOLD_WEB, PASSING);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
+    m.db.openComposeRun(nodeId, STACK);
+  });
+  afterEach(() => m.db.closeComposeRun(nodeId, STACK));
+
+  it('records the version, sets the replaced one aside and looks a second time, before it reports a rollout', async () => {
+    const steps: string[] = [];
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    const note = (step: string, answer?: unknown) => async () => { steps.push(step); return answer as never; };
+    vi.spyOn(ReplacedProject.prototype, 'setAside').mockImplementation(note('set aside'));
+    vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockImplementation(note('second look', null));
+    vi.spyOn(m.recovery as unknown as { recordRestore: () => Promise<void> }, 'recordRestore').mockImplementation(note('version'));
+    vi.spyOn(m.recovery as unknown as { beginGitOpsRecovery: () => unknown }, 'beginGitOpsRecovery').mockReturnValue({
+      succeeded: () => { steps.push('rollout'); return null; }, failed: () => steps.push('failed'),
+    });
+    expect(await m.recovery.compensateWithCandidateOutcome(GEN, up, undefined, 'rollout')).toEqual({ rolledBack: true });
+    expect(steps).toEqual(['set aside', 'version', 'second look', 'rollout']);
+    expect(isOpen()).toBe(false);
+  });
+
+  it('leaves the run open when the second look did not find the previous version steady', async () => {
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockResolvedValue('Kept.');
+    await m.recovery.compensateWithCandidateOutcome(GEN, up);
+    expect(isOpen()).toBe(true);
+  });
+
+  it('removes what an earlier rollback kept of the project it starts, before it starts it', async () => {
+    const aside = { id: 'kept-1', name: `${STACK}-web-1-replaced-abcdef012345`, fixedName: true, live: false, project: STACK, service: 'web', number: '1', own: true };
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([aside]);
+    const removed = vi.spyOn(m.docker, 'removeContainers').mockResolvedValue([{ id: aside.id, success: true }] as never);
+    const started = vi.fn(() => expect(removed).toHaveBeenCalledWith([aside.id]));
+    await m.recovery.compensateWithCandidateOutcome(GEN, async (...args) => { const result = await up(...args); started(); return result; });
+    expect(started).toHaveBeenCalledOnce();
+    expect(removed).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['the database fails', async () => {
+      vi.spyOn(m.recovery as unknown as { recordRestore: () => Promise<void> }, 'recordRestore').mockRejectedValue(new Error('disk full'));
+    }],
+    ['its snapshot cannot be cleaned up', async () => {
+      m.db.getDb().prepare("UPDATE stack_update_recovery_generations SET content_path = '11111111-1111-4111-8111-111111111111'").run();
+      writeFileSync(path.join(tmpDir, 'generation.json'), '{}');
+      vi.spyOn(m.store, 'commitRestoreTransaction').mockRejectedValue(new Error('busy'));
+      vi.spyOn(m.store, 'hasPendingRestoreIntent').mockResolvedValue(false);
+    }],
+  ])('does not start the replaced version again when %s', async (_what, fail) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack');
+    const keep = vi.spyOn(ReplacedProject.prototype, 'keep').mockResolvedValue('Kept.');
+    await fail();
+    expect(await m.recovery.compensateWithCandidateOutcome(GEN, up)).toMatchObject({
+      rolledBack: false, failureClass: 'post_mutation', runtimeNote: 'Kept.',
+    });
+    expect(putBack).not.toHaveBeenCalled();
+    expect(keep).toHaveBeenCalledOnce();
+  });
+});
+
+describe('a rollback that ends before the previous version starts', () => {
+  const CONTENT = '11111111-1111-4111-8111-111111111111';
+  const running = (project: string) => ({
+    id: 'running-container', name: 'web', fixedName: false, live: true, project, service: 'web', number: '1', own: true,
+  });
+  const stopped = () => ({ ...service('web', [{ ...replica(PASSING, HOLD_WEB), state: 'stopped' as const }]), scale: 0 });
+  const isOpen = () => m.db.isComposeRunOpen(nodeId, STACK);
+  /** Like the real one: the run opens just before the step that stops the replaced version. */
+  const upOf = (project: string, fails = false) => async (...args: unknown[]) => {
+    m.db.openComposeRun(nodeId, STACK);
+    await (args[3] as (project: string) => Promise<void>)(project);
+    if (fails) throw new Error('up failed');
+    return { mutatedByCompose: true as const };
+  };
+  const restore = (up: (...args: unknown[]) => Promise<{ mutatedByCompose: true }>) => m.recovery
+    .compensateWithCandidateOutcome(GEN, up, undefined, 'manual')
+    .catch((error: Error & { code?: string; failureClass?: string }) => ({
+      code: error.code, message: error.message, failureClass: error.failureClass,
+    }));
+
+  beforeEach(() => {
+    local.set(HOLD_WEB, PASSING);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(m.recovery as unknown as { currentProject: () => Promise<string> }, 'currentProject').mockResolvedValue('saved-name');
+    vi.spyOn(m.docker, 'getContainersByStack').mockResolvedValue([]);
+  });
+  afterEach(() => m.db.closeComposeRun(nodeId, STACK));
+
+  it.each([
+    ['Docker does not answer before the first stop', true, false],
+    ['the start fails', false, true],
+  ])('leaves the run open only for what may have been changed, when %s', async (_what, isDockerDown, open) => {
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    const members = vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    if (isDockerDown) members.mockRejectedValue(new Error('timeout'));
+    vi.spyOn(ReplacedProject.prototype, 'putBack').mockResolvedValue(null);
+    expect(await restore(upOf(STACK, !isDockerDown))).toMatchObject({ rolledBack: false });
+    expect(isOpen()).toBe(open);
+  });
+
+  it.each([
+    ['the project it was taken from runs', { content_path: CONTENT }, 'taken-from', true],
+    ['it is from before the content store and the stack runs', {}, STACK, true],
+    ['only a copy under another name runs', { content_path: CONTENT }, 'by-hand', false],
+  ])('looks before it restores a file whether %s, for a point at which nothing ran', async (_what, over, project, refused) => {
+    const { projectFingerprint } = await import('../services/recoveryEarlierProject');
+    insertPoint([stopped()], { ...over, projects_at_capture: JSON.stringify([projectFingerprint(STACK, 'taken-from')]) });
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([running(project)]);
+    const { stopsForNothing } = m.recovery;
+    const row = m.db.getStackUpdateRecoveryGeneration(GEN)!;
+    expect((await stopsForNothing.call(m.recovery, row)).running).toHaveLength(refused ? 1 : 0);
+    if (!refused) return;
+    expect(await restore(upOf(STACK))).toEqual({
+      code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation',
+      message: expect.stringMatching(/Nothing was changed\. To go back anyway, .*\(container ids: running-cont\), then roll back\.$/),
+    });
+    expect(restoreFromContext).not.toHaveBeenCalled();
+  });
+
+  it('does not say that nothing changed when the files of an older point stay in place', async () => {
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
+    const res = await restore(upOf('other-name'));
+    expect(res).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'post_mutation' });
+    expect(res).toMatchObject({ message: expect.stringContaining('No container was changed, but the files of the recovery point are in place now; the next deploy') });
+    expect(res).not.toMatchObject({ message: expect.stringContaining('Nothing was changed') });
+    const { rollbackNote } = await import('../helpers/rollbackNote');
+    expect(rollbackNote({ code: 'ROLLBACK_PROHIBITED', error: (res as { message: string }).message }, false)).toContain('are in place now');
+  });
+});
+
+describe('a rollback to files that do not define a service that ran', () => {
+  const ran = () => service('worker', [replica(PASSING, HOLD_WEB)]);
+  const added = () => service('site', []);
+  const missing = () => ({ ...service('web', []), scale: 1, notInFiles: true });
+  const restore = (cause: 'manual' | 'rollout') => m.recovery
+    .compensateWithCandidateOutcome(GEN, async () => ({ mutatedByCompose: true }), undefined, cause)
+    .catch((error: Error & { code?: string }) => ({ code: error.code, message: error.message }));
+
+  it.each([
+    ['manual', 'was removed', () => [ran(), missing()], true],
+    ['manual', 'looks renamed', () => [added(), ran(), missing()], false],
+    ['rollout', 'looks renamed', () => [added(), ran(), missing()], true],
+    ['rollout', 'was the only one that ran', () => [added(), missing()], false],
+  ] as const)('of a %s restore, when that service %s', async (cause, _what, services, restored) => {
+    local.set(HOLD_WEB, PASSING);
+    insertPoint(services());
+    expect(await restore(cause)).toEqual(restored
+      ? { rolledBack: true, notRestored: expect.stringContaining('back without the service "web"') }
+      : { code: 'ROLLBACK_PROHIBITED', message: expect.stringContaining('do not define the service "web"') });
   });
 });
 
@@ -644,10 +858,11 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
 
   /** Roll the crashing version out over `imageId`, and return the answer and the row the console lists. */
   async function crashOver(
-    imageId: string,
+    imageId: string | null,
     up: () => Promise<unknown> = async () => ({ mutatedByCompose: true }),
     contentPath: string | null = null,
     earlier: { note: string; refusedBeforeStart?: boolean } | null = null,
+    alsoRan: unknown[] = [],
   ) {
     const { BlueprintService } = await import('../services/BlueprintService');
     const { FileSystemService } = await import('../services/FileSystemService');
@@ -659,12 +874,12 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     writeFileSync(markerFile(), JSON.stringify(marker));
     vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockResolvedValue(undefined);
     vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockResolvedValue(undefined);
-    local.set(HOLD_WEB, imageId);
+    if (imageId) local.set(HOLD_WEB, imageId);
     local.set('web:next', PASSING);
-    vi.spyOn(m.recovery, 'getUnstartedCurrent').mockResolvedValue(null as never);
+    vi.spyOn(m.recovery, 'getUnfinishedCurrent').mockResolvedValue(null as never);
     vi.spyOn(m.recovery, 'markFilesReplaced').mockResolvedValue(undefined);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
-      [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
+      [service('web', imageId ? [replica(imageId, HOLD_WEB)] : []), ...alsoRan], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
     ) as never);
     const proto = Object.getPrototypeOf(m.compose) as typeof m.compose;
     vi.spyOn(proto, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, context) => {
@@ -721,6 +936,21 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
   it('says only why the new version failed when the previous one is back', async () => {
     const { outcome, row, upPrevious } = await crashOver(PASSING);
     expect(outcome.error).toMatch(/Check container logs for details\.$/);
+    expect(row?.last_error).toBe(outcome.error);
+    expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that there was no version to bring back when the stack had nothing running before', async () => {
+    const { outcome, row, upPrevious } = await crashOver(null);
+    expect(outcome.error).toMatch(/details\.\nThe automatic rollback failed: the stack had no running containers under its project name before, so there was no version to bring back\. It did not restore the previous version\.$/);
+    expect(row?.last_error).toBe(outcome.error);
+    expect(upPrevious).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that a service that ran before is not in the earlier files, once the others are back, without its name', async () => {
+    const cache = { ...service('cache', []), scale: 1, notInFiles: true };
+    const { outcome, row, upPrevious } = await crashOver(PASSING, undefined, null, null, [cache]);
+    expect(outcome.error).toMatch(/details\.\nThe rollback is incomplete\. The previous version is back without one or more services that ran before: its files do not define them\.$/);
     expect(row?.last_error).toBe(outcome.error);
     expect(upPrevious).toHaveBeenCalledTimes(1);
   });
@@ -920,6 +1150,30 @@ describe('a rollback that the policy and the check of whose containers these are
       expect(answer.body.error).toContain('Deploy the version you want again.');
       expect(order()).toEqual(['policy', 'ownership']);
       pointIsIntact();
+    });
+
+    it('leaves a run that was open before as it was when it is refused', async () => {
+      m.db.openComposeRun(nodeId, STACK);
+      point(PASSING);
+      afterOwnership = () => { local.set(HOLD_WEB, BLOCKED); };
+      expect((await post()).body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      expect(m.db.isComposeRunOpen(nodeId, STACK)).toBe(true);
+      m.db.closeComposeRun(nodeId, STACK);
+    });
+
+    it('leaves no trace of a Compose run when the held image moves before Compose starts', async () => {
+      const record = JSON.stringify({
+        version: { generationId: 'B', artifactSetId: 'artifacts-B', fromGit: true, composeSha256: 'b'.repeat(64) }, containers: ['1'.repeat(64)],
+      });
+      m.db.setStackVersion(nodeId, STACK, record);
+      m.db.closeComposeRun(nodeId, STACK);
+      point(PASSING);
+      afterOwnership = () => { local.set(HOLD_WEB, BLOCKED); };
+      expect((await post()).body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      expect(steps).not.toContain('up');
+      expect(m.db.isComposeRunOpen(nodeId, STACK)).toBe(false);
+      expect(m.db.getStackVersion(nodeId, STACK)).toBe(record);
+      m.db.setStackVersion(nodeId, STACK, null);
     });
   });
 

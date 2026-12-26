@@ -16,11 +16,12 @@ import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
 // ── Hoisted mocks ──────────────────────────────────────────────────────
 
 const {
-  mockSpawn,
+  mockSpawn, composeRun,
   mockGetContainersByStack, mockGetLegacyOrphanContainersByStack, mockRemoveContainers, mockListContainers,
   mockNoEnvTeardownProjectIsSafe,
   mockTeardownProjectClaim,
   mockUpProjectClaim,
+  mockListProjectMembers,
   mockRemoveConfirmedContainers,
   mockReadComposeProjectIdentity,
   mockContainerInspect, mockContainerLogs, mockImageInspect,
@@ -71,10 +72,13 @@ const {
   mockAssertComposeInputs: vi.fn<(opts: unknown) => Promise<void>>().mockResolvedValue(undefined),
   MockComposeExpansionRefusal,
   mockSpawn: vi.fn(),
+  /** The stored record that a Compose run on the stack has begun. */
+  composeRun: { open: false },
   mockGetContainersByStack: vi.fn().mockResolvedValue([]),
   mockNoEnvTeardownProjectIsSafe: vi.fn().mockResolvedValue({ safe: true }),
   mockTeardownProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
   mockUpProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
+  mockListProjectMembers: vi.fn(),
   mockRemoveConfirmedContainers: vi.fn().mockResolvedValue(undefined),
   mockReadComposeProjectIdentity: vi.fn().mockResolvedValue({ project: 'my-stack', unknown: false }),
   mockGetLegacyOrphanContainersByStack: vi.fn().mockResolvedValue([]),
@@ -223,6 +227,7 @@ vi.mock('../services/DockerController', () => ({
       upProjectClaim: mockUpProjectClaim,
       recordStackComposeFile: vi.fn(),
       removeConfirmedContainers: mockRemoveConfirmedContainers,
+      listProjectMembers: mockListProjectMembers,
       getLegacyOrphanContainersByStack: mockGetLegacyOrphanContainersByStack,
       classifyLegacyOrphansForUpdate: mockClassifyLegacyOrphansForUpdate,
       removeContainers: mockRemoveContainers,
@@ -259,6 +264,9 @@ vi.mock('../services/DatabaseService', () => ({
       getDb: () => ({
         prepare: () => ({ get: () => undefined, all: () => [], run: () => undefined }),
       }),
+      openComposeRun: () => { const wasOpen = composeRun.open; composeRun.open = true; return wasOpen; },
+      closeComposeRun: () => { composeRun.open = false; },
+      getStackVersion: () => null,
     }),
   },
 }));
@@ -430,6 +438,7 @@ function createMockWs(): MockWebSocket {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  composeRun.open = false;
   // The secret volume guard is covered in secret-volume-deploy-guard.test.ts;
   // here it passes, as the mocked endpoint guard does.
   vi.spyOn(ComposeService.prototype, 'evaluateSecretVolumeUse').mockResolvedValue(null);
@@ -449,6 +458,7 @@ beforeEach(() => {
   mockEvaluateDockerEndpointGuard.mockResolvedValue(null);
   mockReadComposeProjectIdentity.mockResolvedValue({ project: 'my-stack', unknown: false });
   mockUpProjectClaim.mockResolvedValue({ safe: true });
+  mockListProjectMembers.mockResolvedValue([]);
   mockTeardownProjectClaim.mockResolvedValue({ safe: true });
   mockLoadStackBuildServices.mockResolvedValue([]);
   mockAssertComposeInputs.mockResolvedValue(undefined);
@@ -898,6 +908,15 @@ describe('ComposeService - runCommand', () => {
     );
   });
 
+  it.each(['start', 'restart'] as const)('does not %s a stack whose files select containers that a rollback kept', async (action) => {
+    const kept = { Id: 'abcdef0123456789', Names: ['/secret-web-1-replaced-abcdef012345'], State: 'exited' };
+    mockGetContainersByStack.mockResolvedValueOnce([kept]);
+    const error = await ComposeService.getInstance(1).runCommand('my-stack', action).catch((reason: Error) => reason);
+    expect(error).toMatchObject({ message: expect.stringContaining('(container ids: abcdef012345). Deploy the stack instead.') });
+    expect(String(error)).not.toContain('secret');
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
   it('resolves on exit code 0', async () => {
     const proc = createMockProcess();
     mockSpawn.mockReturnValue(proc);
@@ -1153,6 +1172,84 @@ describe.each(STACK_RUNTIME_WRITES)('ComposeService - $label and the health gate
   });
 });
 
+describe('ComposeService - the record that a Compose run has begun', () => {
+  const TOUCHES_CONTAINERS = new Set(['up', 'down', 'start', 'stop', 'restart']);
+  /** Spawns that close with `code`, and whether the record stood when each command that touches containers started. */
+  const spawns = (code = 0) => {
+    const openAtStart: boolean[] = [];
+    mockSpawn.mockImplementation((_command: string, args: string[]) => {
+      // The step that only fetches and builds images is an up that starts nothing.
+      const touches = args.some((arg) => TOUCHES_CONTAINERS.has(arg)) && !args.includes('--no-start');
+      if (touches) openAtStart.push(composeRun.open);
+      const proc = createMockProcess();
+      void Promise.resolve().then(() => proc.emit('close', touches ? code : 0));
+      return proc;
+    });
+    return openAtStart;
+  };
+  const settle = async (run: Promise<unknown>) => {
+    const outcome = run.then(() => true, () => false);
+    await vi.advanceTimersByTimeAsync(3100);
+    return outcome;
+  };
+  const container = (State: string) => ({ Id: `c-${State}`, State, Labels: {} });
+
+  describe.each(STACK_RUNTIME_WRITES)('$label', ({ write }) => {
+    it.each([
+      ['the services run', [container('running')]],
+      ['a one-time job has finished', [container('running'), container('exited')]],
+      // The record says that a run was cut short or failed. This one was not,
+      // and a capture sees the state of such a container itself.
+      ['a container never started', [container('running'), container('created')]],
+      ['a container is between two restarts', [container('restarting')]],
+    ])('closes it when the up went through and %s', async (_what, containers) => {
+      const openAtStart = spawns();
+      mockContainerInspect.mockResolvedValue({ State: { ExitCode: 0 } });
+      mockListContainers.mockResolvedValue(containers);
+      composeRun.open = true;
+      expect(await settle(write(ComposeService.getInstance(1)))).toBe(true);
+      expect(openAtStart).toEqual([true]);
+      expect(composeRun.open).toBe(false);
+    });
+
+    it('keeps it when the up fails', async () => {
+      const openAtStart = spawns(1);
+      mockListContainers.mockResolvedValue([]);
+      expect(await settle(write(ComposeService.getInstance(1)))).toBe(false);
+      expect(openAtStart).toEqual([true]);
+      expect(composeRun.open).toBe(true);
+    });
+  });
+
+  it('opens it for a recovery up, which its caller closes', async () => {
+    const openAtStart = spawns();
+    await ComposeService.getInstance(1).composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml');
+    expect(openAtStart).toEqual([true]);
+    expect(composeRun.open).toBe(true);
+  });
+
+  it.each<[string, (svc: ComposeService) => Promise<unknown>]>([
+    ['stop', (svc) => svc.runCommand('my-stack', 'stop')],
+    ['start', (svc) => svc.runCommand('my-stack', 'start')],
+    ['take down', (svc) => svc.runDown('my-stack')],
+    ['service update', (svc) => svc.updateService('my-stack', 'web', false)],
+    ['service restore', (svc) => svc.recreateServiceFromLocal('my-stack', 'web')],
+  ])('leaves it as it was after a %s, and open when that fails', async (_what, run) => {
+    const openAtStart = spawns();
+    await run(ComposeService.getInstance(1));
+    expect(composeRun.open).toBe(false);
+    composeRun.open = true;
+    await run(ComposeService.getInstance(1));
+    expect(composeRun.open).toBe(true);
+    expect(openAtStart).toEqual([true, true]);
+
+    composeRun.open = false;
+    spawns(1);
+    await expect(run(ComposeService.getInstance(1))).rejects.toThrow();
+    expect(composeRun.open).toBe(true);
+  });
+});
+
 describe('ComposeService - authoredComposeArgs mesh override', () => {
   const MESH_OVERRIDE = '/app/data/mesh/overrides/1/my-stack.override.yml';
 
@@ -1330,6 +1427,42 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockRemoveContainers).not.toHaveBeenCalled();
   });
 
+  describe.each([
+    ['deployStack', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
+    ['updateStack', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true)],
+  ])('%s and what a rollback had set aside', (_label, run) => {
+    beforeEach(() => {
+      setupAutoCloseSpawn();
+      mockListProjectMembers.mockResolvedValue([{
+        id: 'kept-1', name: 'my-stack-web-1-replaced-abcdef012345', fixedName: true, live: false, project: 'my-stack', service: 'web', number: '1', own: true,
+      }]);
+    });
+
+    it('removes it before Compose starts the project again', async () => {
+      const spawnedBefore: string[][] = [];
+      mockRemoveContainers.mockImplementation(async (ids: string[]) => {
+        spawnedBefore.push(...mockSpawn.mock.calls.map((call) => call[1] as string[]));
+        return ids.map((id) => ({ id, success: true }));
+      });
+      const done = run(ComposeService.getInstance(1));
+      await vi.advanceTimersByTimeAsync(3100);
+      await done;
+      expect(mockRemoveContainers).toHaveBeenCalledExactlyOnceWith(['kept-1']);
+      const starts = (args: string[]) => args.includes('up') && !args.includes('--no-start');
+      expect(spawnedBefore.filter(starts)).toEqual([]);
+      expect(mockSpawn.mock.calls.some((call) => starts(call[1] as string[]))).toBe(true);
+    });
+
+    it('keeps it when the check just before the start refuses', async () => {
+      mockUpProjectClaim.mockResolvedValueOnce({ safe: true }).mockResolvedValue({ safe: false, reason: 'another project took the name' });
+      const refused = expect(run(ComposeService.getInstance(1))).rejects.toMatchObject({ code: 'project_claim_conflict' });
+      await vi.advanceTimersByTimeAsync(3100);
+      await refused;
+      expect(mockUpProjectClaim).toHaveBeenCalledTimes(2);
+      expect(mockRemoveContainers).not.toHaveBeenCalled();
+    });
+  });
+
   // The recovery up runs with --remove-orphans, so it would remove the other
   // folder's containers if it ran. It checks the project its own invocation
   // renders, and the live files only when that render cannot be read.
@@ -1355,7 +1488,7 @@ describe('ComposeService - same-named Compose project', () => {
       await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
         .rejects.toMatchObject({ name: 'ComposeProjectClaimError', code: 'project_claim_conflict' });
 
-      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', project);
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', project, { rollback: true });
       expect(beforeUp).not.toHaveBeenCalled();
       expect(mockSpawn).not.toHaveBeenCalled();
       // The render can run on a decrypt overlay, so its error text never reaches the log.
@@ -1481,7 +1614,7 @@ describe('ComposeService - same-named Compose project', () => {
       expect(error).toMatchObject({ code: 'project_claim_conflict' });
       expect(error?.message).not.toContain('sealed-name');
       expect(error?.message).not.toContain('neighbour');
-      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'sealed-name');
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'sealed-name', { rollback: true });
       expect(mockSpawn).not.toHaveBeenCalled();
     } finally {
       render.mockRestore();
@@ -1595,7 +1728,7 @@ describe('ComposeService - same-named Compose project', () => {
       await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
         .resolves.toEqual({ mutatedByCompose: true });
 
-      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop', { rollback: true });
       expect(execute).toHaveBeenCalledTimes(1);
       expect(order).toEqual(['before up', 'compose up']);
     } finally {
@@ -2751,6 +2884,28 @@ describe('ComposeService - deployStack', () => {
     const error = await result;
     expect(error).not.toBeNull();
     expect(error!.message).toContain('CONTAINER_CRASHED');
+    expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
+  });
+
+  it.each(['RECOVERY_PROBE_FAILED', 'RECOVERY_UP_FAILED', 'HELD_IMAGE_MISSING'])('says after the original error what a rollback that failed with %s left running', async (code) => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([{
+      Id: 'crashed-c1',
+      State: 'exited',
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+    }]);
+    mockContainerInspect.mockResolvedValue({ State: { ExitCode: 1 } });
+    mockCompensateWithCandidate.mockRejectedValueOnce(
+      Object.assign(new Error('a value from the project'), { code, runtimeNote: 'Containers still run (container ids: c2).' }),
+    );
+
+    const svc = ComposeService.getInstance(1);
+    const result = svc.deployStack('my-stack', undefined, true).then(() => null, (e: Error) => e);
+
+    await vi.runAllTimersAsync();
+    const error = await result;
+    expect(error!.message).toMatch(/^CONTAINER_CRASHED[^]* The rollback did not bring the previous version back\. Containers still run \(container ids: c2\)\.$/);
+    expect(error!.message).not.toContain('a value from the project');
     expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
   });
 

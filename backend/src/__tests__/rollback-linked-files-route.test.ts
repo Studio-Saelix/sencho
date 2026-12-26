@@ -41,6 +41,12 @@ const EDITED = 'services:\n  web:\n    image: nginx:1.28\n';
 const OTHER = 'services:\n  db:\n    image: postgres:17\n';
 const DELIVERY = { attestation: jwt.sign({ jti_t: 'op' }, 'test'), auths: [], prepId: 'prep', notAfter: Date.now() + 600_000, deliverySourceId: 'test' };
 
+/** The previous version that a generation recorded; its held image is stubbed, like the Compose run. */
+const RUNNING_WEB = JSON.stringify([{
+  serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:1.26', referenceKind: 'moving_tag',
+  replicas: [{ containerId: 'c1', imageId: 'sha256:abc', repoDigest: null, state: 'running', rollbackTag: 'sencho-rb/aaaaaaaaaaaa/web:hold' }],
+}]);
+
 let tmpDir: string;
 let root: string;
 let app: import('express').Express;
@@ -104,7 +110,7 @@ async function captureGeneration(): Promise<string> {
   (await database()).insertStackUpdateRecoveryGeneration({
     id, node_id: NODE, stack_name: 'a', status: 'active', phase: 'immediate_verified',
     is_current: 1, backup_slot_id: id, content_path: id, operation_kind: 'update',
-    override_path: 'rollback-override-path', services_json: '[]',
+    override_path: 'rollback-override-path', services_json: RUNNING_WEB,
     health_gate_id: null, gate_retain_until: null,
     artifact_expires_at: null, operation_lease_expires_at: null, created_at: Date.now(),
     updated_at: Date.now(), created_by: 'tester', artifacts_retired: 0,
@@ -152,6 +158,8 @@ beforeAll(async () => {
   vi.spyOn(RegistryDeliveryService.getInstance(), 'parseAttestation').mockReturnValue({} as never);
   const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
   vi.spyOn(StackUpdateRecoveryService.prototype, 'probeRecoveredStack').mockResolvedValue(true);
+  const heldImages = await import('../services/capturedImageTarget');
+  vi.spyOn(heldImages, 'resolveHeldImageTargets').mockResolvedValue({ ok: true, images: [], state: new Map() });
 });
 
 afterAll(() => {

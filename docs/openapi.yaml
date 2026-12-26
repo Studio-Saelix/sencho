@@ -4237,7 +4237,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
-                    description: Whether the stack was automatically rolled back.
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so. Also false when an edit changed the Compose project name and the previous version either still runs under its earlier name, with only the failed containers removed, or runs under the new name without its earlier volumes; `error` says which. Also false when the rollback failed, or when the restored containers did not pass the check after the start; `error` then lists the containers from the stack's folder that still run under another project name, and any that Sencho could not put back.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "503":
@@ -4560,6 +4560,7 @@ paths:
                     type: string
                   rolledBack:
                     type: boolean
+                    description: Whether the stack was automatically rolled back to its previous version. False when it had no running containers before, even though the failed run was cleaned up. Also false when a service that ran before is not in the restored files; the others run their previous version again and `error` says so. Also false when an edit changed the Compose project name and the previous version either still runs under its earlier name, with only the failed containers removed, or runs under the new name without its earlier volumes; `error` says which. Also false when the rollback failed, or when the restored containers did not pass the check after the start; `error` then lists the containers from the stack's folder that still run under another project name, and any that Sencho could not put back.
                   failure:
                     $ref: "#/components/schemas/FailureClassification"
         "409":
@@ -4580,9 +4581,26 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SuccessMessage"
+                type: object
+                required: [message]
+                properties:
+                  message:
+                    type: string
+                  note:
+                    type: string
+                    description: What the restored files are. Present when a recovery generation was restored.
+                  stoppedServices:
+                    type: array
+                    items:
+                      type: string
+                    description: Services left stopped because they were not running when the recovery generation was captured. Omitted when there are none.
+                  notRestored:
+                    type: string
+                    description: Present when the previous version is back without something it had, such as a service that is not in the restored files or the volumes of an earlier Compose project name, and when containers from the stack's folder were left running under another project name, or the replaced version was kept stopped because a restored container restarted or stopped with an error shortly after the start, Sencho could not check that, or another error came up after the restore was complete, with their container ids. `message` ends with the same text.
               example:
-                message: 'Stack rolled back: compose and env files restored.'
+                message: 'Stack rolled back from recovery generation. Not running when captured, so left stopped: worker.'
+                note: 'The restored files are the ones captured, including edits made on the node before the capture.'
+                stoppedServices: [worker]
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
@@ -4592,9 +4610,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
               example:
-                error: No backup available for this stack.
+                error: "There is nothing to roll back to: this stack has no backup."
         "409":
-          description: The rollback was refused. With the code `restore_link_refused`, a link would have carried a restored file into another stack, out of the compose directory or into a folder that does not exist, and no files were written. When a refused rollback could not put every file back, `failureClass` is `post_mutation` and the error says so.
+          description: The rollback was refused, for example because the previous version still runs under an earlier Compose project name, or because no service was running when the recovery generation was captured and the stack runs now. In the second case, stop the stack and send the request again. When `error` lists container ids, the stop route does not find those containers, so stop them on the host instead. The files are then restored and the stack stays stopped, without containers, until it is deployed. `error` says why. With the code `restore_link_refused`, a link would have carried a restored file into another stack, out of the compose directory or into a folder that does not exist, and no files were written. When a refused rollback could not put every file back, `failureClass` is `post_mutation` and the error says so.
           content:
             application/json:
               schema:
@@ -5121,7 +5139,7 @@ paths:
                           type: string
                         state:
                           type: string
-                          enum: [ready, missing, unknown, not_covered]
+                          enum: [ready, missing, unknown, not_covered, blocked, warning]
                         label:
                           type: string
                         detail:
@@ -7381,10 +7399,13 @@ paths:
           description: |
             The restore was refused. `SNAPSHOT_FILE_UNAVAILABLE`: one or more
             snapshot files for the stack could not be decrypted.
-            `project_claim_conflict`: the snapshot files were restored, but the
-            stack was not redeployed, because its Compose project is claimed by
-            another stack or holds containers that are not known to be this
-            stack's.
+            `RECOVERY_POINT_UNCERTAIN`: the backup taken before the restore
+            would replace the recovery point of a version while a deployment or
+            rollback did not finish or a service is not running normally;
+            nothing was changed. `project_claim_conflict`: the snapshot files
+            were restored, but the stack was not redeployed, because its Compose
+            project is claimed by another stack or holds containers that are not
+            known to be this stack's.
           content:
             application/json:
               schema:
@@ -7395,7 +7416,7 @@ paths:
                     type: string
                   code:
                     type: string
-                    enum: [SNAPSHOT_FILE_UNAVAILABLE, project_claim_conflict]
+                    enum: [SNAPSHOT_FILE_UNAVAILABLE, RECOVERY_POINT_UNCERTAIN, project_claim_conflict]
         "500":
           $ref: "#/components/responses/InternalError"
   /api/scheduled-tasks:
