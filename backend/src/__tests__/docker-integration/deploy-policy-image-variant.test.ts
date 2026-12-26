@@ -263,8 +263,8 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
           { name: 'api', image: `${stack}-api`, platform: 'linux/arm64', hooks: ['web:1', `${stack}-api`] },
         ],
         jobs: [
-          { image: 'job:1', platform: 'linux/arm64', pullPolicy: null },
-          { image: `${stack}-weekly`, platform: 'linux/386', pullPolicy: 'always' },
+          { image: 'job:1', platform: 'linux/arm64', ownPlatform: false, pullPolicy: null },
+          { image: `${stack}-weekly`, platform: 'linux/386', ownPlatform: true, pullPolicy: 'always' },
         ],
         fallback: 'linux/arm64',
       });

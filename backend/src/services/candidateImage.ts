@@ -75,13 +75,22 @@ export interface ProjectPlatforms {
     hooks: string[];
   }>;
   /** Its jobs. `up` pulls the image of a scheduled one for the job itself, whatever the services declare. */
-  jobs?: Array<{ image: string; platform: string | null; pullPolicy: string | null }>;
+  jobs?: ProjectJob[];
   /**
    * The platform an image that belongs to no service is pulled for. A hook's
    * container does not run as it: Compose names no platform there, so Docker
    * starts the variant it picks from those the node holds.
    */
   fallback: string | null;
+}
+
+export interface ProjectJob {
+  image: string;
+  /** The platform a pull for it asks for: its own, or the default of the project. */
+  platform: string | null;
+  /** Whether the job names that platform itself. */
+  ownPlatform: boolean;
+  pullPolicy: string | null;
 }
 
 /** The images the `pre_start` hooks of a rendered service run. A hook without one runs `ownImage`. */

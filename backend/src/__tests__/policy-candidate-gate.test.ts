@@ -46,6 +46,7 @@ const candidates = vi.hoisted(() => ({
   localImageExists: vi.fn(),
   localImagePlatform: vi.fn(),
   lastTagTime: vi.fn(),
+  holdsVariant: vi.fn(),
   platform: { os: 'linux', architecture: 'amd64' } as { os: string; architecture: string } | null,
 }));
 /** Injected effective model, changed per test. */
@@ -82,6 +83,7 @@ vi.mock('../services/candidateImage', async () => {
     localImageLastTagTime: (nodeId: number, ref: string) => candidates.lastTagTime(nodeId, ref),
     resolveCandidateImage: (nodeId: number, ref: string, platform: unknown) =>
       candidates.resolve(nodeId, ref, platform),
+    holdsVariant: (_nodeId: number, _held: unknown, platform: string | null) => candidates.holdsVariant(platform),
   };
 });
 
@@ -1740,10 +1742,19 @@ describe('the default platform of the project', () => {
   ] as const)('is the variant scanned for a build with %s', async (_name, spec, ref, imageSource) => {
     composeStub.listStackImages.mockResolvedValue([ref]);
     modelWith([service('web', spec)]);
+    candidates.holdsVariant.mockResolvedValue(true);
 
     await gate(imageSource);
 
     expect(trivyStub.scanImagePreflight.mock.calls).toEqual([[ref, 1, 'web', { platform: 'linux/arm64' }]]);
+
+    // The build replaces the held image, so a variant the node lacks is not asked for.
+    trivyStub.scanImagePreflight.mockClear();
+    candidates.holdsVariant.mockResolvedValue(false);
+
+    await gate(imageSource);
+
+    expect(trivyStub.scanImagePreflight.mock.calls).toEqual([[ref, 1, 'web', undefined]]);
   });
 
   it('is the variant the pull of an image no service declares asks for', async () => {

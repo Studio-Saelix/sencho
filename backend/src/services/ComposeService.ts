@@ -3707,7 +3707,7 @@ export class ComposeService {
         return { name, image, platform: shown(service?.platform || fallback), hooks: hookImages(service?.pre_start, image) };
       }),
       jobs: Object.entries(model.jobs ?? {}).map(([name, job]) => ({
-        image: imageOf(name, job), platform: shown(job?.platform || fallback), pullPolicy: job?.pull_policy ?? null,
+        image: imageOf(name, job), platform: shown(job?.platform || fallback), ownPlatform: Boolean(job?.platform), pullPolicy: job?.pull_policy ?? null,
       })),
       fallback: shown(fallback),
     };

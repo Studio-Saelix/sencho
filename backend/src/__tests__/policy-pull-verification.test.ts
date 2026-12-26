@@ -131,7 +131,7 @@ describe('verifyPulledCandidates', () => {
 
   it.each([
     ['an image of a service', CANDIDATES[0]],
-    ['an image of a hook', { ref: CANDIDATES[0].ref, variants: [null], decided: [], ifHeld: [] }],
+    ['an image of a hook', { ref: CANDIDATES[0].ref, variants: [null], decided: [], jobs: [] }],
   ])('keeps the name %s is shown under', async (_name, candidate) => {
     docker.repoDigests = [`registry.example.com/web@${MOVED}`];
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
@@ -169,7 +169,7 @@ describe('verifyPulledCandidates', () => {
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
 
     await verifyPulledCandidates('web', 1, [
-      { ref: CANDIDATES[0].ref, variants, ifHeld: [], decided: [{ digests: [INDEX], platform: 'linux/arm64' }] },
+      { ref: CANDIDATES[0].ref, variants, jobs: [], decided: [{ digests: [INDEX], platform: 'linux/arm64' }] },
       { ...CANDIDATES[0], platform: 'linux/arm64' },
     ], OPTIONS);
 
@@ -213,7 +213,7 @@ describe('evaluatedDeployCandidateVerification', () => {
   });
 
   describe('with the image of a hook', () => {
-    const hook = { ref: 'registry.example.com/tool:1', variants: [null], ifHeld: [], decided: [] };
+    const hook = { ref: 'registry.example.com/tool:1', variants: [null], jobs: [], decided: [] };
     const localId = { ...hook, ref: `sha256:${'d'.repeat(64)}`, unpullable: true as const };
     const web = { ...CANDIDATES[0], services: ['web'] };
 
