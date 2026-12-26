@@ -1,10 +1,11 @@
 import { Router, type Request, type Response } from 'express';
-import { DatabaseService, type AuthProvider } from '../services/DatabaseService';
+import { DatabaseService, type AuthProvider, type User } from '../services/DatabaseService';
 import { SSOService } from '../services/SSOService';
 import { CryptoService } from '../services/CryptoService';
-import { issueSessionCookie, issueMfaPendingCookie } from '../middleware/auth';
+import { issueSessionCookie, issueMfaPendingCookie, signInTransaction } from '../middleware/auth';
 import { authRateLimiter, ssoRateLimiter } from '../middleware/rateLimiters';
 import { isSecureRequest } from '../helpers/cookies';
+import { sendSignInError, signInErrorMessage } from '../helpers/diskFull';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -26,6 +27,34 @@ function getSSOBaseUrl(req: Request, res: Response): string | null {
     console.debug('[SSO:debug] SSO_CALLBACK_URL not set; using Host header for callback URL:', sanitizeForLog(host));
   }
   return process.env.SSO_CALLBACK_URL || `${req.protocol}://${host}`;
+}
+
+/**
+ * Provision the account of someone their identity provider vouched for and
+ * issue their session, as one unit: a sign-in that cannot be recorded creates
+ * no account. If two-factor is enabled AND the user has opted into SSO
+ * enforcement, only the partial-auth cookie is issued and the TOTP challenge
+ * follows. Otherwise SSO bypasses two-factor (default).
+ */
+function signInSsoUser(
+  req: Request,
+  res: Response,
+  profile: Parameters<SSOService['provisionUser']>[0],
+  remember = false,
+): { user: User; mfaRequired: boolean } {
+  return signInTransaction(res, () => {
+    const db = DatabaseService.getInstance();
+    const user = SSOService.getInstance().provisionUser(profile);
+    const jwtSecret = db.getGlobalSettings().auth_jwt_secret;
+    const mfa = db.getUserMfa(user.id);
+    if (isDebugEnabled()) {
+      console.log('[MFA:diag] login: path=sso provider=', profile.authProvider, 'user=', user.username, 'mfaEnabled=', !!mfa?.enabled, 'ssoEnforce=', mfa?.sso_enforce_mfa === 1);
+    }
+    const mfaRequired = Boolean(mfa?.enabled && mfa.sso_enforce_mfa);
+    if (mfaRequired) issueMfaPendingCookie(res, req, user, jwtSecret, { sso: true, remember });
+    else issueSessionCookie(res, req, user, jwtSecret, remember);
+    return { user, mfaRequired };
+  });
 }
 
 export const ssoRouter = Router();
@@ -55,36 +84,25 @@ ssoRouter.post('/ldap', authRateLimiter, async (req: Request, res: Response): Pr
       return;
     }
 
-    const user = SSOService.getInstance().provisionUser({
+    const { user, mfaRequired } = signInSsoUser(req, res, {
       authProvider: 'ldap',
       providerId: result.user.providerId,
       preferredUsername: result.user.preferredUsername,
       email: result.user.email,
       role: result.user.role,
-    });
-
-    const settings = DatabaseService.getInstance().getGlobalSettings();
-
-    // If MFA is enabled AND the user has opted into SSO enforcement, route
-    // through the TOTP challenge. Otherwise SSO bypasses MFA (default).
-    const mfa = DatabaseService.getInstance().getUserMfa(user.id);
-    if (isDebugEnabled()) {
-      console.log('[MFA:diag] login: path=ldap user=', user.username, 'mfaEnabled=', !!mfa?.enabled, 'ssoEnforce=', mfa?.sso_enforce_mfa === 1);
-    }
-    if (mfa?.enabled && mfa.sso_enforce_mfa) {
-      issueMfaPendingCookie(res, req, user, settings.auth_jwt_secret, { sso: true, remember });
+    }, remember);
+    if (mfaRequired) {
       console.log(`[SSO] LDAP login password OK, MFA challenge pending: ${user.username}`);
       res.json({ success: true, mfaRequired: true });
       return;
     }
 
-    issueSessionCookie(res, req, user, settings.auth_jwt_secret, remember);
     console.log(`[SSO] LDAP login successful: ${user.username}`);
     res.json({ success: true, message: 'Login successful' });
   } catch (error) {
     const msg = getErrorMessage(error, 'LDAP login failed');
     console.error('[SSO] LDAP login error:', msg);
-    res.status(500).json({ error: msg });
+    sendSignInError(res, error, msg);
   }
 });
 
@@ -179,37 +197,27 @@ ssoRouter.get('/oidc/:provider/callback', ssoRateLimiter, async (req: Request, r
       return;
     }
 
-    const user = SSOService.getInstance().provisionUser({
+    // When a challenge is pending, the frontend surfaces its screen based on
+    // `/api/auth/status` after the redirect lands.
+    const { user, mfaRequired } = signInSsoUser(req, res, {
       authProvider: provider as AuthProvider,
       providerId: result.user.providerId,
       preferredUsername: result.user.preferredUsername,
       email: result.user.email,
       role: result.user.role,
     });
-
-    const settings = DatabaseService.getInstance().getGlobalSettings();
-
-    // If MFA is enabled AND the user has opted into SSO enforcement, set only
-    // the partial-auth cookie. The frontend surfaces the challenge screen
-    // based on `/api/auth/status` after the redirect lands.
-    const mfa = DatabaseService.getInstance().getUserMfa(user.id);
-    if (isDebugEnabled()) {
-      console.log('[MFA:diag] login: path=oidc provider=', provider, 'user=', user.username, 'mfaEnabled=', !!mfa?.enabled, 'ssoEnforce=', mfa?.sso_enforce_mfa === 1);
-    }
-    if (mfa?.enabled && mfa.sso_enforce_mfa) {
-      issueMfaPendingCookie(res, req, user, settings.auth_jwt_secret, { sso: true });
+    if (mfaRequired) {
       console.log(`[SSO] OIDC login password OK, MFA challenge pending: ${user.username} via ${provider}`);
       res.redirect('/');
       return;
     }
 
-    issueSessionCookie(res, req, user, settings.auth_jwt_secret);
     console.log(`[SSO] OIDC login successful: ${user.username} via ${provider}`);
 
     res.redirect('/');
   } catch (error) {
     const msg = getErrorMessage(error, 'SSO callback failed');
     console.error('[SSO] OIDC callback error:', msg);
-    res.redirect(`/?sso_error=${encodeURIComponent(msg)}`);
+    res.redirect(`/?sso_error=${encodeURIComponent(signInErrorMessage(error, msg))}`);
   }
 });

@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import jwt from 'jsonwebtoken';
-import { DatabaseService, type UserMfa } from '../services/DatabaseService';
+import { DatabaseService, type User, type UserMfa, type UserSession } from '../services/DatabaseService';
 import { MfaService } from '../services/MfaService';
 import { endUserSession, resolvePendingSession } from '../helpers/userSession';
 import { CryptoService } from '../services/CryptoService';
@@ -9,6 +9,7 @@ import {
   issueSessionCookie,
   clearMfaPendingCookie,
   reissueSessionAfterTokenBump,
+  signInTransaction,
 } from '../middleware/auth';
 import { authRateLimiter } from '../middleware/rateLimiters';
 import { rejectApiTokenScope, rejectObserveOnlyTokenScope } from '../middleware/apiTokenScope';
@@ -16,6 +17,7 @@ import {
   MFA_PENDING_COOKIE_NAME,
   MFA_PENDING_SCOPE,
 } from '../helpers/constants';
+import { sendSignInError } from '../helpers/diskFull';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 
@@ -45,6 +47,30 @@ function requireEnrolledMfaUser(req: Request, res: Response): { userId: number; 
     return null;
   }
   return { userId: req.user.userId, mfa };
+}
+
+type ChallengeOutcome = 'signed-in' | 'code-refused' | 'challenge-ended';
+
+/**
+ * Exchange a matched code and its pending challenge for a session, all or
+ * nothing. Throws, with nothing stored and no cookie set, when a write fails.
+ */
+function completeChallenge(
+  req: Request,
+  res: Response,
+  challenge: { user: User; jwtSecret: string; pending: UserSession; spendCode: () => boolean },
+): ChallengeOutcome {
+  const { user, jwtSecret, pending, spendCode } = challenge;
+  return signInTransaction(res, () => {
+    if (!spendCode()) return 'code-refused';
+    DatabaseService.getInstance().clearMfaFailures(user.id);
+    // Ending the challenge is the single decision point: only the request that
+    // ends it gets a session. A concurrent completion, or a sign out (Cancel)
+    // that landed while the code was being checked, already ended it.
+    if (!endUserSession(pending.id)) return 'challenge-ended';
+    issueSessionCookie(res, req, user, jwtSecret, pending.remember === 1);
+    return 'signed-in';
+  });
 }
 
 export const mfaRouter = Router();
@@ -131,7 +157,9 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
 
     const cryptoSvc = CryptoService.getInstance();
     const secret = cryptoSvc.decrypt(mfa.totp_secret_encrypted);
-    let verified = false;
+    // Uses up the code that matched. Returns false when a concurrent request
+    // already used it. Stays null when no code matched.
+    let spendCode: (() => boolean) | null = null;
 
     if (isBackup) {
       const hashes: string[] = mfa.backup_codes_json ? JSON.parse(mfa.backup_codes_json) : [];
@@ -145,11 +173,12 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
         // the same code that already consumed it makes this return false, so
         // exactly one login wins: single-use is enforced at the write, not from
         // the in-memory snapshot read above.
-        if (db.consumeBackupCodeHash(decoded.user_id, result.matchedHash)) {
-          verified = true;
-        } else if (isDebugEnabled()) {
-          console.log('[MFA:diag] login/mfa: backup code already consumed (concurrent use) user=', user.username);
-        }
+        const { matchedHash } = result;
+        spendCode = () => {
+          if (db.consumeBackupCodeHash(user.id, matchedHash)) return true;
+          if (isDebugEnabled()) console.log('[MFA:diag] login/mfa: backup code already consumed (concurrent use) user=', user.username);
+          return false;
+        };
       }
     } else {
       const trimmed = rawCode.trim().replace(/\s+/g, '');
@@ -163,12 +192,21 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
           res.status(401).json({ error: 'This code was already used. Please wait for the next one.', code: 'OTP_REPLAY' });
           return;
         }
-        db.markMfaCodeUsed(decoded.user_id, trimmed, window);
-        verified = true;
+        spendCode = () => {
+          db.markMfaCodeUsed(user.id, trimmed, window);
+          return true;
+        };
       }
     }
 
-    if (!verified) {
+    // Using up the code, ending the challenge and starting the session are one
+    // unit: when the session cannot be recorded, the code and the challenge stay
+    // usable for the next try.
+    const outcome = spendCode
+      ? completeChallenge(req, res, { user, jwtSecret, pending: pending.session, spendCode })
+      : 'code-refused';
+
+    if (outcome === 'code-refused') {
       const failedCount = db.recordMfaFailure(decoded.user_id);
       if (isDebugEnabled()) console.log('[MFA:diag] login/mfa: verify failed user=', user.username, 'failedCount=', failedCount, 'lockoutThreshold=', MFA_MAX_FAILED);
       if (failedCount >= MFA_MAX_FAILED) {
@@ -183,23 +221,18 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
       return;
     }
 
-    db.clearMfaFailures(decoded.user_id);
     clearMfaPendingCookie(res, req);
-    // Ending the challenge is the single decision point: only the request that
-    // ends it gets a session. A concurrent completion, or a sign out (Cancel)
-    // that landed while the code was being checked, already ended it.
-    if (!endUserSession(pending.session.id)) {
+    if (outcome === 'challenge-ended') {
       console.log('[Auth] Two-factor challenge already ended, no session issued:', user.username);
       res.status(401).json({ error: 'Two-factor challenge expired. Please sign in again.' });
       return;
     }
-    issueSessionCookie(res, req, user, jwtSecret, pending.session.remember === 1);
     console.log('[Auth] MFA challenge cleared:', user.username);
     if (isDebugEnabled()) console.log('[MFA:diag] login/mfa: success user=', user.username, 'durationMs=', Date.now() - startedAt);
     res.json({ success: true });
   } catch (error) {
     console.error('[Auth] MFA verification error:', getErrorMessage(error, 'unknown'));
-    res.status(500).json({ error: 'Two-factor verification failed' });
+    sendSignInError(res, error, 'Two-factor verification failed');
   }
 });
 
@@ -305,16 +338,21 @@ mfaRouter.post('/mfa/enroll/confirm', authMiddleware, async (req: Request, res: 
 
     const backupCodes = MfaService.generateBackupCodes();
     const hashes = await MfaService.hashBackupCodes(backupCodes);
-    db.upsertUserMfa(req.user.userId, {
-      enabled: true,
-      backup_codes_json: JSON.stringify(hashes),
-      failed_attempts: 0,
-      locked_until: null,
+    const { userId } = req.user;
+    // One unit: two-factor must not switch on without its backup codes having
+    // been returned.
+    signInTransaction(res, () => {
+      db.upsertUserMfa(userId, {
+        enabled: true,
+        backup_codes_json: JSON.stringify(hashes),
+        failed_attempts: 0,
+        locked_until: null,
+      });
+      db.bumpTokenVersion(userId);
+      // The bump invalidates the caller's cookie; they just proved TOTP
+      // possession so they can be resealed under the new token_version.
+      reissueSessionAfterTokenBump(req, res, userId);
     });
-    db.bumpTokenVersion(req.user.userId);
-    // The bump invalidates the caller's cookie; they just proved TOTP
-    // possession so they can be resealed under the new token_version.
-    reissueSessionAfterTokenBump(req, res, req.user.userId);
 
     console.log('[MFA] Enrolment completed:', req.user.username);
     if (isDebugEnabled()) {
@@ -323,7 +361,7 @@ mfaRouter.post('/mfa/enroll/confirm', authMiddleware, async (req: Request, res: 
     res.json({ backupCodes: backupCodes.map((c) => MfaService.formatBackupCodeForDisplay(c)) });
   } catch (error) {
     console.error('[MFA] enroll confirm error:', getErrorMessage(error, 'unknown'));
-    res.status(500).json({ error: 'Failed to confirm enrolment' });
+    sendSignInError(res, error, 'Failed to confirm enrolment');
   }
 });
 
@@ -364,17 +402,19 @@ mfaRouter.post('/mfa/disable', authMiddleware, async (req: Request, res: Respons
     }
 
     const db = DatabaseService.getInstance();
-    db.deleteUserMfa(userId);
-    db.bumpTokenVersion(userId);
-    // The user just proved possession of a current factor, so reseal their
-    // cookie under the new token_version to avoid a surprising forced re-login.
-    reissueSessionAfterTokenBump(req, res, userId);
+    signInTransaction(res, () => {
+      db.deleteUserMfa(userId);
+      db.bumpTokenVersion(userId);
+      // The user just proved possession of a current factor, so reseal their
+      // cookie under the new token_version to avoid a surprising forced re-login.
+      reissueSessionAfterTokenBump(req, res, userId);
+    });
 
     console.log('[MFA] Disabled by user:', req.user!.username);
     res.json({ success: true });
   } catch (error) {
     console.error('[MFA] disable error:', getErrorMessage(error, 'unknown'));
-    res.status(500).json({ error: 'Failed to disable two-factor authentication' });
+    sendSignInError(res, error, 'Failed to disable two-factor authentication');
   }
 });
 
