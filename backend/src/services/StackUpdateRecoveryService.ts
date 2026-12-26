@@ -2026,7 +2026,6 @@ export class StackUpdateRecoveryService {
     servicesJson: string,
     project: string = normalizeComposeProjectName(stackName),
   ): Promise<boolean> {
-    const waitedFrom = Date.now();
     await new Promise((resolve) => setTimeout(resolve, RECOVERY_PROBE_DELAY_MS));
     try {
       const expectedParsed = parseServicesJsonStrict(servicesJson);
@@ -2096,10 +2095,6 @@ export class StackUpdateRecoveryService {
         const inspectData = await docker.getContainer(containerInfo.Id).inspect();
         const health = inspectData.State?.Health?.Status;
         if (health === 'unhealthy') {
-          return false;
-        }
-        // A crash loop is up for a moment each time, and the listing can show that moment.
-        if (inspectData.RestartCount > 0 && Date.parse(inspectData.State?.StartedAt ?? '') >= waitedFrom) {
           return false;
         }
 

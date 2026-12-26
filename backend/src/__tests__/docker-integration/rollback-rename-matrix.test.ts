@@ -54,7 +54,7 @@ type Version = 'v1' | 'v2' | 'crash';
 /** `null` is the stack's own name. */
 type Name = 'a' | 'b' | 'c' | 'hand' | null;
 /** What the web service has besides its volume. */
-type Extra = 'fixed name' | 'restart policy' | 'port and restart';
+type Extra = 'fixed name' | 'restart policy' | 'port and restart' | 'database that starts late';
 type Step =
   | { save: Name; version: Version }
   | { commit: Name; version: Version; deploy: boolean }
@@ -66,7 +66,7 @@ type Step =
   | { stop: Name }
   /** By hand, and only the container of the web service. */
   | { removeWeb: Name }
-  /** Makes the web service crash at its next start under this name. */
+  /** Makes the web service crash, or unhealthy with a restart policy, at its next start under this name. */
   | { damage: Name }
   | { repair: Name }
   /** As if a version of Sencho that kept no record had made every deploy so far. */
@@ -122,6 +122,8 @@ function specialSequences(): Sequence[] {
   const again: Step[] = [{ damage: 'a' }, ROLLBACK, { repair: 'a' }, ROLLBACK];
   const edited = [save('a', 'v1'), DEPLOY, save('b', 'v2')];
   all.push(
+    { git: true, extra: 'database that starts late', steps: [commit('a', 'v1', true), commit('b', 'v2', true), ROLLBACK] },
+    { git: false, extra: 'database that starts late', steps: [save('a', 'v1'), DEPLOY, save('a', 'v2'), DEPLOY, ROLLBACK] },
     { git: true, extra: 'restart policy', steps: [...a, ...again] },
     { git: true, extra: 'port and restart', steps: [...port, ...again] },
     { git: true, extra: 'port and restart', steps: [...port, save('a', 'v1'), ROLLBACK] },
@@ -193,6 +195,17 @@ interface RecoveryPoint {
 const slot = ({ project, service }: Container): string => `${project}/${service}`;
 const PORTS = 20_000 + (process.pid % 20_000);
 const STARTS = '["sh", "-c", "test -f /data/bad && exit 1; exec sleep 3600"]';
+/**
+ * With a restart policy a damaged service stays up and is unhealthy: the check after a rollback looks
+ * once, and can meet a container that restarts in a loop in the moment it is up.
+ */
+const UNHEALTHY = [
+  '    command: ["sleep", "3600"]', '    restart: unless-stopped',
+  '    healthcheck: { test: ["CMD", "test", "!", "-e", "/data/bad"], interval: 500ms, retries: 1 }',
+];
+/** The web service exits until the database accepts connections, and then stays up. */
+const NEEDS_DATABASE = '["sh", "-c", "nc -z -w1 db 5432 || exit 1; exec sleep 3600"]';
+const LATE_DATABASE = '["sh", "-c", "sleep 0.8; exec nc -lk -p 5432 -e true"]';
 
 describe.skipIf(!hasDocker)('a rollback around a change of the Compose project name', () => {
   let tmpDir: string;
@@ -240,17 +253,24 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       return path.join(process.env.COMPOSE_DIR!, this.name);
     }
 
+    private command(service: string, runs: Version): string[] {
+      if (this.extra === 'database that starts late') return [`    command: ${service === 'web' ? NEEDS_DATABASE : LATE_DATABASE}`];
+      if (service === 'web' && this.extra?.includes('restart')) return [];
+      return this.git ? [`    command: ${runs === 'crash' ? '["false"]' : STARTS}`] : [];
+    }
+
     private text(name: Name, version: Version): string {
       // Applying a commit looks its images up in the registry, so a stack from Git names public ones.
       const service = (key: string, runs: Version) => [
         `  ${key}:`, `    image: ${this.git ? (version === 'v1' ? V1 : V2) : BUILT[runs]}`,
         '    pull_policy: never', '    stop_grace_period: 1s', '    init: true',
-        ...(this.git ? [`    command: ${runs === 'crash' ? '["false"]' : STARTS}`] : []),
+        ...this.command(key, runs),
       ];
       const extra = {
         'fixed name': [`    container_name: ${this.name}-web`],
-        'restart policy': ['    restart: unless-stopped'],
-        'port and restart': [`    ports: ["${this.port}:80"]`, '    restart: unless-stopped'],
+        'restart policy': UNHEALTHY,
+        'port and restart': [`    ports: ["${this.port}:80"]`, ...UNHEALTHY],
+        'database that starts late': ['    restart: unless-stopped'],
       };
       return [
         ...(name === null ? [] : [`name: ${this.project(name)}`]),
@@ -316,13 +336,16 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
     }
 
     /** `answer` may say that the volumes differ, and must when they do. */
-    private expectComplete(after: Container[], project: string, answer: string): void {
+    private async expectComplete(after: Container[], project: string, answer: string): Promise<void> {
       const { previous } = this.point!;
       const otherVolumes = answer.includes('which has its own volumes');
       expect(previous, `nothing ran before: ${answer}`).not.toEqual([]);
       for (const { service, image, data } of previous) {
         const now = after.find((c) => c.running && c.project === project && c.service === service);
         expect(now?.image, `${service} is not back: ${answer}`).toBe(image);
+        if (this.extra === 'database that starts late' && service === 'web') {
+          expect(Number(await docker('inspect', '--format', '{{.RestartCount}}', now!.id)), 'it never had to restart').toBeGreaterThan(0);
+        }
         if (!otherVolumes) expect(now?.data, `${service} has other data: ${answer}`).toBe(data);
       }
     }
@@ -348,7 +371,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       this.remember(project);
       const nameless = !before.some((c) => c.project === project);
       this.expectKept(before, after, (c) => c.project === project || (nameless && (c.project === this.name || (this.extra === 'fixed name' && c.service === 'web'))), answer);
-      if (body.rolledBack === true) this.expectComplete(after, project, answer);
+      if (body.rolledBack === true) await this.expectComplete(after, project, answer);
       await this.mark();
     }
 
@@ -410,7 +433,7 @@ describe.skipIf(!hasDocker)('a rollback around a change of the Compose project n
       if (this.replaces) expect(after.filter((c) => c.project === current), answer).toEqual([]);
       this.expectListed(others, answer);
       if (others.length > 0) expect(res.body.notRestored, answer).toContain('still run');
-      this.expectComplete(after, target, answer);
+      await this.expectComplete(after, target, answer);
       this.files = (['a', 'b', 'c', 'hand', null] as Name[]).find((name) => this.project(name) === target)!;
       this.remember(target);
     }
