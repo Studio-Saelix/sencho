@@ -32,8 +32,11 @@ import {
   policyBlockPayload,
   verifyPulledCandidates,
 } from '../helpers/policyGate';
+import { parseImageRef, type ParsedRef } from './registry-api';
+import type { EvidenceGateDecision } from './securityEvidence';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
+import { isSenchoRollbackHoldRef } from '../utils/senchoRollbackHold';
 import type { EffectiveServiceSpec } from './effectiveServiceModel';
 import {
   assertPolicyAllows,
@@ -168,7 +171,7 @@ const SERVICE_IMAGE_CHANGED_CODE = 'service_image_changed';
 /** What the files start for the service is not what this operation was judged for, so nothing was started. */
 class ServiceImageChangedError extends Error {
   constructor(serviceName: string) {
-    super(`The image or platform of service "${serviceName}" changed, or could not be read again, while this was running. Its container was not replaced. Try again.`);
+    super(`The image or platform of service "${serviceName}", or an image of its hooks, changed or could not be read again while this was running. Its container was not replaced. Try again.`);
   }
 }
 
@@ -180,6 +183,45 @@ function splitImageRef(ref: string): { repo: string; tag: string } {
     return { repo: ref.slice(0, lastColon), tag: ref.slice(lastColon + 1) };
   }
   return { repo: ref, tag: 'latest' };
+}
+
+/** What a tag names, however it is spelled; null for a digest or a local ID. */
+function parseTag(ref: string): ParsedRef | null {
+  return ref.includes('@') ? null : parseImageRef(ref);
+}
+
+/** The replicas that ran the image a restore is for. Empty when the snapshot is corrupt. */
+function capturedReplicas(recovery: ServiceUpdateRecoveryRow): ServiceReplicaSnapshot[] {
+  try {
+    const parsed: unknown = JSON.parse(recovery.replicas_json);
+    if (Array.isArray(parsed)) {
+      return (parsed as ServiceReplicaSnapshot[]).filter((replica) => replica.imageId === recovery.majority_image_id);
+    }
+  } catch {
+    // The image ID of the recovery still names the image.
+  }
+  return [];
+}
+
+/** What `up` starts for a service from the live files: its image, its platform and its hooks. */
+interface ServiceStart {
+  /** The name Compose gives the image it builds when the service declares none. */
+  image: string | null;
+  hasBuild: boolean;
+  hooks: string[];
+  platform: string | null;
+}
+
+function serviceStart(
+  { spec, projectName }: { spec: EffectiveServiceSpec; projectName: string | null },
+  platform: string | null,
+): ServiceStart {
+  return {
+    image: spec.declaredImage ?? (projectName ? `${projectName}-${spec.name}` : null),
+    hasBuild: spec.hasBuild,
+    hooks: spec.hookImages ?? [],
+    platform,
+  };
 }
 
 /**
@@ -320,7 +362,8 @@ export class StackUpdateOrchestrator {
     const updateClaim = await this.projectClaimRefusal(nodeId, stackName);
     if (updateClaim) return serviceFailed(updateClaim.code, updateClaim.message, { serviceName });
 
-    const judged = await this.serviceStart(nodeId, stackName, spec);
+    const judged = serviceStart(loaded, await this.servicePlatform(nodeId, stackName, serviceName));
+    const heldImageId = await this.localImageId(nodeId, judged.image);
     // A build fetches no hook image, so the policy judges the ones the node holds now.
     // For a service that pulls, `verifyPulledCandidates` judges what the pull left.
     const judgedHookIds = spec.hasBuild ? await this.localImageIds(nodeId, judged.hooks) : null;
@@ -346,6 +389,10 @@ export class StackUpdateOrchestrator {
       );
       if (!gate.ok) return gate.failure;
       const evaluatedCandidates = gate.candidates;
+      // A service the update does not pull for is judged by the image the node
+      // holds, so that one has to be what starts. A digest names its image itself.
+      const judgedAsHeld = !spec.hasBuild && !spec.declaredImage?.includes('@')
+        && gate.evidence?.records.some((record) => record.subject === 'installed' && record.target === spec.declaredImage) === true;
 
       const prepared = await HealthGateService.getInstance().prepare({
         nodeId, stackName,
@@ -371,13 +418,21 @@ export class StackUpdateOrchestrator {
         recoveryAvailable = true;
       }
 
+      let startedImageId: string | null = null;
       try {
         await ComposeService.getInstance(nodeId).updateService(
           stackName, serviceName, spec.hasBuild, options.terminalWs ?? undefined,
           async () => {
             await assertUpdatePolicyUnchanged(nodeId, ctx.policy);
+            // Read before the pulled image is verified, so a tag that moves after that is noticed.
+            const localImageId = await this.localImageId(nodeId, judged.image);
+            startedImageId = judgedAsHeld ? heldImageId : localImageId;
             await verifyPulledCandidates(stackName, nodeId, evaluatedCandidates, options.policyOptions);
-            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged, judgedHookIds);
+            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged, {
+              own: startedImageId,
+              hooks: judgedHookIds,
+              built: spec.hasBuild ? localImageId : null,
+            });
           },
         );
       } catch (composeError) {
@@ -431,7 +486,7 @@ export class StackUpdateOrchestrator {
 
       const observed = await this.observePreparedService(
         prepareToken, nodeId, stackName, serviceName, spec.expectedReplicas, ctx.actor,
-        'service_update_replica_divergence', recoveryId, prepareSnapshotOk,
+        'service_update_replica_divergence', recoveryId, prepareSnapshotOk, startedImageId,
       );
       if (!observed.ok) return observed.result;
       observing = observed.observing;
@@ -544,7 +599,7 @@ export class StackUpdateOrchestrator {
         );
       }
 
-      const judged = await this.serviceStart(nodeId, stackName, spec);
+      const judged = serviceStart(loaded, await this.servicePlatform(nodeId, stackName, serviceName));
       const image = await this.restoreImage(nodeId, spec, recovery);
       if (!image.ok) return serviceFailed(SERVICE_IMAGE_CHANGED_CODE, image.error, { serviceName, recoveryId });
 
@@ -592,14 +647,14 @@ export class StackUpdateOrchestrator {
         await ComposeService.getInstance(nodeId).recreateServiceFromLocal(
           stackName, serviceName, options.terminalWs ?? undefined,
           async () => {
-            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged, judgedHookIds);
-            if (!image.retag) {
-              // Nothing is moved, so the name in the file has to mean the captured image still.
-              if ((await this.restoreImage(nodeId, spec, recovery)).ok) return;
-              throw new ServiceImageChangedError(serviceName);
-            }
+            await this.assertServiceStartUnchanged(nodeId, stackName, serviceName, judged, {
+              // When no tag is moved, the name in the file has to mean the captured image still.
+              ...(image.retag ? {} : { own: recovery.majority_image_id }),
+              hooks: judgedHookIds,
+            });
+            if (!image.retag) return;
             try {
-              const { repo, tag } = splitImageRef(recovery.declared_image_ref);
+              const { repo, tag } = splitImageRef(image.retag);
               await DockerController.getInstance(nodeId).getDocker()
                 .getImage(recovery.majority_image_id).tag({ repo, tag });
             } catch (retagError) {
@@ -640,19 +695,11 @@ export class StackUpdateOrchestrator {
 
       const observed = await this.observePreparedService(
         prepareToken, nodeId, stackName, serviceName, spec.expectedReplicas, ctx.actor,
-        'restore_replica_divergence', recoveryId, prepareSnapshotOk,
+        'restore_replica_divergence', recoveryId, prepareSnapshotOk, recovery.majority_image_id,
       );
       if (!observed.ok) return observed.result;
       observing = observed.observing;
       const healthGateId = observed.healthGateId;
-      // A file or tag that changed in the moment Compose read it: never report that as restored.
-      if (observed.newImageId && observed.newImageId !== recovery.majority_image_id) {
-        return serviceFailed(
-          'restore_replica_divergence',
-          `Service "${serviceName}" was recreated, but not on the image this restore is for. Restore it again.`,
-          { serviceName, mutationStage: 'inspect', recoveryId },
-        );
-      }
 
       try {
         ServiceUpdateRecoveryService.getInstance().markConsumed(recoveryId, healthGateId);
@@ -734,7 +781,7 @@ export class StackUpdateOrchestrator {
     serviceName: string,
     recoveryId?: string | null,
   ): Promise<
-    | { ok: true; spec: EffectiveServiceSpec; services: EffectiveServiceSpec[] }
+    | { ok: true; spec: EffectiveServiceSpec; services: EffectiveServiceSpec[]; projectName: string | null }
     | { ok: false; result: Extract<OrchestratorResult, { kind: 'service_failed' }> }
   > {
     const model = await buildEffectiveServiceModel(nodeId, stackName);
@@ -752,67 +799,91 @@ export class StackUpdateOrchestrator {
         ),
       };
     }
-    return { ok: true, spec, services: model.services };
+    return { ok: true, spec, services: model.services, projectName: model.projectName ?? null };
   }
 
-  /** What `up` starts for the service from the live files: its image, its platform and its hooks. */
-  private async serviceStart(nodeId: number, stackName: string, spec: EffectiveServiceSpec) {
-    // A platform that cannot be read is null here; the policy gate decides that case itself.
+  /** Null when it cannot be read: the policy gate decides that case itself. */
+  private async servicePlatform(nodeId: number, stackName: string, serviceName: string): Promise<string | null> {
     const platforms = await ComposeService.getInstance(nodeId).servicePlatforms(stackName).catch(() => null);
-    return {
-      image: spec.declaredImage,
-      hasBuild: spec.hasBuild,
-      hooks: spec.hookImages ?? [],
-      platform: platforms?.get(spec.name) ?? null,
-    };
+    return platforms?.get(serviceName)?.platform ?? null;
   }
 
-  /** The files can be saved while the policy judges or an image is pulled, and Compose reads them again. */
+  /**
+   * The files can be saved, and a tag moved, while the policy judges or an image
+   * is pulled, and Compose reads them again. The platform is read first: that
+   * takes a Compose run of its own, and the file must be read close to `up`.
+   */
   private async assertServiceStartUnchanged(
     nodeId: number,
     stackName: string,
     serviceName: string,
-    judged: Awaited<ReturnType<StackUpdateOrchestrator['serviceStart']>>,
-    judgedHookIds: Array<string | null> | null,
+    judged: ServiceStart,
+    images: {
+      /** The image the name of the service has to mean; left out when a restore moves that name. */
+      own?: string | null;
+      /** The image of each hook; null when another check judges them. */
+      hooks: Array<string | null> | null;
+      /** The image this operation built for the service, which a hook may run too. */
+      built?: string | null;
+    },
   ): Promise<void> {
-    const loaded = await this.loadServiceSpec(nodeId, stackName, serviceName);
+    const platform = await this.servicePlatform(nodeId, stackName, serviceName);
+    const [loaded, own, hooks] = await Promise.all([
+      this.loadServiceSpec(nodeId, stackName, serviceName),
+      this.localImageId(nodeId, judged.image),
+      images.hooks ? this.localImageIds(nodeId, judged.hooks) : [],
+    ]);
     if (
       loaded.ok
-      && isDeepStrictEqual(await this.serviceStart(nodeId, stackName, loaded.spec), judged)
-      && (!judgedHookIds || isDeepStrictEqual(await this.localImageIds(nodeId, judged.hooks), judgedHookIds))
+      && isDeepStrictEqual(serviceStart(loaded, platform), judged)
+      && (images.own === undefined || own === images.own)
+      && hooks.every((id, index) => id === images.hooks?.[index] || (id !== null && id === images.built))
     ) return;
     throw new ServiceImageChangedError(serviceName);
   }
 
-  /** The image each reference means on the node; null when the node does not hold it. */
+  /** The image a reference means on the node; null when the node does not hold it. */
+  private async localImageId(nodeId: number, ref: string | null): Promise<string | null> {
+    return ref ? (await inspectLocalImage(nodeId, ref))?.Id ?? null : null;
+  }
+
   private localImageIds(nodeId: number, refs: string[]): Promise<Array<string | null>> {
-    return Promise.all(refs.map(async (ref) => (await inspectLocalImage(nodeId, ref))?.Id ?? null));
+    return Promise.all(refs.map((ref) => this.localImageId(nodeId, ref)));
   }
 
   /**
    * A restore starts the captured image, but Compose starts the one the files
    * name. They are the same when that name already means the captured image, or
-   * is the tag the restore moves back to it. Any other name is refused.
+   * is the tag the restore is for, which is then moved back (`retag`). Any
+   * other name is refused.
    */
   private async restoreImage(
     nodeId: number,
     spec: EffectiveServiceSpec,
     recovery: ServiceUpdateRecoveryRow,
-  ): Promise<{ ok: true; retag: boolean } | { ok: false; error: string }> {
+  ): Promise<{ ok: true; retag: string | null } | { ok: false; error: string }> {
     const { declaredImage } = spec;
+    const restoredTag = parseTag(recovery.declared_image_ref);
     if (declaredImage) {
-      const isTag = !declaredImage.includes('@') && !declaredImage.startsWith('sha256:');
-      if (isTag && isDeepStrictEqual(splitImageRef(declaredImage), splitImageRef(recovery.declared_image_ref))) {
-        return { ok: true, retag: true };
-      }
-      if ((await inspectLocalImage(nodeId, declaredImage))?.Id === recovery.majority_image_id) return { ok: true, retag: false };
+      // The tag as the file spells it is the one moved, because Compose starts that one.
+      if (restoredTag && isDeepStrictEqual(parseTag(declaredImage), restoredTag)) return { ok: true, retag: declaredImage };
+      if (await this.localImageId(nodeId, declaredImage) === recovery.majority_image_id) return { ok: true, retag: null };
     }
+    const target = restoredTag ? recovery.declared_image_ref : await this.capturedImageName(nodeId, recovery);
     return {
       ok: false,
       error: `The Compose file names ${declaredImage ? `the image "${declaredImage}"` : 'no image'} for service "${spec.name}", `
-        + `and this restore is for "${recovery.declared_image_ref}". Nothing was changed. `
-        + 'Set that image in the file again to restore it, or deploy the stack to run the file as it is.',
+        + `and this restore is for "${target}". Nothing was changed. `
+        + 'Set that image in the file to restore it, or deploy the stack to run the file as it is.',
     };
+  }
+
+  /** A name the captured image can be started by: the one it ran as while that still means it, or its ID. */
+  private async capturedImageName(nodeId: number, recovery: ServiceUpdateRecoveryRow): Promise<string> {
+    const name = capturedReplicas(recovery).find((replica) => replica.imageRef)?.imageRef;
+    const usable = name && !isSenchoRollbackHoldRef(name)
+      && await this.localImageId(nodeId, name) === recovery.majority_image_id;
+    return usable ? name : recovery.majority_image_id;
   }
 
   private async checkPolicyOrFail(
@@ -824,7 +895,7 @@ export class StackUpdateOrchestrator {
     recoveryId?: string | null,
     candidateModel: Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null = null,
   ): Promise<
-    | { ok: true; candidates: EvaluatedCandidate[] }
+    | { ok: true; candidates: EvaluatedCandidate[]; evidence?: EvidenceGateDecision }
     | { ok: false; failure: Extract<OrchestratorResult, { kind: 'service_failed' }> }
   > {
     if (refs.length === 0) return { ok: true, candidates: [] };
@@ -840,9 +911,9 @@ export class StackUpdateOrchestrator {
     action: 'update' | 'rollback',
     recoveryId?: string | null,
   ):
-    | { ok: true; candidates: EvaluatedCandidate[] }
+    | { ok: true; candidates: EvaluatedCandidate[]; evidence?: EvidenceGateDecision }
     | { ok: false; failure: Extract<OrchestratorResult, { kind: 'service_failed' }> } {
-    if (gate.ok || gate.bypassed) return { ok: true, candidates: gate.evaluatedCandidates ?? [] };
+    if (gate.ok || gate.bypassed) return { ok: true, candidates: gate.evaluatedCandidates ?? [], evidence: gate.evidence };
     return {
       ok: false,
       failure: serviceFailed(
@@ -870,6 +941,8 @@ export class StackUpdateOrchestrator {
     divergenceCode: string,
     recoveryId: string | null,
     prepareSnapshotOk: boolean,
+    /** The image the service has to run now; null when it could not be named. */
+    expectedImageId: string | null,
   ): Promise<
     | { ok: true; healthGateId: string | null; observing: boolean; newImageId: string | null; gateWarning?: string }
     | { ok: false; result: Extract<OrchestratorResult, { kind: 'service_failed' }> }
@@ -889,6 +962,17 @@ export class StackUpdateOrchestrator {
         result: serviceFailed(divergenceCode, convergence.error, {
           serviceName, mutationStage: 'inspect', recoveryId,
         }),
+      };
+    }
+    // A file or tag that changed in the moment Compose read it.
+    if (convergence.imageId && expectedImageId && convergence.imageId !== expectedImageId) {
+      return {
+        ok: false,
+        result: serviceFailed(
+          divergenceCode,
+          `Service "${serviceName}" was recreated, but not on the expected image, which changed at that moment. Try again.`,
+          { serviceName, mutationStage: 'inspect', recoveryId },
+        ),
       };
     }
     if (!prepareSnapshotOk) {
@@ -1018,14 +1102,7 @@ export class StackUpdateOrchestrator {
     serviceName: string,
     recovery: ServiceUpdateRecoveryRow,
   ): Promise<CapturedImageTarget[]> {
-    let replicas: ServiceReplicaSnapshot[] = [];
-    try {
-      const parsed: unknown = JSON.parse(recovery.replicas_json);
-      if (Array.isArray(parsed)) replicas = parsed as ServiceReplicaSnapshot[];
-    } catch {
-      // Corrupt snapshot: fall back to the majority image id below.
-    }
-    const captured = replicas.filter(r => r.imageId === recovery.majority_image_id);
+    const captured = capturedReplicas(recovery);
     return describeCapturedImage(nodeId, {
       serviceName,
       imageId: recovery.majority_image_id,

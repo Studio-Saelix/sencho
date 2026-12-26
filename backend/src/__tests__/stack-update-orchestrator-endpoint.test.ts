@@ -488,6 +488,58 @@ describe('the image the Compose file names', () => {
     expect(run.started).toBe(false);
   });
 
+  const judgedAs = (subject: 'installed' | 'candidate') => ({
+    ok: true, bypassed: false, violations: [],
+    evidence: { records: [{ source: 'vulnerability_scan', state: 'current', target: 'proxy:1', collectedAt: 1, subject }] },
+  });
+
+  it('starts nothing for an update when its tag moves after the policy judged the image the node held', async () => {
+    state.imageGate.mockResolvedValue(judgedAs('installed'));
+    const run = composeRuns(() => { state.tags['proxy:1'] = 'sha256:other'; });
+
+    expect(await orch().execute(ctx, { policyOptions })).toMatchObject(refused);
+    expect(run.started).toBe(false);
+  });
+
+  it.each([
+    ['the policy judged the image of the registry', judgedAs('candidate')],
+    ['no policy judged an image', { ok: true, bypassed: false, violations: [] }],
+  ])('goes on with an update that pulls another image when %s', async (_name, gate) => {
+    state.imageGate.mockResolvedValue(gate);
+    const run = composeRuns(() => { state.tags['proxy:1'] = 'sha256:pulled'; });
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(run.started).toBe(true);
+  });
+
+  it('goes on with an update to a digest the node did not hold', async () => {
+    const pinned = 'proxy@sha256:abc';
+    state.tags[pinned] = 'sha256:before';
+    state.model = files({ declaredImage: pinned });
+    const gate = judgedAs('installed');
+    gate.evidence.records[0].target = pinned;
+    state.imageGate.mockResolvedValue(gate);
+    const run = composeRuns(() => { state.tags[pinned] = 'sha256:pulled'; });
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(run.started).toBe(true);
+  });
+
+  it.each<[string, string | null, string]>([
+    ['declares', 'proxy:1', 'proxy:1'],
+    ['leaves to Compose to name', null, 'project-socket-proxy'],
+  ])('goes on with an update when a hook runs the image just built, which the service %s', async (_name, declaredImage, name) => {
+    const model = files({ declaredImage, hasBuild: true, hookImages: ['hook:1'] });
+    state.model = { ...model, projectName: 'project' } as EffectiveServiceModelResult;
+    const run = composeRuns(() => { state.tags[name] = 'sha256:built'; state.tags['hook:1'] = 'sha256:built'; });
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(run.started).toBe(true);
+  });
+
   it.each([true, false])('goes on with an update when nothing changes (builds its image: %s)', async (hasBuild) => {
     state.model = files({ hasBuild, hookImages: ['hook:1'] });
     const run = composeRuns(() => undefined);

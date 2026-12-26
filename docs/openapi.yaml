@@ -4870,8 +4870,10 @@ paths:
         `manual` and an unrecognized value do not block it.
 
         Stopped with 409 and `service_image_changed` when the image or platform
-        of the service changes in the Compose file while the update runs. The
-        previous container keeps running.
+        of the service, or an image of its `pre_start` hooks, changes in the
+        Compose file while the update runs. The same answer comes when a local
+        image that a deploy policy evaluated is replaced by another one in the
+        meantime. The previous container keeps running.
 
         Also refused with 409 and `project_claim_conflict`, before anything is
         pulled, when the stack's Compose project is claimed by another stack or
@@ -4917,9 +4919,39 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "409":
-          $ref: "#/components/responses/UpdatePolicyBlocked"
+          description: |
+            The update was refused or stopped, and the previous container keeps
+            running. `code` says why, for example:
+
+            - `update_policy_blocked`: the `io.sencho.update` label of the service.
+            - `policy_blocked`: a deploy policy blocks an image of the service.
+            - `service_image_changed`: the image or platform of the service, or an
+              image of its hooks, changed or could not be read again while the
+              update ran. An image that was already pulled or built stays on the node.
+            - `project_claim_conflict`: the Compose project belongs to another stack.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error:
+                    type: string
+                    description: Human-readable error message.
+                  code:
+                    type: string
+                    example: service_image_changed
+                  serviceName:
+                    type: string
+                  recoveryId:
+                    type: string
+                    description: The recovery snapshot, when the update had already made one.
+                  updatePolicy:
+                    allOf:
+                      - $ref: "#/components/schemas/UpdatePolicyDecision"
+                    description: Present with `update_policy_blocked`.
         "500":
-          description: Service update failed.
+          description: Service update failed, for example with `service_update_replica_divergence` when the new container does not run the expected image.
           content:
             application/json:
               schema:
@@ -5042,13 +5074,13 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "409":
-          description: Restore refused before any image is retagged, for example with `project_claim_conflict` when the stack's Compose project is claimed by another stack or holds containers that are not known to be this stack's, or with `service_image_changed` when the Compose file names an image other than the one the restore is for.
+          description: Restore refused before any image is retagged, for example with `project_claim_conflict` when the stack's Compose project is claimed by another stack or holds containers that are not known to be this stack's, or with `service_image_changed` when the Compose file names an image other than the one the restore is for. The message names the image to set in the file. `service_image_changed` also answers a restore that stopped because the image or platform of the service, or an image of its hooks, changed while it ran.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         "500":
-          description: Service restore failed.
+          description: Service restore failed, for example with `restore_replica_divergence` when the new container does not run the image the restore is for.
           content:
             application/json:
               schema:

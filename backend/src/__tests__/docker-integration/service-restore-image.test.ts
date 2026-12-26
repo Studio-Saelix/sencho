@@ -1,6 +1,6 @@
 /**
- * Docker-backed: restoring one service starts the image the restore is for, or
- * changes nothing. Driven through the routes with the real Compose CLI and a
+ * Docker-backed: restoring or updating one service starts the image the policy
+ * judged, or leaves its container alone. Driven through the routes with the real Compose CLI and a
  * real daemon; only the scanner's answer is given.
  * Skipped when Docker is unavailable.
  */
@@ -30,10 +30,25 @@ const OTHER_TAG = `${REPO}:other`;
 const PREVIOUS = 'busybox:1.36.1';
 const UPDATED = 'busybox:1.36.0';
 const OTHER = 'busybox:1.35.0';
+/** A registry tag these tests also hold as another image. */
+const REGISTRY_TAG = 'busybox:1.33.1';
 const OTHER_PLATFORM_PREVIOUS = 'busybox:1.34.1';
 const OTHER_PLATFORM_UPDATED = 'busybox:1.34.0';
 
-describe.skipIf(!dockerAvailable())('restoring one service', () => {
+/** The hook cases need a Compose that knows `pre_start`. */
+function composeKnowsHooks(): boolean {
+  try {
+    execFileSync('docker', ['compose', '-f', '-', 'config', '--quiet'], {
+      input: 'name: probe\nservices:\n  web:\n    image: web:1\n    pre_start:\n      - command: ["true"]\n',
+      stdio: ['pipe', 'ignore', 'ignore'], timeout: 30_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
   let tmpDir: string;
   let base: string;
   let app: import('express').Express;
@@ -50,7 +65,7 @@ describe.skipIf(!dockerAvailable())('restoring one service', () => {
     'services:',
     '  web:',
     ...(image ? [`    image: ${image}`] : []),
-    '    pull_policy: never',
+    ...(lines.some((line) => line.startsWith('pull_policy')) ? [] : ['    pull_policy: never']),
     '    command: ["sleep", "3600"]',
     '    stop_grace_period: 0s',
     ...lines.map((line) => `    ${line}`),
@@ -74,10 +89,22 @@ describe.skipIf(!dockerAvailable())('restoring one service', () => {
     request(app).post(`/api/stacks/${stack}/services/web/${action}`).set('Cookie', cookie).send(body);
   const offered = async () => (await request(app).get(`/api/stacks/${stack}/services/web/recovery`).set('Cookie', cookie)).body.recovery;
 
+  const up = () => docker(['compose', 'up', '-d', '--pull', 'never', '--no-build'], path.join(base, stack));
+  /** Runs `change` when Compose is about to start the service, after every check. */
+  async function asComposeStarts(change: () => void): Promise<void> {
+    const { ComposeService } = await import('../../services/ComposeService');
+    const prototype = ComposeService.prototype as unknown as { execute: (command: string, args: string[], ...rest: unknown[]) => Promise<void> };
+    const execute = prototype.execute;
+    vi.spyOn(prototype, 'execute').mockImplementation(function (this: unknown, command, args, ...rest) {
+      if (args.includes('up')) change();
+      return execute.call(this, command, args, ...rest);
+    });
+  }
+
   /** A stack whose `web` ran the previous image and was then updated on its own. */
   async function updated(lines: string[] = [], to = UPDATED): Promise<{ recoveryId: string; previous: string }> {
     write(TAG, ...lines);
-    docker(['compose', 'up', '-d', '--pull', 'never', '--no-build'], path.join(base, stack));
+    up();
     const previous = container().image;
     if (lines.every((line) => !line.startsWith('build'))) docker(['tag', to, TAG]);
     const res = await post('update');
@@ -127,7 +154,7 @@ describe.skipIf(!dockerAvailable())('restoring one service', () => {
   });
 
   afterAll(() => {
-    for (const tag of [TAG, OTHER_TAG]) {
+    for (const tag of [TAG, OTHER_TAG, REGISTRY_TAG]) {
       try { docker(['rmi', '-f', tag]); } catch { /* already gone */ }
     }
     cleanupTestDb(tmpDir);
@@ -153,6 +180,7 @@ describe.skipIf(!dockerAvailable())('restoring one service', () => {
   it.each<[string, string[]]>([
     ['an image', []],
     ['an image it builds', BUILD],
+    ['an image it builds on every start', ['pull_policy: build', ...BUILD]],
   ])('starts the previous image of a service with %s', async (_name, lines) => {
     const { recoveryId, previous } = await updated(lines);
     const res = await post('restore', { recoveryId });
@@ -173,6 +201,33 @@ describe.skipIf(!dockerAvailable())('restoring one service', () => {
     expect(res.body).toMatchObject({ newImageId: previous });
     expect(container().image).toBe(previous);
     expect(state().tags).toEqual(tags);
+  });
+
+  it('starts the previous image when the Compose file spells its tag in full', async () => {
+    const { recoveryId, previous } = await updated();
+    write(`docker.io/library/${TAG}`);
+    const res = await post('restore', { recoveryId });
+    expect(res.body).toMatchObject({ newImageId: previous });
+    expect(container().image).toBe(previous);
+  });
+
+  it.each<[string, () => string, () => string]>([
+    ['the tag it ran as', () => TAG, () => TAG],
+    ['its local ID when that tag has moved', () => OTHER_TAG, () => imageId(PREVIOUS)],
+  ])('names the previous image by %s after an update to a local ID, and starts it once the file does', async (_name, moved, expected) => {
+    write(TAG);
+    up();
+    const previous = container().image;
+    write(imageId(UPDATED));
+    const { body: { recoveryId } } = await post('update');
+    docker(['tag', moved() === TAG ? PREVIOUS : OTHER, TAG]);
+    const refused = await post('restore', { recoveryId });
+    expect(refused.body).toMatchObject({ code: 'service_image_changed' });
+    const named = /this restore is for "([^"]+)"/.exec(refused.body.error)?.[1] ?? '';
+    expect(named).toBe(expected());
+    write(named);
+    expect((await post('restore', { recoveryId })).body).toMatchObject({ newImageId: previous });
+    expect(container().image).toBe(previous);
   });
 
   it.each<[string, () => string]>([
@@ -229,7 +284,7 @@ describe.skipIf(!dockerAvailable())('restoring one service', () => {
 
   it('leaves an updated service alone when the Compose file is saved with another image during the update', async () => {
     write(TAG);
-    docker(['compose', 'up', '-d', '--pull', 'never'], path.join(base, stack));
+    up();
     docker(['tag', UPDATED, TAG]);
     critical = [imageId(OTHER)];
     const before = state();
@@ -238,5 +293,102 @@ describe.skipIf(!dockerAvailable())('restoring one service', () => {
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ code: 'service_image_changed' });
     expect(state().container).toEqual(before.container);
+  });
+
+  it('updates a service to the image the registry has under its tag', async () => {
+    docker(['pull', '-q', REGISTRY_TAG]);
+    const latest = imageId(REGISTRY_TAG);
+    docker(['tag', PREVIOUS, REGISTRY_TAG]);
+    write(REGISTRY_TAG, 'pull_policy: always');
+    up();
+    const res = await post('update');
+    expect(res.body).toMatchObject({ newImageId: latest });
+    expect(res.status).toBe(200);
+  });
+
+  it('leaves an updated service alone when the Compose file starts to pull its image during the update', async () => {
+    docker(['pull', '-q', REGISTRY_TAG]);
+    critical = [imageId(REGISTRY_TAG)];
+    docker(['tag', PREVIOUS, REGISTRY_TAG]);
+    write(REGISTRY_TAG);
+    up();
+    const before = container();
+    duringScan = () => write(REGISTRY_TAG, 'pull_policy: always');
+    const res = await post('update');
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'service_image_changed' });
+    expect(container()).toEqual(before);
+    // The next update judges the image that was pulled.
+    expect((await post('update')).body).toMatchObject({ code: 'policy_blocked' });
+    expect(container()).toEqual(before);
+  });
+
+  it('leaves an updated service alone when its tag moves to another image during the update', async () => {
+    write(TAG);
+    up();
+    docker(['tag', UPDATED, TAG]);
+    critical = [imageId(OTHER)];
+    const before = container();
+    duringScan = () => docker(['tag', OTHER, TAG]);
+    const res = await post('update');
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'service_image_changed' });
+    expect(container()).toEqual(before);
+  });
+
+  it('does not report an update as done when Compose started another image', async () => {
+    write(TAG);
+    up();
+    docker(['tag', UPDATED, TAG]);
+    await asComposeStarts(() => write(OTHER_TAG));
+    const res = await post('update');
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.body).toMatchObject({ code: 'service_update_replica_divergence' });
+  });
+
+  it('does not report a restore as done when Compose started another image, and still offers it', async () => {
+    const { recoveryId, previous } = await updated();
+    await asComposeStarts(() => write(OTHER_TAG));
+    const res = await post('restore', { recoveryId });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.body).toMatchObject({ code: 'restore_replica_divergence' });
+    vi.restoreAllMocks();
+    write(TAG);
+    expect((await post('restore', { recoveryId })).body).toMatchObject({ newImageId: previous });
+  });
+
+  describe.skipIf(!composeKnowsHooks())('with a hook', () => {
+    const built = (version: string) => ['build:', '  context: .', `  dockerfile_inline: "FROM ${UPDATED}\\nLABEL version=${version}"`];
+    const hook = (image: string) => ['pre_start:', `  - image: ${image}`, '    command: ["true"]'];
+
+    it.each<[string, string, () => string]>([
+      ['the name Compose gives it', '', () => `${stack}-web`],
+      ['another spelling of its name', `${REPO}-built`, () => `${REPO}-built:latest`],
+    ])('updates a service whose hook runs the image it builds, under %s', async (_name, image, name) => {
+      write(image, ...built('1'), ...hook(name()));
+      docker(['compose', 'build'], path.join(base, stack));
+      up();
+      const previous = container().image;
+      write(image, ...built('2'), ...hook(name()));
+      const res = await post('update');
+      expect(res.body).not.toHaveProperty('code');
+      expect(res.status).toBe(200);
+      expect(container().image).not.toBe(previous);
+      expect(container().image).toBe(imageId(name()));
+      docker(['rmi', '-f', name()]);
+    });
+
+    it('leaves a service it builds alone when the tag of a hook moves to another image during the update', async () => {
+      write('', ...built('1'), ...hook(TAG));
+      docker(['compose', 'build'], path.join(base, stack));
+      up();
+      critical = [imageId(OTHER)];
+      const before = container();
+      duringScan = () => docker(['tag', OTHER, TAG]);
+      const res = await post('update');
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'service_image_changed' });
+      expect(container()).toEqual(before);
+    });
   });
 });
