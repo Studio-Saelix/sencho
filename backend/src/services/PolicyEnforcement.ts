@@ -1610,10 +1610,10 @@ async function evaluatePreDeploy(
 async function plainTextImages(nodeId: number, stackName: string): Promise<Set<string>> {
     const model = await buildEffectiveServiceModel(nodeId, stackName, { allProfiles: true });
     if (!model.renderable) return new Set();
-    return new Set(model.services.flatMap((spec) => [
+    return new Set([...model.jobImages ?? [], ...model.services.flatMap((spec) => [
         ...(spec.declaredImage ? [spec.declaredImage] : []),
         ...(spec.hookImages ?? []),
-    ]));
+    ])]);
 }
 
 /**
@@ -1634,7 +1634,7 @@ function imageNamesByService(
         const users = own.length > 0 ? own : (platforms?.services ?? []).filter((service) => service.hooks.includes(ref));
         const base = users.length > 0
             ? `${own.length > 0 ? 'image' : 'hook image'} of service${users.length > 1 ? 's' : ''} ${users.map((service) => service.name).join(', ')}`
-            : 'image of this project';
+            : platforms?.jobs?.some((job) => job.image === ref) ? 'image of a job' : 'image of this project';
         let name = `(${base})`;
         for (let count = 2; used.has(name); count++) name = `(${base}, ${count})`;
         used.add(name);
@@ -2478,9 +2478,10 @@ async function candidateImages(
         };
     }
     // What a service builds comes from no registry, so there is nothing to resolve.
+    // Nor is there for a local ID, which the deploy that follows judges for a hook.
     const built = new Set(project.services.filter((service) => service.generated).map((service) => service.image));
     const refs = [...new Set(project.services.flatMap((service) => [service.image, ...service.hooks]))]
-        .filter((ref) => !built.has(ref));
+        .filter((ref) => !built.has(ref) && !ref.startsWith('sha256:'));
     return {
         imageRefs: refs,
         opts: { projectPlatforms: () => read, imageNames: imageNamesByService(refs, project, new Set(imageRefs)) },

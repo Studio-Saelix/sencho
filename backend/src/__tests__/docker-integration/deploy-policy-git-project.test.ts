@@ -27,7 +27,7 @@ function composeAccepts(content?: string): boolean {
 
 const DIGEST = `sha256:${'d'.repeat(64)}`;
 /** What the node and the registry answer, and what the gate asked the registry for. */
-const outside = vi.hoisted(() => ({ present: true, registry: 'resolves' as 'resolves' | 'fails' | 'real', resolved: [] as string[] }));
+const outside = vi.hoisted(() => ({ present: true, heldId: '', registry: 'resolves' as 'resolves' | 'fails' | 'real', resolved: [] as string[] }));
 vi.mock('../../services/candidateImage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../services/candidateImage')>();
   return {
@@ -35,7 +35,7 @@ vi.mock('../../services/candidateImage', async (importOriginal) => {
     nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
     localImageExists: async () => outside.present,
     localImagePlatform: async () => 'linux/amd64',
-    heldImage: async () => (outside.present ? { id: DIGEST, platform: 'linux/amd64', digests: [DIGEST], severalVariants: true } : null),
+    heldImage: async () => (outside.present ? { id: outside.heldId, platform: 'linux/amd64', digests: [outside.heldId], severalVariants: true } : null),
     resolveCandidateImage: async (...args: Parameters<typeof actual.resolveCandidateImage>) => {
       const [, ref] = args;
       outside.resolved.push(ref);
@@ -54,6 +54,10 @@ const ENCRYPTED = 'ENC[AES256_GCM,data:x,iv:x,tag:x,type:str]';
 const VALUE = 'decrypted-value-7';
 const service = (name: string, ...lines: string[]) => [`  ${name}:`, ...lines.map((line) => `    ${line}`), ''].join('\n');
 const HOOK = service('web', 'image: web:1', 'pre_start:', '  - image: hook:${SECRET}', '    command: ["true"]');
+
+const HELD_ID = `sha256:${'e'.repeat(64)}`;
+const job = (name: string, image: string) => `  ${name}:\n    image: ${image}\n    triggers:\n      schedule:\n        - cron: "0 0 * * *"\n`;
+const JOBS = `jobs:\n${job('report', 'report:${SECRET}')}${job('tidy', 'tidy:1')}`;
 
 describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
   let tmpDir: string;
@@ -111,7 +115,7 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     count += 1;
     stack = `gitstack${count}`;
     scanResult = 'clean';
-    Object.assign(outside, { present: true, registry: 'resolves' });
+    Object.assign(outside, { present: true, heldId: DIGEST, registry: 'resolves' });
     const { gitSecretsAreaBase } = await import('../../services/gitops/managedPaths');
     overlayDir = path.join(gitSecretsAreaBase(), String(nodeId), stack, '00000000-0000-4000-8000-000000000001');
     const trivy = (await import('../../services/TrivyService')).default.getInstance();
@@ -174,6 +178,46 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
       .then(() => null, (error: Error & { gate?: unknown }) => error);
     expect(blocked?.message).toContain('(hook image of service web)');
     expect(JSON.stringify([blocked?.message, blocked?.gate])).not.toContain(VALUE);
+    expect(await stored()).not.toContain(VALUE);
+    expect(logged.join('\n')).not.toContain(VALUE);
+  });
+
+  it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`)).each([
+    ['a local ID', service('web', 'image: web:1', 'pre_start:', '  - image: "${SECRET}"', '    command: ["true"]'), HELD_ID, HELD_ID],
+    ['a tag another service builds', `${HOOK}${service('tools', 'image: hook:${SECRET}', 'build: .')}`, VALUE, `hook:${VALUE}`],
+    ['a tag another service runs and never pulls', `${HOOK}${service('tools', 'image: hook:${SECRET}', 'pull_policy: never')}`, VALUE, `hook:${VALUE}`],
+  ])('judges the image of a hook as the node holds it after the image step, with %s from an encrypted value', async (_name, services, value, ref) => {
+    const { evaluatedDeployCandidateVerification } = await import('../../helpers/policyGate');
+    const options = { bypass: false, actor: 'u' };
+    project(services, value);
+    const first = await gate();
+    expect(first.ok).toBe(true);
+    const hook = first.evaluatedCandidates?.find((candidate) => candidate.ref === ref);
+    expect(hook).toMatchObject({ variants: [null], shownAs: expect.stringMatching(/^\((hook )?image of service (web|tools)\)$/) });
+    const boundary = evaluatedDeployCandidateVerification(stack, nodeId, first.evaluatedCandidates, options, first.pullServices, first.noPullOnUp);
+    expect(boundary?.imagesFirst).toBeDefined();
+
+    // The image step replaced what the node held.
+    outside.heldId = `sha256:${'b'.repeat(64)}`;
+    scanResult = 'critical';
+    scanned = [];
+    const blocked = await boundary?.verifyPulled?.().then(() => null, (error: Error & { gate?: unknown }) => error);
+    expect(scanned).toEqual([ref]);
+    expect(blocked?.message).toContain(hook?.shownAs);
+    expect(JSON.stringify([blocked?.message, blocked?.gate])).not.toContain(value);
+    expect(await stored()).not.toContain(value);
+    expect(logged.join('\n')).not.toContain(value);
+
+    scanResult = 'clean';
+    await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
+  });
+
+  it.skipIf(!composeAccepts(`name: probe\nservices:\n${service('web', 'image: web:1')}${JOBS}`))('judges the image of a job, and shows its name only when the repository does', async () => {
+    project(service('web', 'image: web:1') + JOBS);
+    scanResult = 'critical';
+    const blocked = await gate();
+    expect([...scanned].sort()).toEqual([`report:${VALUE}`, 'tidy:1', 'web:1']);
+    expect(blocked.violations.map(({ imageRef }) => imageRef).sort()).toEqual(['(image of a job)', 'tidy:1', 'web:1']);
     expect(await stored()).not.toContain(VALUE);
     expect(logged.join('\n')).not.toContain(VALUE);
   });
@@ -344,6 +388,11 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
       expect(outside.resolved).toEqual([`web:${VALUE}`]);
       expect(result).toMatchObject({ status: 'blocked', violations: [{ imageRef: '(image of service web)' }] });
       expect(JSON.stringify(result)).not.toContain(VALUE);
+    });
+
+    it('leaves an image named by its local ID to the deploy that follows', async () => {
+      expect((await accept(service('web', 'image: web:1') + service('tool', `image: ${HELD_ID}`), 'A=1\n')).status).toBe('allowed');
+      expect(outside.resolved).toEqual(['web:1']);
     });
 
     it('holds a version that does not render, even when it seems to name no image', async () => {

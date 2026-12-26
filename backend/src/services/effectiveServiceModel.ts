@@ -65,6 +65,8 @@ export type EffectiveServiceModelResult =
        * `config --images` names without any service declaring it.
        */
       projectName?: string | null;
+      /** The images its jobs name. Set only when it has one. */
+      jobImages?: string[];
     }
   | { renderable: false; code: 'effective_model_render_failed'; error: string; variables?: string[] };
 
@@ -128,6 +130,13 @@ function parseEffectiveServices(parsed: unknown): EffectiveServiceSpec[] {
     ? root.services as Record<string, unknown>
     : {};
   return Object.entries(rawServices).map(([name, svc]) => parseServiceSpec(name, svc));
+}
+
+/** The images the jobs of the rendered model name. */
+function parseJobImages(parsed: unknown): string[] {
+  const jobs = (parsed as { jobs?: unknown } | null)?.jobs;
+  if (!jobs || typeof jobs !== 'object') return [];
+  return Object.values(jobs).flatMap((job: { image?: unknown } | null) => asString(job?.image) ?? []);
 }
 
 /** Compose's project name from the rendered model, when it states one. */
@@ -216,11 +225,13 @@ export async function readEffectiveStackFacts(
           labels: null,
         };
       }
+      const jobImages = parseJobImages(parsed);
       return {
         model: {
           renderable: true,
           services: parseEffectiveServices(parsed),
           projectName: parseProjectName(parsed),
+          ...(jobImages.length > 0 ? { jobImages } : {}),
         },
         labels: unreadableLabels(result) ? null : resolveSenchoLabels(parsed),
       };
