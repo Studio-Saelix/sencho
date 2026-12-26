@@ -928,7 +928,7 @@ export class StackUpdateOrchestrator {
       imageRef: captured.find(r => r.imageRef)?.imageRef,
       declaredImageRef: recovery.declared_image_ref,
       // Only a service that names its image has such a recovery.
-      builtAs: [],
+      built: false,
     }, () => ComposeService.getInstance(nodeId).servicePlatforms(stackName));
   }
 

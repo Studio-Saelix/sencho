@@ -141,19 +141,17 @@ async function heldVariants(nodeId: number, imageId: string): Promise<string[] |
 
 /** The reference a registry serves this multi-platform image under, or the ID when none is known. */
 function registryRef(image: LocalImage, captured: CapturedImageIdentity, names: string[]): string {
-  const { imageId, repoDigest, builtAs } = captured;
+  const { imageId, repoDigest, built } = captured;
   // The ID is the index digest, so a name only says where to look for it. The
   // one the image ran as is where it came from; the node may also hold it under
   // a name that exists nowhere else.
   const parsed = names.length > 0 ? parseImageRef(names[0]) : null;
   if (parsed) return `${parsed.registry}/${parsed.repo}@${imageId}`;
   // No registry serves a name Compose made for a build, and it can hold a
-  // project name that came from a decrypted value. Services built from the same
-  // content share one image, so it can carry the name of any of them.
-  const madeByCompose = (digest: string): boolean => {
-    const [repository] = digest.split('@');
-    return !repository.includes('/') && builtAs.some((service) => repository.endsWith(`-${service}`) || repository.endsWith(`_${service}`));
-  };
+  // project name that came from a decrypted value. Builds of the same content
+  // share one image, so it can carry the name of any service or project,
+  // one from before a rename included.
+  const madeByCompose = (digest: string): boolean => built && !digest.includes('/');
   return [repoDigest, ...(image.RepoDigests ?? [])].find((digest) => digest
     && !isSenchoRollbackHoldRef(digest) && !madeByCompose(digest) && digest.endsWith(`@${imageId}`)) ?? imageId;
 }
@@ -165,8 +163,8 @@ interface CapturedImageIdentity {
   /** The reference the captured container was created from; absent on older captures. */
   imageRef: string | null | undefined;
   declaredImageRef: string | null;
-  /** The service names Compose can have named the image after; none for a service that is not built. */
-  builtAs: readonly string[];
+  /** Whether the service is built, so that Compose can have named the image. */
+  built: boolean;
 }
 
 /**
@@ -369,13 +367,11 @@ export async function resolveHeldImageTargets(
   let platforms: Promise<ServicePlatforms> | undefined;
   const servicePlatforms = () => (platforms ??= capturedServicePlatforms(row));
   const images = new Map<string, CapturedImageTarget>();
-  const serviceNames = services.map(({ serviceName }) => serviceName);
   for (const { serviceName, declaredImageRef, hasBuild, replicas } of services) {
-    const builtAs = hasBuild ? serviceNames : [];
     for (const { imageId, repoDigest, imageRef } of replicas) {
       if (!imageId?.trim()) continue;
       const image = await describeCapturedImage(
-        row.node_id, { serviceName, imageId, repoDigest, imageRef, declaredImageRef, builtAs }, servicePlatforms,
+        row.node_id, { serviceName, imageId, repoDigest, imageRef, declaredImageRef, built: hasBuild }, servicePlatforms,
       );
       images.set(JSON.stringify(image), image);
     }

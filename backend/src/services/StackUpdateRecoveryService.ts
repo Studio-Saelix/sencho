@@ -743,10 +743,12 @@ export class StackUpdateRecoveryService {
             const storable = (name: string | null): string | null => (
               shownProjects && showsHiddenProject(name, labels['com.docker.compose.project'], shownProjects) ? null : name
             );
+            // Builds of the same content share one image, which keeps the name it had under an earlier project.
+            const madeByCompose = shownProjects && spec.hasBuild && !repoDigest?.includes('/');
             replicas.push({
               containerId: info.Id,
               imageId,
-              repoDigest: storable(repoDigest),
+              repoDigest: madeByCompose ? null : storable(repoDigest),
               imageRef: storable(inspect.Config?.Image || null),
               state,
               rollbackTag: null,

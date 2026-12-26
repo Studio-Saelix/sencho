@@ -48,8 +48,10 @@ describe('ReplacedProject', () => {
     const project = replaced('app');
     await project.stepAside('app');
     expect(docker.listProjectMembers).not.toHaveBeenCalled();
-    expect(await project.putBack()).toBeNull();
+    docker.listProjectMembers.mockResolvedValue([member('web-1', 'app'), member('web-2', 'app', { live: false })]);
+    expect(await project.putBack(true)).toBeNull();
     await project.remove();
+    expect(docker.stopContainer).not.toHaveBeenCalled();
     expect(docker.removeContainers).not.toHaveBeenCalled();
   });
 
@@ -72,7 +74,8 @@ describe('ReplacedProject', () => {
     await project.stepAside('two');
     const note = `${LEFT_RUNNING} (container ids: kept-1). If nobody needs them, stop or remove them on the host.`;
     expect(await project.leftRunningNote(false)).toBe(note);
-    expect(await project.putBack()).toBe(note);
+    // What ran in the restored project before is the other version again.
+    expect(await project.putBack()).toBe(note.replace('kept-1', 'new-1, kept-1'));
     expect(project.changedContainers).toBe(false);
     await project.remove();
     for (const fn of [docker.stopContainer, docker.renameContainer, docker.removeContainers]) expect(fn).not.toHaveBeenCalled();
@@ -144,7 +147,8 @@ describe('ReplacedProject', () => {
     await project.stepAside('one');
     expect(docker.renameContainer).toHaveBeenCalledWith('new-1', 'two-fixed-replaced-abc123');
 
-    docker.listProjectMembers.mockResolvedValue([member('old-1', 'one'), member('new-1', 'two')]);
+    docker.listProjectMembers.mockResolvedValueOnce([member('old-1', 'one'), member('new-1', 'two')])
+      .mockResolvedValue([member('new-1', 'two')]);
     expect(await project.putBack()).toBe('The containers that the rollback had stopped were started again.');
     expect(docker.removeContainers).toHaveBeenCalledWith(['old-1']);
     expect(docker.renameContainer).toHaveBeenLastCalledWith('new-1', 'two-fixed');
@@ -158,9 +162,10 @@ describe('ReplacedProject', () => {
     docker.listProjectMembers.mockResolvedValue([member('old-1', 'one'), member('new-1', 'two')]);
     const project = replaced('two');
     await project.stepAside('one');
-    await project.putBack();
+    // It is the other project again, so the answer names it.
+    expect(await project.putBack()).toContain(`${LEFT_RUNNING} (container ids: old-1)`);
     expect(docker.removeContainers).not.toHaveBeenCalled();
-    expect(docker.startContainer).toHaveBeenCalledWith('new-1');
+    expect(docker.startContainer.mock.calls).toEqual([['new-1']]);
   });
 
   it('leaves a partly present previous version as it was, before it starts the replaced containers', async () => {
@@ -197,8 +202,83 @@ describe('ReplacedProject', () => {
     ]);
     await project.putBack();
     expect(docker.removeContainers.mock.calls).toEqual([[['db-copy', 'api-copy']]]);
-    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['api-old', 'mq-new', 'new-1']);
-    expect(docker.stopContainer).not.toHaveBeenCalled();
+    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1', 'mq-new', 'api-old', 'db-old']);
+    // It can still be stopping, which nothing in the listing shows.
+    expect(docker.stopContainer.mock.calls).toEqual([['db-old']]);
+  });
+
+  it('tells a leftover container from the one that ran, when both have the same number', async () => {
+    docker.listProjectMembers.mockResolvedValueOnce([
+      member('db-left', 'one', { service: 'db', live: false }), member('db-old', 'one', { service: 'db' }),
+      member('api-left', 'one', { service: 'api', live: false }), member('api-old', 'one', { service: 'api' }), member('new-1', 'two'),
+    ]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.stopContainer.mockClear();
+    docker.listProjectMembers.mockResolvedValue([
+      member('db-left', 'one', { service: 'db', live: false }), member('db-old', 'one', { service: 'db', live: false }),
+      member('api-left', 'one', { service: 'api' }), member('api-new', 'one', { service: 'api' }), member('new-1', 'two'),
+    ]);
+    await project.putBack();
+    expect(docker.removeContainers).not.toHaveBeenCalled();
+    expect(docker.stopContainer.mock.calls).toEqual([['api-left']]);
+    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1', 'db-old']);
+  });
+
+  it('starts again what needs another container first, for as long as a pass starts something', async () => {
+    const running = new Set<string>();
+    const needs: Record<string, string> = { proxy: 'torrent', torrent: 'vpn', 'old-app': 'old-vpn' };
+    docker.startContainer.mockImplementation(async (id: string) => {
+      if (needs[id] && !running.has(needs[id])) throw new Error('cannot join network of a non running container');
+      running.add(id);
+    });
+    const restored = [member('old-vpn', 'one', { service: 'vpn' }), member('old-app', 'one', { service: 'app' })];
+    const current = ['vpn', 'torrent', 'proxy'].map((id) => member(id, 'two', { service: id }));
+    docker.listProjectMembers.mockResolvedValueOnce([...restored, ...current]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.listProjectMembers.mockResolvedValue([...restored.map((one) => ({ ...one, live: false })), ...current]);
+    expect(await project.putBack()).toMatch(/^The containers that the rollback had stopped were started again\./);
+    expect([...running].sort()).toEqual(['old-app', 'old-vpn', 'proxy', 'torrent', 'vpn']);
+  });
+
+  it('gives up on a container that nothing makes start, and names it', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    docker.listProjectMembers.mockResolvedValue([member('web-1', 'two'), member('db-1', 'two', { service: 'db' })]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.startContainer.mockImplementation(async (id: string) => { if (id === 'web-1') throw new Error('port is taken'); });
+    expect(await project.putBack()).toBe('Some containers that the rollback had stopped could not be started again (container ids: web-1).');
+    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['db-1', 'web-1', 'web-1']);
+  });
+
+  it('says what it could not undo in the restored project', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    docker.listProjectMembers.mockResolvedValueOnce([
+      member('job-1', 'one', { service: 'job', live: false }), member('db-1', 'one', { service: 'db' }), member('new-1', 'two'),
+    ]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.listProjectMembers.mockResolvedValue([
+      member('job-1', 'one', { service: 'job' }), member('db-1', 'one', { service: 'db', live: false }), member('made-1', 'one'), member('new-1', 'two'),
+    ]);
+    docker.removeContainers.mockResolvedValue([{ id: 'made-1', success: false, error: 'refused' }]);
+    docker.stopContainer.mockRejectedValue(new Error('no answer'));
+    docker.startContainer.mockImplementation(async (id: string) => { if (id === 'db-1') throw new Error('no answer'); });
+    expect(await project.putBack()).toBe(
+      'Some containers that the rollback had started could not be stopped or removed (container ids: made-1, job-1). '
+      + 'Some containers that the rollback had stopped could not be started again (container ids: db-1).',
+    );
+  });
+
+  it('says so when it cannot look at what the rollback started', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    docker.listProjectMembers.mockResolvedValueOnce([member('new-1', 'two')]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.listProjectMembers.mockRejectedValue(new Error('no answer'));
+    expect(await project.putBack()).toMatch(/^Sencho could not check which containers the rollback had started, .* were started again\./);
+    expect(docker.startContainer).toHaveBeenCalledWith('new-1');
   });
 
   it('removes a copy that the engine finishes only after the start has failed', async () => {
@@ -260,6 +340,7 @@ describe('ReplacedProject', () => {
     await project.stepAside('app');
     expect(await project.leftRunningNote(false)).toBeNull();
     expect(await project.leftRunningNote(true)).toContain('(container ids: hand-1)');
+    expect(await project.putBack()).toContain('(container ids: hand-1)');
   });
 
   it('says so when it cannot look for containers that still run', async () => {

@@ -397,6 +397,8 @@ describe('services that share one image ID on different platforms', () => {
 
   it.each([
     ['leaves out the name Compose gave the image of another service built from the same content', true, 'demo-web', SHARED],
+    ['leaves out the name Compose gave the image before the service was renamed', true, 'demo-old', SHARED],
+    ['keeps the registry name of an image that a service builds', true, 'registry.example.com/api', `registry.example.com/api@${SHARED}`],
     ['keeps the registry name of an image that no service builds', false, 'demo-api', `demo-api@${SHARED}`],
   ])('%s', async (_name, hasBuild, repository, asked) => {
     const api = { ...service('api', [replica(SHARED, HOLD_API, `${repository}@${SHARED}`)]), hasBuild };

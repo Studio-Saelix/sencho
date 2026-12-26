@@ -182,12 +182,17 @@ export class ReplacedProject {
    */
   public async leftRunningNote(everyCopy: boolean): Promise<string | null> {
     if (this.target === null || (this.before === null && !everyCopy)) return null;
+    const aside = new Set(this.aside.map((member) => member.id));
+    return this.runningNote((member) => (
+      member.project !== this.target && !aside.has(member.id)
+      && (everyCopy || member.project === this.current || projectFingerprint(this.stackName, member.project) === this.lastDeployed)
+    ));
+  }
+
+  private async runningNote(counts: (member: ProjectMember) => boolean): Promise<string | null> {
     try {
-      const aside = new Set(this.aside.map((member) => member.id));
-      const left = (await this.docker.listProjectMembers(this.stackName)).filter((member) => (
-        member.own && member.live && member.project !== this.target && !aside.has(member.id)
-        && (everyCopy || member.project === this.current || projectFingerprint(this.stackName, member.project) === this.lastDeployed)
-      ));
+      const left = (await this.docker.listProjectMembers(this.stackName))
+        .filter((member) => member.own && member.live && counts(member));
       return left.length === 0
         ? null
         : `${LEFT_RUNNING} (container ids: ${shortIds(left)}). If nobody needs them, stop or remove them on the host.`;
@@ -199,68 +204,118 @@ export class ReplacedProject {
 
   /**
    * The previous version does not run: take away what the rollback started and
-   * start the replaced containers again. Answers what happened and what else
-   * still runs, or null when there is nothing to say. `upFailed` when the start
-   * itself failed, so that the engine can still be creating a container.
+   * start the replaced containers again. Answers what happened, what could not
+   * be undone and what else still runs, or null when there is nothing to say.
+   * `upFailed` when the start itself failed, so that the engine can still be
+   * creating a container.
    */
   public async putBack(upFailed = false): Promise<string | null> {
-    if (this.before === null) return null;
+    if (this.before === null) {
+      // No other project was involved, or the rollback was refused with the ids in its message.
+      return this.target !== null && this.target === this.current ? this.leftRunningNote(true) : null;
+    }
     if (upFailed) await new Promise((resolve) => { setTimeout(resolve, ENGINE_SETTLE_MS); });
-    await this.undoStart(this.before);
+    const undone = await this.undoStart(this.before);
     // The restore was recorded as the last deploy; without this the next
     // rollback would not take these containers for the version to replace.
     if (this.lastDeployed) restoreLastDeployedProject(this.nodeId, this.stackName, this.lastDeployed);
-    const failed: ProjectMember[] = [];
-    for (const member of this.aside) {
+    for (const member of this.aside.filter(({ renamed }) => renamed)) {
       try {
-        if (member.renamed) await this.docker.renameContainer(member.id, member.name);
+        await this.docker.renameContainer(member.id, member.name);
       } catch (error) {
         // It runs just as well under the other name.
         this.report(withoutNames('give the name back to', member, error));
       }
-      try {
-        if (member.live) await this.docker.startContainer(member.id);
-      } catch (error) {
-        failed.push(member);
-        this.report(withoutNames('start again', member, error));
-      }
     }
-    const notes = [await this.leftRunningNote(true)];
-    if (failed.length > 0) {
-      notes.unshift(`Some containers that the rollback had stopped could not be started again (container ids: ${shortIds(failed)}).`);
-    } else if (this.aside.some((member) => member.live)) {
-      notes.unshift('The containers that the rollback had stopped were started again.');
+    const stopped = this.aside.filter((member) => member.live);
+    const down = await this.startAll([...undone.toStart, ...stopped]);
+    const notes: Array<string | null> = [];
+    if (undone.unknown) {
+      notes.push('Sencho could not check which containers the rollback had started, so some of them can still be there.');
     }
+    if (undone.stayed.length > 0) {
+      notes.push(`Some containers that the rollback had started could not be stopped or removed (container ids: ${shortIds(undone.stayed)}).`);
+    }
+    if (down.length > 0) {
+      notes.push(`Some containers that the rollback had stopped could not be started again (container ids: ${shortIds(down)}).`);
+    } else if (stopped.length > 0) {
+      notes.push('The containers that the rollback had stopped were started again.');
+    }
+    // The restored project is the other one again, so what ran there before counts too.
+    const named = new Set([...this.aside, ...undone.stayed].map((member) => member.id));
+    notes.push(await this.runningNote((member) => !named.has(member.id)
+      && (member.project !== this.target || (this.current !== null && member.project !== this.current))));
     this.aside = [];
     return notes.filter(Boolean).join(' ') || null;
   }
 
   /**
-   * Leave the restored project as it was `before`: remove what it did not have,
-   * stop what did not run and start what did. One that ran and still runs is
-   * left alone, recreated or not.
+   * Leave the restored project as it was `before`: remove what it did not have
+   * and stop what did not run. `toStart` ran and does not run now, `stayed`
+   * could not be removed or stopped, and `unknown` says that nothing could be
+   * checked. One that ran and still runs is left alone, recreated or not.
    */
-  private async undoStart(before: readonly ProjectMember[]): Promise<void> {
-    const ids = new Set(before.map((member) => member.id));
-    const had = new Set(before.map(slotOf));
-    const ran = new Set(before.filter((member) => member.live).map(slotOf));
+  private async undoStart(before: readonly ProjectMember[]): Promise<{ toStart: ProjectMember[]; stayed: ProjectMember[]; unknown: boolean }> {
     try {
       const now = (await this.docker.listProjectMembers(this.stackName))
         .filter((member) => member.own && member.project === this.target);
-      // An `up` that fails while it recreates a container leaves the new one beside the old one.
-      const original = new Set(now.filter((member) => ids.has(member.id)).map(slotOf));
-      const created = now.filter((member) => !had.has(slotOf(member)) || (!ids.has(member.id) && original.has(slotOf(member))));
-      if (created.length > 0) await this.docker.removeContainers(created.map((member) => member.id));
-      for (const member of now.filter((one) => !created.includes(one) && one.live !== ran.has(slotOf(one)))) {
-        try {
-          if (member.live) await this.docker.stopContainer(member.id);
-          else await this.docker.startContainer(member.id);
-        } catch (error) {
-          this.report(withoutNames(member.live ? 'stop' : 'start again', member, error));
+      const present = new Set(now.map((member) => member.id));
+      const live = new Map(before.map((member) => [member.id, member.live]));
+      const gone = before.filter((member) => !present.has(member.id));
+      const recreated = new Set(gone.map(slotOf));
+      const ran = new Set(gone.filter((member) => member.live).map(slotOf));
+      // A new container is one that Compose recreated only when the one it replaces is gone:
+      // an `up` that fails halfway leaves the new one beside the old one.
+      const created = now.filter((member) => !live.has(member.id) && !recreated.has(slotOf(member)));
+      const removals = created.length > 0 ? await this.docker.removeContainers(created.map((member) => member.id)) : [];
+      const refused = new Set(removals.filter((result) => !result.success).map((result) => result.id));
+      const stayed = created.filter((member) => refused.has(member.id));
+
+      const halfMade = new Set(created.map(slotOf));
+      const toStart: ProjectMember[] = [];
+      await Promise.all(now.filter((member) => !created.includes(member)).map(async (member) => {
+        const shouldRun = live.get(member.id) ?? ran.has(slotOf(member));
+        // Compose stops a container once its copy exists. It can still be stopping, and looks as if it runs until then.
+        const stopping = member.live && shouldRun && halfMade.has(slotOf(member));
+        if (shouldRun && (!member.live || stopping)) toStart.push(member);
+        if (member.live && (!shouldRun || stopping)) {
+          try {
+            await this.docker.stopContainer(member.id);
+          } catch (error) {
+            if (!shouldRun) stayed.push(member);
+            this.report(withoutNames('stop', member, error));
+          }
         }
-      }
+      }));
+      return { toStart, stayed, unknown: false };
     } catch (error) {
       this.report(error);
+      return { toStart: [], stayed: [], unknown: true };
+    }
+  }
+
+  /**
+   * Start the containers and answer those that do not start. One that shares the
+   * network of another starts only once that one runs, so the ones that failed are
+   * tried again for as long as a pass starts something.
+   */
+  private async startAll(members: readonly ProjectMember[]): Promise<ProjectMember[]> {
+    // Docker lists the newest first, and Compose creates a dependency before what needs it.
+    let waiting = [...members].reverse();
+    for (;;) {
+      const failed: Array<{ member: ProjectMember; error: unknown }> = [];
+      for (const member of waiting) {
+        try {
+          await this.docker.startContainer(member.id);
+        } catch (error) {
+          failed.push({ member, error });
+        }
+      }
+      if (failed.length === 0 || failed.length === waiting.length) {
+        for (const { member, error } of failed) this.report(withoutNames('start again', member, error));
+        return failed.map(({ member }) => member);
+      }
+      waiting = failed.map(({ member }) => member);
     }
   }
 
