@@ -1409,6 +1409,7 @@ export class GitSourceService {
             if (manifest !== null && 'corrupt' in manifest) {
                 throw new GitSourceError('GIT_ERROR', 'Managed-project manifest cannot be trusted; detach aborted. Pull to rebuild before detaching.');
             }
+            await StackUpdateRecoveryService.getInstance().recordDetachedProject(NodeRegistry.getInstance().getDefaultNodeId(), stackName);
             const snapshotFileLimit = manifest?.bounds.maxFileBytes ?? manifestSvc.boundsConfig().maxFileBytes;
             let priorCompose: Buffer | null = null;
             try {

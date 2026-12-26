@@ -1989,6 +1989,31 @@ export class FileSystemService {
     }
   }
 
+  /**
+   * Whether `removeAlternateRootComposeFiles` would find a file to remove. A
+   * name that cannot be checked counts as one.
+   */
+  async hasAlternateRootComposeFiles(stackName: string): Promise<boolean> {
+    const stackDir = this.resolveStackDir(stackName);
+    await this.assertRealWithinBase(stackDir);
+    const baseResolved = path.resolve(this.baseDir);
+    for (const file of COMPOSE_ROOT_FILENAMES) {
+      if (file === 'compose.yaml') continue;
+      // Containment barrier at the lstat sink.
+      const target = path.resolve(baseResolved, path.join(stackDir, file));
+      if (!target.startsWith(baseResolved + path.sep)) {
+        throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
+      }
+      try {
+        await fsPromises.lstat(target);
+        return true;
+      } catch (e: unknown) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+      }
+    }
+    return false;
+  }
+
   public async deleteStack(stackName: string): Promise<void> {
     return withStackComposeLock(this.nodeId, stackName, () => this.deleteStackUnlocked(stackName));
   }

@@ -669,7 +669,7 @@ describe('a rollback whose previous version restarts after the check', () => {
     const { ReplacedProject } = await import('../services/recoveryReplacedProject');
     const noted = vi.spyOn(ReplacedProject.prototype, 'notePassedCheck');
     const removed = vi.spyOn(ReplacedProject.prototype, 'remove');
-    const kept = vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockResolvedValue('Kept.');
+    const kept = vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockResolvedValue(cause === 'failed_run' ? null : 'Kept.');
     try {
       local.set(HOLD_WEB, PASSING);
       insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
@@ -678,11 +678,81 @@ describe('a rollback whose previous version restarts after the check', () => {
         ? m.recovery.compensateWithCandidate(GEN, up)
         : m.recovery.compensateWithCandidateOutcome(GEN, up, undefined, cause))).toEqual(outcome);
       expect(noted).toHaveBeenCalledOnce();
-      expect(kept).toHaveBeenCalledTimes(cause === 'failed_run' ? 0 : 1);
+      expect(kept).toHaveBeenCalledOnce();
       expect(removed).toHaveBeenCalledTimes(cause === 'failed_run' ? 1 : 0);
     } finally {
       for (const spy of [noted, removed, kept]) spy.mockRestore();
     }
+  });
+});
+
+describe('once a restore is complete', () => {
+  const up = async (...args: unknown[]) => {
+    await (args[3] as (project: string) => Promise<void>)(STACK);
+    return { mutatedByCompose: true as const };
+  };
+  const isOpen = () => m.db.isComposeRunOpen(nodeId, STACK);
+
+  beforeEach(() => {
+    local.set(HOLD_WEB, PASSING);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
+    m.db.openComposeRun(nodeId, STACK);
+  });
+  afterEach(() => m.db.closeComposeRun(nodeId, STACK));
+
+  it('records the version, sets the replaced one aside and looks a second time, before it reports a rollout', async () => {
+    const steps: string[] = [];
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    const note = (step: string, answer?: unknown) => async () => { steps.push(step); return answer as never; };
+    vi.spyOn(ReplacedProject.prototype, 'setAside').mockImplementation(note('set aside'));
+    vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockImplementation(note('second look', null));
+    vi.spyOn(m.recovery as unknown as { recordRestore: () => Promise<void> }, 'recordRestore').mockImplementation(note('version'));
+    vi.spyOn(m.recovery as unknown as { beginGitOpsRecovery: () => unknown }, 'beginGitOpsRecovery').mockReturnValue({
+      succeeded: () => { steps.push('rollout'); return null; }, failed: () => steps.push('failed'),
+    });
+    expect(await m.recovery.compensateWithCandidateOutcome(GEN, up, undefined, 'rollout')).toEqual({ rolledBack: true });
+    expect(steps).toEqual(['set aside', 'version', 'second look', 'rollout']);
+    expect(isOpen()).toBe(false);
+  });
+
+  it('leaves the run open when the second look did not find the previous version steady', async () => {
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    vi.spyOn(ReplacedProject.prototype, 'removeUnlessRestarting').mockResolvedValue('Kept.');
+    await m.recovery.compensateWithCandidateOutcome(GEN, up);
+    expect(isOpen()).toBe(true);
+  });
+
+  it('removes what an earlier rollback kept of the project it starts, before it starts it', async () => {
+    const aside = { id: 'kept-1', name: `${STACK}-web-1-replaced-abcdef012345`, fixedName: true, live: false, project: STACK, service: 'web', number: '1', own: true };
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([aside]);
+    const removed = vi.spyOn(m.docker, 'removeContainers').mockResolvedValue([{ id: aside.id, success: true }] as never);
+    const started = vi.fn(() => expect(removed).toHaveBeenCalledWith([aside.id]));
+    await m.recovery.compensateWithCandidateOutcome(GEN, async (...args) => { const result = await up(...args); started(); return result; });
+    expect(started).toHaveBeenCalledOnce();
+    expect(removed).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['the database fails', async () => {
+      vi.spyOn(m.recovery as unknown as { recordRestore: () => Promise<void> }, 'recordRestore').mockRejectedValue(new Error('disk full'));
+    }],
+    ['its snapshot cannot be cleaned up', async () => {
+      m.db.getDb().prepare("UPDATE stack_update_recovery_generations SET content_path = '11111111-1111-4111-8111-111111111111'").run();
+      writeFileSync(path.join(tmpDir, 'generation.json'), '{}');
+      vi.spyOn(m.store, 'commitRestoreTransaction').mockRejectedValue(new Error('busy'));
+      vi.spyOn(m.store, 'hasPendingRestoreIntent').mockResolvedValue(false);
+    }],
+  ])('does not start the replaced version again when %s', async (_what, fail) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    const putBack = vi.spyOn(ReplacedProject.prototype, 'putBack');
+    const keep = vi.spyOn(ReplacedProject.prototype, 'keep').mockResolvedValue('Kept.');
+    await fail();
+    expect(await m.recovery.compensateWithCandidateOutcome(GEN, up)).toMatchObject({
+      rolledBack: false, failureClass: 'post_mutation', runtimeNote: 'Kept.',
+    });
+    expect(putBack).not.toHaveBeenCalled();
+    expect(keep).toHaveBeenCalledOnce();
   });
 });
 
@@ -734,7 +804,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockResolvedValue(undefined);
     if (imageId) local.set(HOLD_WEB, imageId);
     local.set('web:next', PASSING);
-    vi.spyOn(m.recovery, 'getUnstartedCurrent').mockResolvedValue(null as never);
+    vi.spyOn(m.recovery, 'getUnfinishedCurrent').mockResolvedValue(null as never);
     vi.spyOn(m.recovery, 'markFilesReplaced').mockResolvedValue(undefined);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
       [service('web', imageId ? [replica(imageId, HOLD_WEB)] : []), ...alsoRan], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
@@ -1008,6 +1078,21 @@ describe('a rollback that the policy and the check of whose containers these are
       expect(answer.body.error).toContain('Deploy the version you want again.');
       expect(order()).toEqual(['policy', 'ownership']);
       pointIsIntact();
+    });
+
+    it('leaves no trace of a Compose run when the held image moves before Compose starts', async () => {
+      const record = JSON.stringify({
+        version: { generationId: 'B', artifactSetId: 'artifacts-B', fromGit: true, composeSha256: 'b'.repeat(64) }, containers: ['1'.repeat(64)],
+      });
+      m.db.setStackVersion(nodeId, STACK, record);
+      m.db.closeComposeRun(nodeId, STACK);
+      point(PASSING);
+      afterOwnership = () => { local.set(HOLD_WEB, BLOCKED); };
+      expect((await post()).body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      expect(steps).not.toContain('up');
+      expect(m.db.isComposeRunOpen(nodeId, STACK)).toBe(false);
+      expect(m.db.getStackVersion(nodeId, STACK)).toBe(record);
+      m.db.setStackVersion(nodeId, STACK, null);
     });
   });
 

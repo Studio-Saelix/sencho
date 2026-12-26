@@ -63,7 +63,7 @@ import {
 } from '../services/driftDismissals';
 import { MAX_TARGET_COUNT, readDismissalMode } from '../helpers/dismissalMode';
 import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
-import { isGitGeneration } from '../services/gitops/generationSource';
+import { isPointFromGit, namedRollbackRefusal } from '../services/gitops/recoveryCapture';
 import { ComposeDoctorService } from '../services/ComposeDoctorService';
 import { RULE_IDS, isPreflightNoteFinding } from '../services/preflight/rules';
 import { parseServiceImages, isPreflightAckActive } from '../utils/preflight-ack-filter';
@@ -81,6 +81,8 @@ import { UpdateGuardService, SingleServiceUpdateReadinessError } from '../servic
 import { HealthGateService } from '../services/HealthGateService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
+import { stoppedServicesOf } from '../services/recoveryServicesJson';
+import { UNCERTAIN_BACKUP_CODE } from '../helpers/uncertainBackupError';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import type { FailureClassification } from '../services/updateGuard/types';
 import { requirePermission, checkPermission } from '../middleware/permissions';
@@ -3756,13 +3758,13 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
   // The live root and overrides are asked here, never a COMPOSE_FILE
   // selection.
   let recoveryUp = false;
-  let fromRollout = false;
+  let fromGit = false;
   try {
     const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
     // `getCurrent` answers undefined, not null, when no generation is current.
     const current = StackUpdateRecoveryService.getInstance().getCurrent(req.nodeId, stackName);
     recoveryUp = Boolean(current);
-    fromRollout = isGitGeneration(DatabaseService.getInstance().getDb(), current?.gitops_generation_id);
+    fromGit = current !== undefined && isPointFromGit(current);
     await FileSystemService.getInstance(req.nodeId).refuseIfComposeFenced(stackName, { pinsComposeFiles: recoveryUp });
   } catch (error) {
     if (isDataRestoreFenceError(error)) {
@@ -3773,7 +3775,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     res.status(500).json({ error: getErrorMessage(error, 'Rollback failed.'), failureClass: 'pre_mutation' });
     return;
   }
-  if (await runAsGitProject(fromRollout, stackName, () => (
+  if (await runAsGitProject(fromGit, stackName, () => (
     refuseIfDockerEndpoint(req, res, stackName, { kind: 'update' }, { pinsComposeFiles: recoveryUp })
   ))) return;
   // Rollback restores files and re-deploys, so it must hold the same per-stack
@@ -3811,12 +3813,11 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       });
       return;
     }
-    if (expectedGitopsGenerationId !== null && currentGen
-      && currentGen.gitops_generation_id !== expectedGitopsGenerationId) {
-      res.status(409).json({
-        error: 'The current recovery point does not restore the requested application generation.',
-        code: 'RECOVERY_POINT_MISMATCH',
-      });
+    const refusal = expectedGitopsGenerationId !== null && currentGen
+      ? namedRollbackRefusal(currentGen, expectedGitopsGenerationId)
+      : null;
+    if (refusal) {
+      res.status(409).json({ error: refusal, code: 'RECOVERY_POINT_MISMATCH' });
       return;
     }
     let notRestored: string | undefined;
@@ -3942,11 +3943,18 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // rollback requires this to equal the generation it asked for, so a
       // node that ignored the request cannot be reported as a restore.
       markCommunitySupportMilestone(res, 'recovery');
+      const stoppedServices = stoppedServicesOf(currentGen.services_json);
       res.json({
-        message: ['Stack rolled back from recovery generation.', notRestored].filter(Boolean).join(' '),
+        message: [
+          'Stack rolled back from recovery generation.',
+          stoppedServices.length > 0 ? `Not running when captured, so left stopped: ${stoppedServices.join(', ')}.` : '',
+          notRestored,
+        ].filter(Boolean).join(' '),
+        note: 'The restored files are the ones captured, including edits made on the node before the capture.',
         ...(notRestored ? { notRestored } : {}),
         recoveryId: currentGen.id,
         gitopsGenerationId: currentGen.gitops_generation_id ?? null,
+        ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
         ...policyEvidenceFor(res),
       });
       notifyActionSuccess('deploy_success', `${stackName} rolled back`, stackName, req.user?.username ?? 'system');
@@ -4157,6 +4165,10 @@ stacksRouter.post('/:stackName/backup', async (req: Request, res: Response) => {
     markCommunitySupportMilestone(res, 'recovery');
     res.json({ success: true });
   } catch (error: unknown) {
+    if ((error as { code?: string }).code === UNCERTAIN_BACKUP_CODE) {
+      res.status(409).json({ error: getErrorMessage(error, 'No backup was taken'), code: UNCERTAIN_BACKUP_CODE });
+      return;
+    }
     console.error('[Stacks] Backup failed: %s', sanitizeForLog(stackName), error);
     res.status(500).json({ error: getErrorMessage(error, 'Failed to back up stack files') });
   } finally {

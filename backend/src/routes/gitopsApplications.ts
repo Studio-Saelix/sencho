@@ -1907,6 +1907,7 @@ async function runRollbackTarget(
         mutationPossible: false,
         failureClass: 'pre_mutation',
         settleMissed: false,
+        ...(outcome.stoppedServices ? { stoppedServices: outcome.stoppedServices } : {}),
         ...(outcome.policyEvidence ? { policyEvidence: outcome.policyEvidence } : {}),
         ...(notRestored ? { notRestored } : {}),
       };
@@ -2010,7 +2011,11 @@ gitopsApplicationsRouter.post('/:id/rollout/rollback', async (req: Request, res:
   }
   const resolved = resolveRollbackTargets(app, parsedScope.scope, generationId);
   if (!resolved.ok) {
-    res.status(409).json({ error: resolved.error, code: resolved.code });
+    res.status(409).json({
+      error: resolved.error,
+      code: resolved.code,
+      ...(resolved.skipped?.length ? { skipped: resolved.skipped } : {}),
+    });
     return;
   }
   // Exact authorization on every resolved target, before any restore starts:
@@ -2134,12 +2139,14 @@ gitopsApplicationsRouter.post('/:id/rollout/rollback', async (req: Request, res:
     ok: !failedAny,
     // The mutation classification decides application state; it is not part of
     // the per-target result an operator reads.
-    results: results.map(({ nodeId, status, error, policyEvidence, notRestored }) => ({
+    results: results.map(({ nodeId, status, error, stoppedServices, policyEvidence, notRestored }) => ({
       nodeId,
       status,
       error,
+      ...(stoppedServices ? { stoppedServices } : {}),
       ...(policyEvidence ? { policyEvidence } : {}),
       ...(notRestored ? { notRestored } : {}),
     })),
+    skipped: resolved.skipped,
   });
 });

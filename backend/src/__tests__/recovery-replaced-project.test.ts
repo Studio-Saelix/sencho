@@ -12,7 +12,8 @@ const docker = {
   stopContainer: vi.fn(),
   startContainer: vi.fn(),
   removeContainers: vi.fn(),
-  getContainerRestartCount: vi.fn(),
+  getContainerRun: vi.fn(),
+  disableContainerRestart: vi.fn(),
 };
 vi.mock('../services/DockerController', () => ({ default: { getInstance: () => docker } }));
 vi.mock('../services/ComposeService', () => ({
@@ -23,7 +24,6 @@ vi.mock('../services/recoveryEarlierProject', () => ({
   replacementVerdict: () => deployed.verdict,
   lastDeployedProject: () => deployed.last,
   projectFingerprint: (_stack: string, project: string) => project,
-  setAsideName: (name: string, suffix: string) => `${name}-replaced-${suffix}`,
   restoreLastDeployedProject: (_node: number, _stack: string, project: string) => { deployed.restored.push(project); },
 }));
 
@@ -36,7 +36,7 @@ const replaced = (
   current: string | null, verdict: 'replace' | 'keep' | 'unknown' = 'replace', last: string | undefined = current ?? undefined,
 ) => {
   Object.assign(deployed, { verdict, last, restored: [] });
-  return new ReplacedProject(1, 'app', current, 'abc123', '[]');
+  return new ReplacedProject(1, 'app', current, '[]');
 };
 
 describe('ReplacedProject', () => {
@@ -116,6 +116,10 @@ describe('ReplacedProject', () => {
     const KEPT = 'Sencho kept the stopped containers of the replaced version, because ';
     const RESTARTED = 'a container of the previous version restarted or stopped shortly after the start';
     const UNCHECKED = 'it could not check whether the previous version keeps running';
+    const running = (over: Record<string, unknown> = {}) => ({ restarts: 2, running: true, endedWell: false, ...over });
+    /** The first restored container is now like this. */
+    const oldIs = (run: Record<string, unknown> | null) => () => docker.getContainerRun
+      .mockImplementation(async (id: string) => (id === 'old-1' ? run : running()));
     const restored = [member('old-1', 'one'), member('old-db', 'one', { service: 'db' })];
     const current = [member('new-1', 'two', { name: 'fixed', fixedName: true }), member('new-db', 'two', { service: 'db', name: 'two-db-1' })];
 
@@ -124,7 +128,7 @@ describe('ReplacedProject', () => {
       vi.useFakeTimers();
       try {
         docker.listProjectMembers.mockResolvedValue([...restored, ...current]);
-        docker.getContainerRestartCount.mockResolvedValue(2);
+        docker.getContainerRun.mockResolvedValue(running());
         const project = replaced('two');
         await project.stepAside('one');
         await project.notePassedCheck();
@@ -142,19 +146,42 @@ describe('ReplacedProject', () => {
       expect(docker.removeContainers.mock.calls).toEqual([[['new-1', 'new-db']]]);
     });
 
+    it('removes it when a one-shot job of the previous version has ended normally', async () => {
+      expect((await secondLook(oldIs(running({ running: false, endedWell: true })))).answer).toBeNull();
+      expect(docker.removeContainers).toHaveBeenCalledOnce();
+    });
+
+    it('marks it before the wait, so that it stays recognizable when Sencho stops during it', async () => {
+      vi.useFakeTimers();
+      try {
+        docker.listProjectMembers.mockResolvedValue(current);
+        const project = replaced('two');
+        await project.stepAside('one');
+        void project.setAside();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(docker.renameContainer).toHaveBeenCalledTimes(2);
+        expect(docker.disableContainerRestart.mock.calls).toEqual([['new-1'], ['new-db']]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it.each([
-      ['a container restarted', RESTARTED, () => docker.getContainerRestartCount.mockImplementation(async (id: string) => (id === 'old-1' ? 3 : 2))],
-      ['a container stopped', RESTARTED, () => docker.listProjectMembers.mockResolvedValue([restored[0], { ...restored[1], live: false }])],
-      ['Docker does not answer', UNCHECKED, () => docker.listProjectMembers.mockRejectedValue(new Error('no answer'))],
-      ['a container cannot be read', UNCHECKED, () => docker.getContainerRestartCount.mockRejectedValue(new Error('no answer'))],
+      ['a container restarted', RESTARTED, oldIs(running({ restarts: 3 }))],
+      ['a container that restarts ends without an error each time', RESTARTED, oldIs(running({ restarts: 3, running: false, endedWell: true }))],
+      ['a container stopped with an error', RESTARTED, oldIs(running({ running: false }))],
+      ['a container is gone', RESTARTED, oldIs(null)],
+      ['a container cannot be read', UNCHECKED, () => docker.getContainerRun.mockRejectedValue(new Error('no answer'))],
     ])('keeps it, stopped and set aside, when %s', async (_what, why, after) => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const { project, answer } = await secondLook(after);
       expect(answer).toBe(`${KEPT}${why} (kept container ids: new-1, new-db). If the previous version does not work, `
-        + 'deploy the replaced version again. If it works, remove the kept containers on the host.');
+        + 'stop it first, then deploy the replaced version again. If it works, remove the kept containers on the host. '
+        + 'Until they are gone, Sencho does not delete the stack and can refuse to take it down with its volumes.');
+      expect(docker.disableContainerRestart.mock.calls).toEqual([['new-1'], ['new-db']]);
       expect(docker.removeContainers).not.toHaveBeenCalled();
       expect(docker.startContainer).not.toHaveBeenCalled();
-      expect(docker.renameContainer.mock.calls).toEqual([['new-1', 'fixed-replaced-abc123'], ['new-db', 'two-db-1-replaced-abc123']]);
+      expect(docker.renameContainer.mock.calls).toEqual([['new-1', 'fixed-replaced-new-1'], ['new-db', 'two-db-1-replaced-new-db']]);
       expect(incompleteRollbackNote(answer!)).toBe(`The rollback is incomplete. ${KEPT}${why}.`);
       expect(project.changedContainers).toBe(true);
     });
@@ -221,7 +248,7 @@ describe('ReplacedProject', () => {
     ]);
     const project = replaced('two');
     await project.stepAside('one');
-    expect(docker.renameContainer).toHaveBeenCalledWith('new-1', 'two-fixed-replaced-abc123');
+    expect(docker.renameContainer).toHaveBeenCalledWith('new-1', 'two-fixed-replaced-new-1');
 
     docker.listProjectMembers.mockResolvedValueOnce([member('old-1', 'one'), member('new-1', 'two')])
       .mockResolvedValue([member('new-1', 'two')]);

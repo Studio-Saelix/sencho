@@ -479,7 +479,10 @@ export type RecoveryGenerationInfo =
     /** Whether the generation holds the compose layers it selected. */
     composeCoverage?: StoredComposeCoverage;
     /** The capture found no running container, so a rollback to it is refused. */
-    nothingRunning?: boolean;
+    /** It recorded no container at all. */
+    noContainers?: boolean;
+    /** It recorded containers, and none of them ran. */
+    allStopped?: boolean;
     /** A service that ran at capture is not in the captured files: what a rollback does about it. */
     servicesNotInFiles?: 'refused' | 'left_out';
     /** The previous version still runs under an earlier project name, so a rollback is refused. */
@@ -623,7 +626,7 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
         label: 'Recovery generation',
         detail: `${named} holds a version that still runs under the name the project had before, so a rollback is refused. To go back to it, put the earlier Compose files back and deploy.`,
       });
-    } else if (recoveryInfo.nothingRunning) {
+    } else if (recoveryInfo.noContainers) {
       items.push({
         id: 'recovery_generation',
         state: 'blocked',
@@ -643,6 +646,13 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
         state: 'warning',
         label: 'Recovery generation',
         detail: `${named} holds files that do not define a service that was running when it was taken. A rollback brings back the other services and leaves that one out.`,
+      });
+    } else if (recoveryInfo.allStopped) {
+      items.push({
+        id: 'recovery_generation',
+        state: 'warning',
+        label: 'Recovery generation',
+        detail: `${named} was taken while the stack was stopped. A rollback puts its files back and leaves the stack stopped.`,
       });
     } else if (recoveryInfo.otherVolumes) {
       items.push({

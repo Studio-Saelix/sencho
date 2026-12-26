@@ -6,7 +6,8 @@
  * previous version under its own name leaves the renamed version running beside
  * it. This stops the renamed version just before that `up`, removes it once the
  * previous version is proven to run, and starts it again when it is not. It
- * stays stopped when the previous version passed the check but then restarted.
+ * stays stopped when the previous version passed the check but then restarted,
+ * or when something failed after the restore was complete.
  *
  * The files on disk do not prove which project that version is: a save or an
  * applied commit can name one that still runs an earlier version, or a copy
@@ -25,7 +26,8 @@
  */
 import { ComposeProjectClaimError } from './ComposeService';
 import DockerController, { type ProjectMember } from './DockerController';
-import { lastDeployedProject, projectFingerprint, replacementVerdict, restoreLastDeployedProject, setAsideName } from './recoveryEarlierProject';
+import { lastDeployedProject, projectFingerprint, replacementVerdict, restoreLastDeployedProject } from './recoveryEarlierProject';
+import { isSetAside, setAsideName } from '../helpers/setAsideContainer';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 
@@ -72,7 +74,7 @@ const REPLACEMENT_NOT_RECORDED =
   + 'Sencho has no record of whether its last deploy started them, so it cannot tell whether a rollback may replace them';
 
 export class ReplacedProject {
-  private aside: Array<ProjectMember & { renamed: boolean }> = [];
+  private aside: Array<ProjectMember & { renamed: boolean; marked: boolean }> = [];
   private target: string | null = null;
   /** The restored project's containers before the start; null when no other project is involved. */
   private before: ProjectMember[] | null = null;
@@ -87,7 +89,6 @@ export class ReplacedProject {
     private readonly nodeId: number,
     private readonly stackName: string,
     private readonly current: string | null,
-    private readonly suffix: string,
     /** What the recovery point recorded about the projects that had containers of the stack. */
     private readonly atCapture: string | null | undefined,
   ) {}
@@ -111,8 +112,8 @@ export class ReplacedProject {
 
     const members = await this.docker.listProjectMembers(this.stackName);
     const replaced = this.current === target ? [] : await this.toReplace(members, target);
-    this.before = members.filter((member) => member.own && member.project === target);
-    this.aside = replaced.map((member) => ({ ...member, renamed: false }));
+    this.before = members.filter((member) => member.own && member.project === target && !isSetAside(member));
+    this.aside = replaced.map((member) => ({ ...member, renamed: false, marked: false }));
     this.stoppedAny = this.aside.length > 0;
     const stops = await Promise.allSettled(this.aside.map(async (member) => {
       try {
@@ -130,7 +131,7 @@ export class ReplacedProject {
   }
 
   private async giveSetAsideName(member: ProjectMember & { renamed: boolean }): Promise<void> {
-    await this.docker.renameContainer(member.id, setAsideName(member.name, this.suffix));
+    await this.docker.renameContainer(member.id, setAsideName(member.name, member.id));
     member.renamed = true;
   }
 
@@ -174,7 +175,7 @@ export class ReplacedProject {
     return own;
   }
 
-  /** Call when the check after the start has passed, for `remove` to compare with. */
+  /** Call when the check after the start has passed, for `removeUnlessRestarting` to compare with. */
   public async notePassedCheck(): Promise<void> {
     if (this.aside.length > 0) this.restartsAtCheck = await this.restartCounts();
   }
@@ -185,16 +186,20 @@ export class ReplacedProject {
       const running = (await this.docker.listProjectMembers(this.stackName))
         .filter((member) => member.own && member.live && member.project === this.target);
       return new Map(await Promise.all(running.map(
-        async ({ id }) => [id, await this.docker.getContainerRestartCount(id)] as const,
+        async ({ id }) => [id, (await this.docker.getContainerRun(id))?.restarts ?? 0] as const,
       )));
     } catch (error) {
-      console.warn(
-        '[StackUpdateRecovery] Could not check whether the restored containers of "%s" keep running: %s',
-        sanitizeForLog(this.stackName),
-        sanitizeForLog(getErrorMessage(error, 'unknown')),
-      );
+      this.reportUnchecked(error);
       return null;
     }
+  }
+
+  private reportUnchecked(error: unknown): void {
+    console.warn(
+      '[StackUpdateRecovery] Could not check whether the restored containers of "%s" keep running: %s',
+      sanitizeForLog(this.stackName),
+      sanitizeForLog(getErrorMessage(error, 'unknown')),
+    );
   }
 
   /**
@@ -205,25 +210,60 @@ export class ReplacedProject {
   public async removeUnlessRestarting(): Promise<string | null> {
     if (this.aside.length === 0) return null;
     await new Promise((resolve) => { setTimeout(resolve, SECOND_LOOK_MS); });
-    const now = await this.restartCounts();
-    const known = this.restartsAtCheck && now;
-    if (known && [...this.restartsAtCheck!].every(([id, restarts]) => now.get(id) === restarts)) {
+    const steady = await this.stayedUp();
+    if (steady) {
       await this.remove();
       return null;
     }
-    // The name tells a later deploy that these are not containers of a running version.
-    for (const member of this.aside.filter(({ renamed }) => !renamed)) {
+    return this.keep(steady === null
+      ? 'it could not check whether the previous version keeps running'
+      : 'a container of the previous version restarted or stopped shortly after the start');
+  }
+
+  /** Whether every restored container still runs as it did at the check, or ended without an error; null when that could not be read. */
+  private async stayedUp(): Promise<boolean | null> {
+    if (!this.restartsAtCheck) return null;
+    try {
+      const now = await Promise.all([...this.restartsAtCheck].map(async ([id, restarts]) => {
+        const run = await this.docker.getContainerRun(id);
+        return run !== null && run.restarts === restarts && (run.running || run.endedWell);
+      }));
+      return now.every(Boolean);
+    } catch (error) {
+      this.reportUnchecked(error);
+      return null;
+    }
+  }
+
+  /**
+   * Mark the replaced containers once the restore is complete: from then on they
+   * are spare copies, also when Sencho stops before it removes them. A later
+   * deploy knows them by their name, and Docker does not start them by itself.
+   */
+  public async setAside(): Promise<void> {
+    for (const member of this.aside.filter(({ marked }) => !marked)) {
       try {
-        await this.giveSetAsideName(member);
+        if (!member.renamed) await this.giveSetAsideName(member);
       } catch (error) {
         this.report(withoutNames('rename', member, error));
       }
+      try {
+        await this.docker.disableContainerRestart(member.id);
+      } catch (error) {
+        this.report(withoutNames('turn off the restart policy of', member, error));
+      }
+      member.marked = true;
     }
-    const why = known
-      ? 'a container of the previous version restarted or stopped shortly after the start'
-      : 'it could not check whether the previous version keeps running';
+  }
+
+  /** Leave the replaced containers set aside. Answers which ones, `why`, and what to do, or null when there are none. */
+  public async keep(why: string): Promise<string | null> {
+    if (this.aside.length === 0) return null;
+    await this.setAside();
     return `${KEPT_REPLACED}${why} (kept container ids: ${shortIds(this.aside)}). `
-      + 'If the previous version does not work, deploy the replaced version again. If it works, remove the kept containers on the host.';
+      + 'If the previous version does not work, stop it first, then deploy the replaced version again. '
+      + 'If it works, remove the kept containers on the host. '
+      + 'Until they are gone, Sencho does not delete the stack and can refuse to take it down with its volumes.';
   }
 
   /** Remove the replaced containers without a second look. */

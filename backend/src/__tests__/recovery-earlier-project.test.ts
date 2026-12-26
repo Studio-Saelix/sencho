@@ -3,6 +3,7 @@
  * a rollback says about them. The runs against a real engine are in
  * docker-integration/rollback-compose-project-name.test.ts.
  */
+import { setAsideName } from '../helpers/setAsideContainer';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectMember } from '../services/DockerController';
 import { cleanupTestDb, setupTestDb } from './helpers/setupTestDb';
@@ -38,7 +39,7 @@ beforeEach(() => {
 
 describe('removeSetAside', () => {
   const aside = (id: string, project: string, over: Partial<ProjectMember> = {}) =>
-    member(id, project, { name: earlier.setAsideName(`${project}-web-1`, 'abcdef012345'), live: false, ...over });
+    member(id, project, { name: setAsideName(`${project}-web-1`, 'abcdef0123456789'), live: false, ...over });
 
   it('removes only the stopped containers a rollback kept of the project that is deployed', async () => {
     docker.removeContainers.mockResolvedValue([]);

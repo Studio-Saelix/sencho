@@ -24,7 +24,7 @@ import { sanitizeReasonText } from '../helpers/remoteReply';
 import type { GitSourceManifestState } from '../types/gitProjectManifest';
 import type { RollbackOperationKind } from '../types/rollbackGeneration';
 import { collectImageIds, parseServicesJsonStrict } from './recoveryServicesJson';
-import { GITOPS_DUE_INDEX_SQL, GITOPS_SCHEMA_SQL } from './gitops/schema';
+import { GITOPS_DUE_INDEX_SQL, GITOPS_SCHEMA_SQL, TARGET_OPERATION_STAGE_SQL } from './gitops/schema';
 import { applyRecoverySchema, type RecoverySchemaOutcome } from './recovery/schema';
 import { PLACEMENT_POLICY_REASONS } from './gitops/placementPolicy';
 import type { DismissalMode } from './findingDismissals/types';
@@ -189,6 +189,14 @@ export const GITOPS_PRUNE_CHUNK_ROWS = 5000;
 // reservation survives past the window only when it is still that application's
 // newest row, which is the quiet-application case. Keeping every unsettled row
 // would retain attempts the store documents as staying unsettled forever.
+//
+// The newest row that says how the last operation of a target ended is kept as
+// well, one per target of a live application. A rollback reads it to tell a
+// node that still runs the selected version from one that may not. Without it,
+// a node that has been quiet for longer than the window would be restored for
+// no reason. A withdrawn target keeps its row too: it can come back without a
+// deploy, and its own record then still names the version it had.
+// idx_gitops_history_target_operation serves the newer-row probe.
 const GITOPS_HISTORY_PRUNEABLE = `created_at < ?
   AND (
     -- The application is retired, so no projection reads its history.
@@ -197,12 +205,32 @@ const GITOPS_HISTORY_PRUNEABLE = `created_at < ?
       WHERE application.id = gitops_history.application_id
         AND application.lifecycle_status IN ('active','creating')
     )
-    -- Or this row is not the newest one, for any application.
-    OR EXISTS (
-      SELECT 1 FROM gitops_history newer
-      WHERE newer.application_id = gitops_history.application_id
-        AND (newer.created_at > gitops_history.created_at
-             OR (newer.created_at = gitops_history.created_at AND newer.rowid > gitops_history.rowid))
+    -- Or this row is neither the newest one of its application, nor the last
+    -- operation of a target.
+    OR (
+      EXISTS (
+        SELECT 1 FROM gitops_history newer
+        WHERE newer.application_id = gitops_history.application_id
+          AND (newer.created_at > gitops_history.created_at
+               OR (newer.created_at = gitops_history.created_at AND newer.rowid > gitops_history.rowid))
+      )
+      AND NOT (
+        ${TARGET_OPERATION_STAGE_SQL}
+        AND EXISTS (
+          SELECT 1 FROM gitops_target_current target
+          WHERE target.application_id = gitops_history.application_id
+            AND target.node_id = gitops_history.node_id
+        )
+        AND NOT EXISTS (
+          -- The stage named below is the one of the later row: the innermost table wins.
+          SELECT 1 FROM gitops_history later
+          WHERE ${TARGET_OPERATION_STAGE_SQL}
+            AND later.application_id = gitops_history.application_id
+            AND later.node_id = gitops_history.node_id
+            AND (later.created_at > gitops_history.created_at
+                 OR (later.created_at = gitops_history.created_at AND later.rowid > gitops_history.rowid))
+        )
+      )
     )
   )`;
 
@@ -480,6 +508,11 @@ export interface StackUpdateRecoveryGenerationRow {
     earlier_project?: string | null;
     /** JSON list of keyed fingerprints of the projects that had containers of the stack; null when not recorded. */
     projects_at_capture?: string | null;
+    /**
+     * 1 when the captured project is one from Git, also when the point names no
+     * version. Null on points of earlier releases. Read it with `isPointFromGit`.
+     */
+    from_git?: number | null;
 }
 
 /** Durable cleanup tombstone for stack/node deletion artifact sweep. */
@@ -1843,6 +1876,16 @@ export type CommunitySupportStatePatch = Partial<Pick<
     | 'opted_out_at'
     | 'self_reported_at'
 >>;
+
+/** `system_state` key of the record that a Compose run on a stack has begun. */
+function composeRunKey(nodeId: number, stackName: string): string {
+    return `compose_run_open:${nodeId}:${stackName}`;
+}
+
+/** `system_state` key of the version a stack is proven to have. */
+function stackVersionKey(nodeId: number, stackName: string): string {
+    return `stack_version:${nodeId}:${stackName}`;
+}
 
 export class DatabaseService {
     private static instance: DatabaseService;
@@ -4309,6 +4352,7 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('stack_update_recovery_generations', 'gitops_source_acceptance_ref', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'earlier_project', 'TEXT');
         this.tryAddColumn('stack_update_recovery_generations', 'projects_at_capture', 'TEXT');
+        this.tryAddColumn('stack_update_recovery_generations', 'from_git', 'INTEGER');
     }
 
     private migrateGitOpsPauseOrigin(): void {
@@ -6857,8 +6901,8 @@ stmt.run('gitops_schema_version', '1');
                 operation_kind, override_path, services_json, health_gate_id, gate_retain_until,
                 artifact_expires_at, operation_lease_expires_at, created_at, updated_at,
                 created_by, artifacts_retired, gitops_generation_id, gitops_artifact_set_id,
-                gitops_source_acceptance_ref, earlier_project, projects_at_capture
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                gitops_source_acceptance_ref, from_git, earlier_project, projects_at_capture
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             row.id, row.node_id, row.stack_name, row.status, row.phase, row.is_current,
             row.backup_slot_id, row.content_path ?? null, row.operation_kind ?? null,
@@ -6866,7 +6910,7 @@ stmt.run('gitops_schema_version', '1');
             row.gate_retain_until, row.artifact_expires_at, row.operation_lease_expires_at,
             row.created_at, row.updated_at, row.created_by, row.artifacts_retired ?? 0,
             row.gitops_generation_id ?? null, row.gitops_artifact_set_id ?? null,
-            row.gitops_source_acceptance_ref ?? null,
+            row.gitops_source_acceptance_ref ?? null, row.from_git ?? null,
             row.earlier_project ?? null,
             row.projects_at_capture ?? null,
         );
@@ -7202,6 +7246,38 @@ stmt.run('gitops_schema_version', '1');
         this.db.prepare('DELETE FROM stack_deployed_projects WHERE node_id = ? AND stack_name = ?').run(nodeId, stackName);
     }
 
+    /**
+     * Record that a Compose run which touches this stack's containers begins.
+     * The record outlives the process, so one that is still open says that a run
+     * was cut short or failed. By itself that says nothing about how the stack
+     * is now: it only means that a service that is down may be down because of
+     * that run. Returns whether an earlier run had left it open.
+     */
+    public openComposeRun(nodeId: number, stackName: string): boolean {
+        const wasOpen = this.isComposeRunOpen(nodeId, stackName);
+        if (!wasOpen) this.setSystemState(composeRunKey(nodeId, stackName), String(Date.now()));
+        return wasOpen;
+    }
+
+    public isComposeRunOpen(nodeId: number, stackName: string): boolean {
+        return this.getSystemState(composeRunKey(nodeId, stackName)) !== null;
+    }
+
+    public closeComposeRun(nodeId: number, stackName: string): void {
+        this.db.prepare('DELETE FROM system_state WHERE key = ?').run(composeRunKey(nodeId, stackName));
+    }
+
+    /** What the node has proven about the version of a stack, as JSON. Use `gitops/stackVersion.ts`. */
+    public getStackVersion(nodeId: number, stackName: string): string | null {
+        return this.getSystemState(stackVersionKey(nodeId, stackName));
+    }
+
+    public setStackVersion(nodeId: number, stackName: string, record: string | null): void {
+        const key = stackVersionKey(nodeId, stackName);
+        if (record === null) this.db.prepare('DELETE FROM system_state WHERE key = ?').run(key);
+        else this.setSystemState(key, record);
+    }
+
     public insertCleanupPending(row: StackUpdateCleanupPendingRow): void {
         this.db.prepare(
             `INSERT INTO stack_update_cleanup_pending (
@@ -7269,6 +7345,8 @@ stmt.run('gitops_schema_version', '1');
                 "UPDATE stack_update_cleanup_pending SET status = 'ready', updated_at = ? WHERE id = ? AND status = 'prepared'"
             ).run(Date.now(), intentId);
             this.deleteStackUpdateRecoveryGenerations(nodeId, stackName);
+            this.closeComposeRun(nodeId, stackName);
+            this.setStackVersion(nodeId, stackName, null);
             this.deleteServiceUpdateRecoveries(nodeId, stackName);
             this.deleteStackDecryptOverlays(nodeId, stackName);
             this.db.prepare('DELETE FROM stack_compose_files WHERE node_id = ? AND stack_name = ?').run(nodeId, stackName);

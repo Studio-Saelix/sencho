@@ -208,12 +208,16 @@ export type RolloutRollbackTargetResult = {
   error?: string;
   /** What the previous version had and lacks now, on a restore that did not bring back all of it. */
   notRestored?: string;
+  /** Services left stopped because they were not running when the node captured them. */
+  stoppedServices?: string[];
 };
 
 export type RolloutRollbackResult = {
   /** True only when every in-scope target restored. */
   ok: boolean;
   results: RolloutRollbackTargetResult[];
+  /** Targets the rollback left alone, and why. */
+  skipped: { nodeId: number; reason: string }[];
 };
 
 /** Pause the rollout application-wide. */
@@ -331,16 +335,19 @@ export async function rollbackGitOpsRollout(
   const results: RolloutRollbackTargetResult[] = [];
   for (const entry of rawResults) {
     if (typeof entry !== 'object' || entry === null) continue;
-    const { nodeId, status, error, notRestored } = entry as {
-      nodeId?: unknown; status?: unknown; error?: unknown; notRestored?: unknown;
-    };
+    const { nodeId, status, error, stoppedServices, notRestored } = entry as Record<string, unknown>;
     if (typeof nodeId !== 'number' || (status !== 'restored' && status !== 'failed')) continue;
     results.push({
       nodeId,
       status,
       ...(typeof error === 'string' ? { error } : {}),
       ...(typeof notRestored === 'string' && notRestored ? { notRestored } : {}),
+      ...(Array.isArray(stoppedServices) ? { stoppedServices: stoppedServices.map(String) } : {}),
     });
   }
-  return { ok: payload.ok === true, results };
+  const skipped = (Array.isArray(payload.skipped) ? payload.skipped : [])
+    .filter((entry): entry is { nodeId: number; reason: string } => (
+      typeof entry?.nodeId === 'number' && typeof entry.reason === 'string'
+    ));
+  return { ok: payload.ok === true, results, skipped };
 }

@@ -437,7 +437,7 @@ export class UpdateGuardService {
     ]);
 
     const { StackUpdateRecoveryService, shortGenerationId } = await import('./StackUpdateRecoveryService');
-    const { recordedNothingRunning, recordedServicesNotInFiles } = await import('./recoveryServicesJson');
+    const { recordedNoContainers, recordedNothingRunning, recordedServicesNotInFiles } = await import('./recoveryServicesJson');
     const { earlierProjectOf, earlierVersionLeft } = await import('./recoveryEarlierProject');
     const { assessGenerationEligibility } = await import('./rollbackEligibility');
     const { RollbackGenerationStore } = await import('./RollbackGenerationStore');
@@ -470,7 +470,8 @@ export class UpdateGuardService {
         shortId: shortGenerationId(currentGen.id),
         restoreCoverage,
         composeCoverage,
-        nothingRunning: recordedNothingRunning(currentGen.services_json),
+        noContainers: recordedNoContainers(currentGen.services_json),
+        allStopped: recordedNothingRunning(currentGen.services_json),
         servicesNotInFiles: notInFiles.noneLeft || notInFiles.looksRenamed
           ? 'refused' as const
           : notInFiles.names.length > 0 ? 'left_out' as const : undefined,

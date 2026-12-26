@@ -53,6 +53,7 @@ import { mapWithConcurrency } from '../utils/mapWithConcurrency';
 import { enabledProxyApiFlags } from '../helpers/socketProxyIdentity';
 import { isValidDockerNetworkName } from './network/dockerNetworkName';
 import { RECOVERY_HELPER_IMAGE_LABEL } from '../helpers/recoveryHelperImage';
+import { isSetAside } from '../helpers/setAsideContainer';
 
 export type {
   PruneItemOutcome,
@@ -2153,6 +2154,10 @@ class DockerController {
    * live files may render another project than the one they run under, so the
    * delete counts that stack's own overlays as it counts the stack folder.
    *
+   * The containers a rollback set aside run under another project and stay where
+   * they are, so they refuse only what would lose track of them (`forDelete`) or
+   * of a volume they share (`requireVolumeAttribution`).
+   *
    * Any action is refused for a container it cannot tie to this stack, running
    * or stopped. `confirmed` holds the full ids an operator confirmed for a take
    * down that keeps volumes: a stopped container in it is accepted and returned
@@ -2204,16 +2209,29 @@ class DockerController {
     // container, and a later delete of a copy that claims its project would
     // stop it and remove its volume. Refuse while it is still bound here.
     const ownStackDir = path.join(baseDirForProject, stackName);
+    const setAside: string[] = [];
     for (const container of allContainers) {
       const labels = container.Labels ?? {};
       const boundProject = labels['com.docker.compose.project'];
       if (!boundProject || normalizeComposeProjectName(boundProject) === project) continue;
       if (DockerController.containerHasStackDirEvidence(labels, ownStackDir)) {
+        if (isSetAside({ name: DockerController.containerDisplayName(container), live: !DockerController.isStoppedContainer(container) })) {
+          setAside.push(String(container.Id ?? '').slice(0, 12));
+          continue;
+        }
         return {
           safe: false,
           reason: `the stack folder still holds a container of Compose project "${boundProject}", which this delete would orphan`,
         };
       }
+    }
+    if (setAside.length > 0 && (options.forDelete || options.requireVolumeAttribution)) {
+      return {
+        safe: false,
+        reason: 'a rollback kept stopped containers of the version it replaced',
+        remedy: 'remove them on the host if nobody needs them',
+        containerIds: setAside,
+      };
     }
     if (options.forDelete) {
       const leftBehind = allContainers.flatMap((container) => {
@@ -5121,7 +5139,7 @@ class DockerController {
       // Fail closed: do not run smartFallback (see method JSDoc).
       return [];
     }
-    if (composeContainers.length > 0) return [];
+    if (DockerController.hasDeployedContainer(composeContainers)) return [];
     // Empty successful ps: only then may smartFallback report leftovers (name + stack-dir evidence).
     try {
       return toIds(await this.ownLegacyOrphans(stackName, stackDir));
@@ -5175,7 +5193,7 @@ class DockerController {
     try {
       const composeContainers = await this.fetchComposePsContainers(stackName, stackDir);
       // Compose already manages this stack: no legacy orphan cleanup (same as deploy).
-      if (composeContainers.length > 0) return { status: 'none' };
+      if (DockerController.hasDeployedContainer(composeContainers)) return { status: 'none' };
       // Empty successful ps: only then may smartFallback report leftovers (name + stack-dir evidence).
       return await fallbackOrphans();
     } catch (error) {
@@ -5419,6 +5437,11 @@ class DockerController {
         own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null,
       };
     }));
+  }
+
+  /** Docker then leaves a stopped container stopped when it or the host restarts. */
+  public async disableContainerRestart(containerId: string): Promise<void> {
+    await this.docker.getContainer(containerId).update({ RestartPolicy: { Name: 'no' } });
   }
 
   public async renameContainer(containerId: string, name: string): Promise<void> {
@@ -5727,6 +5750,13 @@ class DockerController {
   /** A state that is not known to be stopped counts as live. */
   private static isStoppedContainer(container: { State?: string }): boolean {
     return PRUNEABLE_CONTAINER_STATES.has(String(container.State ?? '').trim().toLowerCase());
+  }
+
+  /** Whether Compose lists a container of the project that is not one a rollback set aside. */
+  private static hasDeployedContainer(containers: readonly ComposePsContainer[]): boolean {
+    return containers.some((container) => (
+      !isSetAside({ name: container.Name ?? '', live: !DockerController.isStoppedContainer(container) })
+    ));
   }
 
   /** A container's name without Docker's leading slash, or its id when it has none. */
@@ -6137,6 +6167,21 @@ class DockerController {
     const container = this.docker.getContainer(containerId);
     const stats = await container.stats({ stream: false });
     return typeof stats === 'string' ? stats : JSON.stringify(stats);
+  }
+
+  /** How a container runs now, or null when it is gone. `endedWell` is for one that exited without an error. */
+  public async getContainerRun(containerId: string): Promise<{ restarts: number; running: boolean; endedWell: boolean } | null> {
+    try {
+      const { RestartCount, State } = await this.docker.getContainer(containerId).inspect();
+      return {
+        restarts: RestartCount ?? 0,
+        running: State.Running && !State.Restarting,
+        endedWell: State.Status === 'exited' && State.ExitCode === 0,
+      };
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 404) return null;
+      throw error;
+    }
   }
 
   /** Return the cumulative restart count for a container via inspect(). */

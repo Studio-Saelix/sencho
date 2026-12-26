@@ -4,7 +4,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   parseServicesJsonStrict,
+  recordedNoContainers,
   recordedNothingRunning,
+  stoppedServicesOf,
   recordedServicesNotInFiles,
   scrapeRollbackTagsLenient,
   type StackRecoveryServiceCapture,
@@ -90,6 +92,18 @@ describe('parseServicesJsonStrict', () => {
       const json = JSON.stringify(services);
       expect(recordedServicesNotInFiles(json)).toEqual(expected);
       expect(recordedNothingRunning(json)).toBe(false);
+    });
+
+    it('is not the same as a capture that found only stopped containers, or none', () => {
+      const answers = (...services: unknown[]) => {
+        const json = JSON.stringify(services);
+        return [recordedNothingRunning(json), recordedNoContainers(json), stoppedServicesOf(json)];
+      };
+      expect(answers(ran, stopped)).toEqual([false, false, ['worker']]);
+      expect(answers(stopped, never)).toEqual([true, false, ['worker', 'site']]);
+      expect(answers(never)).toEqual([true, true, ['site']]);
+      // Its files say so, so nothing was left stopped.
+      expect(answers(ran, zero)).toEqual([false, false, []]);
     });
   });
 });

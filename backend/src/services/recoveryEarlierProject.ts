@@ -13,6 +13,7 @@
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './DatabaseService';
 import DockerController, { type ProjectMember } from './DockerController';
 import { normalizeComposeProjectName } from './composeIdentity';
+import { isSetAside } from '../helpers/setAsideContainer';
 import { secretFingerprint } from '../helpers/sealedSecretSeal';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -72,19 +73,8 @@ export function restoreLastDeployedProject(nodeId: number, stackName: string, fi
   }
 }
 
-/** The name of a container that a rollback stopped to replace it; `suffix` is 12 hex digits. */
-export const setAsideName = (name: string, suffix: string): string => `${name}-replaced-${suffix}`;
-
 /**
- * Whether a rollback stopped this container and then kept it. It is a spare
- * copy: a capture does not count it, and a deploy of its project removes it.
- * One that somebody started again is a container like any other.
- */
-export const isSetAside = ({ name, live }: Pick<ProjectMember, 'name' | 'live'>): boolean =>
-  !live && /-replaced-[0-9a-f]{12}$/.test(name);
-
-/**
- * Remove what a rollback kept of `project`, just before it is deployed again.
+ * Remove what a rollback kept of `project`, just before it is started again.
  * Compose would start those containers under the name they were set aside with,
  * and take the project for one that is already there. Volumes are kept.
  */

@@ -429,11 +429,11 @@ How long the record behind the GitOps timeline is kept.
 
 | Setting | Default | Max | Description |
 |---------|---------|-----|-------------|
-| **Keep GitOps history for** | 30 days | 365 | How long to keep the record behind the GitOps timeline before older entries are pruned. Lower it to stop a busy Sencho's history from growing, raise it to keep a longer record. The newest entry for each live application is always kept, so its activity stays readable. A webhook redelivered after the record of its first delivery is pruned can run again; a delivery to a provider endpoint keeps its own record and is unaffected. Bell entries for those changes follow the **Notification log** window in [Data Retention](#data-retention) instead. |
+| **Keep GitOps history for** | 30 days | 365 | How long to keep the record behind the GitOps timeline before older entries are pruned. Lower it to stop a busy Sencho's history from growing, raise it to keep a longer record. The newest entry for each live application is always kept, so its activity stays readable. So is the newest entry that says how the last deployment, withdrawal, or rollback of each of its targets ended, because a rollback uses it to skip targets that already run the selected generation. A webhook redelivered after the record of its first delivery is pruned can run again; a delivery to a provider endpoint keeps its own record and is unaffected. Bell entries for those changes follow the **Notification log** window in [Data Retention](#data-retention) instead. |
 
 The window belongs to the Sencho instance, not to a node: each instance prunes the history it holds, so the window set here governs this instance and a remote instance's window is set on that instance. Pruning deletes entries older than the window; it does not shrink the database file.
 
-History views show the entries inside the window, plus the newest entry for a live application when it is older. An attempt that never finished is kept past the window only when it is that newest entry. Once a newer entry exists, the older attempt is pruned with the rest, and a later restart does not reopen it.
+History views show the entries inside the window, plus the older entries that are always kept. A Git fetch that never finished is kept past the window only when it is the newest entry of its application. Once a newer entry exists, the older attempt is pruned with the rest, and a later restart does not reopen it.
 
 Everything else an application shows, including its current state, the authority in force, and any running rollout, is held outside this record, so a shorter window does not change what an application is running. The [GitOps portfolio](/features/gitops-portfolio) shows each row's latest activity from this record.
 
