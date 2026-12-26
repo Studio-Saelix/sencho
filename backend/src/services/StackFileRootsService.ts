@@ -29,7 +29,7 @@ import { isPathWithinBase, isValidStackName } from '../utils/validation';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isDebugEnabled } from '../utils/debug';
-import { renderStackModel } from './recovery/volumeSources';
+import { renderStackModel, type RenderResult } from './recovery/volumeSources';
 
 export interface RootMount {
   service: string;
@@ -630,16 +630,18 @@ export class StackFileRootsService {
       const cached = fsRootsCache.get(key);
       if (cached && cached.expiresAt > Date.now()) return cached.listing;
     }
+    const listing = await this.fsRootsOf(stackName, await renderStackModel(this.nodeId, stackName));
+    if (listing.outcome !== 'unrenderable') fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
+    return listing;
+  }
+
+  /** The same listing from a model the caller rendered. Neither reads nor fills the cache. */
+  async fsRootsOf(stackName: string, model: RenderResult): Promise<FsRootListing> {
+    if (model === 'unrenderable') return this.sourceOnlyFsRoots(stackName);
     const baseDir = FileSystemService.getInstance(this.nodeId).getBaseDir();
     const stackDir = path.join(baseDir, stackName);
     const source = await this.sourceDeclaration(stackName);
-    const model = await renderStackModel(this.nodeId, stackName);
-    if (model === 'unrenderable') return { outcome: 'unrenderable', roots: [source], volumeMounts: [] };
-    if (model === null) {
-      const listing: FsRootListing = { outcome: 'absent', roots: [source], volumeMounts: [] };
-      fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
-      return listing;
-    }
+    if (model === null) return { outcome: 'absent', roots: [source], volumeMounts: [] };
     const managedRoots = await resolveManagedRoots(baseDir);
     const roots: FsRootDeclaration[] = [source];
     for (const group of (await this.groupBinds(model, stackDir)).values()) {
@@ -672,9 +674,7 @@ export class StackFileRootsService {
       const volume = model.volumes[mount.source];
       volumeMounts.push({ name: volume?.name ?? mount.source, bindDevice: volume?.bindDevice ?? null, readOnly: mount.readOnly });
     }
-    const listing: FsRootListing = { outcome: 'rendered', roots, volumeMounts };
-    fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
-    return listing;
+    return { outcome: 'rendered', roots, volumeMounts };
   }
 
   private buildBindRoot(

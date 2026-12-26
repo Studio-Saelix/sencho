@@ -60,9 +60,16 @@ export function secretVolumeAccessMessage(name: string): string {
 export const SECRET_VOLUME_RESTORE_REFUSAL =
   'This volume name is reserved for a secret Sencho delivered to this node, so a restore cannot write it.';
 
-/** Answers 423 with the refusal's code when `error` is one. Returns false for any other error. */
-export function sendIfSecretVolumeProtected(res: Response, error: unknown): boolean {
+/**
+ * Answers 423 with the refusal's code when `error` is one. `described` replaces
+ * its message in the answer. Returns false for any other error.
+ */
+export function sendIfSecretVolumeProtected(
+  res: Response,
+  error: unknown,
+  described?: { error: string; failureClass?: 'post_mutation' },
+): boolean {
   if (!isSecretVolumeProtectedError(error)) return false;
-  if (!res.headersSent) res.status(423).json({ error: error.message, code: error.code });
+  if (!res.headersSent) res.status(423).json({ error: error.message, ...described, code: error.code });
   return true;
 }

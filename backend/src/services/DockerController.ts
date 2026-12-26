@@ -210,6 +210,14 @@ interface ForeignFolder {
   unusable?: 'missing' | 'not-a-path' | 'disagree' | 'files-unclear';
 }
 
+/** Which stack a container belongs to, and which one only its project name points at. */
+export interface ContainerOwnership {
+  /** The stack the container is proven to be from, or null when it belongs to none. */
+  owner: string | null;
+  /** The stack whose Compose project name the container carries, its own or not. */
+  claimed: string | null;
+}
+
 /** How many container ids a refusal repeats; the take down dialog lists them all. */
 const MAX_REFUSAL_CONTAINER_IDS = 20;
 
@@ -5439,6 +5447,28 @@ class DockerController {
     const dir = DockerController.realPathOrNull(startedIn) ?? startedIn;
     const onDisk = await fs.stat(dir).then(() => true, () => false);
     return { dir, onDisk };
+  }
+
+  /**
+   * Answers which stack a container belongs to, for a caller that decides access
+   * by it. The container is a stack's own by the same rule a deploy and a take
+   * down follow (`foreignWorkingDir`), whatever its state. One that carries a
+   * stack's project name without being that stack's own belongs to no stack.
+   */
+  public async containerOwnershipResolver(
+    stackNames: readonly string[],
+  ): Promise<(labels: Record<string, string> | undefined) => Promise<ContainerOwnership>> {
+    const baseDir = this.composeBaseDir();
+    const projectToStack = await DockerController.resolveProjectNameMap([...stackNames], baseDir, { nodeId: this.nodeId });
+    let absDirToStack: Map<string, string> | null = null;
+    return async (labels) => {
+      const project = labels?.['com.docker.compose.project'];
+      const claimed = project ? projectToStack.get(project) ?? null : null;
+      if (!labels || claimed === null) return { owner: null, claimed: null };
+      absDirToStack ??= DockerController.buildAbsDirMap([...stackNames], baseDir);
+      const foreign = await this.foreignWorkingDir(labels, claimed, absDirToStack);
+      return { owner: foreign === null ? claimed : null, claimed };
+    };
   }
 
   /**

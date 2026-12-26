@@ -5,25 +5,30 @@
  * hold one real request inside its helper and send another through the real
  * route, as a second tab, a reload or another person does.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 import { container, fakeDocker, scriptedEngine, scriptedHelper } from './__helpers__/overwriteFixture';
+import { composeLabels, stackLabels } from './__helpers__/composeLabels';
 
 const VOLUME = 'app_data';
 const STACK = 'settle-exclusive';
 
+/** What the stack's rendered model says: its project name, and whether it declares the volume. */
+const model = vi.hoisted(() => ({ project: null as string | null, declaresVolume: true }));
+
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
+      evaluateDockerEndpoint: async () => null,
       renderConfig: async (stackName: string) => ({
         rendered: JSON.stringify({
-          name: stackName,
+          name: model.project ?? stackName,
           services: { db: { name: 'db', image: 'postgres', storageMounts: [] } },
           networks: {},
-          volumes: { data: { name: 'app_data', external: false, internal: false } },
+          volumes: model.declaresVolume ? { data: { name: 'app_data', external: false, internal: false } } : {},
         }),
         stderr: '',
         code: 0,
@@ -48,12 +53,12 @@ let admin: string;
 let viewer: string;
 
 /** A restore over the volume that ended without proving its result, with its container still held. */
-async function parkedRestore(): Promise<{ intentId: string; operationId: string; containerState: () => string | undefined }> {
+async function parkedRestore(options: { labels?: Record<string, string>; recorded?: boolean } = {}): Promise<{ intentId: string; operationId: string; containerState: () => string | undefined }> {
   const fake = fakeDocker({
     volumes: [{ name: VOLUME }],
     containers: [container({
       Id: 'c1',
-      Labels: { 'com.docker.compose.project': STACK, 'com.docker.compose.service': 'db' },
+      Labels: options.labels ?? stackLabels(STACK, 'db'),
       Mounts: [{ Type: 'volume', Name: VOLUME }],
     })],
   });
@@ -80,7 +85,8 @@ async function parkedRestore(): Promise<{ intentId: string; operationId: string;
   store.setActive(repository.id);
   const generationToken = `${fake.volumes.get(VOLUME)?.createdAt ?? ''}|63:42`;
   const storage = identityStore.StorageIdentityStore.getInstance().observe({
-    ownerNodeKey, kind: 'named_volume', locator: VOLUME, generationToken, dependents: [{ stackName: STACK, serviceName: 'db' }],
+    ownerNodeKey, kind: 'named_volume', locator: VOLUME, generationToken,
+    dependents: options.recorded === false ? [] : [{ stackName: STACK, serviceName: 'db' }],
   });
   const point = points.RecoveryPointStore.getInstance().begin({
     kind: 'root',
@@ -136,6 +142,13 @@ function heldRollback() {
   return { inside, release: () => release(), rollbacks: () => rollbacks };
 }
 
+/** The stack's Compose file, with a project name of its own when one is given. */
+function writeStack(project?: string): void {
+  const dir = path.join(process.env.COMPOSE_DIR as string, STACK);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'docker-compose.yml'), `${project ? `name: ${project}\n` : ''}services:\n  db:\n    image: postgres\n`);
+}
+
 const settle = (intentId: string, action: 'retry' | 'release_fence', cookie = admin) =>
   request(app).post(`/api/recovery/restores/${intentId}/resolve`).set('Cookie', cookie).send({ action });
 
@@ -153,9 +166,7 @@ beforeAll(async () => {
   const { DatabaseService } = await import('../services/DatabaseService');
   const db = DatabaseService.getInstance();
   nodeId = db.getDefaultNode()?.id ?? 1;
-  const dir = path.join(process.env.COMPOSE_DIR as string, STACK);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres\n');
+  writeStack();
   admin = await loginAsTestAdmin(app);
   const bcrypt = (await import('bcrypt')).default;
   db.addUser({ username: 'settle-viewer', password_hash: await bcrypt.hash('settle-pass-123', 1), role: 'viewer' });
@@ -232,5 +243,50 @@ describe('a settle sent while another settle of the same restore works', () => {
     const next = await settle(parked.intentId, 'retry');
     expect(next.status, JSON.stringify(next.body)).toBe(200);
     expect(next.body).toEqual({ outcome: 'rolled_back' });
+  });
+});
+
+describe('a restore of a volume that only another project of the same name uses', () => {
+  afterEach(async () => {
+    model.project = null;
+    model.declaresVolume = true;
+    writeStack();
+    await forgetProjectNames();
+  });
+
+  /** The project names Sencho read are cached; the cases below change one on disk. */
+  async function forgetProjectNames(): Promise<void> {
+    const { invalidateNodeCaches } = await import('../helpers/cacheInvalidation');
+    invalidateNodeCaches(nodeId);
+  }
+
+  it.each([
+    ['its folder', undefined],
+    ['its Compose file', 'shared-project'],
+  ])('keeps the stack closed until it settles, when the stack takes its project name from %s', async (_from, project) => {
+    model.declaresVolume = false;
+    model.project = project ?? null;
+    writeStack(project);
+    await forgetProjectNames();
+    const { intentId, operationId, containerState } = await parkedRestore({
+      labels: composeLabels(project ?? STACK, '/srv/elsewhere', 'db'), recorded: false,
+    });
+
+    const read = (cookie: string) => request(app).get(`/api/recovery/operations/${operationId}`).set('Cookie', cookie);
+    expect((await read(admin)).status).toBe(200);
+    expect((await read(viewer)).status).toBe(403);
+    expect(containerState()).toBe('exited');
+    expect(intents.RestoreIntentStore.getInstance().get(intentId)?.lockOnlyStacks).toEqual([STACK]);
+
+    const down = await request(app).post(`/api/stacks/${STACK}/down`).set('Cookie', admin).send({});
+    expect(down.status, JSON.stringify(down.body)).toBe(409);
+    expect(down.body).toMatchObject({ code: 'stack_op_in_progress', inProgress: { action: 'data_restore' } });
+
+    const held = heldRollback();
+    held.release();
+    expect((await settle(intentId, 'retry')).body).toEqual({ outcome: 'rolled_back' });
+    expect(containerState()).toBe('running');
+    const { RestoreFenceStore } = await import('../services/recovery/restoreFence');
+    expect(RestoreFenceStore.getInstance().isStackFenced(STACK)).toBe(false);
   });
 });
