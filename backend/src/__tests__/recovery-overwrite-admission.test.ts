@@ -10,6 +10,7 @@ import { randomUUID } from 'crypto';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { container, fakeDocker, intentLabels, scriptedHelper } from './__helpers__/overwriteFixture';
 import { HELPER_LABEL_REPOSITORY } from '../services/recovery/restic/helperRunner';
+import { stackLabels } from './__helpers__/composeLabels';
 
 let recoveryDbModule: typeof import('../services/recovery/recoveryDb');
 let identityStore: typeof import('../services/recovery/storageIdentity');
@@ -123,7 +124,7 @@ function mountingContainer(id = 'c1', overrides: Partial<Parameters<typeof conta
   return container({
     Id: id,
     State: 'running',
-    Labels: { 'com.docker.compose.project': 'stack-dir', 'com.docker.compose.service': 'db' },
+    Labels: stackLabels('stack-dir', 'db'),
     Mounts: [{ Type: 'volume', Name: VOLUME }],
     ...overrides,
   });

@@ -16,6 +16,7 @@ import { PassThrough } from 'stream';
 import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { FsRootListing, FsRootDeclaration } from '../services/StackFileRootsService';
+import { stackLabels } from './__helpers__/composeLabels';
 
 let roots: typeof import('../services/recovery/fsRoots');
 let fence: typeof import('../services/recovery/restoreFence');
@@ -92,7 +93,7 @@ function containers(list: Array<{ Id: string; project?: string; service?: string
       Id: c.Id,
       Names: [`/${c.Id}`],
       State: c.State ?? 'running',
-      Labels: c.project ? { 'com.docker.compose.project': c.project, 'com.docker.compose.service': c.service ?? 'app' } : {},
+      Labels: c.project ? stackLabels(c.project, c.service ?? 'app') : {},
       Mounts: c.Mounts.map((m) => ({ Type: 'bind', Source: m.Source, Destination: '/x', RW: m.RW !== false })),
     })),
     listVolumes: async () => ({ Volumes: [] }),
@@ -871,7 +872,7 @@ describe('a named volume that mounts a host directory', () => {
       },
       listContainers: async () => [{
         Id: 'media-1', Names: ['/media-1'], State: 'running', Mounts: mounts,
-        Labels: { 'com.docker.compose.project': 'media', 'com.docker.compose.service': 'app' },
+        Labels: stackLabels('media', 'app'),
       }],
       getContainer: () => ({ inspect: async () => ({ Mounts: mounts }) }),
       getVolume: () => ({ inspect: async () => ({ Labels: {} }) }),
