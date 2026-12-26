@@ -3449,7 +3449,7 @@ describe('ComposeService - updateStack build-aware', () => {
     expect(spawnArgs.some(args => args.includes('build') && args.includes('--pull'))).toBe(true);
     expect(spawnArgs.some(args => args.includes('pull') && args.includes('--ignore-buildable'))).toBe(true);
     const upArgs = spawnArgs.find(args => args.includes('up') && args.includes('-d'));
-    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never']));
+    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never', '--no-build']));
   });
 
   it('runs plain pull + up when no build services exist', async () => {
@@ -3466,7 +3466,7 @@ describe('ComposeService - updateStack build-aware', () => {
     expect(spawnArgs.some(args => args.includes('build'))).toBe(false);
     expect(spawnArgs.some(args => args.includes('pull') && !args.includes('--ignore-buildable'))).toBe(true);
     const upArgs = spawnArgs.find(args => args.includes('up') && args.includes('-d'));
-    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never']));
+    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never', '--no-build']));
   });
 
   it('recreates a build-backed service without pulling over the build', async () => {
@@ -3480,7 +3480,7 @@ describe('ComposeService - updateStack build-aware', () => {
     const spawnArgs = mockSpawn.mock.calls.map(c => c[1] as string[]);
     expect(spawnArgs.some(args => args.includes('build') && args.includes('app'))).toBe(true);
     const upArgs = spawnArgs.find(args => args.includes('up'));
-    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never', 'app']));
+    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never', '--no-build', 'app']));
   });
 
   it('recreates a pulled service without pulling it again', async () => {
@@ -3491,7 +3491,7 @@ describe('ComposeService - updateStack build-aware', () => {
     const spawnArgs = mockSpawn.mock.calls.map(c => c[1] as string[]);
     expect(spawnArgs.some(args => args.includes('pull') && args.includes('web'))).toBe(true);
     const upArgs = spawnArgs.find(args => args.includes('up'));
-    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never', 'web']));
+    expect(upArgs).toEqual(expect.arrayContaining(['up', '-d', '--pull', 'never', '--no-build', 'web']));
   });
 
   it('abandons recovery and leaves runtime untouched when acquire fails before handoff', async () => {

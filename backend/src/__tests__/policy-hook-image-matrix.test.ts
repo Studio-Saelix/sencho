@@ -738,4 +738,65 @@ describe('single cases', () => {
       expect((await run(operation)).outcome).toBe('started');
     });
   });
+
+  describe('named only in the files a Git deploy decrypts', () => {
+    const SECRET = 'registry.example.com/decrypted-value:1';
+    /** The stack folder names the image of the service, and the decrypted copy also names the hook. */
+    const deploy = async (hook = SECRET) => {
+      services = [{ name: 'web', image: WEB, policy: '', hook }];
+      const [web] = describeProject();
+      stubs.model.mockResolvedValue({ renderable: true, services: [{ ...web, hookImages: undefined }], projectName: 'my-stack' });
+      stubs.printed.mockResolvedValue(hook === SECRET ? WEB : `${WEB}\n${hook}`);
+      const gate = await enforcePolicyPreDeploy('web', 1, {
+        bypass: false, actor: 'u', imageSource: 'compose', projectPlatforms: stubs.platforms,
+      });
+      if (!gate.ok) return JSON.stringify(gate.violations);
+      const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
+      compose.images(true);
+      return boundary?.verifyPulled?.().then(() => null, (error: unknown) => {
+        expect(error).toBeInstanceOf(PulledCandidateBlockedError);
+        return `${(error as Error).message} ${JSON.stringify((error as PulledCandidateBlockedError).gate)}`;
+      });
+    };
+    const logged = () => JSON.stringify([...vi.mocked(console.warn).mock.calls, ...vi.mocked(console.error).mock.calls]);
+
+    beforeEach(() => { registry.set(SECRET, { index: NEW, variants: [NODE] }); });
+
+    it('is checked, and the log of a clean deploy names its service', async () => {
+      expect(await deploy()).toBeNull();
+      expect(logged()).toContain('(hook image of service web)');
+      expect(logged()).not.toContain('decrypted-value');
+      const [scan] = stubs.scan.mock.calls.filter(([ref]) => ref === SECRET);
+      expect(scan[3]).toMatchObject({ shownAs: '(hook image of service web in stack web)' });
+    });
+
+    it.each([[true], [false]])('is refused by the name of its service (held before the deploy: %s)', async (held) => {
+      if (held) node.set(SECRET, { index: NEW, variants: [NODE] });
+      refused.add(`${NEW} ${NODE}`);
+      const refusal = await deploy();
+      expect(refusal).toContain('(hook image of service web)');
+      if (!held) expect(refusal).toContain('blocked deploy');
+      expect(`${refusal} ${logged()}`).not.toContain('decrypted-value');
+    });
+
+    it('leaves out the message of a scan that failed', async () => {
+      node.set(SECRET, { index: NEW, variants: [NODE] });
+      const scan = stubs.scan.getMockImplementation();
+      stubs.scan.mockImplementation(async (ref: string, ...rest: unknown[]) => {
+        if (ref === SECRET) throw new Error(`could not read ${ref}`);
+        return scan?.(ref, ...rest);
+      });
+      const refusal = await deploy();
+      expect(refusal).toContain('(hook image of service web)');
+      expect(refusal).toContain('the message is left out');
+      expect(`${refusal} ${logged()}`).not.toContain('decrypted-value');
+    });
+
+    it('keeps the name of an image the stack folder also names', async () => {
+      refused.add(`${NEW} ${NODE}`);
+      node.delete(X);
+      expect(await deploy(X)).toContain(X);
+      expect(logged()).not.toContain('hook image of service');
+    });
+  });
 });

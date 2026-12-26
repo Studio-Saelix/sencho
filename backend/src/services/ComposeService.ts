@@ -4336,8 +4336,9 @@ export class ComposeService {
       // abandoned. A fence recorded after it either refuses the update at the
       // orphan classification's own `compose ps`, still before any container
       // is removed, or waits for this lease, which is held until the up has
-      // exited.
-      const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never']);
+      // exited. `--no-build` for the same reason as `--pull never`: an image
+      // removed since the check is an error, not a new build nobody checked.
+      const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build']);
       upLease = await admitComposeProcess({ cwd: stackDir, args: upArgs });
 
       const dockerController = DockerController.getInstance(this.nodeId);
@@ -4652,8 +4653,9 @@ export class ComposeService {
       await this.assertUpProjectClaimSafe(stackName);
       // The pull or build this update needs already ran above. A `pull_policy:
       // always` service would otherwise fetch again here, after the gate checked
-      // the image that pull or build produced.
-      await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
+      // the image that pull or build produced, and an image removed since that
+      // check would be built again.
+      await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
     }, sendOutput);
   }
 

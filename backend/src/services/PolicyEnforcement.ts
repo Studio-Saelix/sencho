@@ -1829,7 +1829,6 @@ async function evaluateNamedImageRefs(
         const shownAs = opts.imageNames?.get(hook.ref);
         return shownAs ? { ...hook, shownAs } : hook;
     });
-    evaluatedCandidates.push(...planned?.referencePulls ?? []);
     // A ref shared by services with different platform overrides has one plan
     // entry per pulling platform, plus an installed entry for each child that
     // a successful pull will not replace: the named platform for a service
@@ -1878,6 +1877,7 @@ async function evaluateNamedImageRefs(
             targets.push({ ref, imageRef, planned: null });
         }
     }
+    evaluatedCandidates.push(...planned?.referencePulls ?? []);
     for (const { ref, imageRef, planned, captured } of targets) {
         const shownAs = opts.imageNames?.get(ref);
         let scan: VulnerabilityScan;

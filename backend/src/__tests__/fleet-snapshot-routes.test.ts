@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'crypto';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 import * as policyGate from '../helpers/policyGate';
 import { RollbackGenerationStore } from '../services/RollbackGenerationStore';
+import type { ScanPolicy } from '../services/DatabaseService';
 import type { ResolvedRollbackInventory, RollbackGenerationManifest } from '../types/rollbackGeneration';
 
 vi.mock('../helpers/registryDeliveryOutbound', async (importOriginal) => {
@@ -493,6 +494,55 @@ describe('Single-stack snapshot restore (behavior lock)', () => {
 
         const all = await request(app).post(`/api/fleet/snapshots/${id}/restore-all`).set('Cookie', adminCookie).send({ redeploy: true });
         expect(all.body.results).toEqual([expect.objectContaining({ stackName: 'claimed-web', success: false, ...answer })]);
+    });
+
+    it('answers a redeploy refused once its images are on the node as a policy block, and says the files were restored', async () => {
+        vi.spyOn(policyGate, 'runPolicyGate').mockResolvedValue(true);
+        const refusal = new policyGate.PulledCandidateBlockedError({
+            policy: { id: 4, name: 'block-criticals', max_severity: 'HIGH', block_on_severity: 1, block_on_kev: 0, block_on_fixable: 0 } as ScanPolicy,
+            violations: [{ imageRef: 'nginx:1', severity: 'CRITICAL', criticalCount: 1, highCount: 0, kevCount: 0, fixableCount: 0, reasons: ['severity'], scanId: 9 }],
+        }, 'deploy');
+        vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(refusal);
+        const db = DatabaseService.getInstance();
+        const id = db.createSnapshot('restore-late-block', 'admin', 1, 1, '[]', '[]');
+        db.insertSnapshotFiles(id, [
+            { nodeId: LOCAL_NODE_ID, nodeName: 'local', stackName: 'late-web', filename: 'compose.yaml', content: 'services: {}\n# restored\n' },
+        ]);
+        seedStackDir('late-web');
+        const error = `The snapshot files were restored, but the stack was not redeployed. ${refusal.message}`;
+
+        const one = await request(app)
+            .post(`/api/fleet/snapshots/${id}/restore`)
+            .set('Cookie', adminCookie)
+            .send({ nodeId: LOCAL_NODE_ID, stackName: 'late-web', redeploy: true });
+        expect(one.status).toBe(409);
+        expect(one.body).toEqual({
+            error,
+            code: 'policy_blocked',
+            policy: { id: 4, name: 'block-criticals', maxSeverity: 'HIGH', blockOnSeverity: 1, blockOnKev: 0, blockOnFixable: 0 },
+            violations: refusal.gate.violations,
+        });
+        expect(fs.readFileSync(composePath('late-web'), 'utf-8')).toContain('restored');
+
+        const all = await request(app).post(`/api/fleet/snapshots/${id}/restore-all`).set('Cookie', adminCookie).send({ redeploy: true });
+        expect(all.body.results).toEqual([expect.objectContaining({ stackName: 'late-web', success: false, redeployed: false, error, code: 'policy_blocked' })]);
+    });
+
+    it('still answers a redeploy that failed for another reason as a failure', async () => {
+        vi.spyOn(policyGate, 'runPolicyGate').mockResolvedValue(true);
+        vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(new Error('registry unavailable'));
+        const db = DatabaseService.getInstance();
+        const id = db.createSnapshot('restore-failed', 'admin', 1, 1, '[]', '[]');
+        db.insertSnapshotFiles(id, [
+            { nodeId: LOCAL_NODE_ID, nodeName: 'local', stackName: 'failed-web', filename: 'compose.yaml', content: 'services: {}\n' },
+        ]);
+        seedStackDir('failed-web');
+        const res = await request(app)
+            .post(`/api/fleet/snapshots/${id}/restore`)
+            .set('Cookie', adminCookie)
+            .send({ nodeId: LOCAL_NODE_ID, stackName: 'failed-web', redeploy: true });
+        expect(res.status).toBe(500);
+        expect(res.body.code).toBeUndefined();
     });
 
     it('restore-all reports a refused redeploy on that row only', async () => {
