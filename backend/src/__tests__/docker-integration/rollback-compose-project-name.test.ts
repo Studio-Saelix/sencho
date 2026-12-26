@@ -238,9 +238,28 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     expect(res.body.error).toContain('Container exited after deployment');
     expect(res.body.error).toContain('There was no previous version to bring back');
     expect(docker(['ps', '-aq', '--filter', `label=com.docker.compose.project=${stack}`])).toBe('');
+    // The recovery point has the stopped container, so a Rollback restores that: it starts nothing.
     const rollback = await call('post', `/${stack}/rollback`, {});
-    expect(rollback.status, JSON.stringify(rollback.body)).toBe(409);
-    expect(rollback.body.error).toContain('There is nothing to roll back to');
+    expect(rollback.status, JSON.stringify(rollback.body)).toBe(200);
+    expect(rollback.body.stoppedServices).toEqual(['web']);
+    expect(running(stack)).toEqual([]);
+  });
+
+  it('puts the files of a stack that was stopped back, and leaves it stopped', async () => {
+    const stack = `${RUN}ds`;
+    await gitStack(stack, { 'compose.yaml': composeText(null, BASE_IMAGE, [STAY_UP]) }, false);
+    docker(['stop', running(stack)[0].id]);
+    await applyCommit(stack, { 'compose.yaml': composeText(null, NEXT_IMAGE, [STAY_UP]) });
+    expect(running(stack).map((c) => c.image)).toEqual([imageId(NEXT_IMAGE)]);
+    const ready = await call('get', `/${stack}/rollback-readiness`);
+    expect(JSON.stringify(ready.body)).toContain('leaves the stack stopped');
+
+    const res = await call('post', `/${stack}/rollback`, {});
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.message).toContain('Not running when captured, so left stopped: web.');
+    expect(fs.readFileSync(path.join(process.env.COMPOSE_DIR!, stack, 'compose.yaml'), 'utf8')).toContain(BASE_IMAGE);
+    expect(running(stack)).toEqual([]);
   });
 
   it('brings the previous commit of a custom-named Git stack back up', async () => {

@@ -1418,20 +1418,40 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockRemoveContainers).not.toHaveBeenCalled();
   });
 
-  it.each([
+  describe.each([
     ['deployStack', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
     ['updateStack', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true)],
-  ])('%s keeps what a rollback had set aside when the check just before the start refuses', async (_label, run) => {
-    setupAutoCloseSpawn();
-    mockListProjectMembers.mockResolvedValue([{
-      id: 'kept-1', name: 'my-stack-web-1-replaced-abcdef012345', fixedName: true, live: false, project: 'my-stack', service: 'web', number: '1', own: true,
-    }]);
-    mockUpProjectClaim.mockResolvedValueOnce({ safe: true }).mockResolvedValue({ safe: false, reason: 'another project took the name' });
-    const refused = expect(run(ComposeService.getInstance(1))).rejects.toMatchObject({ code: 'project_claim_conflict' });
-    await vi.advanceTimersByTimeAsync(3100);
-    await refused;
-    expect(mockUpProjectClaim).toHaveBeenCalledTimes(2);
-    expect(mockRemoveContainers).not.toHaveBeenCalled();
+  ])('%s and what a rollback had set aside', (_label, run) => {
+    beforeEach(() => {
+      setupAutoCloseSpawn();
+      mockListProjectMembers.mockResolvedValue([{
+        id: 'kept-1', name: 'my-stack-web-1-replaced-abcdef012345', fixedName: true, live: false, project: 'my-stack', service: 'web', number: '1', own: true,
+      }]);
+    });
+
+    it('removes it before Compose starts the project again', async () => {
+      const spawnedBefore: string[][] = [];
+      mockRemoveContainers.mockImplementation(async (ids: string[]) => {
+        spawnedBefore.push(...mockSpawn.mock.calls.map((call) => call[1] as string[]));
+        return ids.map((id) => ({ id, success: true }));
+      });
+      const done = run(ComposeService.getInstance(1));
+      await vi.advanceTimersByTimeAsync(3100);
+      await done;
+      expect(mockRemoveContainers).toHaveBeenCalledExactlyOnceWith(['kept-1']);
+      const starts = (args: string[]) => args.includes('up') && !args.includes('--no-start');
+      expect(spawnedBefore.filter(starts)).toEqual([]);
+      expect(mockSpawn.mock.calls.some((call) => starts(call[1] as string[]))).toBe(true);
+    });
+
+    it('keeps it when the check just before the start refuses', async () => {
+      mockUpProjectClaim.mockResolvedValueOnce({ safe: true }).mockResolvedValue({ safe: false, reason: 'another project took the name' });
+      const refused = expect(run(ComposeService.getInstance(1))).rejects.toMatchObject({ code: 'project_claim_conflict' });
+      await vi.advanceTimersByTimeAsync(3100);
+      await refused;
+      expect(mockUpProjectClaim).toHaveBeenCalledTimes(2);
+      expect(mockRemoveContainers).not.toHaveBeenCalled();
+    });
   });
 
   // The recovery up runs with --remove-orphans, so it would remove the other

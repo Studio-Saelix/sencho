@@ -4596,7 +4596,7 @@ paths:
                     description: Services left stopped because they were not running when the recovery generation was captured. Omitted when there are none.
                   notRestored:
                     type: string
-                    description: Present when the previous version is back without something it had, such as a service that is not in the restored files or the volumes of an earlier Compose project name, and when containers from the stack's folder were left running under another project name, or the replaced version was kept stopped because a restored container restarted or stopped shortly after the start or Sencho could not check that, with their container ids. `message` ends with the same text.
+                    description: Present when the previous version is back without something it had, such as a service that is not in the restored files or the volumes of an earlier Compose project name, and when containers from the stack's folder were left running under another project name, or the replaced version was kept stopped because a restored container restarted or stopped with an error shortly after the start, Sencho could not check that, or another error came up after the restore was complete, with their container ids. `message` ends with the same text.
               example:
                 message: 'Stack rolled back from recovery generation. Not running when captured, so left stopped: worker.'
                 note: 'The restored files are the ones captured, including edits made on the node before the capture.'

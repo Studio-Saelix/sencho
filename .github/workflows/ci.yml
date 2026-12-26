@@ -111,7 +111,7 @@ jobs:
     # runs real restic captures and restores against it.
     # Raised from 20: the suite for a stack's own containers adds 7 to 8 minutes of real deploys.
     # Raised from 30: a run took 29 minutes before the sequences around a project rename were added.
-    timeout-minutes: 45
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     steps:
