@@ -1248,6 +1248,13 @@ async function planCandidates(
         services?.some(pullFails) === true,
     );
     if (!plainUp) referencePulls.push(...pullsPerPlatform);
+    // When `up` pulls nothing either, an image whose lookup failed stays the held one.
+    if (!upPulls && !registryMode) for (const [ref, entries] of plan) {
+        if (hookRefs.has(ref) || !entries.some((entry) => entry.kind === 'unresolved') || entries.some((entry) => entry.kind === 'candidate')) continue;
+        for (const entry of entries) {
+            if (entry.kind === 'installed' && entry.platform) entry.platform = await heldVariantFor(ref, entry.platform);
+        }
+    }
     for (const ref of hookRefs) {
         const entries = plan.get(ref);
         const declared = services?.filter((spec) => spec.declaredImage === ref) ?? [];

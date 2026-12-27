@@ -1010,6 +1010,32 @@ it.each(['deploy', 'stack update'] as const)('judges the 386 image Docker starts
   }
 });
 
+// A deploy that pulls another image runs `up --pull never`, so an image whose lookup failed stays the held one. A plain `up` and an update still pull it.
+it.each([undefined, NODE].flatMap((platform) => [
+  { platform, operation: 'deploy' as const, pullsWeb: true, outcome: 'refused before the pull' },
+  { platform, operation: 'deploy' as const, pullsWeb: false, outcome: 'started' },
+  { platform, operation: 'stack update' as const, pullsWeb: true, outcome: 'started' },
+]))(
+  'judges the held 386 image a service of amd64 starts when its lookup fails: $outcome in a $operation (own platform: $platform, pulls another image: $pullsWeb)', async ({ platform, operation, pullsWeb, outcome }) => {
+    for (const bad of [OTHER, NODE]) {
+      keepsVariants = false;
+      fallback = NODE;
+      state.settings = { security_scan_failure: 'allow' };
+      failLookupOf(X);
+      services = [
+        { name: 'web', image: WEB, policy: '', platform: NODE }, { name: 'api', image: X, policy: 'never', platform },
+        { name: 'third', image: X, policy: '', platform: NODE },
+      ];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [pullsWeb ? OTHER : NODE] }], [X, { index: OLD, variants: [OTHER] }]]);
+      digestOwner = new Map();
+      registry.set(X, { index: NEW, variants: [NODE, OTHER] });
+      refused = new Set([`${OLD} ${bad}`]);
+      const { outcome: result } = await run(operation);
+      expect([bad, result]).toEqual([bad, bad === OTHER ? outcome : 'started']);
+    }
+  },
+);
+
 // `docker compose pull` fails for a hook image no registry has, except a held one that is not `latest`.
 it.each([['sha256:' + '5'.repeat(64), true, true], ['sha256:' + '5'.repeat(64), false, false], ['myapp:local', true, true], ['myapp:latest', true, false], ['myapp', true, false]])(
   'pulls for a service with pull policy "missing" and the local hook image %s (held: %s) by its own name: %s', async (localHook, holds, byName) => {
