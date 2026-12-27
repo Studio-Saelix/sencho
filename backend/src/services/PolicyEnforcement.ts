@@ -1135,6 +1135,9 @@ async function planCandidates(
         const nodeKey = nodePlatform ? platformGroupKey(nodePlatform) : 'platform-unknown';
         const pulls: ReferencePull[] = [];
         let composePulls = false;
+        // `compose pull` for a missing image looks for the tag alone when only the
+        // default platform names the variant, so a held one of another platform stops it.
+        let composeSkips = false;
         for (const [key, group] of byPlatform) {
             const addPull = (pull: ReferencePull) => (key === nodeKey ? pulls.unshift(pull) : pulls.push(pull));
             const needsLocalCopy = group.services.some(
@@ -1186,6 +1189,8 @@ async function planCandidates(
                 });
             } else if (entry.kind !== 'unresolved' && !registryMode) {
                 composePulls = true;
+                composeSkips ||= byDefault(group.services)
+                    && pulling.every((spec) => ['missing', 'if_not_present'].includes(normalizedPullPolicy(spec.pullPolicy)));
                 addPull({ ref, pullByReference: true, ...(group.platform ? { platform: platformKey(group.platform) } : {}) });
             }
             // A resolution failure still belongs to the platform it was asked
@@ -1211,7 +1216,7 @@ async function planCandidates(
                 : withPlatform);
         }
         if (!composePulls) referencePulls.push(...pulls);
-        else if (pulls.length > 1) pullsPerPlatform.push(...pulls);
+        else if (pulls.length > 1 || composeSkips) pullsPerPlatform.push(...pulls);
         // A service in a group that does not pull is evaluated as the
         // installed child it runs: the named platform for a service that
         // declared one, and the local image's own child for a service that

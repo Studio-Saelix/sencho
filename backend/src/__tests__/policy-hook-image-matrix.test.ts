@@ -963,6 +963,21 @@ it.each([true, false])('pulls the platform of the node in a deploy when the job 
   }
 });
 
+// `compose pull` finds the tag of the other platform there and pulls nothing.
+it.each([true, false].flatMap((keeps) => ['missing', 'if_not_present'].flatMap((policy) => [X, undefined].map((hook) => ({ keeps, policy, hook })))))(
+  'pulls the variant of the default platform when the node holds another one (keeps variants: $keeps, pull policy "$policy", hook: $hook)', async ({ keeps, policy, hook }) => {
+    for (const bad of [null, OTHER]) {
+      keepsVariants = keeps;
+      fallback = OTHER;
+      services = [{ name: 'web', image: WEB, policy: '', hook }, { name: 'api', image: X, policy }];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [OTHER] }], [X, { index: OLD, variants: [NODE] }]]);
+      refused = new Set(bad ? [`${NEW} ${bad}`] : []);
+      expect((await run('deploy')).outcome).toBe(bad ? 'refused before the pull' : 'started');
+      if (!bad) expect(started).toContain(`${NEW} ${OTHER}`);
+    }
+  },
+);
+
 // The registry does not answer the check, but the pull for the job still reaches it.
 it.each((['deploy', 'stack update'] as const).flatMap((operation) => ['missing', 'daily', 'always'].map((policy) => ({ operation, policy }))))(
   'judges the held image a job pulls again in a $operation when its lookup fails and failed scans are accepted (pull policy "$policy")', async ({ operation, policy }) => {
