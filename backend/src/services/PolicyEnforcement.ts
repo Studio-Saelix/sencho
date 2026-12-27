@@ -1300,8 +1300,11 @@ async function planCandidates(
         const samePick = sameImage && (!held?.id || (pulled !== null && held.platform === platformCacheKey(pulled))
             || (held.severalVariants === true && held.platform === keyOf(null)));
         const ownersPull = owners.some((spec) => normalizedPullPolicy(spec.pullPolicy) !== 'never');
+        // Without an answer from the registry, a job can pull again what the node holds now.
+        const jobCanRestore = held !== null && entries.some((entry) => entry.kind === 'unresolved')
+            && jobs.some((job) => job.image === ref && normalizedPullPolicy(job.pullPolicy) !== 'never' && keyOf(job.platform) === held.platform);
         const kept = entries.filter((entry) => !ownersPull || entry.kind !== 'installed' || entry.unproven
-            || samePick || (sameImage && entry.platform));
+            || samePick || (sameImage && entry.platform) || (jobCanRestore && (!entry.platform || platformCacheKey(entry.platform) === held?.platform)));
         // The held image is no evidence for what a pull of another one brings.
         const judges = (key: string) => kept.some((entry) => (entry.kind === 'candidate'
             ? platformCacheKey(entry.resolution.platform) === platformCacheKey(key)

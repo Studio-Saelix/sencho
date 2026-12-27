@@ -963,6 +963,27 @@ it.each([true, false])('pulls the platform of the node in a deploy when the job 
   }
 });
 
+// The registry does not answer the check, but the pull for the job still reaches it.
+it.each((['deploy', 'stack update'] as const).flatMap((operation) => ['missing', 'daily', 'always'].map((policy) => ({ operation, policy }))))(
+  'judges the held image a job pulls again in a $operation when its lookup fails and failed scans are accepted (pull policy "$policy")', async ({ operation, policy }) => {
+    for (const [bad, outcome] of [[NODE, 'refused before the pull'], [OTHER, 'started']] as const) {
+      keepsVariants = false;
+      state.settings = { security_scan_failure: 'allow' };
+      failLookupOf(X);
+      services = [
+        { name: 'web', image: WEB, policy: '', hook: X }, { name: 'api', image: X, policy: 'never' },
+        { name: 'third', image: X, policy: 'missing', platform: OTHER },
+      ];
+      jobs = [{ image: X, policy, platform: NODE }];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], [X, { index: OLD, variants: [NODE] }]]);
+      registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+      refused = new Set([`${bad === NODE ? OLD : NEW} ${bad}`]);
+      const { outcome: result } = await run(operation);
+      expect([bad, result]).toEqual([bad, outcome]);
+    }
+  },
+);
+
 it.each(['deploy', 'stack update'] as const)('judges the 386 image Docker starts for a service of amd64 that never pulls (%s)', async (operation) => {
   for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
     keepsVariants = false;
