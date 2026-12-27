@@ -7397,10 +7397,11 @@ paths:
             snapshot files for the stack could not be decrypted.
             `RECOVERY_POINT_UNCERTAIN`: the backup taken before the restore
             would replace the recovery point of a version while a deployment or
-            rollback did not finish, or while Docker reports a service as
-            restarting or never started; nothing was changed. A service in a
-            crash loop can look running between two restarts, and the backup is
-            then taken. `project_claim_conflict`: the snapshot files
+            rollback did not finish, while Docker reports a service as
+            restarting or never started, or while a service is down after an
+            operation that was cut short or failed; nothing was changed. A
+            service in a crash loop can look running between two restarts, and
+            the backup is then taken. `project_claim_conflict`: the snapshot files
             were restored, but the stack was not redeployed, because its Compose
             project is claimed by another stack or holds containers that are not
             known to be this stack's.
