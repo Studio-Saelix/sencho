@@ -1205,8 +1205,14 @@ async function planCandidates(
                 : entry;
             if (withPlatform.kind === 'unresolved') {
                 // The pull will not happen, so nothing replaces the tag: the
-                // non-pulling siblings still run their old local child.
-                await addInstalledEntries(group, notPulling);
+                // non-pulling siblings still run their old local child, and so does
+                // a service that only pulls because another one lacks its variant.
+                const ownHeld = !registryMode && needsLocalCopy && !present && await presenceFor(key, group);
+                const tagTime = ownHeld && pulling.some((spec) => isInterval(normalizedPullPolicy(spec.pullPolicy))) ? await lastTagTimeFor() : null;
+                await addInstalledEntries(group, [...notPulling, ...(ownHeld ? pulling : []).filter((spec) => {
+                    const policy = normalizedPullPolicy(spec.pullPolicy);
+                    return ['', 'missing', 'if_not_present'].includes(policy) || (isInterval(policy) && !pullPolicyRefreshDue(policy, tagTime));
+                })]);
             }
             entries.push(withPlatform.kind === 'unresolved'
                 ? {
@@ -1313,8 +1319,10 @@ async function planCandidates(
             || (held.severalVariants === true && held.platform === keyOf(null)));
         const ownersPull = owners.some((spec) => normalizedPullPolicy(spec.pullPolicy) !== 'never');
         // Without an answer from the registry, a job can pull again what the node holds now.
-        const jobCanRestore = held !== null && entries.some((entry) => entry.kind === 'unresolved')
-            && jobs.some((job) => job.image === ref && normalizedPullPolicy(job.pullPolicy) !== 'never' && keyOf(job.platform) === held.platform);
+        const restoring = jobs.find((job) => job.image === ref && normalizedPullPolicy(job.pullPolicy) !== 'never' && keyOf(job.platform) === held?.platform);
+        const asked = effectiveServicePlatform(restoring?.platform ?? null, nodePlatform);
+        const jobCanRestore = held !== null && restoring !== undefined && (entries.some((entry) => entry.kind === 'unresolved')
+            || (asked.ok && (await resolveCandidateImage(nodeId, ref, asked.platform)).kind === 'unresolved'));
         const kept = entries.filter((entry) => !ownersPull || entry.kind !== 'installed' || entry.unproven
             || samePick || (sameImage && entry.platform) || (jobCanRestore && (!entry.platform || platformCacheKey(entry.platform) === held?.platform)));
         // The held image is no evidence for what a pull of another one brings.

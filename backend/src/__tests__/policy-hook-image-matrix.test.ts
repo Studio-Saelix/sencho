@@ -999,6 +999,27 @@ it.each((['deploy', 'stack update'] as const).flatMap((operation) => ['missing',
   },
 );
 
+// Only the job asks the registry for the image: the hook pulls it by its own rules, or a build replaces it.
+it.each([
+  { operation: 'deploy' as const, by: 'a hook', policy: 'missing' }, { operation: 'stack update' as const, by: 'a build', policy: 'daily' },
+])('judges the held image a job pulls again after $by replaced it in a $operation when its lookup fails', async ({ operation, by, policy }) => {
+  for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
+    keepsVariants = false;
+    state.settings = { security_scan_failure: 'allow' };
+    failLookupOf(X);
+    services = [
+      { name: 'web', image: WEB, policy: '', hook: X }, by === 'a hook' ? { name: 'api', image: X, policy: 'never' } : { name: 'api', image: X, policy: 'missing', build: true },
+    ];
+    jobs = [{ image: X, policy, platform: OTHER }];
+    node = new Map([[X, { index: OLD, variants: [OTHER] }]]);
+    digestOwner = new Map();
+    registry.set(X, { index: NEW, variants: [NODE, OTHER] });
+    refused = new Set([`${OLD} ${bad}`]);
+    const { outcome: result } = await run(operation);
+    expect([bad, result]).toEqual([bad, outcome]);
+  }
+});
+
 it.each(['deploy', 'stack update'] as const)('judges the 386 image Docker starts for a service of amd64 that never pulls (%s)', async (operation) => {
   for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
     keepsVariants = false;
@@ -1032,6 +1053,24 @@ it.each([undefined, NODE].flatMap((platform) => [
       refused = new Set([`${OLD} ${bad}`]);
       const { outcome: result } = await run(operation);
       expect([bad, result]).toEqual([bad, bad === OTHER ? outcome : 'started']);
+    }
+  },
+);
+
+// The node lacks the variant of another service, whose lookup fails. The one it holds is still what this service starts.
+it.each(['', 'missing', 'daily'])(
+  'judges the held image of a service in a deploy when the lookup for another platform fails (pull policy "%s")', async (policy) => {
+    for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
+      keepsVariants = false;
+      state.settings = { security_scan_failure: 'allow' };
+      failLookupOf(X);
+      services = [{ name: 'api', image: X, policy: 'missing' }, { name: 'third', image: X, policy, platform: OTHER }];
+      node = new Map([[X, { index: OLD, variants: [OTHER] }]]);
+      digestOwner = new Map();
+      registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+      refused = new Set([`${OLD} ${bad}`]);
+      const { outcome: result } = await run('deploy');
+      expect([bad, result]).toEqual([bad, outcome]);
     }
   },
 );
