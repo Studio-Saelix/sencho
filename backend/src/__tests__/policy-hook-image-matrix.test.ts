@@ -999,6 +999,78 @@ it.each((['deploy', 'stack update'] as const).flatMap((operation) => ['missing',
   },
 );
 
+// The registry does not answer the check, but it does answer the pull `up` does for the job.
+describe.each([['keeps every variant', true], ['holds one variant', false]])('a job whose image the registry does not answer for, on an image store that %s', (_store, keeps) => {
+  const arrange = (withHook: boolean, clean: boolean, policy = 'always') => {
+    keepsVariants = keeps;
+    failLookupOf(X);
+    services = withHook
+      ? [{ name: 'web', image: WEB, policy: 'missing', hook: X }, { name: 'api', image: X, policy: 'never' }]
+      : [{ name: 'web', image: WEB, policy: '' }];
+    jobs = [{ image: X, policy }];
+    node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], [X, { index: OLD, variants: [NODE] }]]);
+    refused = new Set(clean ? [] : [`${NEW} ${NODE}`]);
+  };
+  const cases = (['deploy', 'stack update'] as const).flatMap((operation) => ['always', 'daily'].flatMap((policy) =>
+    [true, false].map((clean) => ({ operation, policy, image: clean ? 'clean' : 'refused', clean }))));
+
+  it.each(cases)('is refused before the pull in a $operation when only the job runs it (pull policy "$policy", $image)', async ({ operation, policy, clean }) => {
+    intervalDue = true;
+    arrange(false, clean, policy);
+    expect((await run(operation)).outcome).toBe('refused before the pull');
+  });
+
+  it.each(cases)('is refused in a $operation when a hook and a service run it too (pull policy "$policy", $image)', async ({ operation, policy, clean }) => {
+    intervalDue = true;
+    arrange(true, clean, policy);
+    expect((await run(operation)).outcome).toMatch(/^refused/);
+    expect(started).toEqual([]);
+  });
+
+  it('is refused in an update of one service that runs it', async () => {
+    arrange(true, false);
+    services = [{ name: 'web', image: WEB, policy: 'never', hook: X }, BESIDE];
+    node.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
+    expect((await run('update of web')).outcome).toMatch(/^refused/);
+    expect(started).toEqual([]);
+  });
+
+  it.each([true, false])('is refused by a dry run as by the deploy (a hook runs it too: %s)', async (withHook) => {
+    arrange(withHook, true);
+    expect(await deployAndDryRun()).toEqual({ outcome: expect.stringMatching(/^refused/), dry: false });
+  });
+
+  it.each(['deploy', 'stack update'] as const)('starts in a %s when the pull policy leaves the held image', async (operation) => {
+    for (const policy of ['never', 'missing', '']) {
+      arrange(false, true, policy);
+      if (operation === 'stack update') expect([policy, (await run(operation)).outcome]).toEqual([policy, 'started']);
+      arrange(true, true, policy);
+      expect([policy, (await run(operation)).outcome]).toEqual([policy, 'started']);
+    }
+  });
+
+  it.each([true, false])('starts in a stack update when failed scans are accepted (a hook runs it too: %s)', async (withHook) => {
+    arrange(withHook, true);
+    state.settings = { security_scan_failure: 'allow' };
+    expect((await run('stack update')).outcome).toBe('started');
+  });
+
+  // Nobody can answer for an automatic, scheduled or webhook update, so another setting decides there.
+  it.each([true, false].flatMap((withHook) => (['block', 'allow'] as const).map((setting) => ({ withHook, setting }))))(
+    'follows the setting for unattended updates when it is "$setting" (a hook runs it too: $withHook)', async ({ withHook, setting }) => {
+      arrange(withHook, true);
+      state.settings = { security_scan_failure: setting === 'block' ? 'allow' : 'block', security_candidate_unproven: setting };
+      describeProject();
+      const options = { bypass: false, actor: 'system:auto-update', imageSource: 'registry' as const, unattended: true };
+      const gate = await enforcePolicyPreDeploy('web', 1, options);
+      expect(gate.ok).toBe(setting === 'allow' || withHook);
+      if (!gate.ok) return;
+      const later = verifyPulledCandidates('web', 1, gate.evaluatedCandidates, options);
+      await (setting === 'allow' ? expect(later).resolves.toBeUndefined() : expect(later).rejects.toBeInstanceOf(PulledCandidateBlockedError));
+    },
+  );
+});
+
 // Only the job asks the registry for the image: the hook pulls it by its own rules, or a build replaces it.
 it.each([
   { operation: 'deploy' as const, by: 'a hook', policy: 'missing' }, { operation: 'stack update' as const, by: 'a build', policy: 'daily' },

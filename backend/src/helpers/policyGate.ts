@@ -328,7 +328,8 @@ export class PulledCandidateBlockedError extends Error {
  * the gate decided on exactly that image.
  *
  * A job is another one: `up` pulls for it after this check. The image it then
- * starts, held or still in the registry, is evaluated here too.
+ * starts, held or still in the registry, is evaluated here too. A pull the
+ * registry does not answer for counts as a failed scan.
  */
 export async function verifyPulledCandidates(
   stackName: string,
@@ -357,7 +358,7 @@ export async function verifyPulledCandidates(
         if (starts.held) variants.push(null);
         const decided = hook.decided.some(({ platform, digests }) =>
           platform === starts.pulled?.platform && digests.some((digest) => starts.pulled?.digests.includes(digest)));
-        if (starts.pulled && !decided) pulledForJobs.push({ ref, platform: hook.jobs[index].platform });
+        if (starts.unanswered || (starts.pulled && !decided)) pulledForJobs.push({ ref, platform: hook.jobs[index].platform });
       }
       const undecided = [...new Set(variants)].filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
         decided.platform === variantOf(variant) && holds(decided.digests)));

@@ -624,6 +624,8 @@ export interface JobImage {
     held: boolean;
     /** The image `up` pulls for the job: the platform it asks for, and the digests that name it when a registry told them. */
     pulled: { platform: string | null; digests: string[] } | null;
+    /** `up` pulls for the job, and the registry did not tell what: the held image alone is no evidence for that pull. */
+    unanswered?: boolean;
 }
 
 /**
@@ -649,9 +651,9 @@ async function jobImage(nodeId: number, job: ProjectJob, held: HeldImage | null)
     // A platform Sencho cannot read counts as pulled, which the evaluation then refuses.
     if (!asked.ok) return { held: false, pulled: { platform: null, digests: [] } };
     const next = await resolveCandidateImage(nodeId, job.image, asked.platform);
-    // Without an answer from the registry, the held image is the only evidence there is.
+    // Without an answer from the registry, the held image is the only one there is to evaluate.
     if (held && next.kind === 'unresolved') {
-        return { held: held.platform === askedKey || (held.severalVariants && held.platform === ownKey), pulled: null };
+        return { held: held.platform === askedKey || (held.severalVariants && held.platform === ownKey), pulled: null, unanswered: true };
     }
     const digests = next.kind === 'candidate' ? [next.indexDigest, next.platformDigest] : job.image.split('@').slice(1);
     const pulled = { platform: askedKey, digests };
@@ -672,7 +674,7 @@ export async function jobImages(nodeId: number, jobs: readonly ProjectJob[], hel
     if (!alone.some((starts) => starts.pulled && !starts.held)) {
         // The variant of the node is the one Docker picks once a job adds it.
         return alone.some((starts) => starts.pulled?.platform === ownKey)
-            ? alone.map((starts) => (starts.pulled?.platform === ownKey ? starts : { held: false, pulled: null }))
+            ? alone.map((starts) => (starts.pulled?.platform === ownKey ? starts : { ...starts, held: false, pulled: null }))
             : alone;
     }
     // After such a pull a job pulls too when its own platform is missing, or when
@@ -681,7 +683,8 @@ export async function jobImages(nodeId: number, jobs: readonly ProjectJob[], hel
         || (held?.severalVariants === false && !['', 'missing', 'if_not_present'].includes(normalizedPullPolicy(job.pullPolicy)));
     const after = await Promise.all(jobs.map((job, index) => (!alone[index].pulled && pullsToo(job) ? jobImage(nodeId, job, null) : alone[index])));
     const picksOwn = held?.severalVariants === true && after.some(({ pulled }) => pulled?.platform === ownKey);
-    return after.map(({ pulled }) => ({ held: false, pulled: picksOwn && pulled?.platform !== ownKey ? null : pulled }));
+    return after.map(({ pulled }, index) => (
+        { held: false, pulled: picksOwn && pulled?.platform !== ownKey ? null : pulled, unanswered: alone[index].unanswered }));
 }
 
 /**
@@ -1379,12 +1382,15 @@ async function planCandidates(
             // The job can pull again what a service runs from the node.
             const again = starts.pulled !== null && judged('installed', key)
                 && [held?.id, ...held?.digests ?? []].some((digest) => digest && starts.pulled?.digests.includes(digest));
-            if (starts.pulled && !again && !judged('candidate', key)) {
+            // An update pulls an image only jobs run for them alone, and a dry run has no
+            // later check, so an answer the registry does not give counts here already.
+            const unanswered = starts.unanswered && (preview || (undecided && registryMode));
+            if ((starts.pulled || unanswered) && !again && !judged('candidate', key)) {
                 const effective = effectiveServicePlatform(job.platform, nodePlatform);
                 const entry = effective.ok ? await resolveEntry(ref, [], effective.platform) : invalidPlatformEntry(ref, effective.reason);
                 const platform = effective.ok && effective.platform ? { platform: platformKey(effective.platform) } : {};
                 if (entry.kind === 'candidate') entries.push({ ...entry, ...platform, forJob: true });
-                else if (entry.kind === 'installed' || undecided || !effective.ok) entries.push({ ...entry, ...platform });
+                else if (entry.kind === 'installed' || undecided || unanswered || !effective.ok) entries.push({ ...entry, ...platform });
             }
             const replaced = preview && (builds || entries.some((entry) => entry.kind === 'candidate'));
             if (starts.held && !replaced && !judged('installed', held?.platform ?? null)) entries.push({ kind: 'installed', why: 'not_pulled' });
