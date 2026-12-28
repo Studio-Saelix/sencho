@@ -23,6 +23,8 @@ const state = vi.hoisted(() => ({
   cutShort: false,
   /** The architecture the export holds, when it is not the one asked for. */
   exportedArchitecture: null as string | null,
+  /** The layers the scanner reports for the export. */
+  exportedLayers: ['sha256:held'] as string[] | undefined,
 }));
 
 vi.mock('child_process', () => {
@@ -39,7 +41,7 @@ vi.mock('child_process', () => {
       const architecture = input >= 0 ? readFileSync(args[input + 1], 'utf8') : state.image.Architecture;
       return {
         stdout: JSON.stringify({
-          Metadata: { ImageConfig: { os: 'linux', architecture } },
+          Metadata: { ImageConfig: { os: 'linux', architecture }, DiffIDs: state.exportedLayers },
           Results: [{ Target: 'web', Class: 'os-pkgs', Vulnerabilities: [
             { VulnerabilityID: `CVE-${architecture}`, PkgName: 'a', InstalledVersion: '1', Severity: 'CRITICAL' },
           ] }],
@@ -94,8 +96,8 @@ beforeEach(() => {
   service = new TrivyService();
   Object.assign(service as unknown as Record<string, unknown>, { binaryPath: '/fake/trivy', version: '0.77.0', source: 'managed' });
   Object.assign(state, {
-    image: { Id: DIGEST, RepoDigests: [`registry.example.com/web@${DIGEST}`], Os: 'linux', Architecture: '386', Descriptor: { mediaType: INDEX, digest: DIGEST } },
-    scanned: [], dialed: [], exportError: null, cutShort: false, exportedArchitecture: null,
+    image: { Id: DIGEST, RepoDigests: [`registry.example.com/web@${DIGEST}`], Os: 'linux', Architecture: '386', Descriptor: { mediaType: INDEX, digest: DIGEST }, RootFS: { Layers: ['sha256:held'] } },
+    scanned: [], dialed: [], exportError: null, cutShort: false, exportedArchitecture: null, exportedLayers: ['sha256:held'],
   });
 });
 
@@ -145,6 +147,23 @@ describe('a scan of the only variant a node holds, for another platform', () => 
   it.each([{ platform: 'linux/386' }, {}])('refuses an export that holds another variant (%o)', async (options) => {
     state.exportedArchitecture = 'amd64';
     await expect(service.scanImage(REF, 1, options)).rejects.toThrow(/Trivy scanned linux\/amd64/);
+  });
+});
+
+describe('a node that holds two variants whose image does not say which one it is', () => {
+  it.each([{ platform: 'linux/arm' }, {}])('fails when the export is not the variant Docker starts (%o)', async (options) => {
+    Object.assign(state.image, { Architecture: 'arm', RootFS: { Layers: ['sha256:v6'] } });
+    state.exportedLayers = ['sha256:v7'];
+    await expect(service.scanImage(REF, 1, options)).rejects.toThrow(/not the variant/);
+  });
+
+  it.each([
+    ['the scanner', () => { state.exportedLayers = undefined; }],
+    ['Docker', () => { state.image.RootFS = undefined; }],
+    ['either of them', () => { state.exportedLayers = undefined; state.image.RootFS = undefined; }],
+  ])('fails when the layers are not reported by %s', async (_name, omit) => {
+    omit();
+    await expect(service.scanImage(REF, 1)).rejects.toThrow(/not the variant/);
   });
 });
 

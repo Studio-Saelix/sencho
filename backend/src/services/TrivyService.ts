@@ -29,7 +29,7 @@ import {
     imagePlatformLabel,
     platformCacheKey,
 } from './gitops/platformNames';
-import { exportHeldVariant } from './heldVariantExport';
+import { exportHeldVariant, readsStartedVariant, type HeldVariantExport } from './heldVariantExport';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
 
 const execFileAsync = promisify(execFile);
@@ -206,6 +206,8 @@ interface TrivyRawOutput {
             architecture?: unknown;
             variant?: unknown;
         };
+        /** The layers of the image Trivy analysed. */
+        DiffIDs?: string[];
     };
     Results?: TrivyRawResult[];
 }
@@ -460,6 +462,8 @@ export function parseTrivyOutput(raw: string): {
      * "reported something else".
      */
     imagePlatform: string | null;
+    /** The layers of the analysed image, empty when the report names none. */
+    layers: string[];
 } {
     let parsed: TrivyRawOutput;
     try {
@@ -548,7 +552,7 @@ export function parseTrivyOutput(raw: string): {
     });
     const packagesRead = osInfo !== null
         || (parsed.Results ?? []).some((r) => r.Class === 'os-pkgs' || r.Class === 'lang-pkgs');
-    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform };
+    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform, layers: parsed.Metadata?.DiffIDs ?? [] };
 }
 
 /**
@@ -1189,7 +1193,7 @@ class TrivyService {
                 }
             }
             const { env, cleanup } = await this.buildEnv();
-            let archive: string | null = null;
+            let archive: HeldVariantExport | null = null;
             try {
                 archive = options.scanRef || scanFromRegistry || !digest || !cachePlatform
                     ? null
@@ -1212,7 +1216,7 @@ class TrivyService {
                     ...(scanFromRegistry && requestedPlatform
                         ? ['--image-src', 'remote', '--platform', requestedPlatform]
                         : []),
-                    ...(archive ? ['--input', archive] : [scanTarget]),
+                    ...(archive ? ['--input', archive.file] : [scanTarget]),
                 ];
                 const execStart = Date.now();
                 const { stdout } = await execFileAsync(binary, args, {
@@ -1223,7 +1227,10 @@ class TrivyService {
                 diag(
                     `scanImage: trivy exited after ${Date.now() - execStart}ms, output=${stdout.length} bytes`,
                 );
-                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform } = parseTrivyOutput(stdout);
+                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform, layers } = parseTrivyOutput(stdout);
+                if (archive && !readsStartedVariant(archive, layers)) {
+                    throw new Error(`The export of ${imageRef} is not the variant Docker starts, or that could not be confirmed`);
+                }
                 // The row, its cache key and its evidence will carry the
                 // requested platform. Refuse to write findings that describe
                 // another child: a missing report is "cannot prove", not a
@@ -1300,7 +1307,7 @@ class TrivyService {
                 };
             } finally {
                 cleanup();
-                if (archive) await fs.promises.rm(path.dirname(archive), { recursive: true, force: true });
+                if (archive) await fs.promises.rm(path.dirname(archive.file), { recursive: true, force: true });
             }
         } finally {
             this.scanningImages.delete(key);

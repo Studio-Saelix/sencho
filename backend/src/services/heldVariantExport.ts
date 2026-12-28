@@ -3,10 +3,26 @@ import os from 'os';
 import path from 'path';
 import type { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
+import { isDeepStrictEqual } from 'util';
 import { coversSeveralPlatforms, type LocalImage } from './candidateImage';
 import DockerController from './DockerController';
 import { platformLabelOf, readNodePlatform } from './gitops/effectiveArtifactContext';
 import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
+
+/** An export of an image, and the layers Docker reports for the variant it starts. */
+export interface HeldVariantExport {
+  file: string;
+  layers: string[];
+}
+
+/**
+ * Whether a scan read the variant Docker starts. Docker picks one by the platform
+ * in the index of the image, which can say more than the image itself. A list
+ * that is missing or empty proves nothing.
+ */
+export function readsStartedVariant(exported: HeldVariantExport, readLayers: string[]): boolean {
+  return exported.layers.length > 0 && isDeepStrictEqual(exported.layers, readLayers);
+}
 
 /**
  * Write the variant a node holds of `ref` to an archive when a scan cannot read
@@ -21,11 +37,11 @@ import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
  */
 export async function exportHeldVariant(
   nodeId: number, ref: string, digest: string, platform: string, tempPrefix: string, signal: AbortSignal,
-): Promise<string | null> {
+): Promise<HeldVariantExport | null> {
   const nodePlatform = platformLabelOf(await readNodePlatform(nodeId));
   if (!nodePlatform || platformCacheKey(nodePlatform) === platform) return null;
   const docker = DockerController.getInstance(nodeId).getDocker();
-  const image = await docker.getImage(ref).inspect() as LocalImage;
+  const image = await docker.getImage(ref).inspect() as LocalImage & { RootFS?: { Layers?: string[] } };
   // The ID of an image with several variants is the digest that names them all.
   if (!coversSeveralPlatforms(image) || image.Id !== digest || imagePlatformLabel(image) !== platform) return null;
 
@@ -44,9 +60,9 @@ export async function exportHeldVariant(
         statusCodes: { 200: true, 400: 'bad parameter', 404: 'no such image', 500: 'server error' },
       }, (error, data) => (error ? reject(error) : resolve(data as Readable)));
     });
-    const archive = path.join(directory, 'image.tar');
-    await pipeline(content, fs.createWriteStream(archive, { mode: 0o600 }), { signal });
-    return archive;
+    const file = path.join(directory, 'image.tar');
+    await pipeline(content, fs.createWriteStream(file, { mode: 0o600 }), { signal });
+    return { file, layers: image.RootFS?.Layers ?? [] };
   } catch (error) {
     await fs.promises.rm(directory, { recursive: true, force: true });
     throw error;
