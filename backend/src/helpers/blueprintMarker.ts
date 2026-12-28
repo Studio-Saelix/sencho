@@ -49,6 +49,15 @@ export function buildBlueprintMarker(input: {
   return marker;
 }
 
+/**
+ * Whether the content this marker was written for is from Git. An Inline
+ * Blueprint names a generation too, so `generationId` does not tell. A drift
+ * repair sent by an older control instance names the rollout and no application.
+ */
+export function isMarkerFromGit(marker: BlueprintMarker): boolean {
+  return marker.applicationId !== undefined || marker.rolloutGenerationId !== undefined;
+}
+
 export function parseBlueprintMarker(content: string): BlueprintMarker | null {
   try {
     const parsed: unknown = JSON.parse(content);

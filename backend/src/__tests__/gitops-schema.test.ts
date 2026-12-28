@@ -49,6 +49,7 @@ describe('gitops schema', () => {
     expect(recoveryCols.has('gitops_generation_id')).toBe(true);
     expect(recoveryCols.has('gitops_artifact_set_id')).toBe(true);
     expect(recoveryCols.has('gitops_source_acceptance_ref')).toBe(true);
+    expect(recoveryCols.has('from_git')).toBe(true);
     expect(recoveryCols.has('desired_target_generation_id')).toBe(false);
     const appCols = new Set(
       (db.pragma('table_info(gitops_applications)') as Array<{ name: string }>).map((c) => c.name),
