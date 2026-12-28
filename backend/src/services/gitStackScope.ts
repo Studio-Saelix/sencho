@@ -227,16 +227,17 @@ export class GitStackScope {
   /**
    * A recovery point names the generation its stack ran, also on a node where
    * another instance placed the stack. An Inline Blueprint has generations too,
-   * and one that was detached from Git can still name one from before.
+   * and one that was detached from Git can still name one from before. A point that
+   * names none can still hold a project from Git.
    */
   private readRecoveryPoints(): void {
-    const rows = this.db.prepare(`SELECT DISTINCT p.node_id, p.stack_name, p.gitops_generation_id AS generation
+    const rows = this.db.prepare(`SELECT DISTINCT p.node_id, p.stack_name, p.gitops_generation_id AS generation, p.from_git
       FROM stack_update_recovery_generations p
       LEFT JOIN gitops_generations g ON g.id = p.gitops_generation_id
       LEFT JOIN gitops_applications a ON a.id = g.application_id
-      WHERE p.gitops_generation_id IS NOT NULL AND a.target_mode IS NOT 'inline_blueprint'`)
-      .all() as Array<{ node_id: number; stack_name: string; generation: string }>;
-    for (const row of rows) if (isGitGeneration(this.db, row.generation)) this.add(row.node_id, row.stack_name);
+      WHERE p.from_git = 1 OR (p.gitops_generation_id IS NOT NULL AND a.target_mode IS NOT 'inline_blueprint')`)
+      .all() as Array<{ node_id: number; stack_name: string; generation: string | null; from_git: number | null }>;
+    for (const row of rows) if (row.from_git === 1 || isGitGeneration(this.db, row.generation)) this.add(row.node_id, row.stack_name);
   }
 
   /**

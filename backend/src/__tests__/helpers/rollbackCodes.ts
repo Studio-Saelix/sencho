@@ -13,7 +13,7 @@ export const QUOTED_ROLLBACK_CODES: Record<string, string> = {
   HELD_IMAGE_MISSING: 'an image held for the rollback is missing',
   RECOVERY_PROBE_FAILED: 'the restored containers did not pass the check after the start',
   NO_RECOVERY_POINT: 'the node holds no rollback point for this stack',
-  RECOVERY_POINT_MISMATCH: 'the rollback point on the node is for another version',
+  RECOVERY_POINT_MISMATCH: 'the rollback point on the node is not proven to hold the version to go back to',
   RESTORE_NOT_SENT: 'Sencho could not send the request to the node',
   STACK_NOT_FOUND: 'the stack is not on the node',
   STACK_BUSY: 'another operation was running on the stack',
