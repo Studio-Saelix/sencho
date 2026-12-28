@@ -19,9 +19,9 @@ import {
   DatabaseService,
   type StackUpdateRecoveryGenerationRow,
 } from './DatabaseService';
-import DockerController from './DockerController';
+import DockerController, { type ProjectMember } from './DockerController';
 import { FileSystemService } from './FileSystemService';
-import { buildEffectiveServiceModel } from './effectiveServiceModel';
+import { buildEffectiveServiceModel, readServiceNamesOfAllProfiles } from './effectiveServiceModel';
 import {
   classifyReferenceKind,
   resolveComposeProjectContext,
@@ -31,14 +31,18 @@ import {
   collectRollbackTags,
   parseServicesJson,
   parseServicesJsonStrict,
+  recordedNoContainers,
+  recordedNothingRunning,
+  recordedServicesNotInFiles,
   scrapeRollbackTagsLenient,
+  stopThenRollBack,
   UNSETTLED_STATES,
   unsettledServicesOf,
   type StackRecoveryReplicaCapture,
   type StackRecoveryServiceCapture,
 } from './recoveryServicesJson';
 import { ComposeProjectClaimError, getComposeCommandTimeoutMs } from './ComposeService';
-import type { ComposeMutationResult } from './ComposeService';
+import type { ComposeMutationResult, ComposeService } from './ComposeService';
 import { HealthGateService } from './HealthGateService';
 import type { HealthRunReservation } from './gitops/transitions';
 import { assessGenerationEligibility } from './rollbackEligibility';
@@ -54,6 +58,7 @@ import {
 } from './gitops/recoveryCapture';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
+import type { OverlayBinding } from './gitops/sops/types';
 import type { GitSourceManifestState } from '../types/gitProjectManifest';
 import type {
   RollbackGenerationManifest,
@@ -64,6 +69,28 @@ import type {
   RollbackRestoreTransactionMeta,
 } from '../types/rollbackGeneration';
 import { getBackupBaseDir, RollbackGenerationStore } from './RollbackGenerationStore';
+import { normalizeComposeProjectName } from './composeIdentity';
+import { ReplacedProject, STOP_ANYWHERE } from './recoveryReplacedProject';
+import {
+  earlierProjectOf,
+  earlierVersionLeft,
+  earlierVersionLeftRunning,
+  earlierVersionRefusal,
+  findEarlierVersion,
+  projectFingerprint,
+  recordDeployedProject,
+  removeRenamedVersion,
+  removeSetAside,
+  restoredProjectOf,
+  projectsAtCapture,
+  runningUnderAnotherName,
+  showsHiddenProject,
+  usesOtherVolume,
+  VOLUMES_OF_EARLIER_NAME,
+  type EarlierVersionLeft,
+} from './recoveryEarlierProject';
+import { PREVIOUS_VERSION_RUNS } from '../helpers/rollbackNote';
+import { isSetAside } from '../helpers/setAsideContainer';
 import {
   containersOrNone, hasOnlyContainers, heldBy, isComposeOneOff, listStackContainers, provenVersion, readStackVersion,
   writeStackVersion, type HeldPoint, type StackContainer, type StackVersion, type VersionFile,
@@ -74,7 +101,7 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
-import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
+import { isGitProject, leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { isGitGeneration } from './gitops/generationSource';
 import { namesMissingImage } from './updateGuard/failureClassifier';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
@@ -92,6 +119,68 @@ const STAGING_MAX_AGE_MS = 60 * 60 * 1000;
 
 function looksLikeGenerationUuid(value: string): boolean {
   return GENERATION_UUID_RE.test(value);
+}
+
+// A stored note repeats these refusals only in the shapes `helpers/rollbackNote` lists.
+export const NOTHING_TO_ROLL_BACK_TO =
+  'There is nothing to roll back to: this recovery point recorded no running containers. '
+  + 'Nothing was changed; the next deploy or update of the running stack records a new recovery point.';
+
+/** Refuses a rollback that would only stop what runs. `outOfReach` are the ids of the containers Stop does not find. */
+const nothingRanRefusal = (outOfReach: readonly string[]): Error => Object.assign(new Error(
+  'No service was running when this recovery point was taken, so a rollback would stop what runs now and start nothing. '
+  + `Nothing was changed. ${stopThenRollBack(outOfReach)}`,
+), { code: 'ROLLBACK_PROHIBITED' });
+
+/** For a refusal after the files were restored, when they could not be put back: a point from before the content store cannot. */
+const FILES_LEFT_IN_PLACE = 'No container was changed, but the files of the recovery point are in place now';
+
+const NO_PREVIOUS_VERSION =
+  'There was no previous version to bring back: the stack had no running containers before this run. '
+  + 'Its containers were removed.';
+
+/** For a stack that has containers under another project name. `removed` when none of them is this run's. */
+function noneUnderThisName(others: readonly ProjectMember[], removed: boolean): string {
+  return [
+    'There was no previous version to bring back: the stack had no running containers under this project name before this run.',
+    removed ? 'The containers of this run were removed.' : '',
+    'Containers from this stack\'s folder still run under another project name, and Sencho left them alone '
+      + `(container ids: ${others.map((member) => member.id.slice(0, 12)).join(', ')}).`,
+  ].filter(Boolean).join(' ');
+}
+
+export const PROJECT_NOT_RECORDED =
+  'This recovery point does not say which Compose project it was taken from, and its files select a project name that differs from the stack name, so Sencho cannot tell whether it holds the previous version. '
+  + 'Nothing was changed; the next deploy or update records a new recovery point.';
+
+function namedServices(services: readonly string[]): string {
+  return `${services.length === 1 ? 'the service' : 'the services'} ${services.map((name) => `"${name}"`).join(', ')}`;
+}
+
+/** `services` is empty when their names must not be shown. */
+export function servicesNotInFilesRefusal(services: readonly string[]): string {
+  return 'This recovery point cannot bring back the previous version: its files do not define '
+    + (services.length === 0
+      ? 'a service that was running when it was taken. '
+      : `${namedServices(services)}, which ran when it was taken. `)
+    // A tag that an update moved names the version that failed, and deploying
+    // that again removes the containers that still run.
+    + 'The rollback changed nothing. To go back, put the earlier Compose files back with an image version that worked '
+    + '(the same tag may name a newer image now), and deploy.';
+}
+
+/** After a restore that left services out. `services` is empty when their names must not be shown. */
+export function servicesNotRestored(services: readonly string[]): string {
+  const it = services.length === 1 ? 'it' : 'them';
+  return `The previous version is back without ${services.length === 0 ? 'one or more services' : namedServices(services)}`
+    + `${services.length === 0 ? ' that' : ', which'} ran before: its files do not define ${it}. `
+    + `To run ${it} again, add ${it} to the Compose files and deploy.`;
+}
+
+/** A failure's message, followed by what happened to the containers it had set aside. */
+function withRuntimeNote(message: string, note: string | null): string {
+  if (!note) return message;
+  return message ? `${message.replace(/\.$/, '')}. ${note}` : note;
 }
 
 /**
@@ -362,8 +451,25 @@ function opaqueRollbackTag(generationId: string, serviceName: string): string {
  * branch on completion.
  */
 export type CompensationOutcome =
-  | { rolledBack: true }
-  | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation' };
+  /** `notRestored` says what the previous version had and lacks now (services its files do not define, or its volumes), and what still runs beside it. */
+  | { rolledBack: true; notRestored?: string }
+  /** `runtimeNote` is the part of `reason` about the containers: what the undo did or could not do, and what still runs. */
+  | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string; runtimeNote?: string };
+
+/**
+ * What asks for a restore, which decides what it may leave undone.
+ *
+ * - `manual`: an operator's rollback. The running version is not known to be
+ *   broken, so it is refused when a service looks renamed, or when nothing ran.
+ * - `rollout`: a rollout's rollback to the version before it. Refused when it
+ *   would start nothing.
+ * - `failed_run`: a deploy or update that failed. As a rollout, but a stack that
+ *   ran nothing before is settled back to that.
+ *
+ * When the previous version still runs under an earlier project name, a manual
+ * rollback is refused, and the other two only remove the new version.
+ */
+export type RestoreCause = 'manual' | 'rollout' | 'failed_run';
 
 /**
  * The compose-up a compensation drives, passed through by the caller so the
@@ -375,8 +481,9 @@ export type CompensationOutcome =
 export type CompensationComposeUp = (
   overridePath: string,
   invocation: RollbackInvocationRecord | null,
-  overlay: { overlayDir: string; overlayBinding: import('./gitops/sops/types').OverlayBinding } | undefined,
-  confirmHeldImages: () => Promise<void>,
+  overlay: { overlayDir: string; overlayBinding: OverlayBinding } | undefined,
+  /** Hand this to `composeUpWithRecoveryOverride`: it runs once every guard has passed, and can still refuse. */
+  beforeUp: (project: string) => Promise<void>,
 ) => Promise<ComposeMutationResult | void>;
 
 export class StackUpdateRecoveryService {
@@ -894,6 +1001,9 @@ export class StackUpdateRecoveryService {
     if (!model.renderable) {
       throw new Error(model.error || 'Effective Compose model failed to render');
     }
+    // Only for reading encrypted files: which version the point holds is decided below.
+    const liveGenerationId = (input.gitopsBinding ?? this.bindingFromGitOpsRows(stackName, nodeId)).gitops_generation_id;
+    const project = await this.capturedProject(nodeId, stackName, liveGenerationId, model.projectName);
     const docker = DockerController.getInstance(nodeId).getDocker();
     const services: StackRecoveryServiceCapture[] = [];
     // While a Compose run has not finished, a service that is down may be down
@@ -904,18 +1014,36 @@ export class StackUpdateRecoveryService {
     let overridePath: string | null = null;
 
     try {
+      const inProject = (await docker.listContainers({
+        all: true,
+        filters: { label: [`com.docker.compose.project=${project}`] },
+      })).filter((info) => !isSetAside({ name: info.Names?.[0] ?? '', live: info.State !== 'exited' && info.State !== 'created' }));
+      // Nothing runs under the name the files select: a stack whose name was
+      // just changed still runs the previous one. A capture that cannot look for
+      // it fails, because it would record that nothing was running.
+      const own = inProject.length > 0
+        ? await this.ownContainers(nodeId, stackName)
+        : await this.listOwnContainers(nodeId, stackName);
+      const earlier = inProject.length > 0 || own === null ? null : await findEarlierVersion(nodeId, stackName, own);
+      const recorded = earlier
+        ? (await docker.listContainers({ all: true })).filter((info) => earlier.ids.has(info.Id))
+        : inProject;
+      const volumeNames = earlier
+        ? await this.withCurrentFiles(
+          nodeId, stackName, liveGenerationId ?? null,
+          (compose, overlayDir) => compose.readVolumeNames(stackName, overlayDir),
+        )
+        : null;
+      let ownVolumes = false;
+      // A stack from Git can take its project name from an encrypted value.
+      const shownProjects = await isGitProject(stackName, nodeId)
+        ? new Set([stackName, model.projectName ?? stackName].map(normalizeComposeProjectName))
+        : null;
+
       for (const spec of model.services) {
         const declaredImageRef = spec.declaredImage;
         const referenceKind = classifyReferenceKind(declaredImageRef);
-        const listed = await docker.listContainers({
-          all: true,
-          filters: {
-            label: [
-              `com.docker.compose.project=${stackName}`,
-              `com.docker.compose.service=${spec.name}`,
-            ],
-          },
-        });
+        const listed = recorded.filter((info) => info.Labels?.['com.docker.compose.service'] === spec.name);
 
         const replicas: StackRecoveryReplicaCapture[] = [];
         const statesBySlot = new Map<string, Set<string>>();
@@ -948,11 +1076,19 @@ export class StackUpdateRecoveryService {
                 repoDigest = null;
               }
             }
+            if (earlier && state === 'running') {
+              ownVolumes ||= usesOtherVolume(inspect.Mounts, volumeNames);
+            }
+            const storable = (name: string | null): string | null => (
+              shownProjects && showsHiddenProject(name, labels['com.docker.compose.project'], shownProjects) ? null : name
+            );
+            // Builds of the same content share one image, which keeps the name it had under an earlier project.
+            const madeByCompose = shownProjects && spec.hasBuild && !repoDigest?.includes('/');
             replicas.push({
               containerId: info.Id,
               imageId,
-              repoDigest,
-              imageRef: inspect.Config?.Image || null,
+              repoDigest: madeByCompose ? null : storable(repoDigest),
+              imageRef: storable(inspect.Config?.Image || null),
               state,
               rollbackTag: null,
             });
@@ -964,7 +1100,7 @@ export class StackUpdateRecoveryService {
           }
         }
 
-        const unsettled = runOpen && replicas.length === 0
+        const unsettled = runOpen && replicas.length === 0 && spec.expectedReplicas !== 0
           || [...statesBySlot.values()].some((states) => !states.has('running')
             && (runOpen || [...states].some((state) => UNSETTLED_STATES.has(state))));
 
@@ -976,6 +1112,7 @@ export class StackUpdateRecoveryService {
           declaredImageRef,
           referenceKind,
           replicas,
+          ...(spec.expectedReplicas === 0 ? { zeroReplicas: true as const } : {}),
           ...(unsettled ? { unsettled: true as const } : {}),
         });
       }
@@ -1009,6 +1146,10 @@ export class StackUpdateRecoveryService {
         };
       });
       await RollbackGenerationStore.attachImages(nodeId, stackName, generationId, images);
+
+      const notInFiles = await this.runningServicesNotInFiles(
+        nodeId, stackName, recorded, new Set(model.services.map((spec) => spec.name)),
+      );
 
       const taggedIds = new Set<string>();
       for (const svc of services) {
@@ -1046,7 +1187,7 @@ export class StackUpdateRecoveryService {
         content_path: generationId,
         operation_kind: operationKind,
         override_path: overridePath,
-        services_json: JSON.stringify(services),
+        services_json: JSON.stringify([...services, ...notInFiles]),
         health_gate_id: null,
         gate_retain_until: null,
         artifact_expires_at: null,
@@ -1059,6 +1200,14 @@ export class StackUpdateRecoveryService {
         released_by: null,
         ...binding,
         from_git: fromGit ? 1 : 0,
+        earlier_project: earlier
+          ? JSON.stringify({
+            fingerprint: earlier.fingerprint,
+            running: recorded.filter((info) => info.State === 'running').length,
+            ownVolumes,
+          })
+          : null,
+        projects_at_capture: own && projectsAtCapture(stackName, own),
       };
       DatabaseService.getInstance().insertStackUpdateRecoveryGeneration(row);
       return row;
@@ -1081,6 +1230,175 @@ export class StackUpdateRecoveryService {
       }
       throw error;
     }
+  }
+
+  /**
+   * The Compose project the current files select, read through a decrypt
+   * overlay when the stack has encrypted inputs. Null when it cannot be read.
+   * Can be a decrypted value: only for matching containers.
+   */
+  private async currentProject(
+    nodeId: number,
+    stackName: string,
+    gitopsGenerationId: string | null,
+  ): Promise<string | null> {
+    return this.withCurrentFiles(
+      nodeId, stackName, gitopsGenerationId,
+      (compose, overlayDir) => compose.readSelectedProject(stackName, overlayDir),
+    );
+  }
+
+  /**
+   * The running containers that a rollback to `row`, at which nothing ran, would
+   * stop without starting anything: those under the project the current files
+   * select, or the point's own. Files that cannot be read count every running one
+   * of the stack. `outOfReach` picks the ids Stop does not find, as of this call.
+   */
+  public async stopsForNothing(row: StackUpdateRecoveryGenerationRow): Promise<{
+    running: ProjectMember[];
+    outOfReach: (members: readonly ProjectMember[]) => string[];
+  }> {
+    const { node_id: nodeId, stack_name: stackName } = row;
+    const project = await this.currentProject(
+      nodeId, stackName, this.bindingFromGitOpsRows(stackName, nodeId).gitops_generation_id ?? null,
+    );
+    const restored = restoredProjectOf(row);
+    const live = (await this.listOwnContainers(nodeId, stackName)).filter((member) => member.live);
+    const found = live.length > 0 ? await this.foundByStop(nodeId, stackName) : new Set<string>();
+    return {
+      running: live.filter((member) => project === null || member.project === project
+        || projectFingerprint(stackName, member.project) === restored),
+      outOfReach: (members) => members.map(({ id }) => id).filter((id) => !found.has(id.slice(0, 12))),
+    };
+  }
+
+  /** The short ids of what Stop acts on. */
+  private async foundByStop(nodeId: number, stackName: string): Promise<Set<string>> {
+    try {
+      const found = await DockerController.getInstance(nodeId).getContainersByStack(stackName);
+      return new Set(found.map(({ Id }) => String(Id).slice(0, 12)));
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not check which containers of %s Stop finds: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return new Set();
+    }
+  }
+
+  /** Read something from the current files, decrypted when the stack has encrypted inputs. Null when that fails. */
+  private async withCurrentFiles<T>(
+    nodeId: number,
+    stackName: string,
+    gitopsGenerationId: string | null,
+    read: (compose: ComposeService, overlayDir?: string) => Promise<T | null>,
+  ): Promise<T | null> {
+    let binding: OverlayBinding | null = null;
+    try {
+      const { ComposeService } = await import('./ComposeService');
+      const compose = ComposeService.getInstance(nodeId);
+      const overlay = await this.prepareOverlay(nodeId, stackName, gitopsGenerationId);
+      if (!overlay) return await read(compose);
+      binding = overlay.binding;
+      return await read(compose, overlay.overlayDir);
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not read the current Compose files of %s: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return null;
+    } finally {
+      if (binding) await this.destroyOverlay(binding);
+    }
+  }
+
+  /** The stack's own containers under every project name, without those a rollback kept. */
+  private async listOwnContainers(nodeId: number, stackName: string): Promise<ProjectMember[]> {
+    return (await DockerController.getInstance(nodeId).listProjectMembers(stackName))
+      .filter((member) => member.own && !isSetAside(member));
+  }
+
+  /** `listOwnContainers`, or null when they could not be listed. */
+  private async ownContainers(nodeId: number, stackName: string): Promise<ProjectMember[] | null> {
+    try {
+      return await this.listOwnContainers(nodeId, stackName);
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not list the containers of %s under other project names: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return null;
+    }
+  }
+
+  /** The project whose containers a capture records; `modelProject` is the live files' own render. */
+  private async capturedProject(
+    nodeId: number,
+    stackName: string,
+    gitopsGenerationId: string | null | undefined,
+    modelProject: string | null | undefined,
+  ): Promise<string> {
+    // Only encrypted inputs can make the live files render another name.
+    const current = gitopsGenerationId
+      ? await this.currentProject(nodeId, stackName, gitopsGenerationId)
+      : null;
+    return current
+      ?? (normalizeComposeProjectName(modelProject ?? '') || normalizeComposeProjectName(stackName));
+  }
+
+  /**
+   * The running services that the captured files do not declare, such as the old
+   * name of a renamed service. The operation this capture protects removes their
+   * containers, and a rollback to these files cannot start them again.
+   */
+  private async runningServicesNotInFiles(
+    nodeId: number,
+    stackName: string,
+    containers: ReadonlyArray<{ State?: string; Labels?: Record<string, string> }>,
+    declared: ReadonlySet<string>,
+  ): Promise<StackRecoveryServiceCapture[]> {
+    const running = new Map<string, number>();
+    for (const { State, Labels: labels = {} } of containers) {
+      const service = labels['com.docker.compose.service'];
+      if (State !== 'running' || !service || declared.has(service) || isComposeOneOff(labels)) continue;
+      running.set(service, (running.get(service) ?? 0) + 1);
+    }
+    if (running.size === 0) return [];
+    // A service behind a profile that is off is declared too, and Compose leaves
+    // its containers alone.
+    for (const name of await readServiceNamesOfAllProfiles(nodeId, stackName)) running.delete(name);
+    return [...running].map(([serviceName, scale]) => ({
+      serviceName,
+      scale,
+      hasBuild: false,
+      declaredImageRef: null,
+      referenceKind: 'none',
+      replicas: [],
+      notInFiles: true,
+    }));
+  }
+
+  /** A decrypt overlay of the files on disk, or null when they have no encrypted input. */
+  private async prepareOverlay(
+    nodeId: number,
+    stackName: string,
+    gitopsGenerationId: string | null,
+  ): Promise<{ overlayDir: string; binding: OverlayBinding } | null> {
+    if (!gitopsGenerationId) return null;
+    const { prepareRecoveryComposeOverlay } = await import('./gitops/sops/prepareOverlay');
+    const prepared = await prepareRecoveryComposeOverlay({ stackName, nodeId, gitopsGenerationId });
+    if (prepared && 'error' in prepared) {
+      throw Object.assign(new Error(prepared.error), { code: prepared.failureClass });
+    }
+    return prepared;
+  }
+
+  private async destroyOverlay(binding: OverlayBinding): Promise<void> {
+    const { destroyGitOpsOverlay } = await import('./gitops/sops/prepareOverlay');
+    await destroyGitOpsOverlay(binding);
   }
 
   /**
@@ -1720,6 +2038,16 @@ export class StackUpdateRecoveryService {
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
+    cause: Exclude<RestoreCause, 'failed_run'> = 'manual',
+  ): Promise<CompensationOutcome> {
+    return this.compensate(generationId, composeUp, policyOptions, cause);
+  }
+
+  private async compensate(
+    generationId: string,
+    composeUp: CompensationComposeUp,
+    policyOptions: PolicyEnforcementOptions | undefined,
+    cause: RestoreCause,
   ): Promise<CompensationOutcome> {
     const row = this.get(generationId);
     // No row means there is nothing to restore here, so the failure moved
@@ -1750,7 +2078,7 @@ export class StackUpdateRecoveryService {
       // A restored Blueprint rollout has no Git source on this node, so the
       // generation says that the project is from Git.
       return await runAsGitProject(isPointFromGit(row), row.stack_name, () => (
-        this.compensateUnderFileLease(generationId, row, composeUp, policyOptions)
+        this.compensateUnderFileLease(generationId, row, composeUp, policyOptions, cause)
       ));
     } finally {
       lease.release();
@@ -1808,12 +2136,14 @@ export class StackUpdateRecoveryService {
     generationId: string,
     row: StackUpdateRecoveryGenerationRow,
     composeUp: CompensationComposeUp,
-    policyOptions?: PolicyEnforcementOptions,
+    policyOptions: PolicyEnforcementOptions | undefined,
+    cause: RestoreCause,
   ): Promise<CompensationOutcome> {
     const db = DatabaseService.getInstance();
     // A candidate only undoes the apply that captured it: whatever comes of
     // that, it does not become the current point.
     const isUndoOnly = row.status === 'candidate';
+    const wasRunOpen = db.isComposeRunOpen(row.node_id, row.stack_name);
     // Finish any leftover restore transaction for this generation before a new
     // restore can overwrite pre-restore/ with an already-restored tree.
     if (row.content_path) {
@@ -1844,7 +2174,13 @@ export class StackUpdateRecoveryService {
     const gitopsRecovery = this.beginGitOpsRecovery(row);
 
     let filesRestored = false;
+    let isUpNext = false;
+    let isCommitted = false;
+    let currentVersion: ReplacedProject | null = null;
     try {
+      const earlier = await earlierVersionLeft(row);
+      if (earlier) throw await this.leaveEarlierVersion(row, earlier, cause);
+
       // Eligibility (integrity + held images) before mutation. The security
       // posture is decided by the policy gate below, which carries the caller's
       // bypass and reports the decision.
@@ -1864,6 +2200,26 @@ export class StackUpdateRecoveryService {
           { code: 'ROLLBACK_PROHIBITED' },
         );
       }
+      const notInFiles = recordedServicesNotInFiles(row.services_json);
+      let notRestored: string | undefined;
+      if (notInFiles.names.length > 0) {
+        // A stack from Git can take a service name from a file outside its repository.
+        const shown = await isGitProject(row.stack_name, row.node_id) ? [] : notInFiles.names;
+        if (notInFiles.noneLeft || (cause === 'manual' && notInFiles.looksRenamed)) {
+          throw Object.assign(new Error(servicesNotInFilesRefusal(shown)), { code: 'ROLLBACK_PROHIBITED' });
+        }
+        notRestored = servicesNotRestored(shown);
+      }
+      if (earlierProjectOf(row)?.ownVolumes) {
+        notRestored = [notRestored, VOLUMES_OF_EARLIER_NAME].filter(Boolean).join(' ');
+      }
+      // A point that names a version is one to go back to, also when a restore or Take down had left no container of it.
+      const isNamedVersion = cause === 'rollout' && !!row.gitops_generation_id;
+      if (cause !== 'failed_run' && !isNamedVersion && recordedNoContainers(row.services_json)) {
+        throw Object.assign(new Error(NOTHING_TO_ROLL_BACK_TO), { code: 'ROLLBACK_PROHIBITED' });
+      }
+      const wouldStop = cause === 'manual' && recordedNothingRunning(row.services_json) ? await this.stopsForNothing(row) : null;
+      if (wouldStop && wouldStop.running.length > 0) throw nothingRanRefusal(wouldStop.outOfReach(wouldStop.running));
       const held = await resolveHeldImageTargets(row, servicesParsed.services);
       if (!held.ok) {
         throw Object.assign(new Error(held.error), { code: 'ROLLBACK_PROHIBITED' });
@@ -1887,6 +2243,19 @@ export class StackUpdateRecoveryService {
         );
       }
 
+      // Read while the current files are still in place.
+      const replaced = new ReplacedProject(
+        row.node_id,
+        row.stack_name,
+        await this.currentProject(
+          row.node_id,
+          row.stack_name,
+          this.bindingFromGitOpsRows(row.stack_name, row.node_id).gitops_generation_id ?? null,
+        ),
+        row.projects_at_capture,
+      );
+      currentVersion = replaced;
+
       const context = await resolveRestoreContext(row);
       const restoredManifest = await context.restoreFromContext(transactionMeta);
       filesRestored = true;
@@ -1896,21 +2265,28 @@ export class StackUpdateRecoveryService {
         throw new Error('Recovery generation has no override path');
       }
 
-      let recoveryOverlay: { overlayDir: string; binding: import('./gitops/sops/types').OverlayBinding } | null = null;
-      if (row.gitops_generation_id) {
-        const { prepareRecoveryComposeOverlay } = await import('./gitops/sops/prepareOverlay');
-        const overlayPrep = await prepareRecoveryComposeOverlay({
-          stackName: row.stack_name,
-          nodeId: row.node_id,
-          gitopsGenerationId: row.gitops_generation_id,
-        });
-        if (overlayPrep && 'error' in overlayPrep) {
-          throw Object.assign(new Error(overlayPrep.error), { code: overlayPrep.failureClass });
+      const recoveryOverlay = await this.prepareOverlay(row.node_id, row.stack_name, row.gitops_generation_id ?? null);
+
+      let restoredProject = normalizeComposeProjectName(row.stack_name);
+      const beforeUp = async (project: string): Promise<void> => {
+        // An older capture looked for containers under the stack name only.
+        if (!restoredManifest?.capturedSelectedProject && project !== normalizeComposeProjectName(row.stack_name)) {
+          throw Object.assign(new Error(PROJECT_NOT_RECORDED), { code: 'ROLLBACK_PROHIBITED' });
         }
-        if (overlayPrep && 'overlayDir' in overlayPrep) {
-          recoveryOverlay = { overlayDir: overlayPrep.overlayDir, binding: overlayPrep.binding };
+        const now = await checkHeldImages(row.node_id, servicesParsed.services, held.state);
+        if (!now.ok) throw Object.assign(new Error(now.error), { code: 'ROLLBACK_PROHIBITED' });
+        // The row does not always show the point's project, and a container can have started since.
+        if (wouldStop) {
+          const running = (await this.listOwnContainers(row.node_id, row.stack_name))
+            .filter((member) => member.live && member.project === project);
+          if (running.length > 0) throw nothingRanRefusal(wouldStop.outOfReach(running));
         }
-      }
+        restoredProject = project;
+        await replaced.stepAside(project);
+        await removeSetAside(row.node_id, row.stack_name, project);
+        recordDeployedProject(row.node_id, row.stack_name, project);
+        isUpNext = true;
+      };
 
       // Only a callback that reports a Compose mutation licenses the deployed
       // pointer. A restore driven some other way resolves the same, and binding
@@ -1921,21 +2297,16 @@ export class StackUpdateRecoveryService {
           row.override_path,
           restoredInvocation,
           recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
-          async () => {
-            const now = await checkHeldImages(row.node_id, servicesParsed.services, held.state);
-            if (!now.ok) throw Object.assign(new Error(now.error), { code: 'ROLLBACK_PROHIBITED' });
-          },
+          beforeUp,
         );
       } finally {
-        if (recoveryOverlay) {
-          const { destroyGitOpsOverlay } = await import('./gitops/sops/prepareOverlay');
-          await destroyGitOpsOverlay(recoveryOverlay.binding);
-        }
+        if (recoveryOverlay) await this.destroyOverlay(recoveryOverlay.binding);
       }
       const probeOk = await this.probeRecoveredStack(
         row.node_id,
         row.stack_name,
         row.services_json,
+        restoredProject,
       );
       if (!probeOk) {
         // Revert files via the existing catch path. Do not apply Git or commit
@@ -1943,6 +2314,7 @@ export class StackUpdateRecoveryService {
         // files while recovered containers stay running.
         throw Object.assign(new Error('Recovery health probe failed'), { code: 'RECOVERY_PROBE_FAILED' });
       }
+      await replaced.notePassedCheck();
 
       if (restoredManifest) {
         if (generationContentPath) {
@@ -1957,12 +2329,17 @@ export class StackUpdateRecoveryService {
         }
       }
       if (generationContentPath) {
-        await RollbackGenerationStore.commitRestoreTransaction(
-          row.node_id,
-          row.stack_name,
-          generationContentPath,
-        );
+        try {
+          await RollbackGenerationStore.commitRestoreTransaction(row.node_id, row.stack_name, generationContentPath);
+        } catch (error) {
+          isCommitted = !await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, generationContentPath);
+          throw error;
+        }
       }
+      isCommitted = true;
+      // A failed run's own version is not one to keep.
+      if (cause === 'failed_run') await replaced.remove();
+      else await replaced.setAside();
       await this.recordRestore(row, isUndoOnly);
       if (!isUndoOnly) {
         db.updateStackUpdateRecoveryGeneration(generationId, {
@@ -1972,10 +2349,13 @@ export class StackUpdateRecoveryService {
           artifact_expires_at: null,
         });
       }
-      // The probe saw every service run that ran at the capture. One that was
-      // down then is down again, which settles the stack only if the point
-      // names a version, as it does not while someone may miss that service.
-      if (row.gitops_generation_id || servicesParsed.services.every((svc) => svc.scale > 0 && !svc.unsettled)) {
+      const kept = await replaced.removeUnlessRestarting();
+      // The probe saw every service run that ran at the capture, and the second
+      // look saw them stay up. One that was down then is down again, which
+      // settles the stack only if the point names a version, as it does not
+      // while someone may miss that service, or if its files give it no container.
+      if (!kept && (row.gitops_generation_id
+        || servicesParsed.services.every((svc) => (svc.scale > 0 || svc.zeroReplicas) && !svc.unsettled))) {
         db.closeComposeRun(row.node_id, row.stack_name);
       }
       const reservation = gitopsRecovery?.succeeded(
@@ -1983,9 +2363,15 @@ export class StackUpdateRecoveryService {
         composeResult?.mutatedByCompose ? 'bound' : 'unbound',
       ) ?? null;
       this.armReservedRecoveryRun(reservation, row);
-      return { rolledBack: true };
+      notRestored = [notRestored, kept, await replaced.leftRunningNote(cause === 'manual')].filter(Boolean).join(' ');
+      return { rolledBack: true, ...(notRestored ? { notRestored } : {}) };
     } catch (error) {
       const code = (error as { code?: string }).code;
+      // The restored version stays once the restore is committed, whatever fails
+      // after that, so the version it replaced must not run beside it.
+      const runtimeNote = (isCommitted
+        ? await currentVersion?.keep('an error came up after the previous version was restored')
+        : await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED')) ?? null;
       // Classified by whether the files had already moved. Only a failure
       // before that leaves the previous workload provably intact. The same
       // classification rides the error to the rollback caller (this node's
@@ -2025,18 +2411,33 @@ export class StackUpdateRecoveryService {
       // itself, and the files are back where they were: no container changed,
       // and the recovery point is still intact for a later restore, so it is
       // neither marked recovery_required nor flattened into a failed restore.
+      // The same holds when the previous version still runs under an earlier
+      // project name, but a rollout then lost the containers of the version it
+      // had deployed, so its target may not go on reporting that one.
       const refusedBeforeAnyMovement = (isDockerEndpointProtectedError(error)
         || isSecretVolumeProtectedError(error)
         || error instanceof ComposeProjectClaimError
         || isDataRestoreFenceError(error)
         || isRestoreLinkRefusedError(error)
-        || code === 'ROLLBACK_PROHIBITED')
-        && !revertFailed && filesRevertedClean;
-      if (refusedBeforeAnyMovement) failureClass = 'pre_mutation';
+        || code === 'ROLLBACK_PROHIBITED'
+        || code === PREVIOUS_VERSION_RUNS)
+        && !currentVersion?.changedContainers && !revertFailed && filesRevertedClean;
+      // Also after an error that is no refusal, such as a Docker timeout, when nothing was stopped or started.
+      const isUntouched = !isUpNext && !currentVersion?.changedContainers && !revertFailed && filesRevertedClean;
+      if (!wasRunOpen && (refusedBeforeAnyMovement || isUntouched)) db.closeComposeRun(row.node_id, row.stack_name);
+      if (code === 'ROLLBACK_PROHIBITED' && !filesRevertedClean && error instanceof Error) {
+        error.message = error.message.replace('Nothing was changed', FILES_LEFT_IN_PLACE)
+          .replace(STOP_ANYWHERE, 'stop them on the host');
+      }
+      if (refusedBeforeAnyMovement) {
+        const removedDeployed = (error as { removedDeployedVersion?: unknown }).removedDeployedVersion === true;
+        failureClass = removedDeployed ? 'post_mutation' : 'pre_mutation';
+      }
       gitopsRecovery?.failed(failureClass);
       if (typeof error === 'object' && error !== null) {
-        Object.assign(error, { failureClass });
+        Object.assign(error, { failureClass, ...(runtimeNote ? { runtimeNote } : {}) });
       }
+      if (error instanceof Error) error.message = withRuntimeNote(error.message, runtimeNote);
       if (refusedBeforeAnyMovement) {
         throw error;
       }
@@ -2051,17 +2452,43 @@ export class StackUpdateRecoveryService {
         || code === 'GENERATION_CONTENT_MISSING'
         || code === 'HELD_IMAGE_MISSING'
         || code === 'RECOVERY_PROBE_FAILED'
+        || code === PREVIOUS_VERSION_RUNS
       ) {
         throw error;
       }
       if (isHeldRecoveryImageMissing(error)) {
         throw Object.assign(
-          new Error('Held recovery image is missing'),
-          { code: 'HELD_IMAGE_MISSING', failureClass },
+          new Error(withRuntimeNote('Held recovery image is missing', runtimeNote)),
+          { code: 'HELD_IMAGE_MISSING', failureClass, ...(runtimeNote ? { runtimeNote } : {}) },
         );
       }
-      return { rolledBack: false, failureClass };
+      const reason = getErrorMessage(error, '');
+      return { rolledBack: false, failureClass, ...(reason ? { reason } : {}), ...(runtimeNote ? { runtimeNote } : {}) };
     }
+  }
+
+  /**
+   * The previous version still runs under the name the project had before, with
+   * its data, so a restore under the changed name would replace it with an empty
+   * copy. Only the new version is taken away, and only when it failed. Answers
+   * the error the restore ends with.
+   */
+  private async leaveEarlierVersion(
+    row: StackUpdateRecoveryGenerationRow,
+    earlier: EarlierVersionLeft,
+    cause: RestoreCause,
+  ): Promise<Error> {
+    if (cause === 'manual') {
+      return Object.assign(new Error(earlierVersionRefusal(earlier)), { code: 'ROLLBACK_PROHIBITED' });
+    }
+    const filesBack = await this.revertToGenerationContentUnderLease(row.id, row);
+    const kept = await removeRenamedVersion(row);
+    return Object.assign(new Error(earlierVersionLeftRunning(earlier, kept)), {
+      code: PREVIOUS_VERSION_RUNS,
+      ...(filesBack ? {} : { restoreRevertFailed: true }),
+      // A rollout's version had been deployed; a failed run's never was.
+      ...(cause === 'rollout' && kept !== null ? { removedDeployedVersion: true } : {}),
+    });
   }
 
   /**
@@ -2070,13 +2497,41 @@ export class StackUpdateRecoveryService {
    * A caller that has to classify the failure uses
    * `compensateWithCandidateOutcome` instead, so it never guesses from an
    * error code what only this service could prove.
+   *
+   * A restore of a generation that recorded nothing running removes what the
+   * failed run started, and then throws `NO_PREVIOUS_VERSION`: no version runs
+   * again, so no caller may report one as restored. A restore that left out a
+   * service that ran before, or its volumes, or that left other containers of the
+   * stack running beside it, throws `SERVICES_NOT_RESTORED` for the same reason,
+   * with the rest of the previous version running. One that left
+   * the previous version running under its earlier project name throws
+   * `PREVIOUS_VERSION_RUNS`. One whose start failed throws `RECOVERY_UP_FAILED` when
+   * there is something to say about the containers, as `runtimeNote`.
    */
   public async compensateWithCandidate(
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
   ): Promise<boolean> {
-    const outcome = await this.compensateWithCandidateOutcome(generationId, composeUp, policyOptions);
+    const row = this.get(generationId);
+    const nothingRan = recordedNothingRunning(row?.services_json ?? '');
+    const outcome = await this.compensate(generationId, composeUp, policyOptions, 'failed_run');
+    if (outcome.rolledBack && row && nothingRan) {
+      const own = await this.ownContainers(row.node_id, row.stack_name);
+      const others = runningUnderAnotherName(row.node_id, row.stack_name, own ?? []);
+      throw Object.assign(
+        // `notRestored` then names containers under the name this run used.
+        new Error(others.length > 0 ? noneUnderThisName(others, !outcome.notRestored) : NO_PREVIOUS_VERSION),
+        { code: 'NO_PREVIOUS_VERSION' },
+      );
+    }
+    if (!outcome.rolledBack && outcome.runtimeNote) {
+      const { runtimeNote, failureClass } = outcome;
+      throw Object.assign(new Error('The previous version could not be started'), { code: 'RECOVERY_UP_FAILED', runtimeNote, failureClass });
+    }
+    if (outcome.rolledBack && outcome.notRestored) {
+      throw Object.assign(new Error(outcome.notRestored), { code: 'SERVICES_NOT_RESTORED' });
+    }
     return outcome.rolledBack;
   }
 
@@ -2156,6 +2611,7 @@ export class StackUpdateRecoveryService {
     nodeId: number,
     stackName: string,
     servicesJson: string,
+    project: string = normalizeComposeProjectName(stackName),
   ): Promise<boolean> {
     await new Promise((resolve) => setTimeout(resolve, RECOVERY_PROBE_DELAY_MS));
     try {
@@ -2167,6 +2623,8 @@ export class StackUpdateRecoveryService {
       const scaleZeroServices = new Set<string>();
 
       for (const svc of expected) {
+        // The restored files do not define it, so it cannot run.
+        if (svc.notInFiles) continue;
         const imageIds = new Set<string>();
         for (const replica of svc.replicas) {
           if (replica.imageId?.trim()) imageIds.add(replica.imageId);
@@ -2184,7 +2642,7 @@ export class StackUpdateRecoveryService {
       const docker = DockerController.getInstance(nodeId).getDocker();
       const containers = await docker.listContainers({
         all: true,
-        filters: { label: [`com.docker.compose.project=${stackName}`] },
+        filters: { label: [`com.docker.compose.project=${project}`] },
       });
 
       if (expectedRunning.size > 0 && containers.length === 0) {
@@ -2246,10 +2704,12 @@ export class StackUpdateRecoveryService {
         }
       }
       // Scale-zero services never enter runningByService (failed above if running).
-      for (const serviceName of runningByService.keys()) {
-        if (!expectedRunning.has(serviceName)) return false;
-      }
-      return true;
+      const unexpected = [...runningByService.keys()].filter((name) => !expectedRunning.has(name));
+      if (unexpected.length === 0) return true;
+      // Compose leaves the containers of a service behind a profile that is off
+      // alone, and the capture records no such service.
+      const declared = new Set(await readServiceNamesOfAllProfiles(nodeId, stackName));
+      return unexpected.every((name) => declared.has(name));
     } catch (error) {
       console.warn(
         '[StackUpdateRecovery] Recovery probe failed for %s: %s',

@@ -63,6 +63,8 @@ export type RolloutRollbackTargetResult = {
   stoppedServices?: string[];
   /** Set on a restore whose policy gate allowed on evidence that was not a clean pass. */
   policyEvidence?: AllowedPolicyEvidence;
+  /** Set on a restore that left out services which ran before: a sentence on them. */
+  notRestored?: string;
 };
 
 /** A target of the requested scope the rollback leaves alone, and why. */
@@ -76,9 +78,12 @@ export type RestoreTargetOutcome =
   /**
    * `policyEvidence` is present when the restore's policy gate allowed on
    * evidence that was not a clean pass, so the rollback response can say so.
+   *
+   * `notRestored` says what the restored version lacks or what was left beside
+   * it. The restore is complete without them: a repeat brings back no more.
    * `stoppedServices` names what the restore left stopped.
    */
-  | { ok: true; policyEvidence?: AllowedPolicyEvidence; stoppedServices?: string[] }
+  | { ok: true; policyEvidence?: AllowedPolicyEvidence; notRestored?: string; stoppedServices?: string[] }
   | {
       ok: false;
       code: string;
@@ -443,17 +448,20 @@ function restoreLocal(args: {
         }
         const compensation = await recovery.compensateWithCandidateOutcome(
           current.id,
-          (overridePath, invocation, overlay, confirmHeldImages) => ComposeService.getInstance(args.nodeId)
+          (overridePath, invocation, overlay, beforeUp) => ComposeService.getInstance(args.nodeId)
             .composeUpWithRecoveryOverride(
-              args.stackName, overridePath, undefined, invocation, overlay, confirmHeldImages,
+              args.stackName, overridePath, undefined, invocation, overlay, beforeUp,
             ),
           policyOptions(args.actor, args.app.id, (allowed) => { policyEvidence = allowed; }),
+          'rollout',
         );
         if (!compensation.rolledBack) {
           return {
             ok: false as const,
             code: 'ROLLBACK_FAILED',
-            error: 'The restore did not complete.',
+            error: compensation.reason
+              ? `The restore did not complete: ${compensation.reason}`
+              : 'The restore did not complete.',
             failureClass: compensation.failureClass,
           };
         }
@@ -462,6 +470,7 @@ function restoreLocal(args: {
           ok: true as const,
           ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
           ...(policyEvidence ? { policyEvidence } : {}),
+          ...(compensation.notRestored ? { notRestored: compensation.notRestored } : {}),
         };
       } catch (error) {
         // A data restore's fence refusing the restore's up is a refusal with
@@ -555,6 +564,7 @@ async function restoreRemote(args: {
       code?: unknown;
       gitopsGenerationId?: unknown;
       failureClass?: unknown;
+      notRestored?: unknown;
       stoppedServices?: unknown;
     } | null;
     if (res.status >= 200 && res.status < 300) {
@@ -580,6 +590,7 @@ async function restoreRemote(args: {
         ok: true,
         ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
         ...(policyEvidence ? { policyEvidence } : {}),
+        ...(typeof body.notRestored === 'string' && body.notRestored ? { notRestored: body.notRestored } : {}),
       };
     }
     const code = typeof body?.code === 'string' && body.code.length > 0

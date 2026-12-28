@@ -61,7 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     # Install, build, tests, and lint took 8 to 10 minutes on recent runs, which
     # leaves too little room for the dependency audit step.
-    timeout-minutes: 15
+    # Raised from 15: a run in which every test file passed was still cancelled at the limit.
+    timeout-minutes: 25
     needs: changes
     # Runs unless detection positively found no code: a failed detection job
     # runs every gate instead of skipping them.
@@ -109,7 +110,9 @@ jobs:
     # Raised from 10 minutes: the suite now also builds the recovery helper and
     # runs real restic captures and restores against it.
     # Raised from 20: the suite for a stack's own containers adds 7 to 8 minutes of real deploys.
-    timeout-minutes: 30
+    # Raised from 30: a run took 29 minutes before the sequences around a project rename were added.
+    # Raised from 45: a run took 41 minutes before the last of those sequences were added.
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     steps:

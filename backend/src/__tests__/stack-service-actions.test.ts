@@ -59,6 +59,7 @@ vi.mock('../services/FileSystemService', () => ({
       getStacks: vi.fn().mockResolvedValue([]),
       getBaseDir: () => '/tmp/compose',
       readComposeFile: vi.fn().mockResolvedValue(''),
+      hasComposeFile: vi.fn().mockResolvedValue(true),
     }),
   },
 }));
@@ -309,5 +310,24 @@ describe('Docker error propagation', () => {
 
     expect(res.status).toBe(500);
     expect(res.body.error).toContain('daemon error');
+  });
+});
+
+describe('a container that a rollback kept', () => {
+  const kept = { ...makeContainer('kept', 'web'), Names: ['/web-1-replaced-0123456789ab'], State: 'exited' };
+
+  it.each(['/start', '/restart', '/services/web/start', '/services/web/restart'])('stays stopped on %s of the version that replaced it', async (url) => {
+    mockGetContainersByStack.mockResolvedValue([kept, { ...makeContainer('live', 'web'), State: 'exited' }]);
+    const res = await request(app).post(`/api/stacks/mystack${url}`).set('Cookie', authCookie);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const started = [...mockStartContainer.mock.calls, ...mockRestartContainer.mock.calls].map(([id]) => id);
+    expect(started).toEqual(['live']);
+  });
+
+  it('is no container to start when it is the only one', async () => {
+    mockGetContainersByStack.mockResolvedValue([kept]);
+    const res = await request(app).post('/api/stacks/mystack/start').set('Cookie', authCookie);
+    expect(res.status).toBe(404);
+    expect(mockStartContainer).not.toHaveBeenCalled();
   });
 });
