@@ -912,7 +912,8 @@ describe('ComposeService - runCommand', () => {
     const kept = { Id: 'abcdef0123456789', Names: ['/secret-web-1-replaced-abcdef012345'], State: 'exited' };
     mockGetContainersByStack.mockResolvedValueOnce([kept]);
     const error = await ComposeService.getInstance(1).runCommand('my-stack', action).catch((reason: Error) => reason);
-    expect(error).toMatchObject({ message: expect.stringContaining('(container ids: abcdef012345). Deploy the stack instead.') });
+    expect(error).toMatchObject({ message: expect.stringContaining('(container ids: abcdef012345). Deploy the stack instead. ') });
+    expect(String(error)).toMatch(/to replace it, stop its containers on the host first\.$/);
     expect(String(error)).not.toContain('secret');
     expect(mockSpawn).not.toHaveBeenCalled();
   });

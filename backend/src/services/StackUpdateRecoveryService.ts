@@ -70,7 +70,7 @@ import type {
 } from '../types/rollbackGeneration';
 import { getBackupBaseDir, RollbackGenerationStore } from './RollbackGenerationStore';
 import { normalizeComposeProjectName } from './composeIdentity';
-import { ReplacedProject } from './recoveryReplacedProject';
+import { ReplacedProject, STOP_ANYWHERE } from './recoveryReplacedProject';
 import {
   earlierProjectOf,
   earlierVersionLeft,
@@ -2426,7 +2426,8 @@ export class StackUpdateRecoveryService {
       const isUntouched = !isUpNext && !currentVersion?.changedContainers && !revertFailed && filesRevertedClean;
       if (!wasRunOpen && (refusedBeforeAnyMovement || isUntouched)) db.closeComposeRun(row.node_id, row.stack_name);
       if (code === 'ROLLBACK_PROHIBITED' && !filesRevertedClean && error instanceof Error) {
-        error.message = error.message.replace('Nothing was changed', FILES_LEFT_IN_PLACE);
+        error.message = error.message.replace('Nothing was changed', FILES_LEFT_IN_PLACE)
+          .replace(STOP_ANYWHERE, 'stop them on the host');
       }
       if (refusedBeforeAnyMovement) {
         const removedDeployed = (error as { removedDeployedVersion?: unknown }).removedDeployedVersion === true;

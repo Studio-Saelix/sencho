@@ -406,6 +406,13 @@ describe('ReplacedProject', () => {
     }
   });
 
+  it('says that a container could not be renamed, not stopped, when only the rename fails', async () => {
+    docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { name: 'fixed', fixedName: true })]);
+    docker.renameContainer.mockRejectedValue(Object.assign(new Error('in use'), { statusCode: 409 }));
+    await expect(replaced('two').stepAside('one')).rejects.toThrow('Docker could not rename container new-1 (status 409)');
+    expect(docker.stopContainer).toHaveBeenCalledOnce();
+  });
+
   it('starts a container again even when it cannot have its name back', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     docker.listProjectMembers.mockResolvedValue([member('new-1', 'two', { name: 'fixed', fixedName: true })]);

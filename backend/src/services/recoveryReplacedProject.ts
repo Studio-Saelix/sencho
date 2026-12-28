@@ -73,6 +73,9 @@ const REPLACEMENT_NOT_RECORDED =
   'The current files select another Compose project than this recovery point, and containers of this stack run under it. '
   + 'Sencho has no record of whether its last deploy started them, so it cannot tell whether a rollback may replace them';
 
+/** Not possible any more once the restored files are in place: Stop looks under the project those select. */
+export const STOP_ANYWHERE = 'stop them, with Stop on the stack or on the host';
+
 export class ReplacedProject {
   private aside: Array<ProjectMember & { renamed: boolean; marked: boolean }> = [];
   private target: string | null = null;
@@ -116,15 +119,17 @@ export class ReplacedProject {
     this.aside = replaced.map((member) => ({ ...member, renamed: false, marked: false }));
     this.stoppedAny = this.aside.length > 0;
     const stops = await Promise.allSettled(this.aside.map(async (member) => {
+      let step = 'stop';
       try {
         // The stop can take long, and one cut short there must leave a container that Start still finds.
         if (member.live) await this.docker.stopContainer(member.id, { endpointGuard: 'batch-checked' });
         // A fixed `container_name` would block the previous version from taking it.
         if (member.name && member.fixedName) {
+          step = 'rename';
           await this.giveSetAsideName(member);
         }
       } catch (error) {
-        throw withoutNames('stop', member, error);
+        throw withoutNames(step, member, error);
       }
     }));
     const failed = stops.find((stop) => stop.status === 'rejected');
@@ -155,7 +160,7 @@ export class ReplacedProject {
       // A stopped container keeps its name, so one with a fixed name can still be in the way.
       const step = running.some((member) => member.fixedName)
         ? 'remove them on the host'
-        : 'stop them, with Stop on the stack or on the host';
+        : STOP_ANYWHERE;
       throw Object.assign(
         new Error(`${REPLACEMENT_NOT_RECORDED} (container ids: ${shortIds(running)}). `
           + `Nothing was changed. If nobody needs them, ${step}, then roll back again.`),

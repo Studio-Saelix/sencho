@@ -2386,7 +2386,9 @@ export class ComposeService {
     // By id only: a container name can hold a decrypted project name.
     throw new Error(
       'Nothing was started, because the current files select containers that a rollback stopped and kept '
-      + `(container ids: ${kept.map(({ Id }) => String(Id).slice(0, 12)).join(', ')}). Deploy the stack instead.`,
+      + `(container ids: ${kept.map(({ Id }) => String(Id).slice(0, 12)).join(', ')}). Deploy the stack instead. `
+      // Stop looks under the project the files select, and the version that runs is under another one.
+      + 'That does not replace a version that runs under another project name: to replace it, stop its containers on the host first.',
     );
   }
 

@@ -828,6 +828,27 @@ describe('a rollback that ends before the previous version starts', () => {
   });
 });
 
+describe('a refusal after the files of an older point were restored', () => {
+  it('says to stop the running containers on the host, where Stop no longer finds them', async () => {
+    local.set(HOLD_WEB, PASSING);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(m.recovery as unknown as { currentProject: () => Promise<string> }, 'currentProject').mockResolvedValue('other');
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([
+      { id: 'abcdef0123456789', name: 'other-web-1', fixedName: false, live: true, project: 'other', service: 'web', number: '1', own: true },
+    ]);
+    const error = await m.recovery.compensateWithCandidateOutcome(GEN, async (...args) => {
+      await args[3]?.(STACK);
+      return { mutatedByCompose: true };
+    }, undefined, 'manual').catch((reason: Error & { code?: string; failureClass?: string }) => reason) as Error;
+    const said = '(container ids: abcdef012345). No container was changed, but the files of the recovery point are in place now. '
+      + 'If nobody needs them, stop them on the host, then roll back again';
+    expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'post_mutation', message: expect.stringContaining(said) });
+    const { rollbackNote } = await import('../helpers/rollbackNote');
+    expect(rollbackNote({ code: 'ROLLBACK_PROHIBITED', error: error.message }, false)).toContain(said);
+  });
+});
+
 describe('a rollback to files that do not define a service that ran', () => {
   const ran = () => service('worker', [replica(PASSING, HOLD_WEB)]);
   const added = () => service('site', []);
