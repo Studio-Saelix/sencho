@@ -62,7 +62,7 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
 
   /** A stack whose `.env` is encrypted, with a rollback point, and then a newer version in the folder. */
   async function rollbackPoint(services: string, values: Record<string, string>): Promise<string> {
-    const { GitOpsStore } = await import('../../services/gitops/store');
+    const { GitOpsStore, emptyTargetRow } = await import('../../services/gitops/store');
     const { SopsIdentityStore } = await import('../../services/gitops/sops/identityStore');
     const age = await import('age-encryption');
     const identity = await age.generateIdentity();
@@ -88,11 +88,11 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
         inputs: [{ role: 'env', encryption: 'sops-age', recipientIds: [recipient], sourcePath: '.env', materializedPath: '.env' }],
       }),
     });
+    // The capture reads the version from the record of the last deploy.
+    GitOpsStore.getInstance().upsertTarget({ ...emptyTargetRow(app.id, nodeId, Date.now()), deployed_generation_id: generation });
     const service = await recovery();
-    const point = await service.captureCandidate({
-      nodeId, stackName: stack, createdBy: null, operationKind: 'git_apply',
-      gitopsBinding: { gitops_generation_id: generation, gitops_artifact_set_id: null, gitops_source_acceptance_ref: null },
-    });
+    const point = await service.captureCandidate({ nodeId, stackName: stack, createdBy: null, operationKind: 'git_apply' });
+    expect(point.gitops_generation_id).toBe(generation);
     expect(JSON.parse(point.services_json).map(({ serviceName }: { serviceName: string }) => serviceName)).toEqual(['web']);
     service.markAcquired(point.id);
     service.handoff(point.id, nodeId, stack);
