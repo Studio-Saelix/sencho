@@ -3,6 +3,7 @@ import {
   enforcePolicyForImageRefs,
   enforcePolicyPreDeploy,
   evaluateRemoteCandidateSupport,
+  jobImages,
   type EvaluatedCandidate,
   type PolicyEnforcementOptions,
   type PolicyViolation,
@@ -13,7 +14,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { heldImage, holdsVariant, startedVariant } from '../services/candidateImage';
+import { daemonTagDigest, heldImage, startedVariant } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
@@ -340,6 +341,10 @@ export class PulledCandidateBlockedError extends Error {
  * from the images the node holds now is what the hook starts. That variant, and
  * the variant of each service that runs the same image, is evaluated here unless
  * the gate decided on exactly that image.
+ *
+ * A job is another one: `up` pulls for it after this check. The image it then
+ * starts, held or still in the registry, is evaluated here too. A pull neither
+ * Sencho nor the daemon gets an answer for counts as a failed scan.
  */
 export async function verifyPulledCandidates(
   stackName: string,
@@ -350,6 +355,7 @@ export async function verifyPulledCandidates(
 ): Promise<void> {
   if (!candidates || candidates.length === 0) return;
   const checks: Array<{ ref: string; platform: string | null }> = [];
+  const pulledForJobs: Array<{ ref: string; platform: string | null }> = [];
   for (const ref of new Set(candidates.map((candidate) => candidate.ref))) {
     const ofRef = candidates.filter((candidate) => candidate.ref === ref);
     const hook = ofRef.find((candidate) => 'variants' in candidate);
@@ -362,9 +368,16 @@ export async function verifyPulledCandidates(
     const holds = (evaluated: readonly string[]) => evaluated.some((digest) => digests.has(digest.toLowerCase()));
     if (hook) {
       const variantOf = (platform: string | null) => (platform ? platformCacheKey(platform) : held?.platform ?? null);
-      const variants = hook.variants.map((variant) => (variant && !hook.jobVariants?.includes(variant) ? startedVariant(held, variant) : variant));
-      for (const variant of hook.ifHeld) {
-        if (await holdsVariant(nodeId, held, variantOf(variant)) !== false) variants.push(variant);
+      const variants = hook.variants.map((variant) => variant && startedVariant(held, variant));
+      for (const [index, starts] of (await jobImages(nodeId, hook.jobs, held)).entries()) {
+        if (starts.held) variants.push(null);
+        const decided = (platform: string | null, named: readonly string[]) => hook.decided.some((image) =>
+          image.platform === platform && image.digests.some((digest) => named.includes(digest)));
+        // The daemon does the pull, so its own answer says whether the tag still names an image the gate decided on.
+        const proven = starts.unanswered
+          ? decided(starts.unanswered.platform, [await daemonTagDigest(nodeId, ref) ?? ''])
+          : !starts.pulled || decided(starts.pulled.platform, starts.pulled.digests);
+        if (!proven) pulledForJobs.push({ ref, platform: hook.jobs[index].platform });
       }
       const undecided = [...new Set(variants)].filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
         decided.platform === variantOf(variant) && holds(decided.digests)));
@@ -372,7 +385,7 @@ export async function verifyPulledCandidates(
       checks.push(...undecided
         .filter((variant) => variant || !undecided.some((other) => other && variantOf(other) === variantOf(null)))
         .map((platform) => ({ ref, platform })));
-      continue;
+      if (hook.variants.length > 0) continue;
     }
     for (const candidate of ofRef) {
       if ('indexDigest' in candidate && !holds([candidate.indexDigest, candidate.platformDigest])) {
@@ -380,27 +393,33 @@ export async function verifyPulledCandidates(
       }
     }
   }
-  if (checks.length === 0) return;
-  const checkedRefs = [...new Set(checks.map(({ ref }) => ref))];
+  if (checks.length + pulledForJobs.length === 0) return;
+  const checkedRefs = [...new Set([...checks, ...pulledForJobs].map(({ ref }) => ref))];
   const imageNames = new Map(candidates.flatMap(({ ref, shownAs }) => (shownAs ? [[ref, shownAs] as const] : [])));
   console.warn(
     '[Policy] The pull for %s left an image the gate did not evaluate; evaluating: %s',
     sanitizeForLog(stackName), sanitizeForLog(checkedRefs.map((ref) => imageNames.get(ref) ?? ref).join(', ')),
   );
-  const gate = await enforcePolicyForImageRefs(stackName, nodeId, checkedRefs, {
-    ...options,
+  for (const { images, ...source } of [
     // It lives on the node now, so it is scanned as one; `pulledCandidate` keeps
     // the candidate vocabulary, so an unattended update is still held by the
     // rule that governs unattended evidence.
-    imageSource: 'installed',
-    pulledCandidate: true,
-    ...(imageNames.size > 0 ? { imageNames } : {}),
-    projectPlatforms: async () => ({
-      services: checks.map(({ ref, platform }) => ({ name: ref, image: ref, platform, hooks: [] })),
-      fallback: null,
-    }),
-  });
-  if (!gate.ok) throw new PulledCandidateBlockedError(gate, action);
+    { images: checks, imageSource: 'installed' as const, pulledCandidate: true },
+    // What `up` pulls for a job is still in the registry.
+    { images: pulledForJobs, imageSource: 'registry' as const },
+  ]) {
+    if (images.length === 0) continue;
+    const gate = await enforcePolicyForImageRefs(stackName, nodeId, [...new Set(images.map(({ ref }) => ref))], {
+      ...options,
+      ...source,
+      ...(imageNames.size > 0 ? { imageNames } : {}),
+      projectPlatforms: async () => ({
+        services: images.map(({ ref, platform }) => ({ name: ref, image: ref, platform, hooks: [] })),
+        fallback: null,
+      }),
+    });
+    if (!gate.ok) throw new PulledCandidateBlockedError(gate, action);
+  }
 }
 
 /**
@@ -438,7 +457,7 @@ export interface DeployCandidateVerification {
    */
   pullRefs: Array<{ ref: string; platform?: string }>;
   /**
-   * Set when a hook runs an image: the verifier waits until Compose has fetched
+   * Set when a hook or a job runs an image: the verifier waits until Compose has fetched
    * and built what is left for `up`. `build` only builds, because the pulls above
    * fetch the evaluated images. `pull` also fetches by the pull policies: the gate
    * evaluated no registry image, or a service cannot be pulled above.

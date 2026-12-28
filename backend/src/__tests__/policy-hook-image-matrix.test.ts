@@ -15,7 +15,7 @@ import type { ScanPolicy, VulnerabilityScan } from '../services/DatabaseService'
 const state = vi.hoisted(() => ({ settings: {} as Record<string, string> }));
 const stubs = vi.hoisted(() => ({
   scan: vi.fn(), printed: vi.fn(), platforms: vi.fn(), model: vi.fn(), held: vi.fn(), exists: vi.fn(),
-  localPlatform: vi.fn(), tagTime: vi.fn(), resolve: vi.fn(),
+  localPlatform: vi.fn(), tagTime: vi.fn(), resolve: vi.fn(), taggedDigest: vi.fn(),
 }));
 
 vi.mock('../services/TrivyService', () => ({
@@ -59,13 +59,14 @@ vi.mock('../services/candidateImage', async () => ({
   nodePlatformFor: async () => ({ os: 'linux', architecture: 'amd64' }),
   heldImage: (_nodeId: number, ref: string) => stubs.held(ref),
   holdsVariant: async (_nodeId: number, held: { id: string; platform: string } | null, platform: string) => {
-    if (!held || !keepsVariants) return held?.platform === platform;
+    if (!held || !keepsVariants || held.platform === platform) return held?.platform === platform;
     return listsVariants ? [...node.values()].find(({ index }) => index === held.id)?.variants.includes(platform) === true : null;
   },
   localImageExists: (_nodeId: number, ref: string, platform?: unknown) => stubs.exists(ref, platform),
   localImagePlatform: (_nodeId: number, ref: string) => stubs.localPlatform(ref),
-  localImageLastTagTime: () => stubs.tagTime(),
+  localImageLastTagTime: (_nodeId: number, ref: string) => stubs.tagTime(ref),
   resolveCandidateImage: (_nodeId: number, ref: string, platform: unknown) => stubs.resolve(ref, platform),
+  daemonTagDigest: (_nodeId: number, ref: string) => stubs.taggedDigest(ref),
 }));
 
 import { enforcePolicyForImageRefs, enforcePolicyPreDeploy, type PolicyEnforcementResult } from '../services/PolicyEnforcement';
@@ -84,7 +85,8 @@ const BUILT = `sha256:${'3'.repeat(64)}`;
 const WEB_INDEX = `sha256:${'4'.repeat(64)}`;
 const POLICIES = ['', 'always', 'missing', 'if_not_present', 'never', 'build', 'daily'];
 
-interface Image { index: string; variants: string[] }
+/** `due` says whether an interval has passed since the image was tagged; without it, `intervalDue` does. */
+interface Image { index: string; variants: string[]; due?: boolean }
 interface Service { name: string; image: string; policy: string; platform?: string; build?: boolean; hook?: string; moreHooks?: string[] }
 /** A scheduled job, which `up` pulls for and registers after the services start. */
 interface Job { image: string; policy: string; platform?: string }
@@ -110,6 +112,8 @@ let digestOwner: Map<string, string> | null;
 
 const hooksOf = ({ hook, moreHooks }: Service) => [...(hook ? [hook] : []), ...moreHooks ?? []];
 const picked = (image: Image | undefined) => (image?.variants.includes(NODE) ? NODE : image?.variants[0]);
+/** A pull on the store that holds one variant records no tag time, so an interval is always due after it. */
+const dueFor = (ref: string) => node.get(ref)?.due ?? intervalDue;
 const losesDigest = (image: Image | undefined) => image !== undefined && digestOwner !== null && digestOwner.get(image.index) !== picked(image);
 const contentOf = (image: Image, variant: string) => `${image.index} ${variant}`;
 
@@ -123,14 +127,14 @@ const compose = {
     if (!published?.variants.includes(variant)) throw new Error(`no ${variant} of ${ref}`);
     const held = node.get(ref);
     const kept = keepsVariants && held?.index === published.index ? held.variants : [];
-    node.set(ref, { index: published.index, variants: [...new Set([...kept, variant])] });
+    node.set(ref, { index: published.index, variants: [...new Set([...kept, variant])], due: !keepsVariants });
     if (digestOwner && !digestOwner.has(published.index)) digestOwner.set(published.index, variant);
   },
   pulls(policy: string, ref: string, explicit: boolean, absent: boolean) {
     if (policy === 'never') return false;
     if (policy === '') return explicit || absent;
     if (policy === 'missing' || policy === 'if_not_present' || policy === 'build') return absent;
-    return policy === 'always' || explicit || absent || intervalDue;
+    return policy === 'always' || policy === 'refresh' || explicit || absent || dueFor(ref);
   },
   /**
    * `tolerant` is the pull of `up`, which goes on without an image that a service
@@ -163,7 +167,7 @@ const compose = {
     compose.build(services.filter(({ image, policy }) => (pull && policy === 'build') || !node.has(image)));
   },
   build(selected: Service[]) {
-    for (const { image, build, platform } of selected) if (build) node.set(image, { index: BUILT, variants: [platform ?? fallback ?? NODE] });
+    for (const { image, build, platform } of selected) if (build) node.set(image, { index: BUILT, variants: [platform ?? fallback ?? NODE], due: false });
   },
   up(selected: Service[]) {
     for (const service of selected) {
@@ -176,13 +180,25 @@ const compose = {
         started.push(contentOf(held, runs));
       }
     }
-    for (const { image, policy, platform } of jobs) {
-      const runs = platform ?? fallback ?? NODE;
-      if (compose.pulls(policy, image, false, !node.get(image)?.variants.includes(runs))) compose.pullImage(image, runs);
+    // Every job runs the image its tag names after all pulls. The pulls run at once,
+    // so the older store can end up with either of two platforms.
+    const [held, owner] = [new Map(node), digestOwner && new Map(digestOwner)];
+    const runs = new Set<string>();
+    for (const order of [jobs, [...jobs].reverse()]) {
+      node = new Map(held);
+      digestOwner = owner && new Map(owner);
+      for (const { image, policy, platform } of order) {
+        const absent = !node.has(image) || (platform !== undefined && !node.get(image)?.variants.includes(platform));
+        // The platform of a job is the one its pull asks for. Its container runs what Docker picks.
+        if (policy !== 'build' && compose.pulls(policy, image, false, absent)) compose.pullImage(image, platform ?? fallback);
+      }
       // `up` registers a job that has no image to run, and it then starts nothing.
-      const held = node.get(image);
-      if (held?.variants.includes(runs)) started.push(contentOf(held, runs));
+      for (const { image } of jobs) {
+        const picks = picked(node.get(image));
+        if (picks) runs.add(contentOf(node.get(image)!, picks));
+      }
     }
+    started.push(...runs);
   },
 };
 
@@ -225,15 +241,15 @@ function describeProject() {
   stubs.model.mockResolvedValue({ renderable: true, services: specs, projectName: 'my-stack' });
   stubs.platforms.mockResolvedValue({
     services: services.map((service) => ({ name: service.name, image: service.image, platform: service.platform ?? fallback, hooks: hooksOf(service) })),
-    jobs: jobs.map(({ image, platform, policy }) => ({ image, platform: platform ?? fallback, pullPolicy: policy || null })),
+    jobs: jobs.map(({ image, platform, policy }) => ({ image, platform: platform ?? fallback, ownPlatform: platform !== undefined, pullPolicy: policy || null })),
     fallback,
   });
   stubs.printed.mockResolvedValue([...services.flatMap((service) => [service.image, ...hooksOf(service)]), ...jobs.map(({ image }) => image)].join('\n'));
   return specs;
 }
 
-/** Runs an operation through the gate, and returns its outcome with what it started. */
-async function run(operation: Operation): Promise<{ outcome: Outcome; gate: PolicyEnforcementResult }> {
+/** Runs an operation through the gate, and returns its outcome with what it started. `between` happens after the gate. */
+async function run(operation: Operation, between: () => void = () => undefined): Promise<{ outcome: Outcome; gate: PolicyEnforcementResult }> {
   const specs = describeProject();
   const options = { bypass: false, actor: 'u', imageSource: operation === 'deploy' ? 'compose' as const : 'registry' as const };
   const gate = operation === 'update of web'
@@ -243,6 +259,7 @@ async function run(operation: Operation): Promise<{ outcome: Outcome; gate: Poli
       )
     : await enforcePolicyPreDeploy('web', 1, options);
   started = [];
+  between();
   return { outcome: gate.ok ? await execute(operation, gate, true) : 'refused before the pull', gate };
 }
 
@@ -284,7 +301,7 @@ async function completesWithoutHookChecks(operation: Operation, before: Map<stri
     image !== undefined && variant !== undefined && image.variants.includes(variant) && !refused.has(contentOf(image, variant));
   for (const service of selected) {
     const { image, policy, platform } = service;
-    const present = picked(node.get(image)) === (platform ?? fallback ?? NODE);
+    const present = platform ? picked(node.get(image)) === platform : node.get(image)?.variants.includes(fallback ?? NODE) === true;
     const pulls = compose.pulls(policy, image, explicit, !present);
     if (pulls) pulled.push(service);
     if (!(pulls ? allowed(registry.get(image), platform ?? fallback ?? NODE) : allowed(node.get(image), platform ?? fallback ?? picked(node.get(image))))) return false;
@@ -336,7 +353,8 @@ beforeEach(() => {
   stubs.exists.mockImplementation(async (ref: string, platform?: { os: string; architecture: string } | null) =>
     (platform ? picked(node.get(ref)) === `${platform.os}/${platform.architecture}` : node.has(ref)));
   stubs.localPlatform.mockImplementation(async (ref: string) => picked(node.get(ref)) ?? null);
-  stubs.tagTime.mockImplementation(async () => (intervalDue ? 0 : Date.now()));
+  stubs.taggedDigest.mockImplementation(async (ref: string) => registry.get(ref)?.index ?? null);
+  stubs.tagTime.mockImplementation(async (ref: string) => (dueFor(ref) ? 0 : Date.now()));
   stubs.resolve.mockImplementation(async (ref: string, platform: { os: string; architecture: string }) => {
     if (ref.includes('@')) return { kind: 'installed', ref, why: 'digest_pinned' };
     const variant = `${platform.os}/${platform.architecture}`;
@@ -546,10 +564,11 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
       registry.set(X, { index: OLD, variants: [NODE, OTHER] });
     });
 
-    it.each([['always', undefined], ['always', NODE], ['missing', NODE], ['daily', NODE]])('refuses the image the job brings back with pull policy "%s" (own platform: %s)', async (policy, platform) => {
+    it.each([
+      ['always', undefined], ['always', NODE], ['refresh', undefined], ['missing', NODE],
+      ['daily', undefined], ['daily', NODE], ['weekly', undefined], ['every_12h', undefined],
+    ])('refuses the image the job brings back with pull policy "%s" (own platform: %s)', async (policy, platform) => {
       jobs = [{ image: X, policy, platform }];
-      // The check after the pull has no evidence for such a job here, so only this setting lets it start.
-      if (policy !== 'always') state.settings = { security_scan_failure: 'allow' };
       expect(await deployAndDryRun()).toEqual({ outcome: 'started', dry: true });
       refused.add(`${OLD} ${NODE}`);
       expect(await deployAndDryRun()).toEqual({ outcome: 'refused before the pull', dry: false });
@@ -587,6 +606,69 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('an
     services[0].policy = web;
     services[1].policy = api;
     expect(await expectDecision(operation)).toBe('started');
+  });
+});
+
+/**
+ * A job starts the image the node holds when `up` runs, or the one its pull brings. Each case is refused exactly
+ * when the job, a service or a hook would start an image the policy refuses.
+ */
+describe.each([['keeps every variant', true], ['holds one variant', false]])('a scheduled job on an image store that %s', (_store, keeps) => {
+  const jobCells = ['', 'always', 'missing', 'never', 'build', 'refresh', 'daily', 'weekly', 'every_12h']
+    .flatMap((policy) => [undefined, NODE, OTHER].map((platform) => ({ policy, platform })));
+  const stacks: Array<[string, () => Service[]]> = [
+    ['a service and a hook', () => [{ name: 'web', image: WEB, policy: '', hook: X }, { name: 'api', image: X, policy: '' }]],
+    ['a service', () => [{ name: 'web', image: WEB, policy: '' }, { name: 'api', image: X, policy: 'missing' }]],
+    ['a service of another platform', () => [{ name: 'web', image: WEB, policy: '' }, { name: 'api', image: X, policy: '', platform: OTHER }]],
+    ['a service that builds it', () => [{ name: 'web', image: WEB, policy: '', hook: X }, { name: 'api', image: X, policy: 'build', build: true }]],
+    ['nothing', () => [{ name: 'web', image: WEB, policy: '' }, { ...BESIDE }]],
+  ];
+
+  it.each(jobCells.flatMap((cell) => stacks.map(([other, project]) => ({ ...cell, other, project }))))(
+    'decides pull policy "$policy" (own platform: $platform) beside $other', async ({ policy, platform, other, project }) => {
+      const wrong: string[] = [];
+      for (const operation of ['deploy', 'stack update'] as const) for (const projectPlatform of [null, OTHER]) for (const moved of [false, true]) {
+        for (const due of [false, true]) for (const variants of [[], [NODE], [OTHER], ...(keeps ? [[NODE, OTHER]] : [])]) {
+          // No hook asks for the variant a service then runs, which is not what this decides.
+          if (other === 'a service' && variants.length === 1 && variants[0] !== (projectPlatform ?? NODE)) continue;
+          for (const bad of [null, ...[OLD, NEW].flatMap((index) => [NODE, OTHER].map((variant) => `${index} ${variant}`))]) {
+            keepsVariants = keeps;
+            intervalDue = due;
+            fallback = projectPlatform;
+            services = project();
+            jobs = [{ image: X, policy, platform }];
+            node = new Map<string, Image>([
+              [WEB, { index: WEB_INDEX, variants: [fallback ?? NODE] }], [BESIDE.image, { index: WEB_INDEX, variants: [fallback ?? NODE] }],
+              ...(variants.length > 0 ? [[X, { index: OLD, variants }] as const] : []),
+            ]);
+            registry.set(X, { index: moved ? NEW : OLD, variants: [NODE, OTHER] });
+            refused = new Set(bad ? [bad] : []);
+            const before = new Map(node);
+            const { outcome, gate } = await run(operation);
+            const ran = started;
+            const startsRefused = ran.some((content) => refused.has(content));
+            // A deploy pulls an image that only jobs run by reference first, and that one is judged as well.
+            const byReference = other === 'nothing' && operation === 'deploy' && bad === `${moved ? NEW : OLD} ${projectPlatform ?? NODE}`;
+            if (startsRefused || (outcome.startsWith('refused') && !byReference && await startsClean(operation, gate, before))) {
+              wrong.push(JSON.stringify({ operation, projectPlatform, moved, due, variants, bad: bad && bad.slice(7, 9) + bad.slice(-6), outcome }));
+            }
+          }
+        }
+      }
+      expect(wrong).toEqual([]);
+    },
+  );
+
+  it.each(['deploy', 'stack update'] as const)('refuses the image a job brings back after a %s built another one under its tag', async (operation) => {
+    keepsVariants = keeps;
+    services = [{ name: 'web', image: WEB, policy: 'build', hook: X }, { name: 'api', image: X, policy: 'daily', build: true }];
+    services[1].policy = operation === 'deploy' ? 'build' : 'daily';
+    jobs = [{ image: X, policy: 'always' }];
+    registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+    expect((await run(operation)).outcome).toBe('started');
+    node.set(X, { index: OLD, variants: [NODE] });
+    refused.add(`${OLD} ${NODE}`);
+    expect((await run(operation)).outcome).toBe('refused before the pull');
   });
 });
 
@@ -831,6 +913,296 @@ describe('a job that pulls the variant of the node after the check, on an image 
   });
 });
 
+/** Every job of an image runs what its tag names once all of them have pulled. */
+describe('two jobs that run one image', () => {
+  const BEFORE = { index: OLD, variants: [NODE] };
+  it.each<[string, boolean, string | null, Image, Array<Omit<Job, 'image'>>, string[], string[]]>([
+    ['one never pulls and the other replaces the image', true, null, { index: OLD, variants: [OTHER] },
+      [{ policy: 'never', platform: NODE }, { policy: 'always', platform: OTHER }], [`${OLD} ${OTHER}`], [`${NEW} ${OTHER}`]],
+    ['both pull and the store holds one variant', false, null, BEFORE,
+      [{ policy: 'always', platform: NODE }, { policy: 'always', platform: OTHER }], [`${OLD} ${NODE}`], [`${NEW} ${NODE}`, `${NEW} ${OTHER}`]],
+    ['both pull and the store keeps every variant', true, null, BEFORE,
+      [{ policy: 'always', platform: NODE }, { policy: 'always', platform: OTHER }], [`${OLD} ${NODE}`, `${NEW} ${OTHER}`], [`${NEW} ${NODE}`]],
+    ['one finds the image of the other platform and pulls its own', false, null, BEFORE,
+      [{ policy: 'missing', platform: NODE }, { policy: 'always', platform: OTHER }], [`${OLD} ${NODE}`], [`${NEW} ${NODE}`, `${NEW} ${OTHER}`]],
+    ['one names no platform and finds any image', false, OTHER, BEFORE,
+      [{ policy: 'missing' }, { policy: 'always', platform: NODE }], [`${OLD} ${NODE}`, `${NEW} ${OTHER}`], [`${NEW} ${NODE}`]],
+  ])('starts only what the policy allows when %s', async (_name, keeps, projectPlatform, held, project, clean, bad) => {
+    for (const content of [...clean, ...bad]) {
+      keepsVariants = keeps;
+      fallback = projectPlatform;
+      services = [{ name: 'web', image: WEB, policy: '' }];
+      jobs = project.map((job) => ({ image: X, ...job }));
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE, OTHER] }], [X, held]]);
+      refused = new Set([content]);
+      const { outcome } = await run('stack update');
+      expect([content, outcome]).toEqual([content, bad.includes(content) ? expect.stringMatching(/^refused/) : 'started']);
+      if (bad.includes(content)) expect(started).toEqual([]);
+    }
+  });
+});
+
+it.each([['missing', undefined], ['never', undefined], ['always', undefined], ['missing', NODE]])(
+  'judges the variant a job starts in a deploy that only adds another one to it (pull policy "%s", own platform: %s)', async (policy, platform) => {
+    for (const [bad, outcome] of [[OTHER, 'started'], [NODE, 'refused before the pull']] as const) {
+      keepsVariants = true;
+      fallback = OTHER;
+      services = [{ name: 'web', image: WEB, policy: '' }];
+      jobs = [{ image: X, policy, platform }];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE, OTHER] }], [X, { index: OLD, variants: [NODE] }]]);
+      registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+      refused = new Set([`${OLD} ${bad}`]);
+      expect((await run('deploy')).outcome).toBe(outcome);
+    }
+  },
+);
+
+it.each([true, false])('pulls the platform of the node in a deploy when the job names it and the project has another default (keeps variants: %s)', async (keeps) => {
+  for (const [bad, outcome] of [[OTHER, 'started'], [NODE, 'refused before the pull']] as const) {
+    keepsVariants = keeps;
+    fallback = OTHER;
+    services = [{ name: 'web', image: WEB, policy: '' }];
+    jobs = [{ image: X, policy: 'daily', platform: NODE }];
+    node = new Map([[WEB, { index: WEB_INDEX, variants: [OTHER] }]]);
+    refused = new Set([`${NEW} ${bad}`]);
+    expect((await run('deploy')).outcome).toBe(outcome);
+  }
+});
+
+// `compose pull` finds the tag of the other platform there and pulls nothing.
+it.each([true, false].flatMap((keeps) => ['missing', 'if_not_present'].flatMap((policy) => [X, undefined].map((hook) => ({ keeps, policy, hook })))))(
+  'pulls the variant of the default platform when the node holds another one (keeps variants: $keeps, pull policy "$policy", hook: $hook)', async ({ keeps, policy, hook }) => {
+    for (const bad of [null, OTHER]) {
+      keepsVariants = keeps;
+      fallback = OTHER;
+      services = [{ name: 'web', image: WEB, policy: '', hook }, { name: 'api', image: X, policy }];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [OTHER] }], [X, { index: OLD, variants: [NODE] }]]);
+      refused = new Set(bad ? [`${NEW} ${bad}`] : []);
+      expect((await run('deploy')).outcome).toBe(bad ? 'refused before the pull' : 'started');
+      if (!bad) expect(started).toContain(`${NEW} ${OTHER}`);
+    }
+  },
+);
+
+// The registry does not answer the check, but the pull for the job still reaches it.
+it.each((['deploy', 'stack update'] as const).flatMap((operation) => ['missing', 'daily', 'always'].map((policy) => ({ operation, policy }))))(
+  'judges the held image a job pulls again in a $operation when its lookup fails and failed scans are accepted (pull policy "$policy")', async ({ operation, policy }) => {
+    for (const [bad, outcome] of [[NODE, 'refused before the pull'], [OTHER, 'started']] as const) {
+      keepsVariants = false;
+      state.settings = { security_scan_failure: 'allow' };
+      failLookupOf(X);
+      services = [
+        { name: 'web', image: WEB, policy: '', hook: X }, { name: 'api', image: X, policy: 'never' },
+        { name: 'third', image: X, policy: 'missing', platform: OTHER },
+      ];
+      jobs = [{ image: X, policy, platform: NODE }];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], [X, { index: OLD, variants: [NODE] }]]);
+      registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+      refused = new Set([`${bad === NODE ? OLD : NEW} ${bad}`]);
+      const { outcome: result } = await run(operation);
+      expect([bad, result]).toEqual([bad, outcome]);
+    }
+  },
+);
+
+// The registry does not answer the check, but it does answer the pull `up` does for the job.
+describe.each([['keeps every variant', true], ['holds one variant', false]])('a job whose image the registry does not answer for, on an image store that %s', (_store, keeps) => {
+  const arrange = (withHook: boolean, clean: boolean, policy = 'always') => {
+    keepsVariants = keeps;
+    failLookupOf(X);
+    services = withHook
+      ? [{ name: 'web', image: WEB, policy: 'missing', hook: X }, { name: 'api', image: X, policy: 'never' }]
+      : [{ name: 'web', image: WEB, policy: '' }];
+    jobs = [{ image: X, policy }];
+    node = new Map([[WEB, { index: WEB_INDEX, variants: [NODE] }], [X, { index: OLD, variants: [NODE] }]]);
+    refused = new Set(clean ? [] : [`${NEW} ${NODE}`]);
+  };
+  const cases = (['deploy', 'stack update'] as const).flatMap((operation) => ['always', 'daily'].flatMap((policy) =>
+    [true, false].map((clean) => ({ operation, policy, image: clean ? 'clean' : 'refused', clean }))));
+
+  it.each(cases)('is refused before the pull in a $operation when only the job runs it (pull policy "$policy", $image)', async ({ operation, policy, clean }) => {
+    intervalDue = true;
+    arrange(false, clean, policy);
+    expect((await run(operation)).outcome).toBe('refused before the pull');
+  });
+
+  it.each(cases)('is refused in a $operation when a hook and a service run it too (pull policy "$policy", $image)', async ({ operation, policy, clean }) => {
+    intervalDue = true;
+    arrange(true, clean, policy);
+    expect((await run(operation)).outcome).toMatch(/^refused/);
+    expect(started).toEqual([]);
+  });
+
+  it('is refused in an update of one service that runs it', async () => {
+    arrange(true, false);
+    services = [{ name: 'web', image: WEB, policy: 'never', hook: X }, BESIDE];
+    node.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
+    expect((await run('update of web')).outcome).toMatch(/^refused/);
+    expect(started).toEqual([]);
+  });
+
+  it.each([true, false])('is refused by a dry run as by the deploy (a hook runs it too: %s)', async (withHook) => {
+    arrange(withHook, true);
+    expect(await deployAndDryRun()).toEqual({ outcome: expect.stringMatching(/^refused/), dry: false });
+  });
+
+  it.each(['deploy', 'stack update'] as const)('starts in a %s when the pull policy leaves the held image', async (operation) => {
+    for (const policy of ['never', 'missing', '']) {
+      arrange(false, true, policy);
+      if (operation === 'stack update') expect([policy, (await run(operation)).outcome]).toEqual([policy, 'started']);
+      arrange(true, true, policy);
+      expect([policy, (await run(operation)).outcome]).toEqual([policy, 'started']);
+    }
+  });
+
+  it.each([true, false])('starts in a stack update when failed scans are accepted (a hook runs it too: %s)', async (withHook) => {
+    arrange(withHook, true);
+    state.settings = { security_scan_failure: 'allow' };
+    expect((await run('stack update')).outcome).toBe('started');
+  });
+
+  // The gate read the image from the registry, which misses the question asked again just before `up`.
+  describe('and did answer before the pull', () => {
+    const MOVED = `sha256:${'5'.repeat(64)}`;
+    const answered = (withHook: boolean) => {
+      const resolve = stubs.resolve.getMockImplementation()!;
+      arrange(withHook, true);
+      if (withHook) services = [{ name: 'web', image: WEB, policy: '', hook: X }, { name: 'api', image: X, policy: 'always' }];
+      stubs.resolve.mockImplementation(resolve);
+    };
+    const shapes = (['deploy', 'stack update'] as const).flatMap((operation) => [true, false].map((withHook) => ({ operation, withHook })));
+
+    it.each(shapes)('starts in a $operation when the tag still names the image the gate read (a hook runs it too: $withHook)', async ({ operation, withHook }) => {
+      answered(withHook);
+      expect((await run(operation, () => failLookupOf(X))).outcome).toBe('started');
+      expect(started).toContain(`${NEW} ${NODE}`);
+    });
+
+    it.each(shapes.flatMap((shape) => [
+      { ...shape, when: 'the tag moved since', change: () => { registry.set(X, { index: MOVED, variants: [NODE] }); } },
+      { ...shape, when: 'the daemon gets no answer either', change: () => { stubs.taggedDigest.mockResolvedValue(null); } },
+    ]))('is refused in a $operation when $when (a hook runs it too: $withHook)', async ({ operation, withHook, change }) => {
+      answered(withHook);
+      expect((await run(operation, () => { failLookupOf(X); change(); })).outcome).toBe('refused after the pull');
+      expect(started).toEqual([]);
+    });
+
+    it.each(shapes)('is refused in a $operation when the gate read another platform of that image (a hook runs it too: $withHook)', async ({ operation, withHook }) => {
+      answered(withHook);
+      jobs = [{ image: X, policy: 'always' }, { image: X, policy: 'always', platform: OTHER }];
+      const resolve = stubs.resolve.getMockImplementation()!;
+      stubs.resolve.mockImplementation(async (ref: string, platform: { architecture: string }) => (ref === X && platform.architecture === '386'
+        ? { kind: 'unresolved', ref, state: 'unavailable', failureClass: 'network', reason: 'The registry did not answer' }
+        : resolve(ref, platform)));
+      expect((await run(operation, () => failLookupOf(X))).outcome).toMatch(/^refused/);
+      expect(started).toEqual([]);
+    });
+  });
+
+  // Nobody can answer for an automatic, scheduled or webhook update, so another setting decides there.
+  it.each([true, false].flatMap((withHook) => (['block', 'allow'] as const).map((setting) => ({ withHook, setting }))))(
+    'follows the setting for unattended updates when it is "$setting" (a hook runs it too: $withHook)', async ({ withHook, setting }) => {
+      arrange(withHook, true);
+      state.settings = { security_scan_failure: setting === 'block' ? 'allow' : 'block', security_candidate_unproven: setting };
+      describeProject();
+      const options = { bypass: false, actor: 'system:auto-update', imageSource: 'registry' as const, unattended: true };
+      const gate = await enforcePolicyPreDeploy('web', 1, options);
+      expect(gate.ok).toBe(setting === 'allow' || withHook);
+      if (!gate.ok) return;
+      const later = verifyPulledCandidates('web', 1, gate.evaluatedCandidates, options);
+      await (setting === 'allow' ? expect(later).resolves.toBeUndefined() : expect(later).rejects.toBeInstanceOf(PulledCandidateBlockedError));
+    },
+  );
+});
+
+// Only the job asks the registry for the image: the hook pulls it by its own rules, or a build replaces it.
+it.each([
+  { operation: 'deploy' as const, by: 'a hook', policy: 'missing' }, { operation: 'stack update' as const, by: 'a build', policy: 'daily' },
+])('judges the held image a job pulls again after $by replaced it in a $operation when its lookup fails', async ({ operation, by, policy }) => {
+  for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
+    keepsVariants = false;
+    state.settings = { security_scan_failure: 'allow' };
+    failLookupOf(X);
+    services = [
+      { name: 'web', image: WEB, policy: '', hook: X }, by === 'a hook' ? { name: 'api', image: X, policy: 'never' } : { name: 'api', image: X, policy: 'missing', build: true },
+    ];
+    jobs = [{ image: X, policy, platform: OTHER }];
+    node = new Map([[X, { index: OLD, variants: [OTHER] }]]);
+    digestOwner = new Map();
+    registry.set(X, { index: NEW, variants: [NODE, OTHER] });
+    refused = new Set([`${OLD} ${bad}`]);
+    const { outcome: result } = await run(operation);
+    expect([bad, result]).toEqual([bad, outcome]);
+  }
+});
+
+it.each(['deploy', 'stack update'] as const)('judges the 386 image Docker starts for a service of amd64 that never pulls (%s)', async (operation) => {
+  for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
+    keepsVariants = false;
+    digestOwner = new Map();
+    services = [{ name: 'web', image: X, policy: 'never', platform: NODE }];
+    node = new Map([[X, { index: OLD, variants: [OTHER] }]]);
+    refused = new Set([`${OLD} ${bad}`]);
+    expect((await run(operation)).outcome).toBe(outcome);
+  }
+});
+
+// A deploy that pulls another image runs `up --pull never`, so an image whose lookup failed stays the held one. A plain `up` and an update still pull it.
+it.each([undefined, NODE].flatMap((platform) => [
+  { platform, operation: 'deploy' as const, pullsWeb: true, outcome: 'refused before the pull' },
+  { platform, operation: 'deploy' as const, pullsWeb: false, outcome: 'started' },
+  { platform, operation: 'stack update' as const, pullsWeb: true, outcome: 'started' },
+]))(
+  'judges the held 386 image a service of amd64 starts when its lookup fails: $outcome in a $operation (own platform: $platform, pulls another image: $pullsWeb)', async ({ platform, operation, pullsWeb, outcome }) => {
+    for (const bad of [OTHER, NODE]) {
+      keepsVariants = false;
+      fallback = NODE;
+      state.settings = { security_scan_failure: 'allow' };
+      failLookupOf(X);
+      services = [
+        { name: 'web', image: WEB, policy: '', platform: NODE }, { name: 'api', image: X, policy: 'never', platform },
+        { name: 'third', image: X, policy: '', platform: NODE },
+      ];
+      node = new Map([[WEB, { index: WEB_INDEX, variants: [pullsWeb ? OTHER : NODE] }], [X, { index: OLD, variants: [OTHER] }]]);
+      digestOwner = new Map();
+      registry.set(X, { index: NEW, variants: [NODE, OTHER] });
+      refused = new Set([`${OLD} ${bad}`]);
+      const { outcome: result } = await run(operation);
+      expect([bad, result]).toEqual([bad, bad === OTHER ? outcome : 'started']);
+    }
+  },
+);
+
+// The node lacks the variant of another service, whose lookup fails. The one it holds is still what this service starts.
+it.each(['', 'missing', 'daily'])(
+  'judges the held image of a service in a deploy when the lookup for another platform fails (pull policy "%s")', async (policy) => {
+    for (const [bad, outcome] of [[OTHER, 'refused before the pull'], [NODE, 'started']] as const) {
+      keepsVariants = false;
+      state.settings = { security_scan_failure: 'allow' };
+      failLookupOf(X);
+      services = [{ name: 'api', image: X, policy: 'missing' }, { name: 'third', image: X, policy, platform: OTHER }];
+      node = new Map([[X, { index: OLD, variants: [OTHER] }]]);
+      digestOwner = new Map();
+      registry.set(X, { index: OLD, variants: [NODE, OTHER] });
+      refused = new Set([`${OLD} ${bad}`]);
+      const { outcome: result } = await run('deploy');
+      expect([bad, result]).toEqual([bad, outcome]);
+    }
+  },
+);
+
+// `docker compose pull` fails for a hook image no registry has, except a held one that is not `latest`.
+it.each([['sha256:' + '5'.repeat(64), true, true], ['sha256:' + '5'.repeat(64), false, false], ['myapp:local', true, true], ['myapp:latest', true, false], ['myapp', true, false]])(
+  'pulls for a service with pull policy "missing" and the local hook image %s (held: %s) by its own name: %s', async (localHook, holds, byName) => {
+    services = [{ name: 'web', image: X, policy: 'missing', hook: localHook }, { name: 'maker', image: localHook, policy: 'never', build: true }];
+    node = new Map(holds ? [[localHook, { index: BUILT, variants: [NODE] }]] : []);
+    describeProject();
+    const gate = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose' });
+    const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
+    expect(boundary).toMatchObject(byName ? { pullServices: ['web'], pullRefs: [] } : { pullServices: [], pullRefs: [{ ref: X }] });
+  },
+);
+
 /** A first deploy, where Compose builds what it cannot pull. */
 describe.each([
   ['a failed scan is accepted', { security_scan_failure: 'allow' }, false],
@@ -1008,25 +1380,29 @@ describe('single cases', () => {
     expect((await run(operation)).outcome).toBe(outcome);
   });
 
-  it.each(['never', ''])('judges the variant of a job with pull policy "%s" when the node does not list what it holds', async (policy) => {
+  // The platform of a job is only the one its pull asks for: its container runs what Docker picks.
+  it.each(['never', ''])('judges the variant Docker picks for a job with pull policy "%s" when the node does not list what it holds', async (policy) => {
     services = [{ name: 'web', image: WEB, policy: 'never', hook: X }, BESIDE];
     jobs = [{ image: X, policy, platform: OTHER }];
     registry.set(X, { index: OLD, variants: [NODE, OTHER] });
     node.set(X, { index: OLD, variants: [NODE, OTHER] }).set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
     listsVariants = false;
-    expect((await run('deploy')).outcome).toBe('started');
     refused.add(`${OLD} ${OTHER}`);
+    expect((await run('deploy')).outcome).toBe('started');
+    refused = new Set([`${OLD} ${NODE}`]);
     expect((await run('deploy')).outcome).toMatch(/^refused/);
   });
 
-  it('judges what a job starts when the operation pulls nothing', async () => {
-    services = [{ name: 'web', image: WEB, policy: '', hook: X }];
-    jobs = [{ image: X, policy: 'always', platform: OTHER }];
-    node.set(X, { index: OLD, variants: [NODE, OTHER] });
-    refused.add(`${OLD} ${OTHER}`);
-    describeProject();
-    expect((await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'installed' })).ok).toBe(false);
-  });
+  it.each([[X, OTHER, true], [X, NODE, false], [undefined, OTHER, true], [undefined, NODE, false]])(
+    'judges what a job starts when the operation pulls nothing (hook: %s, refused: %s)', async (hook, bad, ok) => {
+      services = [{ name: 'web', image: WEB, policy: '', hook }];
+      jobs = [{ image: X, policy: 'always', platform: OTHER }];
+      node.set(X, { index: OLD, variants: [NODE, OTHER] });
+      refused.add(`${OLD} ${bad}`);
+      describeProject();
+      expect((await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'installed' })).ok).toBe(ok);
+    },
+  );
 
   it('still judges a hook image named by its local ID when the platforms cannot be read', async () => {
     services = [{ name: 'web', image: OLD, policy: '', hook: OLD }];

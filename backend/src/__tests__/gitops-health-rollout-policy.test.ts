@@ -2015,6 +2015,21 @@ describe('retry, stop, and rollback', () => {
       });
     });
 
+    it.each<[string, { gitops_generation_id: string | null; from_git: number | null }]>([
+      ['names no version', { gitops_generation_id: null, from_git: 1 }],
+      ['was taken by an earlier release', { gitops_generation_id: null, from_git: null }],
+      ['holds another version', { gitops_generation_id: 'gen-other', from_git: 1 }],
+    ])('claims no more than is known of a rollback point that %s', async (_name, point) => {
+      const { fixture, row, notice } = await deployed();
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.getInstance(), 'getCurrent').mockReturnValue({ id: 'rec-node', services_json: '[]', ...point } as never);
+      await decide(fixture, 'failed', spyExecutor(), 'rollback');
+      const note = 'The automatic rollback failed: the rollback point on the node is not proven to hold the version to go back to. '
+        + 'It did not restore the previous version.';
+      expect(row()).toMatchObject({ status: 'active', last_error: note });
+      expect(await notice()).toEqual([{ message: expect.stringContaining(note) }]);
+    });
+
     it('keeps the text of a proxy node that refuses without a code to itself', async () => {
       const { fixture, row } = await deployed();
       await proxyAnswers(fixture, 403, { error: RAW_ROLLBACK_ERROR });

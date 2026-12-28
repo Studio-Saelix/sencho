@@ -135,6 +135,8 @@ This profile adds everything in the monitoring profile plus image-backed Compose
 
 It still does **not** support the interactive shell, build-backed stacks, or reliable self-update on a TCP-only proxy.
 
+If a blocking deploy policy covers stacks that declare Compose `jobs:`, add `DISTRIBUTION=1`. The [feature reference](#feature-to-api-reference) says what happens without it.
+
 ### Full functionality profile
 
 ```env
@@ -155,6 +157,7 @@ EXEC=1
 BUILD=1
 SESSION=1
 GRPC=1
+DISTRIBUTION=1
 ```
 
 This profile supports the full Sencho surface: the interactive shell, build-backed stacks, helper containers, cleanup actions, and self-update where a usable host Docker socket path is available to helpers (see the caveat below).
@@ -193,7 +196,6 @@ TASKS=0
 NODES=0
 PLUGINS=0
 COMMIT=0
-DISTRIBUTION=0
 ```
 
 ### Feature-to-API reference
@@ -210,6 +212,7 @@ DISTRIBUTION=0
 | Image update checks | IMAGES inspect plus CONTAINERS inspect |
 | Prune execution | IMAGES, VOLUMES, NETWORKS, CONTAINERS prune or remove plus POST |
 | Vulnerability scanning (local images) | IMAGES list and inspect (Sencho enumerates local images through the API; Trivy runs as a host binary) |
+| Deploy policy check of images that Compose `jobs:` pull | DISTRIBUTION (looks up the digest a tag names, without a pull). Sencho uses it only when the registry does not answer Sencho itself just before containers are replaced. Without it, the pull counts as a failed scan and [Evidence availability](/features/deploy-enforcement#evidence-availability) decides, so with the default settings the deploy or update is refused. |
 | Self-update and reapply | Helper mounts the host `/var/run/docker.sock` (or, when recreating the proxy, the host socket the proxy mounts); a TCP-only `DOCKER_HOST` does not substitute |
 
 ### Updating the proxy
