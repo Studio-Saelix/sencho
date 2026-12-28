@@ -14,7 +14,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
-import { heldImage, startedVariant } from '../services/candidateImage';
+import { daemonTagDigest, heldImage, startedVariant } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
@@ -328,8 +328,8 @@ export class PulledCandidateBlockedError extends Error {
  * the gate decided on exactly that image.
  *
  * A job is another one: `up` pulls for it after this check. The image it then
- * starts, held or still in the registry, is evaluated here too. A pull the
- * registry does not answer for counts as a failed scan.
+ * starts, held or still in the registry, is evaluated here too. A pull neither
+ * Sencho nor the daemon gets an answer for counts as a failed scan.
  */
 export async function verifyPulledCandidates(
   stackName: string,
@@ -356,9 +356,13 @@ export async function verifyPulledCandidates(
       const variants = hook.variants.map((variant) => variant && startedVariant(held, variant));
       for (const [index, starts] of (await jobImages(nodeId, hook.jobs, held)).entries()) {
         if (starts.held) variants.push(null);
-        const decided = hook.decided.some(({ platform, digests }) =>
-          platform === starts.pulled?.platform && digests.some((digest) => starts.pulled?.digests.includes(digest)));
-        if (starts.unanswered || (starts.pulled && !decided)) pulledForJobs.push({ ref, platform: hook.jobs[index].platform });
+        const decided = (platform: string | null, named: readonly string[]) => hook.decided.some((image) =>
+          image.platform === platform && image.digests.some((digest) => named.includes(digest)));
+        // The daemon does the pull, so its own answer says whether the tag still names an image the gate decided on.
+        const proven = starts.unanswered
+          ? decided(starts.unanswered.platform, [await daemonTagDigest(nodeId, ref) ?? ''])
+          : !starts.pulled || decided(starts.pulled.platform, starts.pulled.digests);
+        if (!proven) pulledForJobs.push({ ref, platform: hook.jobs[index].platform });
       }
       const undecided = [...new Set(variants)].filter((variant) => variantOf(variant) === null || !hook.decided.some((decided) =>
         decided.platform === variantOf(variant) && holds(decided.digests)));

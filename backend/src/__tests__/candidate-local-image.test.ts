@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const dockerStub = vi.hoisted(() => ({ inspect: vi.fn(), getImage: vi.fn() }));
+const dockerStub = vi.hoisted(() => ({ inspect: vi.fn(), getImage: vi.fn(), dial: vi.fn(), auth: vi.fn() }));
 
 vi.mock('../services/DockerController', () => ({
   default: {
@@ -18,18 +18,24 @@ vi.mock('../services/DockerController', () => ({
           dockerStub.getImage(ref);
           return { inspect: dockerStub.inspect };
         },
+        modem: { dial: dockerStub.dial },
       }),
     }),
   },
 }));
 
-import { heldImage, holdsVariant, localImageExists, startedVariant } from '../services/candidateImage';
+vi.mock('../services/RegistryService', () => ({
+  RegistryService: { getInstance: () => ({ getAuthForRegistry: dockerStub.auth }) },
+}));
+
+import { daemonTagDigest, heldImage, holdsVariant, localImageExists, startedVariant } from '../services/candidateImage';
 
 const ARM64 = { os: 'linux', architecture: 'arm64' };
 const AMD64 = { os: 'linux', architecture: 'amd64' };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  dockerStub.dial.mockImplementation((_options: unknown, done: (error: unknown) => void) => done(new Error('not served')));
 });
 
 describe('localImageExists', () => {
@@ -137,5 +143,41 @@ describe('holdsVariant', () => {
     expect(await holdsVariant(1, await heldImage(1, 'alpine:3.20'), 'linux/amd64')).toBeNull();
     dockerStub.inspect.mockRejectedValue(Object.assign(new Error('no such image'), { statusCode: 404 }));
     expect(await holdsVariant(1, await heldImage(1, 'alpine:3.20'), 'linux/amd64')).toBe(false);
+  });
+});
+
+describe('daemonTagDigest', () => {
+  const DIGEST = `sha256:${'c'.repeat(64)}`;
+  type Answer = (error: unknown, data?: unknown) => void;
+  const daemon = (error: unknown, data?: unknown) => dockerStub.dial.mockImplementation((_options: unknown, done: Answer) => done(error, data));
+
+  it('asks the daemon with the credentials of the registry, and with a time limit', async () => {
+    daemon(null, { Descriptor: { digest: DIGEST } });
+    dockerStub.auth.mockResolvedValue({ username: 'u', password: 'p' });
+
+    expect(await daemonTagDigest(1, 'registry.example.com:5000/team/tool:1')).toBe(DIGEST);
+    expect(dockerStub.auth).toHaveBeenCalledWith('registry.example.com:5000');
+    expect(dockerStub.dial.mock.calls[0][0]).toMatchObject({
+      path: '/distribution/registry.example.com:5000/team/tool:1/json', method: 'GET',
+      authconfig: { username: 'u', password: 'p' }, abortSignal: expect.any(AbortSignal),
+    });
+  });
+
+  it.each([
+    ['refuses the call', { statusCode: 403 }, undefined],
+    ['gets no answer', new Error('timeout for registry.example.com/hidden-name:1'), undefined],
+    ['answers without a digest', null, {}],
+  ])('has no digest when the daemon %s, and does not log the image', async (_name, error, data) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    dockerStub.auth.mockResolvedValue(null);
+    daemon(error, data);
+
+    expect(await daemonTagDigest(1, 'registry.example.com/hidden-name:1')).toBeNull();
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('hidden-name');
+  });
+
+  it.each(['../containers', 'tool:1?x=y', `sha256:${'d'.repeat(64)}`])('does not ask for %s, which names no tag', async (ref) => {
+    expect(await daemonTagDigest(1, ref)).toBeNull();
+    expect(dockerStub.dial).not.toHaveBeenCalled();
   });
 });

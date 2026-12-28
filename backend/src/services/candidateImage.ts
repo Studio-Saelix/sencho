@@ -27,6 +27,7 @@ import { evidenceStateForFailureClass } from './securityEvidence';
 import { readNodePlatform, type NodePlatform } from './gitops/effectiveArtifactContext';
 import { canonicalNodePlatform, DEFAULT_ARCHITECTURE_VARIANT, imagePlatformLabel, toOciArchitecture } from './gitops/platformNames';
 import type { ArtifactServiceFailureClass } from './gitops/json';
+import { validateImageRef } from '../utils/image-ref';
 import type { CapturedProject } from '../helpers/capturedProject';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 
@@ -192,6 +193,37 @@ export async function resolveCandidateImage(
     platform: platform.variant ? `${remote.platformLabel}/${platform.variant}` : remote.platformLabel,
     qualification: remote.qualification,
   };
+}
+
+const DAEMON_LOOKUP_TIMEOUT_MS = 10_000;
+
+/**
+ * The digest a tag names on its registry, asked by the daemon that pulls it and
+ * without a pull. Null when the daemon gets no answer or does not serve the call.
+ */
+export async function daemonTagDigest(nodeId: number, ref: string): Promise<string | null> {
+  const parsed = validateImageRef(ref) ? parseImageRef(ref) : null;
+  if (!parsed) return null;
+  try {
+    const credentials = await RegistryService.getInstance().getAuthForRegistry(parsed.registry);
+    // The client's `distribution()` takes no abort signal, so the call is made directly.
+    const { modem } = DockerController.getInstance(nodeId).getDocker();
+    const answer = await new Promise<unknown>((resolve, reject) => {
+      modem.dial({
+        path: `/distribution/${ref}/json`,
+        method: 'GET',
+        statusCodes: { 200: true, 401: 'no access to the image', 403: 'not served', 500: 'server error' },
+        abortSignal: AbortSignal.timeout(DAEMON_LOOKUP_TIMEOUT_MS),
+        ...(credentials ? { authconfig: credentials } : {}),
+      }, (error, data) => (error ? reject(error) : resolve(data)));
+    });
+    const digest = (answer as { Descriptor?: { digest?: unknown } } | null)?.Descriptor?.digest;
+    return typeof digest === 'string' ? digest : null;
+  } catch (error) {
+    // The message can repeat an image name that comes from a decrypted file.
+    console.warn('[Policy] The daemon could not say what a tag names (status %s)', (error as { statusCode?: number }).statusCode ?? 'none');
+    return null;
+  }
 }
 
 /** The platform this node runs, or null when its daemon did not answer. */

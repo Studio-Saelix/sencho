@@ -14,7 +14,7 @@ import type { ScanPolicy, VulnerabilityScan } from '../services/DatabaseService'
 const state = vi.hoisted(() => ({ settings: {} as Record<string, string> }));
 const stubs = vi.hoisted(() => ({
   scan: vi.fn(), printed: vi.fn(), platforms: vi.fn(), model: vi.fn(), held: vi.fn(), exists: vi.fn(),
-  localPlatform: vi.fn(), tagTime: vi.fn(), resolve: vi.fn(),
+  localPlatform: vi.fn(), tagTime: vi.fn(), resolve: vi.fn(), taggedDigest: vi.fn(),
 }));
 
 vi.mock('../services/TrivyService', () => ({
@@ -64,6 +64,7 @@ vi.mock('../services/candidateImage', async () => ({
   localImagePlatform: (_nodeId: number, ref: string) => stubs.localPlatform(ref),
   localImageLastTagTime: (_nodeId: number, ref: string) => stubs.tagTime(ref),
   resolveCandidateImage: (_nodeId: number, ref: string, platform: unknown) => stubs.resolve(ref, platform),
+  daemonTagDigest: (_nodeId: number, ref: string) => stubs.taggedDigest(ref),
 }));
 
 import { enforcePolicyForImageRefs, enforcePolicyPreDeploy, type PolicyEnforcementResult } from '../services/PolicyEnforcement';
@@ -244,8 +245,8 @@ function describeProject() {
   return specs;
 }
 
-/** Runs an operation through the gate, and returns its outcome with what it started. */
-async function run(operation: Operation): Promise<{ outcome: Outcome; gate: PolicyEnforcementResult }> {
+/** Runs an operation through the gate, and returns its outcome with what it started. `between` happens after the gate. */
+async function run(operation: Operation, between: () => void = () => undefined): Promise<{ outcome: Outcome; gate: PolicyEnforcementResult }> {
   const specs = describeProject();
   const options = { bypass: false, actor: 'u', imageSource: operation === 'deploy' ? 'compose' as const : 'registry' as const };
   const gate = operation === 'update of web'
@@ -255,6 +256,7 @@ async function run(operation: Operation): Promise<{ outcome: Outcome; gate: Poli
       )
     : await enforcePolicyPreDeploy('web', 1, options);
   started = [];
+  between();
   return { outcome: gate.ok ? await execute(operation, gate, true) : 'refused before the pull', gate };
 }
 
@@ -348,6 +350,7 @@ beforeEach(() => {
   stubs.exists.mockImplementation(async (ref: string, platform?: { os: string; architecture: string } | null) =>
     (platform ? picked(node.get(ref)) === `${platform.os}/${platform.architecture}` : node.has(ref)));
   stubs.localPlatform.mockImplementation(async (ref: string) => picked(node.get(ref)) ?? null);
+  stubs.taggedDigest.mockImplementation(async (ref: string) => registry.get(ref)?.index ?? null);
   stubs.tagTime.mockImplementation(async (ref: string) => (dueFor(ref) ? 0 : Date.now()));
   stubs.resolve.mockImplementation(async (ref: string, platform: { os: string; architecture: string }) => {
     if (ref.includes('@')) return { kind: 'installed', ref, why: 'digest_pinned' };
@@ -1053,6 +1056,44 @@ describe.each([['keeps every variant', true], ['holds one variant', false]])('a 
     arrange(withHook, true);
     state.settings = { security_scan_failure: 'allow' };
     expect((await run('stack update')).outcome).toBe('started');
+  });
+
+  // The gate read the image from the registry, which misses the question asked again just before `up`.
+  describe('and did answer before the pull', () => {
+    const MOVED = `sha256:${'5'.repeat(64)}`;
+    const answered = (withHook: boolean) => {
+      const resolve = stubs.resolve.getMockImplementation()!;
+      arrange(withHook, true);
+      if (withHook) services = [{ name: 'web', image: WEB, policy: '', hook: X }, { name: 'api', image: X, policy: 'always' }];
+      stubs.resolve.mockImplementation(resolve);
+    };
+    const shapes = (['deploy', 'stack update'] as const).flatMap((operation) => [true, false].map((withHook) => ({ operation, withHook })));
+
+    it.each(shapes)('starts in a $operation when the tag still names the image the gate read (a hook runs it too: $withHook)', async ({ operation, withHook }) => {
+      answered(withHook);
+      expect((await run(operation, () => failLookupOf(X))).outcome).toBe('started');
+      expect(started).toContain(`${NEW} ${NODE}`);
+    });
+
+    it.each(shapes.flatMap((shape) => [
+      { ...shape, when: 'the tag moved since', change: () => { registry.set(X, { index: MOVED, variants: [NODE] }); } },
+      { ...shape, when: 'the daemon gets no answer either', change: () => { stubs.taggedDigest.mockResolvedValue(null); } },
+    ]))('is refused in a $operation when $when (a hook runs it too: $withHook)', async ({ operation, withHook, change }) => {
+      answered(withHook);
+      expect((await run(operation, () => { failLookupOf(X); change(); })).outcome).toBe('refused after the pull');
+      expect(started).toEqual([]);
+    });
+
+    it.each(shapes)('is refused in a $operation when the gate read another platform of that image (a hook runs it too: $withHook)', async ({ operation, withHook }) => {
+      answered(withHook);
+      jobs = [{ image: X, policy: 'always' }, { image: X, policy: 'always', platform: OTHER }];
+      const resolve = stubs.resolve.getMockImplementation()!;
+      stubs.resolve.mockImplementation(async (ref: string, platform: { architecture: string }) => (ref === X && platform.architecture === '386'
+        ? { kind: 'unresolved', ref, state: 'unavailable', failureClass: 'network', reason: 'The registry did not answer' }
+        : resolve(ref, platform)));
+      expect((await run(operation, () => failLookupOf(X))).outcome).toMatch(/^refused/);
+      expect(started).toEqual([]);
+    });
   });
 
   // Nobody can answer for an automatic, scheduled or webhook update, so another setting decides there.

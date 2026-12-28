@@ -624,8 +624,8 @@ export interface JobImage {
     held: boolean;
     /** The image `up` pulls for the job: the platform it asks for, and the digests that name it when a registry told them. */
     pulled: { platform: string | null; digests: string[] } | null;
-    /** `up` pulls for the job, and the registry did not tell what: the held image alone is no evidence for that pull. */
-    unanswered?: boolean;
+    /** `up` pulls this platform for the job, and the registry did not tell what: the held image alone is no evidence for that pull. */
+    unanswered?: { platform: string | null };
 }
 
 /**
@@ -653,7 +653,7 @@ async function jobImage(nodeId: number, job: ProjectJob, held: HeldImage | null)
     const next = await resolveCandidateImage(nodeId, job.image, asked.platform);
     // Without an answer from the registry, the held image is the only one there is to evaluate.
     if (held && next.kind === 'unresolved') {
-        return { held: held.platform === askedKey || (held.severalVariants && held.platform === ownKey), pulled: null, unanswered: true };
+        return { held: held.platform === askedKey || (held.severalVariants && held.platform === ownKey), pulled: null, unanswered: { platform: askedKey } };
     }
     const digests = next.kind === 'candidate' ? [next.indexDigest, next.platformDigest] : job.image.split('@').slice(1);
     const pulled = { platform: askedKey, digests };
@@ -1384,7 +1384,7 @@ async function planCandidates(
                 && [held?.id, ...held?.digests ?? []].some((digest) => digest && starts.pulled?.digests.includes(digest));
             // An update pulls an image only jobs run for them alone, and a dry run has no
             // later check, so an answer the registry does not give counts here already.
-            const unanswered = starts.unanswered && (preview || (undecided && registryMode));
+            const unanswered = starts.unanswered !== undefined && (preview || (undecided && registryMode));
             if ((starts.pulled || unanswered) && !again && !judged('candidate', key)) {
                 const effective = effectiveServicePlatform(job.platform, nodePlatform);
                 const entry = effective.ok ? await resolveEntry(ref, [], effective.platform) : invalidPlatformEntry(ref, effective.reason);
