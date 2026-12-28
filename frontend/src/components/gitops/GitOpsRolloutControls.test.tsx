@@ -304,6 +304,7 @@ describe('GitOpsRolloutControls', () => {
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
       ok: true,
       results: [{ nodeId: 1, status: 'restored' }],
+      skipped: [],
     });
     renderControls(
       blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }),
@@ -346,6 +347,7 @@ describe('GitOpsRolloutControls', () => {
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
       ok: false,
       results: [{ nodeId: 1, status: 'failed', error: 'The node holds no recovery point for "bp-app".' }],
+      skipped: [],
     });
     renderControls(
       blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }),
@@ -362,11 +364,37 @@ describe('GitOpsRolloutControls', () => {
     ));
   });
 
+  it('names what a rollback left stopped and which targets it skipped', async () => {
+    const user = userEvent.setup();
+    vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
+      ok: true,
+      results: [{ nodeId: 1, status: 'restored', stoppedServices: ['worker'] }],
+      skipped: [{ nodeId: 2, reason: 'It already runs the selected generation.' }],
+    });
+    renderControls(
+      blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }),
+      () => true,
+      true,
+      () => {},
+      [{ generationId: 'gen-lkg' }],
+    );
+
+    await user.click(screen.getByTestId('gitops-action-rollback'));
+    expect(screen.getByTestId('gitops-rollback-caveats')).toHaveTextContent(
+      /with any edits made there\. A service that was stopped then is left stopped\./,
+    );
+    await user.click(screen.getByTestId('gitops-confirm-rollback'));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(
+      'Rolled back 1 target. Left stopped on node 1, as captured: worker. Skipped node 2: It already runs the selected generation.',
+    ));
+  });
+
   it('scopes a rollback to the failed targets', async () => {
     const user = userEvent.setup();
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
       ok: true,
       results: [{ nodeId: 1, status: 'restored' }],
+      skipped: [],
     });
     renderControls(
       blueprintRevision(
@@ -403,6 +431,7 @@ describe('GitOpsRolloutControls', () => {
       vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
         ok: true,
         results: [{ nodeId: 1, status: 'restored' }],
+        skipped: [],
       });
       renderControls(
         blueprintRevision(
@@ -438,6 +467,7 @@ describe('GitOpsRolloutControls', () => {
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
       ok: true,
       results: [{ nodeId: 1, status: 'restored' }],
+      skipped: [],
     });
     renderControls(
       blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }),
@@ -486,6 +516,7 @@ describe('GitOpsRolloutControls', () => {
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
       ok: true,
       results: [{ nodeId: 1, status: 'restored' }],
+      skipped: [],
     });
     renderControls(
       blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }, [target({ lkgGenerationId: null })]),

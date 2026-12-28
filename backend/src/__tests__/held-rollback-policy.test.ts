@@ -661,7 +661,7 @@ describe.each(['this node', 'a proxy node'] as const)('a Git rollout that crashe
     vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockResolvedValue(undefined);
     local.set(HOLD_WEB, imageId);
     local.set('web:next', PASSING);
-    vi.spyOn(m.recovery, 'getUnstartedCurrent').mockResolvedValue(null as never);
+    vi.spyOn(m.recovery, 'getUnfinishedCurrent').mockResolvedValue(null as never);
     vi.spyOn(m.recovery, 'markFilesReplaced').mockResolvedValue(undefined);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
       [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0, content_path: contentPath },
@@ -920,6 +920,21 @@ describe('a rollback that the policy and the check of whose containers these are
       expect(answer.body.error).toContain('Deploy the version you want again.');
       expect(order()).toEqual(['policy', 'ownership']);
       pointIsIntact();
+    });
+
+    it('leaves no trace of a Compose run when the held image moves before Compose starts', async () => {
+      const record = JSON.stringify({
+        version: { generationId: 'B', artifactSetId: 'artifacts-B', fromGit: true, composeSha256: 'b'.repeat(64) }, containers: ['1'.repeat(64)],
+      });
+      m.db.setStackVersion(nodeId, STACK, record);
+      m.db.closeComposeRun(nodeId, STACK);
+      point(PASSING);
+      afterOwnership = () => { local.set(HOLD_WEB, BLOCKED); };
+      expect((await post()).body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+      expect(steps).not.toContain('up');
+      expect(m.db.isComposeRunOpen(nodeId, STACK)).toBe(false);
+      expect(m.db.getStackVersion(nodeId, STACK)).toBe(record);
+      m.db.setStackVersion(nodeId, STACK, null);
     });
   });
 
