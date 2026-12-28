@@ -29,7 +29,7 @@ import {
     imagePlatformLabel,
     platformCacheKey,
 } from './gitops/platformNames';
-import { exportHeldVariant, readsStartedVariant, type HeldVariantExport } from './heldVariantExport';
+import { exportHeldVariant, readsStartedVariant, type HeldVariant } from './heldVariantExport';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
 
 const execFileAsync = promisify(execFile);
@@ -1193,9 +1193,9 @@ class TrivyService {
                 }
             }
             const { env, cleanup } = await this.buildEnv();
-            let archive: HeldVariantExport | null = null;
+            let held: HeldVariant | null = null;
             try {
-                archive = options.scanRef || scanFromRegistry || !digest || !cachePlatform
+                held = options.scanRef || scanFromRegistry || !digest || !cachePlatform
                     ? null
                     : await exportHeldVariant(
                         nodeId, imageRef, digest, cachePlatform, TRIVY_TEMP_DIR_PREFIX, AbortSignal.timeout(SCAN_TIMEOUT_MS),
@@ -1216,7 +1216,7 @@ class TrivyService {
                     ...(scanFromRegistry && requestedPlatform
                         ? ['--image-src', 'remote', '--platform', requestedPlatform]
                         : []),
-                    ...(archive ? ['--input', archive.file] : [scanTarget]),
+                    ...(held?.file ? ['--input', held.file] : [scanTarget]),
                 ];
                 const execStart = Date.now();
                 const { stdout } = await execFileAsync(binary, args, {
@@ -1228,14 +1228,14 @@ class TrivyService {
                     `scanImage: trivy exited after ${Date.now() - execStart}ms, output=${stdout.length} bytes`,
                 );
                 const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform, layers } = parseTrivyOutput(stdout);
-                if (archive && !readsStartedVariant(archive, layers)) {
-                    throw new Error(`The export of ${imageRef} is not the variant Docker starts, or that could not be confirmed`);
+                if (held && !readsStartedVariant(held, layers)) {
+                    throw new Error(`The scan of ${imageRef} is not of the variant Docker starts, or that could not be confirmed`);
                 }
                 // The row, its cache key and its evidence will carry the
                 // requested platform. Refuse to write findings that describe
                 // another child: a missing report is "cannot prove", not a
                 // match.
-                const namedPlatform = requestedKey ? requestedPlatform : archive && cachePlatform;
+                const namedPlatform = requestedKey ? requestedPlatform : held && cachePlatform;
                 if (namedPlatform) {
                     if (!imagePlatform) {
                         throw new Error(
@@ -1307,7 +1307,7 @@ class TrivyService {
                 };
             } finally {
                 cleanup();
-                if (archive) await fs.promises.rm(path.dirname(archive.file), { recursive: true, force: true });
+                if (held?.file) await fs.promises.rm(path.dirname(held.file), { recursive: true, force: true });
             }
         } finally {
             this.scanningImages.delete(key);
