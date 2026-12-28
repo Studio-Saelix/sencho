@@ -2387,8 +2387,10 @@ export class ComposeService {
     throw new Error(
       'Nothing was started, because the current files select containers that a rollback stopped and kept '
       + `(container ids: ${kept.map(({ Id }) => String(Id).slice(0, 12)).join(', ')}). Deploy the stack instead. `
-      // Stop looks under the project the files select, and the version that runs is under another one.
-      + 'That does not replace a version that runs under another project name: to replace it, stop its containers on the host first.',
+      // The deploy removes the containers of another project that it finds by name, and only those.
+      + 'If the version that runs now is under another project name, that can remove some or all of its containers, and leaves the others running. '
+      // Stop looks under the project the files select, so it does not find them.
+      + 'Its volumes are kept. To be sure that none keep running, stop them on the host first.',
     );
   }
 

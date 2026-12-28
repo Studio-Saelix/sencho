@@ -913,7 +913,9 @@ describe('ComposeService - runCommand', () => {
     mockGetContainersByStack.mockResolvedValueOnce([kept]);
     const error = await ComposeService.getInstance(1).runCommand('my-stack', action).catch((reason: Error) => reason);
     expect(error).toMatchObject({ message: expect.stringContaining('(container ids: abcdef012345). Deploy the stack instead. ') });
-    expect(String(error)).toMatch(/to replace it, stop its containers on the host first\.$/);
+    // A deploy removes the containers of another project that hold a name it looks for, and leaves the rest.
+    expect(String(error)).toContain('that can remove some or all of its containers, and leaves the others running. Its volumes are kept. ');
+    expect(String(error)).toMatch(/To be sure that none keep running, stop them on the host first\.$/);
     expect(String(error)).not.toContain('secret');
     expect(mockSpawn).not.toHaveBeenCalled();
   });
