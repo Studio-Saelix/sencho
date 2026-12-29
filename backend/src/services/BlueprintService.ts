@@ -29,7 +29,7 @@ import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { runAsGitProject } from '../helpers/gitComposeOutput';
-import { rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
+import { INCOMPLETE_ROLLBACK_CODES, rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -1918,10 +1918,10 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                async (overridePath, invocation, overlay, confirmHeldImages) => {
+                                async (overridePath, invocation, overlay, beforeUp) => {
                                     await ComposeService.getInstance(nodeId)
                                         .composeUpWithRecoveryOverride(
-                                            stackName, overridePath, undefined, invocation, overlay, confirmHeldImages,
+                                            stackName, overridePath, undefined, invocation, overlay, beforeUp,
                                         );
                                 },
                             );
@@ -1938,10 +1938,20 @@ export class BlueprintService {
                             }
                         } catch (compError) {
                             notRestored = rollbackErrorNote(compError);
+                            const compCode = (compError as { code?: unknown } | null)?.code;
+                            const cleanedUp = INCOMPLETE_ROLLBACK_CODES.has(compCode);
+                            // The earlier compose file is back all the same.
+                            if (cleanedUp && tookUpUnfinished) previousComposeContent = null;
                             // A data restore's fence or the project claim
                             // guard refusing the restore is a refusal, not a
                             // failed compensation: nothing was started.
-                            if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
+                            if (cleanedUp) {
+                                console.warn(
+                                    '[BlueprintService] The failed apply of "%s" was rolled back: %s',
+                                    sanitizeForLog(stackName),
+                                    sanitizeForLog(BlueprintService.formatError(compError)),
+                                );
+                            } else if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
                                 console.warn(
                                     isDataRestoreFenceError(compError)
                                         ? '[BlueprintService] Recovery compensation for "%s" was refused by a data restore: %s'

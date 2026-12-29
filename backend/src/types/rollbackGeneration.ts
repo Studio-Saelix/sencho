@@ -175,6 +175,13 @@ export interface RollbackGenerationManifest {
     gitManifestCaptured?: boolean;
   };
   images: RollbackImageIdentity[];
+  /**
+   * True when the running containers were looked up under the Compose project
+   * the files select. Omitted on generations captured before that: those looked
+   * under the stack name, so for a stack whose files name another project what
+   * they recorded is not that project's.
+   */
+  capturedSelectedProject?: true;
 }
 
 /** Durable Git database projection stored in restore-intent.json. */

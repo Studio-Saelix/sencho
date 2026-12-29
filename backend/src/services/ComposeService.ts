@@ -6,6 +6,7 @@ import type Docker from 'dockerode';
 import { parse as parseYaml } from 'yaml';
 import WebSocket from 'ws';
 import DockerController, { type TakeDownConfirmation } from './DockerController';
+import { withoutSetAside } from '../helpers/setAsideContainer';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
 import { MeshService } from './MeshService';
@@ -51,6 +52,8 @@ import {
   ComposeExpansionRefusal,
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
+import { recordDeployedProject, removeSetAside } from './recoveryEarlierProject';
+import { INCOMPLETE_ROLLBACK_CODES } from '../helpers/rollbackNote';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import {
   forgetUnread,
@@ -227,11 +230,11 @@ export class ComposeRollbackError extends Error {
    */
   public gitopsDeployOperationId?: string;
 
-  /** `rollbackRefusal` is why a guard or the deploy policy refused the rollback; it is part of the message. */
-  constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackRefusal?: string) {
+  /** `rollbackNote` says why the rollback did not bring back all that ran before; it is part of the message. */
+  constructor(originalError: unknown, rollbackAttempted: boolean, rolledBack: boolean, rollbackNote?: string) {
     super(
       getErrorMessage(originalError, 'Compose operation failed')
-      + (rollbackRefusal ? ` The rollback did not run: ${rollbackRefusal}` : ''),
+      + (rollbackNote ? ` ${rollbackNote}` : ''),
     );
     this.name = 'ComposeRollbackError';
     this.rollbackAttempted = rollbackAttempted;
@@ -250,7 +253,13 @@ export function getComposeRollbackInfo(error: unknown): { attempted: boolean; ro
 
 function isNonFatalCompensationError(error: unknown): boolean {
   const code = (error as { code?: string }).code;
-  return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED';
+  return code === 'HELD_IMAGE_MISSING' || code === 'RECOVERY_PROBE_FAILED' || code === 'RECOVERY_UP_FAILED';
+}
+
+/** The rollback ran, but it did not bring back all that ran before. */
+function isIncompleteRollbackError(error: unknown): error is Error {
+  const code = (error as { code?: string }).code;
+  return error instanceof Error && INCOMPLETE_ROLLBACK_CODES.has(code);
 }
 
 function isRollbackProhibitedError(error: unknown): error is Error {
@@ -259,7 +268,7 @@ function isRollbackProhibitedError(error: unknown): error is Error {
 
 async function compensateOrSwallow(
   compensate: () => Promise<boolean>,
-  onRefused?: (message: string) => void,
+  onNotRestored?: (note: string) => void,
 ): Promise<boolean> {
   try {
     return await compensate();
@@ -267,9 +276,10 @@ async function compensateOrSwallow(
     // The Docker endpoint guard, the project claim guard, or a data restore's
     // fence on a compose file the recovery up names, refused that up before
     // Compose ran, or the recovery service prohibited the rollback (policy,
-    // integrity, held images) before any file moved, or a link out of the stack
-    // refused the file restore: the failed operation's own error is what the
-    // caller must see, with the reason the rollback did not happen.
+    // integrity, held images, no previous version it can bring back), or a link
+    // out of the stack refused the file restore: the failed operation's own
+    // error is what the caller must see, with the reason the rollback did not
+    // happen.
     if (
       compError instanceof DockerEndpointProtectedError
       || compError instanceof ComposeProjectClaimError
@@ -277,10 +287,17 @@ async function compensateOrSwallow(
       || isRestoreLinkRefusedError(compError)
       || isRollbackProhibitedError(compError)
     ) {
-      onRefused?.(compError.message);
+      onNotRestored?.(`The rollback did not run: ${compError.message}`);
+      return false;
+    }
+    if (isIncompleteRollbackError(compError)) {
+      onNotRestored?.(compError.message);
       return false;
     }
     if (!isNonFatalCompensationError(compError)) throw compError;
+    // The caller sees the error of the failed operation, and with it what this left running or stopped.
+    const { runtimeNote } = compError as { runtimeNote?: string };
+    if (runtimeNote) onNotRestored?.(`The rollback did not bring the previous version back. ${runtimeNote}`);
     return false;
   }
 }
@@ -911,15 +928,17 @@ export class ComposeService {
    * containers it belongs to are identified by the project plus working-dir and
    * config-file labels, never by the authored name alone. A name Sencho cannot
    * work out from the files is read from the render, and an `up` with neither is
-   * refused: Compose would still choose a project.
+   * refused: Compose would still choose a project. Answers the project it
+   * checked, spelled as the container label is.
    */
   public async assertUpProjectClaimSafe(
     stackName: string,
     render: SharedRender = this.sharedRender(stackName),
-  ): Promise<void> {
+  ): Promise<string> {
     const project = await this.claimedProjectName(stackName, render);
     if (!project) throw this.unreadableProjectRefusal(stackName);
     await this.assertProjectClaimForUp(stackName, project);
+    return normalizeComposeProjectName(project);
   }
 
   /** The project the stack's live files select, or null when Sencho cannot work it out. */
@@ -950,21 +969,21 @@ export class ComposeService {
    * values, so an encrypted name counts. `overlayDir` marks a render of
    * decrypted files: when that one cannot be read the up is refused, because
    * the live files cannot stand in for decrypted ones. Without an overlay the
-   * live files decide then.
+   * live files decide then. Answers the project it checked. `rollback` words the
+   * refusal for a recovery up, see `upProjectClaim`.
    */
   private async assertRenderedUpProjectClaimSafe(
     stackName: string,
     render: SharedRender,
     overlayDir?: string,
-  ): Promise<void> {
-    const project = await this.renderedProjectName(stackName, render);
-    if (!project) {
-      if (overlayDir !== undefined) throw this.unreadableProjectRefusal(stackName);
-      await this.assertUpProjectClaimSafe(stackName, render);
-      return;
-    }
+    rollback = false,
+  ): Promise<string> {
+    const project = await this.renderedProjectName(stackName, render)
+      ?? (overlayDir === undefined ? normalizeComposeProjectName(await this.authoredProjectName(stackName) ?? '') : '');
+    if (!project) throw this.unreadableProjectRefusal(stackName);
     const hideDetails = overlayDir !== undefined && !(await this.isPublicProjectName(stackName, project));
-    await this.assertProjectClaimForUp(stackName, project, hideDetails);
+    await this.assertProjectClaimForUp(stackName, project, { hideDetails, rollback });
+    return project;
   }
 
   /**
@@ -977,31 +996,62 @@ export class ComposeService {
     stackName: string,
     overlayDir: string,
     pinsComposeFiles: boolean,
-  ): Promise<void> {
+  ): Promise<string> {
     const prefix = await this.authoredComposeArgs(stackName, [], overlayDir, true);
     // A digest-pinned up also names the root file and override.
     if (pinsComposeFiles) await this.ensureExplicitComposeFiles(stackName, prefix, true);
     const render = this.sharedRender(stackName, overlayDir, prefix);
-    await this.assertRenderedUpProjectClaimSafe(stackName, render, overlayDir);
+    return this.assertRenderedUpProjectClaimSafe(stackName, render, overlayDir);
+  }
+
+  /**
+   * The Compose project an `up` of this stack's files selects, spelled as the
+   * container label is, or null when it cannot be read. With `overlayDir` the
+   * files are the decrypted ones, so the name may be a secret: it is for
+   * matching containers only, never for a message, a log or a record.
+   */
+  public async readSelectedProject(stackName: string, overlayDir?: string): Promise<string | null> {
+    const prefix = overlayDir ? await this.authoredComposeArgs(stackName, [], overlayDir, true) : undefined;
+    const rendered = await this.renderedProjectName(stackName, this.sharedRender(stackName, overlayDir, prefix));
+    // The live files cannot stand in for decrypted ones.
+    if (rendered || overlayDir) return rendered;
+    const identity = await readComposeProjectIdentity(stackName, this.nodeId);
+    return identity.unknown ? null : identity.project;
+  }
+
+  /**
+   * The names of the volumes the stack's current files use, or null when they do
+   * not render. With `overlayDir` they can hold a secret, as the project name can.
+   */
+  public async readVolumeNames(stackName: string, overlayDir?: string): Promise<ReadonlySet<string> | null> {
+    const prefix = overlayDir ? await this.authoredComposeArgs(stackName, [], overlayDir, true) : undefined;
+    try {
+      const { rendered } = await this.sharedRender(stackName, overlayDir, prefix)();
+      if (rendered === null) return null;
+      const { volumes } = JSON.parse(rendered) as { volumes?: Record<string, { name?: string } | null> };
+      return new Set(Object.values(volumes ?? {}).flatMap((volume) => volume?.name ?? []));
+    } catch {
+      // The error can quote a decrypted value, so its text is not logged.
+      console.warn('[ComposeService] Could not read the volumes of "%s"', sanitizeForLog(stackName));
+      return null;
+    }
   }
 
   /**
    * The claim check of a deploy. The live files of an overlay deploy hold
    * ciphertext, so a name they do not give is not looked for in their render:
-   * the check of what its own up would run decides.
+   * the check of what its own up would run decides. Answers the project the up
+   * acts on.
    */
   private async assertDeployProjectClaimSafe(
     stackName: string,
     ctx: DeployInvocationContext | undefined,
     render?: SharedRender,
-  ): Promise<void> {
-    if (!ctx?.overlayDir) {
-      await this.assertUpProjectClaimSafe(stackName, render);
-      return;
-    }
+  ): Promise<string> {
+    if (!ctx?.overlayDir) return this.assertUpProjectClaimSafe(stackName, render);
     const authored = await this.authoredProjectName(stackName);
     if (authored) await this.assertProjectClaimForUp(stackName, authored);
-    await this.assertOverlayUpProjectClaimSafe(
+    return this.assertOverlayUpProjectClaimSafe(
       stackName,
       ctx.overlayDir,
       Object.keys(ctx.digestPins ?? {}).length > 0,
@@ -1092,8 +1142,13 @@ export class ComposeService {
    * reason and remedy quote the name, or folders and containers named after it,
    * and this message is logged and stored, so neither is repeated.
    */
-  private async assertProjectClaimForUp(stackName: string, project: string, hideDetails = false): Promise<void> {
-    const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, project);
+  private async assertProjectClaimForUp(
+    stackName: string,
+    project: string,
+    { hideDetails = false, rollback = false }: { hideDetails?: boolean; rollback?: boolean } = {},
+  ): Promise<void> {
+    const docker = DockerController.getInstance(this.nodeId);
+    const claim = await (rollback ? docker.upProjectClaim(stackName, project, { rollback }) : docker.upProjectClaim(stackName, project));
     if (!claim.safe) {
       // A decrypt folder refusal names no project or folder path, so its cause
       // can be told even when the name has to stay hidden. Only a missing
@@ -2297,6 +2352,7 @@ export class ComposeService {
     // Resolve the arguments first: a stack whose compose cannot be resolved is
     // refused before anything is touched, and must not cost a live gate.
     const args = await this.authoredComposeArgs(stackName, [action]);
+    if (action === 'start' || action === 'restart') await this.assertNoKeptContainers(stackName);
     // A scheduled down, stop or restart addresses the whole Compose project,
     // so a project another folder also declares would stop or restart that
     // folder's containers. `start` is excluded because it stops nothing.
@@ -2319,6 +2375,23 @@ export class ComposeService {
       );
     }
     await this.runPartialCompose(stackName, () => this.execute('docker', args, stackDir, ws));
+  }
+
+  /** Compose starts every container of the project, so also one that a rollback kept, beside the version that runs now. */
+  private async assertNoKeptContainers(stackName: string): Promise<void> {
+    const found = await DockerController.getInstance(this.nodeId).getContainersByStack(stackName) ?? [];
+    const startable = withoutSetAside(found);
+    const kept = found.filter((container) => !startable.includes(container));
+    if (kept.length === 0) return;
+    // By id only: a container name can hold a decrypted project name.
+    throw new Error(
+      'Nothing was started, because the current files select containers that a rollback stopped and kept '
+      + `(container ids: ${kept.map(({ Id }) => String(Id).slice(0, 12)).join(', ')}). Deploy the stack instead. `
+      // The deploy removes the containers of another project that it finds by name, and only those.
+      + 'If the version that runs now is under another project name, that can remove some or all of its containers, and leaves the others running. '
+      // Stop looks under the project the files select, so it does not find them.
+      + 'Its volumes are kept. To be sure that none keep running, stop them on the host first.',
+    );
   }
 
   /**
@@ -2964,8 +3037,9 @@ export class ComposeService {
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
     // An `up` matches containers by project label, so a project another folder
     // also claims would have its container replaced by this one. Refuse before
-    // any network, image, or container is touched.
-    await this.assertDeployProjectClaimSafe(stackName, ctx, render);
+    // any network, image, or container is touched. The crash check after the up
+    // looks for the containers under this project.
+    const project = await this.assertDeployProjectClaimSafe(stackName, ctx, render);
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -3136,6 +3210,8 @@ export class ComposeService {
             }
           }
           ctx?.beforeUp?.();
+          recordDeployedProject(this.nodeId, stackName, project);
+          await removeSetAside(this.nodeId, stackName, project);
           gitopsDeploy = this.beginGitOpsDeploy(stackName, ctx?.gitopsDeployOperationId);
           try {
             if (legacyOrphans.length > 0) {
@@ -3172,7 +3248,7 @@ export class ComposeService {
       const dockerController = DockerController.getInstance(this.nodeId);
       const containers = await dockerController.getDocker().listContainers({
         all: true,
-        filters: { label: [`com.docker.compose.project=${stackName}`] }
+        filters: { label: [`com.docker.compose.project=${project}`] }
       });
 
       for (const containerInfo of containers) {
@@ -3253,25 +3329,25 @@ export class ComposeService {
       if (atomic && recoverySvc && handedOff && recoveryId) {
         sendOutput('\n=== Deployment failed - restoring previous runtime from recovery generation ===\n');
         const generationId = recoveryId;
-        let rollbackRefusal: string | undefined;
+        let rollbackNote: string | undefined;
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay, confirmHeldImages) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, beforeUp) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
-              confirmHeldImages,
+              beforeUp,
             ),
           ),
-          (message) => {
-            rollbackRefusal = message;
-            sendOutput(`\n=== Rollback refused: ${message} ===\n`);
+          (note) => {
+            rollbackNote = note;
+            sendOutput(`\n=== ${note} ===\n`);
           },
         );
-        const wrapped = new ComposeRollbackError(deployError, true, rolledBack, rollbackRefusal);
+        const wrapped = new ComposeRollbackError(deployError, true, rolledBack, rollbackNote);
         if (gitopsDeploy) {
           wrapped.gitopsDeployOperationId = gitopsDeploy.gitopsOperationId;
         }
@@ -3510,9 +3586,11 @@ export class ComposeService {
    * (`--pull never --no-build`). Used by manual rollback and deploy/update
    * compensation. When `invocation` is set, Compose args come from the
    * generation capture instead of the live database-derived invocation.
-   * `beforeUp` runs once every guard has passed, just before Compose is
-   * spawned; a refused up never runs it, one that rejects refuses the up, and a
-   * Compose failure after it does not undo it. A project another folder claims refuses the up with
+   * `beforeUp` runs once every guard has passed and the up's files are
+   * admitted, just before Compose is spawned; a refused up never runs it, and a
+   * Compose failure after it does not undo it. It is told the Compose project
+   * the up acts on (a secret when it comes from an overlay) and can refuse the
+   * up by throwing. A project another folder claims refuses the up with
    * `ComposeProjectClaimError`.
    */
   async composeUpWithRecoveryOverride(
@@ -3521,7 +3599,7 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
-    beforeUp?: () => void | Promise<void>,
+    beforeUp?: (project: string) => void | Promise<void>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
@@ -3584,13 +3662,14 @@ export class ComposeService {
       // folder also claims would lose its containers here. Refuse before the up
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
-      await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir);
+      const project = await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir, true);
       // Every check above can refuse, and so can the admission; the caller's
       // step for a restore that is going ahead runs only once none did.
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
-        await beforeUp?.();
+        // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
         DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
+        await beforeUp?.(project);
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
         lease.release();
@@ -4274,7 +4353,8 @@ export class ComposeService {
     // The update's `up --remove-orphans` acts on the whole Compose project, so
     // a same-named project running from another folder would be replaced while
     // this stack's images are pulled. Refuse before the capture and the pulls.
-    await this.assertUpProjectClaimSafe(stackName, render);
+    // The crash check after the up looks for the containers under this project.
+    const project = await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const debug = isDebugEnabled();
@@ -4398,6 +4478,8 @@ export class ComposeService {
       if (!recoverySvc.markReconciling(candidate.id)) {
         throw new Error('Failed to mark recovery generation as reconciling after handoff');
       }
+      recordDeployedProject(this.nodeId, stackName, project);
+      await removeSetAside(this.nodeId, stackName, project);
 
       if (classified.status === 'orphans') {
         sendOutput(`=== Removing ${classified.ids.length} legacy orphan container(s) ===\n`);
@@ -4441,7 +4523,7 @@ export class ComposeService {
 
       const containers = await dockerController.getDocker().listContainers({
         all: true,
-        filters: { label: [`com.docker.compose.project=${stackName}`] },
+        filters: { label: [`com.docker.compose.project=${project}`] },
       });
 
       for (const containerInfo of containers) {
@@ -4528,25 +4610,25 @@ export class ComposeService {
       if (handedOff && recoveryId) {
         sendOutput('\n=== Update failed - restoring previous runtime from recovery generation ===\n');
         const generationId = recoveryId;
-        let rollbackRefusal: string | undefined;
+        let rollbackNote: string | undefined;
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay, confirmHeldImages) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, beforeUp) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
-              confirmHeldImages,
+              beforeUp,
             ),
           ),
-          (message) => {
-            rollbackRefusal = message;
-            sendOutput(`\n=== Rollback refused: ${message} ===\n`);
+          (note) => {
+            rollbackNote = note;
+            sendOutput(`\n=== ${note} ===\n`);
           },
         );
-        const wrapped = new ComposeRollbackError(updateError, true, rolledBack, rollbackRefusal);
+        const wrapped = new ComposeRollbackError(updateError, true, rolledBack, rollbackNote);
         if (gitopsDeploy) {
           wrapped.gitopsDeployOperationId = gitopsDeploy.gitopsOperationId;
         }

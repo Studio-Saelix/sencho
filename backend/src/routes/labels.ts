@@ -11,6 +11,7 @@ import { checkPermission, requirePermission } from '../middleware/permissions';
 import { requireBody } from '../middleware/tierGates';
 import { allowedPolicyEvidence, buildPolicyGateOptions, describePolicyBlock, evaluatedDeployCandidateVerification, policyBlockPayload, PulledCandidateBlockedError, type AllowedPolicyEvidence } from '../helpers/policyGate';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
+import { withoutSetAside } from '../helpers/setAsideContainer';
 import { VALID_LABEL_COLORS, MAX_LABELS_PER_NODE } from '../helpers/constants';
 import { isValidStackName } from '../utils/validation';
 import { isDebugEnabled } from '../utils/debug';
@@ -305,7 +306,7 @@ labelsRouter.post('/:id/action', authMiddleware, async (req: Request, res: Respo
               req.nodeId, stackName, action === 'stop' ? 'stop' : 'restart', 'system',
               async () => {
                 const dockerController = DockerController.getInstance(req.nodeId);
-                const containers = await dockerController.getContainersByStack(stackName);
+                const containers = withoutSetAside(await dockerController.getContainersByStack(stackName));
                 // This route drives the Engine API itself instead of
                 // containerActionForStack, so it ends the gates itself: a stop
                 // runs containers against a 10s Docker timeout, and a gate poll

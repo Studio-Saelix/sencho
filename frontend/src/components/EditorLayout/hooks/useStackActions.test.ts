@@ -2289,6 +2289,21 @@ describe('Rollback from the stack menu', () => {
     await waitFor(() => expect(rollbackCalls()).toEqual([{ url: '/stacks/web.yml/rollback', nodeId: 1 }]));
   });
 
+  it.each([
+    ['a warning that stays 30 seconds when it names containers or what is not back', { notRestored: 'Sencho kept 1 container.' }, 'warning', [{ duration: 30_000 }]],
+    ['a success otherwise', { note: 'Images were pinned.' }, 'success', []],
+  ] as const)('shows the answer of a rollback as %s', async (_what, fields, kind, options) => {
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.warning).mockClear();
+    vi.mocked(apiFetch).mockImplementation(async (url) => new Response(
+      String(url).includes('/rollback') ? JSON.stringify({ message: 'Stack rolled back. Details.', ...fields }) : '[]', { status: 200 },
+    ));
+    const { result } = setup();
+    await clickMenuRollback(result.current.rollbackStack);
+    await waitFor(() => expect(toast[kind]).toHaveBeenCalledWith('Stack rolled back. Details.', ...options));
+    expect(toast[kind === 'warning' ? 'success' : 'warning']).not.toHaveBeenCalled();
+  });
+
   it('asks for confirmation when a policy blocks it, then retries the rollback on the same node', async () => {
     vi.mocked(apiFetch).mockImplementation(async (url: string) => (
       String(url) === '/stacks/web.yml/rollback'

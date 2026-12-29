@@ -26,6 +26,7 @@ import {
 import { SENCHO_UPDATE_LABEL } from '../helpers/senchoLabels';
 import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import DockerController from '../services/DockerController';
+import { PREVIOUS_VERSION_RUNS } from '../helpers/rollbackNote';
 import { DatabaseService, type ScanPolicy, type StackDossierFields } from '../services/DatabaseService';
 import { type CacheFetchOutcome } from '../services/CacheService';
 import { buildStackStatusesEvidence } from '../services/stackStatusesEvidence';
@@ -81,6 +82,7 @@ import { HealthGateService } from '../services/HealthGateService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 import { stoppedServicesOf } from '../services/recoveryServicesJson';
+import { withoutSetAside } from '../helpers/setAsideContainer';
 import { UNCERTAIN_BACKUP_CODE } from '../helpers/uncertainBackupError';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import type { FailureClassification } from '../services/updateGuard/types';
@@ -2935,8 +2937,8 @@ export async function containerActionForStack(
 ): Promise<ContainerActionOutcome> {
   try {
     const dockerController = DockerController.getInstance(nodeId);
-    const containers = await dockerController.getContainersByStack(stackName);
-    if (!containers || containers.length === 0) return { kind: 'no-containers' };
+    const containers = withoutSetAside(await dockerController.getContainersByStack(stackName) ?? []);
+    if (containers.length === 0) return { kind: 'no-containers' };
     // Before the op, and here rather than in each caller, because this is the one
     // function every stack-scoped container op runs through (the single-stack
     // route, the bulk route, and the fleet label stop). A stop runs containers
@@ -3063,8 +3065,8 @@ async function handleServiceAction(
   try {
     if (action !== 'start' && await refuseIfDockerEndpoint(req, res, stackName, { kind: 'service', service: serviceName, restart: action === 'restart', engineOnly: true })) return;
     const dockerController = DockerController.getInstance(req.nodeId);
-    const all = await dockerController.getContainersByStack(stackName);
-    if (!all || all.length === 0) {
+    const all = withoutSetAside(await dockerController.getContainersByStack(stackName) ?? []);
+    if (all.length === 0) {
       res.status(404).json({ error: 'No containers found for this stack.' });
       return;
     }
@@ -3823,6 +3825,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       res.status(409).json({ error: refusal, code: 'RECOVERY_POINT_MISMATCH' });
       return;
     }
+    let notRestored: string | undefined;
     // Any current recovery row uses compensateWithCandidate. Policy is evaluated
     // against the restored target inside compensate, not the live pre-restore project.
     if (currentGen) {
@@ -3843,14 +3846,14 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // the restore lands it arms its own recovery observation, so ending
           // the gates after it would end that one too and the rollback could
           // never be verified healthy.
-          (overridePath, invocation, overlay, confirmHeldImages) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
+          (overridePath, invocation, overlay, beforeUp) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
             stackName,
             overridePath,
             getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
             invocation,
             overlay,
-            async () => {
-              await confirmHeldImages();
+            async (project) => {
+              await beforeUp(project);
               HealthGateService.getInstance().supersedeForContainerOp(
                 req.nodeId,
                 stackName,
@@ -3859,10 +3862,13 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
             },
           ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
+          expectedGitopsGenerationId === null ? 'manual' : 'rollout',
         );
         if (!compensation.rolledBack) {
           res.status(500).json({
-            error: 'Rollback restore did not complete.',
+            error: compensation.reason
+              ? `Rollback restore did not complete: ${compensation.reason}`
+              : 'Rollback restore did not complete.',
             // The service classified how far the restore got; the hub
             // restoring through this node needs it and cannot guess it.
             failureClass: compensation.failureClass,
@@ -3870,6 +3876,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           notifyActionFailure('rollback', stackName, new Error('rollback restore did not complete'), req.user?.username ?? 'system');
           return;
         }
+        notRestored = compensation.notRestored;
       } catch (compError: unknown) {
         const compCode = (compError as { code?: string }).code;
         const compFailureClass = restoreFailureClassOf(compError);
@@ -3881,6 +3888,22 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
             error: (compError as Error).message || 'Rollback is prohibited for this generation',
             code: 'ROLLBACK_PROHIBITED',
             ...(block.violations ? policyBlockPayload(block.policy, block.violations, block.evidence) : {}),
+            ...compFailureClass,
+          });
+          return;
+        }
+        if (compCode === PREVIOUS_VERSION_RUNS) {
+          // The new version was removed, and the one before it was never replaced.
+          HealthGateService.getInstance().supersedeForContainerOp(
+            req.nodeId,
+            stackName,
+            'the stack was rolled back during the observation',
+          );
+          invalidateNodeCaches(req.nodeId);
+          await retireRollbackServiceRecoveries(req.nodeId, stackName);
+          res.status(409).json({
+            error: (compError as Error).message,
+            code: PREVIOUS_VERSION_RUNS,
             ...compFailureClass,
           });
           return;
@@ -3902,7 +3925,8 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // point with a replaced runtime, so they skip it.
           await retireRollbackServiceRecoveries(req.nodeId, stackName);
           res.status(500).json({
-            error: 'Rollback restore completed but recovery probe failed.',
+            error: ['Rollback restore completed but recovery probe failed.', (compError as { runtimeNote?: string }).runtimeNote]
+              .filter(Boolean).join(' '),
             code: 'RECOVERY_PROBE_FAILED',
             ...compFailureClass,
           });
@@ -3926,9 +3950,13 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       markCommunitySupportMilestone(res, 'recovery');
       const stoppedServices = stoppedServicesOf(currentGen.services_json);
       res.json({
-        message: 'Stack rolled back from recovery generation.'
-          + (stoppedServices.length > 0 ? ` Not running when captured, so left stopped: ${stoppedServices.join(', ')}.` : ''),
+        message: [
+          'Stack rolled back from recovery generation.',
+          stoppedServices.length > 0 ? `Not running when captured, so left stopped: ${stoppedServices.join(', ')}.` : '',
+          notRestored,
+        ].filter(Boolean).join(' '),
         note: 'The restored files are the ones captured, including edits made on the node before the capture.',
+        ...(notRestored ? { notRestored } : {}),
         recoveryId: currentGen.id,
         gitopsGenerationId: currentGen.gitops_generation_id ?? null,
         ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
@@ -3941,7 +3969,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     const fsSvc = FileSystemService.getInstance(req.nodeId);
     const backupInfo = await fsSvc.getBackupInfo(stackName);
     if (!backupInfo.exists) {
-      res.status(404).json({ error: 'No backup available for this stack.' });
+      res.status(404).json({ error: 'There is nothing to roll back to: this stack has no backup.' });
       return;
     }
     dlog(`[Stacks] Rollback initiated: ${sanitizeForLog(stackName)}`);
