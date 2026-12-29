@@ -27,6 +27,12 @@ import {
   type RollbackRestoreTransactionMeta,
 } from '../types/rollbackGeneration';
 import { GitProjectManifestService } from './GitProjectManifestService';
+import {
+  dropEmptyKeptFolder, holds, isKeptFilePath, isKeptInPlace, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, returnFile, setAsideWritten,
+  type KeptFile,
+} from './keptFiles';
+import { MountedFiles } from './mountedFiles';
+import { RollbackCopyError } from '../helpers/keptFilesNote';
 import type { GitProjectManifest, InputSensitivity } from '../types/gitProjectManifest';
 
 const GENERATION_JSON = 'generation.json';
@@ -56,7 +62,16 @@ const PRE_RESTORE_BLOBS = 'blobs';
 
 interface PreRestoreIndexEntry {
   relativePath: string;
-  state: 'present' | 'absent' | 'link';
+  /**
+   * `kept`: the restore replaces or deletes a file a service may have mounted, so
+   * the file itself is kept and an undo puts that back. `in_place`: such a file
+   * already held the captured content, so the restore writes no content to it.
+   */
+  state: 'present' | 'absent' | 'link' | 'kept' | 'in_place';
+  /** For `kept`: where the file was and where it is kept. */
+  keptFile?: KeptFile;
+  /** What the restore writes to a mounted path, so an undo can tell what was written after it. Null when it deletes the file. */
+  restoredSha256?: string | null;
   blobId?: string;
   mode?: number | null;
   /**
@@ -78,6 +93,41 @@ interface PreRestoreIndexEntry {
 interface PreRestoreIndex {
   version: 1;
   entries: PreRestoreIndexEntry[];
+  /** The folder in the stack for the files this restore keeps, when it needs one. */
+  keptFolder?: string;
+}
+
+/** What a restore does with the files a service may have mounted, by stack-relative path. */
+interface MountedFilePlan {
+  /** Kept before the restore replaces or deletes them. */
+  keep: Map<string, KeptFile>;
+  /** Not written: the content is right already, so only the mode and owner are set. */
+  inPlace: Set<string>;
+  /** Not touched at all, see `replaceMountedOnly`. */
+  leftAlone: Set<string>;
+  /** Checksum the restore writes at each mounted path; null for one it deletes. */
+  restored: Map<string, string | null>;
+  folder?: string;
+}
+
+export interface RestoreGenerationOptions {
+  /** What the stack mounts now. Without it every file but a Compose file counts as mounted. */
+  mounted?: MountedFiles;
+  /**
+   * Leave a mounted file with other content alone, unless it is one of these.
+   * For a restore after which no container is started again: the running ones
+   * go on writing to the files they have.
+   */
+  replaceMountedOnly?: ReadonlySet<string>;
+  /** Told the path of each file that was kept, relative to the stack folder. */
+  onKept?: (file: string) => void;
+}
+
+export interface UndoRestoreOptions {
+  /** Whether containers of the restored version can have run. A crash leaves that open. */
+  mayHaveRun?: boolean;
+  /** Told the path of each file kept because the restored version may have written to it. */
+  onKept?: (file: string) => void;
 }
 
 /**
@@ -441,6 +491,10 @@ export class RollbackGenerationStore {
         ...(inventory.dynamicApplicationDataSources.length > 0
           ? { dynamicApplicationDataSources: [...inventory.dynamicApplicationDataSources] }
           : {}),
+        ...(inventory.applicationDataPaths.length > 0 ? { applicationDataPaths: [...inventory.applicationDataPaths] } : {}),
+        ...(inventory.applicationDataPathPrefixes.length > 0
+          ? { applicationDataPathPrefixes: [...inventory.applicationDataPathPrefixes] }
+          : {}),
         invocation: inventory.invocation,
         git: inventory.git,
         priorRecords: {
@@ -547,6 +601,7 @@ export class RollbackGenerationStore {
     nodeId: number,
     stackName: string,
     generationId: string,
+    undo: UndoRestoreOptions = {},
   ): Promise<boolean> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
@@ -581,7 +636,7 @@ export class RollbackGenerationStore {
     }
 
     try {
-      await this.revertFromPreRestoreSnapshot(nodeId, stackName, genResolved);
+      await this.revertFromPreRestoreSnapshot(nodeId, stackName, genResolved, undo);
       await this.restoreGitSideStateFromIntent(stackName, intent);
       await fsPromises.rm(intentPath, { force: true });
     } catch (e) {
@@ -682,6 +737,11 @@ export class RollbackGenerationStore {
    * restore-intent.json (including Git DB + manifesto preimage) before mutation.
    * Failure or restart reverts from that snapshot so a hybrid managed project
    * cannot remain.
+   *
+   * A file that a service may have mounted is not copied but kept: see
+   * `keptFiles.ts`. It stays in the stack folder after the restore, and an undo
+   * puts the same file back. When one cannot be kept, the restore is refused with
+   * `RollbackCopyError` and no file has changed.
    */
   static async restoreGeneration(
     nodeId: number,
@@ -693,6 +753,7 @@ export class RollbackGenerationStore {
     liveOwnershipUnclear = false,
     liveProtectedPaths: readonly string[] = [],
     liveProtectedPrefixes: readonly string[] = [],
+    options: RestoreGenerationOptions = {},
   ): Promise<RollbackGenerationManifest> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
@@ -723,6 +784,7 @@ export class RollbackGenerationStore {
         || protectedPrefixes.some((prefix) => rel.startsWith(prefix + '/'))
         || deleteRelByKey.has(rel)
         || uncapturedKeys.has(rel)
+        || isKeptFilePath(rel)
       ) return;
       deleteRelByKey.set(rel, rel);
     };
@@ -819,17 +881,25 @@ export class RollbackGenerationStore {
     const sensitivityByPath = new Map(
       manifest.entries.map((entry) => [posixRel(entry.relativePath), entry.sensitivity]),
     );
-    await this.capturePreRestoreSnapshot(
-      nodeId,
-      stackName,
-      genResolved,
-      affectedPaths,
-      new Set(restorablePaths.map(posixRel)),
-      sensitivityByPath,
-    );
     const intentPath = path.resolve(genResolved, RESTORE_INTENT_FILE);
     if (!intentPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
+    }
+    const { real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
+    const plan = await this.planMountedFiles(realStackRoot, manifest, [...deleteRelByKey.values()], options);
+    try {
+      await this.capturePreRestoreSnapshot(
+        nodeId,
+        stackName,
+        genResolved,
+        affectedPaths,
+        new Set(restorablePaths.map(posixRel)),
+        sensitivityByPath,
+        plan,
+      );
+    } catch (e) {
+      if (plan.folder) await dropEmptyKeptFolder(realStackRoot, plan.folder);
+      throw e;
     }
     const intent: RollbackRestoreIntent = {
       generationId,
@@ -861,13 +931,37 @@ export class RollbackGenerationStore {
         pendingRestoreBrackets.delete(bracketKey);
         publication.skip();
       }
+      if (plan.folder) await dropEmptyKeptFolder(realStackRoot, plan.folder);
       throw e;
+    }
+    try {
+      const kept = await keepFiles(realStackRoot, plan.keep);
+      for (const file of kept) options.onKept?.(file);
+    } catch (e) {
+      // Any other error means that a file could not be returned: the intent stays, for the undo to be tried again.
+      if (e instanceof RollbackCopyError) {
+        await fsPromises.rm(intentPath, { force: true });
+        await fsPromises.rm(path.join(genResolved, PRE_RESTORE_DIR), { recursive: true, force: true });
+        if (!carried) {
+          pendingRestoreBrackets.delete(bracketKey);
+          publication.skip();
+        }
+        if (plan.folder) await dropEmptyKeptFolder(realStackRoot, plan.folder);
+        throw e;
+      }
+      this.settleRestoreBracket(bracketKey, false);
+      throw Object.assign(e instanceof Error ? e : new Error(String(e)), { restoreRevertFailed: true });
     }
     try {
       for (const item of restores) {
         const sensitive = item.sensitivity === 'high' || item.sensitivity === 'medium';
         // Sensitive content is always owner-only; other files restore captured mode.
         const targetMode = sensitive ? 0o600 : (item.mode ?? null);
+        if (plan.leftAlone.has(posixRel(item.relativePath))) continue;
+        if (plan.inPlace.has(posixRel(item.relativePath))) {
+          if (targetMode !== null) await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, item.owner);
+          continue;
+        }
         if (targetMode === null || process.platform === 'win32') {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content);
           continue;
@@ -907,6 +1001,7 @@ export class RollbackGenerationStore {
       }
 
       for (const rel of deleteRelByKey.values()) {
+        if (plan.leftAlone.has(rel)) continue;
         try {
           const kind = await fsSvc.observeStackPath(stackName, rel, scope);
           if (kind === null) continue;
@@ -930,7 +1025,7 @@ export class RollbackGenerationStore {
       return manifest;
     } catch (e) {
       try {
-        await this.revertFromPreRestoreSnapshot(nodeId, stackName, genResolved);
+        await this.revertFromPreRestoreSnapshot(nodeId, stackName, genResolved, { mayHaveRun: false, onKept: options.onKept });
         await this.restoreGitSideStateFromIntent(stackName, intent);
         await fsPromises.rm(intentPath, { force: true });
         this.settleRestoreBracket(bracketKey, true);
@@ -1252,6 +1347,7 @@ export class RollbackGenerationStore {
     relativePaths: string[],
     writtenPaths: ReadonlySet<string>,
     sensitivityByPath: Map<string, InputSensitivity>,
+    plan: MountedFilePlan,
   ): Promise<void> {
     const preRoot = path.resolve(genResolved, PRE_RESTORE_DIR);
     if (!preRoot.startsWith(genResolved + path.sep)) {
@@ -1268,11 +1364,11 @@ export class RollbackGenerationStore {
     const { lexical: stackRoot, real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
 
     const seen = new Set<string>();
-    const index: PreRestoreIndex = { version: 1, entries: [] };
+    const index: PreRestoreIndex = { version: 1, entries: [], ...(plan.folder ? { keptFolder: plan.folder } : {}) };
 
     for (const relRaw of relativePaths) {
       const rel = posixRel(relRaw);
-      if (!rel || seen.has(rel)) continue;
+      if (!rel || seen.has(rel) || plan.leftAlone.has(rel)) continue;
       seen.add(rel);
       const sensitivity = sensitivityByPath.get(rel);
       const srcCandidate = path.resolve(stackRoot, rel);
@@ -1292,6 +1388,18 @@ export class RollbackGenerationStore {
         }
         const realSrc = await fsPromises.realpath(srcCandidate);
         if (!realSrc.startsWith(realStackRoot + path.sep)) continue;
+        const keptFile = plan.keep.get(rel);
+        if (keptFile || plan.inPlace.has(rel)) {
+          const { mode, uid, gid } = await fsPromises.stat(realSrc);
+          index.entries.push({
+            relativePath: rel,
+            ...(keptFile
+              ? { state: 'kept', keptFile, restoredSha256: plan.restored.get(rel) ?? null }
+              : { state: 'in_place', mode: mode & 0o777, uid, gid }),
+            linkTarget,
+          });
+          continue;
+        }
         // Open without blocking, then check the descriptor: a fifo, device, or
         // directory is refused there, and a blocking open of a fifo waits for a
         // writer and never reaches that check. O_NONBLOCK keeps the open from
@@ -1329,7 +1437,11 @@ export class RollbackGenerationStore {
         }
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-          index.entries.push({ relativePath: rel, state: 'absent' });
+          index.entries.push({
+            relativePath: rel,
+            state: 'absent',
+            ...(plan.restored.has(rel) ? { restoredSha256: plan.restored.get(rel) } : {}),
+          });
           continue;
         }
         throw e;
@@ -1347,12 +1459,13 @@ export class RollbackGenerationStore {
     nodeId: number,
     stackName: string,
     genResolved: string,
+    undo: UndoRestoreOptions,
   ): Promise<void> {
     // Putting the preimage back rewrites layers one at a time, like the
     // restore it undoes.
     await FileSystemService.getInstance(nodeId).publishDeclarationSet(
       stackName,
-      () => this.putBackPreRestoreSnapshot(nodeId, stackName, genResolved),
+      () => this.putBackPreRestoreSnapshot(nodeId, stackName, genResolved, undo),
       // Without a snapshot nothing was written.
       (wrote) => (wrote ? 'whole' : 'untouched'),
     );
@@ -1363,6 +1476,7 @@ export class RollbackGenerationStore {
     nodeId: number,
     stackName: string,
     genResolved: string,
+    { mayHaveRun = true, onKept }: UndoRestoreOptions,
   ): Promise<boolean> {
     const preRoot = path.resolve(genResolved, PRE_RESTORE_DIR);
     if (!preRoot.startsWith(genResolved + path.sep)) return false;
@@ -1406,14 +1520,40 @@ export class RollbackGenerationStore {
     // mixture that every retry hits again.
     for (const entry of index.entries) {
       const rel = posixRel(entry.relativePath);
-      if (!rel || entry.state !== 'present') continue;
+      if (!rel || (entry.state !== 'present' && entry.state !== 'in_place')) continue;
       this.preRestoreWriteMode(rel, entry.mode);
       this.recordedWriteOwner(rel, entry, 'Pre-restore');
     }
 
+    const { real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
+    const setAside = async (rel: string, place: string, restoredSha256: string | null): Promise<void> => {
+      // A restore that kept nothing has made no folder.
+      const folder = async () => (index.keptFolder ??= await reserveKeptFolder(realStackRoot));
+      const file = await setAsideWritten(realStackRoot, folder, rel, place, restoredSha256, mayHaveRun);
+      if (file) onKept?.(file);
+    };
+
     for (const entry of index.entries) {
       const rel = posixRel(entry.relativePath);
       if (!rel) continue;
+      if (entry.state === 'kept') {
+        if (!entry.keptFile) {
+          throw Object.assign(new Error(`Pre-restore entry for "${rel}" is incomplete`), { code: 'PRE_RESTORE_INDEX_INVALID' });
+        }
+        if (entry.linkTarget) await this.restoreManagedLinkShape(nodeId, stackName, rel, entry.linkTarget);
+        await this.assertManagedParentContained(nodeId, stackName, entry.keptFile.place);
+        await this.undoKeptFile(realStackRoot, rel, entry.keptFile, () => (
+          setAside(rel, entry.keptFile!.place, entry.restoredSha256 ?? null)
+        ));
+        continue;
+      }
+      if (entry.state === 'in_place') {
+        const mode = this.preRestoreWriteMode(rel, entry.mode);
+        if (mode !== undefined) {
+          await fsSvc.setStackFileAccess(stackName, rel, mode, this.recordedWriteOwner(rel, entry, 'Pre-restore'));
+        }
+        continue;
+      }
       if (entry.state === 'link') {
         // Recreate the link exactly as it was. The target is deliberately not
         // resolved or checked: it is the operator's own, may sit outside the
@@ -1440,6 +1580,10 @@ export class RollbackGenerationStore {
             ),
             { code: 'DIRECTORY_COLLISION' },
           );
+        }
+        if (typeof entry.restoredSha256 === 'string') {
+          await this.assertManagedParentContained(nodeId, stackName, rel);
+          await setAside(rel, rel, entry.restoredSha256);
         }
         try {
           await fsSvc.deleteStackPath(stackName, rel, false, scope);
@@ -1502,7 +1646,76 @@ export class RollbackGenerationStore {
       );
     }
     await fsPromises.rm(preRoot, { recursive: true, force: true });
+    if (index.keptFolder) await dropEmptyKeptFolder(realStackRoot, index.keptFolder);
     return true;
+  }
+
+  /** Put back a file the restore kept, after `setAside` has seen to what is in its place now. */
+  private static async undoKeptFile(
+    realStackRoot: string,
+    rel: string,
+    file: KeptFile,
+    setAside: () => Promise<void>,
+  ): Promise<void> {
+    if (await keptPathOf(realStackRoot, file) === null) {
+      // The restore stopped before it kept this one, or an earlier undo returned it.
+      console.warn('[RollbackGenerationStore] No kept file to put back for "%s"; it stays as it is', sanitizeForLog(rel));
+      return;
+    }
+    if (!await isKeptInPlace(realStackRoot, file)) await setAside();
+    await returnFile(realStackRoot, file);
+  }
+
+  /** Decide what the restore does with each file a service may have mounted, and make the folder for the kept ones. */
+  private static async planMountedFiles(
+    realStackRoot: string,
+    manifest: RollbackGenerationManifest,
+    deletes: readonly string[],
+    { mounted = MountedFiles.unknown(), replaceMountedOnly }: RestoreGenerationOptions,
+  ): Promise<MountedFilePlan> {
+    mounted.declare(manifest);
+    const kinds = new Map(manifest.entries.map((entry) => [posixRel(entry.relativePath), entry]));
+    const plan: MountedFilePlan = { keep: new Map(), inPlace: new Set(), leftAlone: new Set(), restored: new Map() };
+    const places = new Map<string, string>();
+    const targets: Array<[string, string | null]> = [
+      ...[...kinds].filter(([, entry]) => entry.state === 'present').map(([rel, entry]): [string, string | null] => [rel, entry.contentSha256]),
+      ...deletes.map((rel): [string, string | null] => [rel, null]),
+    ];
+    for (const [rel, sha256] of targets) {
+      if (!mounted.has(rel, kinds.get(rel)?.dependencyKind)) continue;
+      plan.restored.set(rel, sha256);
+      const place = await this.realFilePlace(realStackRoot, rel, sha256 === null);
+      if (place === null) continue;
+      if (replaceMountedOnly && !replaceMountedOnly.has(rel)) plan.leftAlone.add(rel);
+      else if (sha256 !== null && await holds(path.join(realStackRoot, place), sha256)) plan.inPlace.add(rel);
+      else places.set(rel, place);
+    }
+    if (places.size === 0) return plan;
+    try {
+      plan.folder = await reserveKeptFolder(realStackRoot);
+    } catch (e) {
+      throw new RollbackCopyError([...places.keys()][0], e);
+    }
+    for (const [rel, place] of places) plan.keep.set(rel, keptFileAt(plan.folder, rel, place));
+    return plan;
+  }
+
+  /**
+   * Where the file at `rel` really is, relative to the real stack folder. Null
+   * when there is none, and for a link that is only deleted, as its target stays.
+   */
+  private static async realFilePlace(realStackRoot: string, rel: string, isDeleted: boolean): Promise<string | null> {
+    const leaf = path.resolve(realStackRoot, rel);
+    if (!leaf.startsWith(realStackRoot + path.sep)) return null;
+    try {
+      if (isDeleted && (await fsPromises.lstat(leaf)).isSymbolicLink()) return null;
+      const real = await fsPromises.realpath(leaf);
+      if (!real.startsWith(realStackRoot + path.sep) || !(await fsPromises.lstat(real)).isFile()) return null;
+      return posixRel(path.relative(realStackRoot, real));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
+    }
   }
 
   /**

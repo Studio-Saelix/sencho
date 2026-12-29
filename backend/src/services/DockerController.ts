@@ -5439,6 +5439,12 @@ class DockerController {
     }));
   }
 
+  /** The host paths that the containers on this node mount, stopped containers included. */
+  public async listBindSources(): Promise<string[]> {
+    const all = await this.docker.listContainers({ all: true });
+    return all.flatMap((c) => (c.Mounts ?? []).filter((mount) => mount.Type === 'bind').map((mount) => mount.Source));
+  }
+
   /** Docker then leaves a stopped container stopped when it or the host restarts. */
   public async disableContainerRestart(containerId: string): Promise<void> {
     await this.docker.getContainer(containerId).update({ RestartPolicy: { Name: 'no' } });

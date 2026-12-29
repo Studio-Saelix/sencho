@@ -101,6 +101,7 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
+import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
 import { isGitProject, leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { isGitGeneration } from './gitops/generationSource';
 import { namesMissingImage } from './updateGuard/failureClassifier';
@@ -452,8 +453,9 @@ function opaqueRollbackTag(generationId: string, serviceName: string): string {
  */
 export type CompensationOutcome =
   /** `notRestored` says what the previous version had and lacks now (services its files do not define, or its volumes), and what still runs beside it. */
-  | { rolledBack: true; notRestored?: string }
-  /** `runtimeNote` is the part of `reason` about the containers: what the undo did or could not do, and what still runs. */
+  /** `keptFiles` are the copies of what the restore replaced in files a service mounts, relative to the stack folder. */
+  | { rolledBack: true; notRestored?: string; keptFiles?: string[] }
+  /** `runtimeNote` is the part of `reason` about the containers and the kept files: what the undo did or could not do, and what still runs. */
   | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string; runtimeNote?: string };
 
 /**
@@ -483,8 +485,11 @@ export type CompensationComposeUp = (
   invocation: RollbackInvocationRecord | null,
   overlay: { overlayDir: string; overlayBinding: OverlayBinding } | undefined,
   /** Hand this to `composeUpWithRecoveryOverride`: it runs once every guard has passed, and can still refuse. */
-  beforeUp: (project: string) => Promise<void>,
+  beforeUp: RecoveryBeforeUp,
 ) => Promise<ComposeMutationResult | void>;
+
+/** Answers with the files the restore kept, for the up to make every container again. */
+export type RecoveryBeforeUp = (project: string) => Promise<{ keptFiles: string[] } | void>;
 
 export class StackUpdateRecoveryService {
   private static instance: StackUpdateRecoveryService;
@@ -894,6 +899,7 @@ export class StackUpdateRecoveryService {
             row.node_id,
             row.stack_name,
             row.content_path,
+            { onKept: (file) => console.warn('[StackUpdateRecovery] %s: %s', sanitizeForLog(row.stack_name), sanitizeForLog(keptFilesNote([file]))) },
           );
           // A candidate is not the current point yet, and only a candidate can
           // become it, so it stays one for the leftovers to settle.
@@ -2144,6 +2150,10 @@ export class StackUpdateRecoveryService {
     // that, it does not become the current point.
     const isUndoOnly = row.status === 'candidate';
     const wasRunOpen = db.isComposeRunOpen(row.node_id, row.stack_name);
+    // An undo puts some of these back, so what is still there is looked up when it is told.
+    const kept: string[] = [];
+    const onKept = (file: string): void => { kept.push(file); };
+    const keptNow = () => FileSystemService.getInstance(row.node_id).stillKeptFiles(row.stack_name, kept);
     // Finish any leftover restore transaction for this generation before a new
     // restore can overwrite pre-restore/ with an already-restored tree.
     if (row.content_path) {
@@ -2152,6 +2162,7 @@ export class StackUpdateRecoveryService {
           row.node_id,
           row.stack_name,
           row.content_path,
+          { onKept },
         );
         if (reverted && !isUndoOnly) db.updateStackUpdateRecoveryGeneration(generationId, { status: 'recovery_required' });
       } catch (e) {
@@ -2179,7 +2190,7 @@ export class StackUpdateRecoveryService {
     let currentVersion: ReplacedProject | null = null;
     try {
       const earlier = await earlierVersionLeft(row);
-      if (earlier) throw await this.leaveEarlierVersion(row, earlier, cause);
+      if (earlier) throw await this.leaveEarlierVersion(row, earlier, cause, onKept);
 
       // Eligibility (integrity + held images) before mutation. The security
       // posture is decided by the policy gate below, which carries the caller's
@@ -2257,7 +2268,7 @@ export class StackUpdateRecoveryService {
       currentVersion = replaced;
 
       const context = await resolveRestoreContext(row);
-      const restoredManifest = await context.restoreFromContext(transactionMeta);
+      const restoredManifest = await context.restoreFromContext(transactionMeta, { onKept });
       filesRestored = true;
       const restoredInvocation = restoredManifest?.invocation ?? null;
 
@@ -2268,7 +2279,7 @@ export class StackUpdateRecoveryService {
       const recoveryOverlay = await this.prepareOverlay(row.node_id, row.stack_name, row.gitops_generation_id ?? null);
 
       let restoredProject = normalizeComposeProjectName(row.stack_name);
-      const beforeUp = async (project: string): Promise<void> => {
+      const beforeUp: RecoveryBeforeUp = async (project) => {
         // An older capture looked for containers under the stack name only.
         if (!restoredManifest?.capturedSelectedProject && project !== normalizeComposeProjectName(row.stack_name)) {
           throw Object.assign(new Error(PROJECT_NOT_RECORDED), { code: 'ROLLBACK_PROHIBITED' });
@@ -2286,6 +2297,7 @@ export class StackUpdateRecoveryService {
         await removeSetAside(row.node_id, row.stack_name, project);
         recordDeployedProject(row.node_id, row.stack_name, project);
         isUpNext = true;
+        return { keptFiles: await keptNow() };
       };
 
       // Only a callback that reports a Compose mutation licenses the deployed
@@ -2349,12 +2361,12 @@ export class StackUpdateRecoveryService {
           artifact_expires_at: null,
         });
       }
-      const kept = await replaced.removeUnlessRestarting();
+      const keptContainers = await replaced.removeUnlessRestarting();
       // The probe saw every service run that ran at the capture, and the second
       // look saw them stay up. One that was down then is down again, which
       // settles the stack only if the point names a version, as it does not
       // while someone may miss that service, or if its files give it no container.
-      if (!kept && (row.gitops_generation_id
+      if (!keptContainers && (row.gitops_generation_id
         || servicesParsed.services.every((svc) => (svc.scale > 0 || svc.zeroReplicas) && !svc.unsettled))) {
         db.closeComposeRun(row.node_id, row.stack_name);
       }
@@ -2363,15 +2375,11 @@ export class StackUpdateRecoveryService {
         composeResult?.mutatedByCompose ? 'bound' : 'unbound',
       ) ?? null;
       this.armReservedRecoveryRun(reservation, row);
-      notRestored = [notRestored, kept, await replaced.leftRunningNote(cause === 'manual')].filter(Boolean).join(' ');
-      return { rolledBack: true, ...(notRestored ? { notRestored } : {}) };
+      notRestored = [notRestored, keptContainers, await replaced.leftRunningNote(cause === 'manual')].filter(Boolean).join(' ');
+      const keptFiles = await keptNow();
+      return { rolledBack: true, ...(notRestored ? { notRestored } : {}), ...(keptFiles.length > 0 ? { keptFiles } : {}) };
     } catch (error) {
       const code = (error as { code?: string }).code;
-      // The restored version stays once the restore is committed, whatever fails
-      // after that, so the version it replaced must not run beside it.
-      const runtimeNote = (isCommitted
-        ? await currentVersion?.keep('an error came up after the previous version was restored')
-        : await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED')) ?? null;
       // Classified by whether the files had already moved. Only a failure
       // before that leaves the previous workload provably intact. The same
       // classification rides the error to the rollback caller (this node's
@@ -2395,6 +2403,7 @@ export class StackUpdateRecoveryService {
             row.node_id,
             row.stack_name,
             generationContentPath,
+            { mayHaveRun: isUpNext, onKept },
           );
           filesRevertedClean = true;
         } catch (revertErr) {
@@ -2404,11 +2413,18 @@ export class StackUpdateRecoveryService {
           );
         }
       }
+      // The restored version stays once the restore is committed, whatever fails
+      // after that, so the version it replaced must not run beside it. Before
+      // that the replaced version starts again, on the files put back above.
+      const containersNote = isCommitted
+        ? await currentVersion?.keep('an error came up after the previous version was restored')
+        : await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED');
+      const runtimeNote = [containersNote, keptFilesNote(await keptNow())].filter(Boolean).join(' ') || null;
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, a data restore's fence on a compose file the recovery up names,
       // or a held tag that moved while the images were judged, refused that up
-      // before Compose ran, or a link out of the stack refused the file restore
-      // itself, and the files are back where they were: no container changed,
+      // before Compose ran, or a link out of the stack or a copy that could not
+      // be made refused the file restore itself, and the files are back where they were: no container changed,
       // and the recovery point is still intact for a later restore, so it is
       // neither marked recovery_required nor flattened into a failed restore.
       // The same holds when the previous version still runs under an earlier
@@ -2419,6 +2435,7 @@ export class StackUpdateRecoveryService {
         || error instanceof ComposeProjectClaimError
         || isDataRestoreFenceError(error)
         || isRestoreLinkRefusedError(error)
+        || error instanceof RollbackCopyError
         || code === 'ROLLBACK_PROHIBITED'
         || code === PREVIOUS_VERSION_RUNS)
         && !currentVersion?.changedContainers && !revertFailed && filesRevertedClean;
@@ -2477,11 +2494,12 @@ export class StackUpdateRecoveryService {
     row: StackUpdateRecoveryGenerationRow,
     earlier: EarlierVersionLeft,
     cause: RestoreCause,
+    onKept: (file: string) => void,
   ): Promise<Error> {
     if (cause === 'manual') {
       return Object.assign(new Error(earlierVersionRefusal(earlier)), { code: 'ROLLBACK_PROHIBITED' });
     }
-    const filesBack = await this.revertToGenerationContentUnderLease(row.id, row);
+    const filesBack = await this.revertToGenerationContentUnderLease(row.id, row, onKept);
     const kept = await removeRenamedVersion(row);
     return Object.assign(new Error(earlierVersionLeftRunning(earlier, kept)), {
       code: PREVIOUS_VERSION_RUNS,
@@ -2507,21 +2525,26 @@ export class StackUpdateRecoveryService {
    * the previous version running under its earlier project name throws
    * `PREVIOUS_VERSION_RUNS`. One whose start failed throws `RECOVERY_UP_FAILED` when
    * there is something to say about the containers, as `runtimeNote`.
+   * `onKept` is told the files that a complete restore kept; every error names
+   * them itself.
    */
   public async compensateWithCandidate(
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
+    onKept?: (files: string[]) => void,
   ): Promise<boolean> {
     const row = this.get(generationId);
     const nothingRan = recordedNothingRunning(row?.services_json ?? '');
     const outcome = await this.compensate(generationId, composeUp, policyOptions, 'failed_run');
+    const keptFiles = outcome.rolledBack ? outcome.keptFiles ?? [] : [];
+    const withKept = (text: string): string => [text, keptFilesNote(keptFiles)].filter(Boolean).join(' ');
     if (outcome.rolledBack && row && nothingRan) {
       const own = await this.ownContainers(row.node_id, row.stack_name);
       const others = runningUnderAnotherName(row.node_id, row.stack_name, own ?? []);
       throw Object.assign(
         // `notRestored` then names containers under the name this run used.
-        new Error(others.length > 0 ? noneUnderThisName(others, !outcome.notRestored) : NO_PREVIOUS_VERSION),
+        new Error(withKept(others.length > 0 ? noneUnderThisName(others, !outcome.notRestored) : NO_PREVIOUS_VERSION)),
         { code: 'NO_PREVIOUS_VERSION' },
       );
     }
@@ -2530,8 +2553,9 @@ export class StackUpdateRecoveryService {
       throw Object.assign(new Error('The previous version could not be started'), { code: 'RECOVERY_UP_FAILED', runtimeNote, failureClass });
     }
     if (outcome.rolledBack && outcome.notRestored) {
-      throw Object.assign(new Error(outcome.notRestored), { code: 'SERVICES_NOT_RESTORED' });
+      throw Object.assign(new Error(withKept(outcome.notRestored)), { code: 'SERVICES_NOT_RESTORED' });
     }
+    if (keptFiles.length > 0) onKept?.(keptFiles);
     return outcome.rolledBack;
   }
 
@@ -2541,7 +2565,7 @@ export class StackUpdateRecoveryService {
    * the pre-apply capture before abandoning the recovery candidate. Its file
    * set is registered with the directory fences like a rollback's.
    */
-  public async revertToGenerationContent(generationId: string): Promise<boolean> {
+  public async revertToGenerationContent(generationId: string, onKept?: (file: string) => void): Promise<boolean> {
     const row = this.get(generationId);
     if (!row || !expectsGenerationContent(row) || !row.content_path) return false;
     await this.assertNoBlockingRestoreIntent(row.node_id, row.stack_name);
@@ -2550,7 +2574,7 @@ export class StackUpdateRecoveryService {
     // revert of a failed write.
     const lease = await this.admitGenerationFileWork(row);
     try {
-      return await this.revertToGenerationContentUnderLease(generationId, row);
+      return await this.revertToGenerationContentUnderLease(generationId, row, onKept);
     } finally {
       lease.release();
     }
@@ -2559,6 +2583,7 @@ export class StackUpdateRecoveryService {
   private async revertToGenerationContentUnderLease(
     generationId: string,
     row: StackUpdateRecoveryGenerationRow,
+    onKept?: (file: string) => void,
   ): Promise<boolean> {
     if (!row.content_path) return false;
 
@@ -2570,7 +2595,7 @@ export class StackUpdateRecoveryService {
         row.stack_name,
         row.content_path,
       );
-      const restoredManifest = await context.restoreFromContext(transactionMeta);
+      const restoredManifest = await context.restoreFromContext(transactionMeta, { filesOnly: true, onKept });
       if (restoredManifest) {
         await applyRestoredGenerationGitSide(
           row.stack_name,
@@ -2591,6 +2616,7 @@ export class StackUpdateRecoveryService {
           row.node_id,
           row.stack_name,
           row.content_path,
+          { mayHaveRun: false, onKept },
         );
       } catch (revertErr) {
         console.error(

@@ -1,6 +1,6 @@
 import { promises as fsPromises } from 'fs';
 import path from 'path';
-import { FileSystemService } from '../services/FileSystemService';
+import { FileSystemService, copyFileIfDifferent } from '../services/FileSystemService';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
 import { isValidStackName } from '../utils/validation';
 
@@ -18,7 +18,7 @@ export async function copyPreparedPayloadDirectory(srcDir: string, destDir: stri
       continue;
     }
     if (entry.isFile()) {
-      await fsPromises.copyFile(src, dest);
+      await copyFileIfDifferent(src, dest);
       await fsPromises.chmod(dest, 0o600);
     }
   }
@@ -76,7 +76,7 @@ async function copyTree(srcDir: string, destDir: string, stackRoot: string): Pro
       continue;
     }
     if (entry.isFile()) {
-      await fsPromises.copyFile(src, dest);
+      await copyFileIfDifferent(src, dest);
       await fsPromises.chmod(dest, 0o600);
     }
   }
