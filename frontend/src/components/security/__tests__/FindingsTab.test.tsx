@@ -84,3 +84,9 @@ it('offers Retry on the error state and calls it', async () => {
   await user.click(screen.getByRole('button', { name: 'Retry' }));
   expect(onRetry).toHaveBeenCalledTimes(1);
 });
+
+it('says Compose files are not checked, so an empty Compose risks list does not read as clean', () => {
+  render(<FindingsTab kind="misconfig" summaries={{}} loading={false} onInspect={vi.fn()} />);
+  expect(screen.getByText(/^Compose files are not checked\..*an empty list does not mean a stack is safe/)).toBeInTheDocument();
+  expect(screen.queryByText(/No Compose risks found/)).toBeNull();
+});

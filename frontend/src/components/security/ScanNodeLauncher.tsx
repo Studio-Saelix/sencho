@@ -18,7 +18,7 @@ interface ScanNodeLauncherProps {
 const TYPES = [
   { key: 'vulns', label: 'Image vulnerabilities' },
   { key: 'secrets', label: 'Image secrets' },
-  { key: 'misconfig', label: 'Compose misconfigurations' },
+  { key: 'misconfig', label: 'Stack config files (not Compose)' },
 ] as const;
 
 type TypeKey = (typeof TYPES)[number]['key'];
