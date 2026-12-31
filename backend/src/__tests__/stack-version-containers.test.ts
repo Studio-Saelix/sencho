@@ -14,7 +14,7 @@ vi.mock('../services/recoveryEarlierProject', () => ({
 
 import { listStackContainers } from '../services/gitops/stackVersion';
 
-const container = (id: string, project: string, { name = `${project}-web-1`, state = 'running', oneOff = false } = {}) => ({
+const container = (id: string, project: string, { name = `${project}-web-1`, state = 'running', oneOff = false, hook = false } = {}) => ({
   Id: id,
   Names: [`/${name}`],
   State: state,
@@ -23,6 +23,7 @@ const container = (id: string, project: string, { name = `${project}-web-1`, sta
     'com.docker.compose.project': project,
     'com.docker.compose.service': 'web',
     ...(oneOff ? { 'com.docker.compose.oneoff': 'True' } : {}),
+    ...(hook ? { 'com.docker.compose.hook': 'pre_start' } : {}),
   },
 });
 const listed = async (containers: unknown[]) => {
@@ -53,11 +54,12 @@ describe('listStackContainers', () => {
     expect(await listed([container('own', 'shop'), container('other', 'store')])).toEqual(['own']);
   });
 
-  it('leaves out one-off containers and those a rollback set aside', async () => {
+  it('leaves out one-off containers, those of hooks and those a rollback set aside', async () => {
     const aside = { name: 'store-next-web-1-replaced-abcdef012345' };
     expect(await listed([
       container('new', 'store-next'),
       container('task', 'store-next', { oneOff: true }),
+      container('hook', 'store-next', { hook: true, state: 'exited' }),
       container('kept', 'store-next', { ...aside, state: 'exited' }),
       container('dead', 'store-next', { ...aside, state: 'dead' }),
     ])).toEqual(['new']);

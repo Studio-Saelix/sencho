@@ -54,6 +54,7 @@ import { enabledProxyApiFlags } from '../helpers/socketProxyIdentity';
 import { isValidDockerNetworkName } from './network/dockerNetworkName';
 import { RECOVERY_HELPER_IMAGE_LABEL } from '../helpers/recoveryHelperImage';
 import { isSetAside } from '../helpers/setAsideContainer';
+import { isPreStartHookContainer } from '../helpers/preStartHook';
 
 export type {
   PruneItemOutcome,
@@ -1701,7 +1702,7 @@ class DockerController {
     for (const container of containers) {
       const claimed = container.Labels?.['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
-      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
+      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack, containers);
       if (foreign) return { safe: false, reason: 'container-outside-stack', container: foreign.refusal };
     }
     const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
@@ -1841,18 +1842,20 @@ class DockerController {
    * The container with the reason it is not this stack's to act on, or null
    * when it is this stack's. Its state does not matter: a stopped container is
    * as much its owner's as a running one, and an `up` or a `down` replaces or
-   * removes both.
+   * removes both. `containers` is the listing it comes from.
    */
   private async foreignContainer(
     container: ClaimContainer,
     stackName: string,
     project: string,
     absDirToStack: Map<string, string>,
+    containers: readonly ClaimContainer[],
     clearOwn = DockerController.TAKE_DOWN_ONCE,
   ): Promise<ForeignContainer | null> {
     const labels = container.Labels ?? {};
     const folder = await this.foreignWorkingDir(labels, stackName, absDirToStack);
     if (folder === null) return null;
+    if (await this.hookOwner(container, stackName, absDirToStack, containers) === 'stack') return null;
     const stopped = DockerController.isStoppedContainer(container);
     const state = stopped ? 'stopped' : 'running';
     const subject = `the Compose project has a ${state} container (${DockerController.containerDisplayName(container)})`;
@@ -1870,6 +1873,58 @@ class DockerController {
       remedy: DockerController.removedFolderRemedy(clearOwn),
     };
     return { container, refusal, onDisk: folder.onDisk, stopped, confirmable: stopped && !folder.onDisk };
+  }
+
+  /**
+   * Whose a `pre_start` hook container is. Compose records no folder on one, so
+   * it is judged by the service container it was made for, whatever its state:
+   * `stack` when that is this stack's own, `other` when it is not, and `gone`
+   * when it no longer exists, so that nothing shows whose the hook is. Null for
+   * any other container, one that records a folder included.
+   */
+  private async hookOwner(
+    container: ClaimContainer,
+    stackName: string,
+    absDirToStack: Map<string, string>,
+    containers: readonly ClaimContainer[],
+  ): Promise<'stack' | 'other' | 'gone' | null> {
+    const labels = container.Labels ?? {};
+    if (!container.Id || !isPreStartHookContainer(labels) || labels['com.docker.compose.project.working_dir']) return null;
+    let serviceId: string | undefined;
+    try {
+      const { HostConfig } = await this.docker.getContainer(container.Id).inspect();
+      // Compose adds the service container after the ones `volumes_from` names,
+      // which can belong to any project.
+      serviceId = HostConfig?.VolumesFrom?.at(-1)?.split(':')[0];
+    } catch (error) {
+      console.warn('[DockerController] Could not inspect hook container %s:', sanitizeForLog(container.Id.slice(0, 12)), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return 'other';
+    }
+    const service = containers.find(({ Id }) => Id !== undefined && Id === serviceId);
+    if (!service) return 'gone';
+    const made = ['project', 'service'].every((key) => (
+      service.Labels?.[`com.docker.compose.${key}`] === labels[`com.docker.compose.${key}`]
+    ));
+    return made && await this.foreignWorkingDir(service.Labels ?? {}, stackName, absDirToStack) === null ? 'stack' : 'other';
+  }
+
+  /**
+   * The running `pre_start` hooks among `owned`, for a stop: Compose leaves them
+   * out of its listing. One whose service container is another project's is not
+   * included.
+   */
+  private async runningHooks<T extends { Id: string; State?: string }>(stackName: string, owned: readonly T[]): Promise<T[]> {
+    const [containers, absDirToStack] = await Promise.all([
+      this.docker.listContainers({ all: true }) as Promise<ClaimContainer[]>,
+      this.teardownDirMap(),
+    ]);
+    const hooks: T[] = [];
+    for (const entry of owned.filter((candidate) => !DockerController.isStoppedContainer(candidate))) {
+      const container = containers.find(({ Id }) => Id === entry.Id);
+      const owner = container && await this.hookOwner(container, stackName, absDirToStack, containers);
+      if (owner === 'stack' || owner === 'gone') hooks.push(entry);
+    }
+    return hooks;
   }
 
   /** What a refusal says about a container whose folder is not on disk or not known. */
@@ -1997,7 +2052,7 @@ class DockerController {
     for (const container of containers) {
       const claimed = container.Labels?.['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
-      if (await this.foreignContainer(container, stackName, project, absDirToStack)) continue;
+      if (await this.foreignContainer(container, stackName, project, absDirToStack, containers)) continue;
       for (const mount of container.Mounts ?? []) {
         if (mount.Type === 'volume' && mount.Name) names.add(mount.Name);
       }
@@ -2316,7 +2371,7 @@ class DockerController {
           };
         }
       }
-      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
+      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack, allContainers);
       if (!foreign) continue;
       const id = String(container.Id ?? '');
       if (canConfirm && foreign.confirmable && options.confirmed?.has(id)) accepted.push(id);
@@ -2445,7 +2500,7 @@ class DockerController {
         };
       }
       const foreign = await this.foreignContainer(
-        container, stackName, normalizedProject, absDirToStack,
+        container, stackName, normalizedProject, absDirToStack, containers,
         rollback ? DockerController.REMOVE_ON_HOST : DockerController.TAKE_DOWN_ONCE,
       );
       if (foreign) unplaced.push(foreign);
@@ -5290,7 +5345,8 @@ class DockerController {
     }
   }
 
-  public async getContainersByStack(stackName: string) {
+  /** `withRunningHooks` adds the running `pre_start` hooks, for a stop. */
+  public async getContainersByStack(stackName: string, { withRunningHooks = false }: { withRunningHooks?: boolean } = {}) {
     // Resolve the compose dir and the authored prefix for THIS controller's node,
     // not the process default, so a non-default local node sees its own stack dir
     // and deploy spec.
@@ -5340,7 +5396,10 @@ class DockerController {
               Ports
             };
           });
-        if (mapped.length > 0) return await this.enrichContainers(mapped);
+        if (mapped.length > 0) {
+          const hooks = withRunningHooks && owned ? await this.runningHooks(stackName, owned) : [];
+          return await this.enrichContainers([...mapped, ...hooks]);
+        }
         if (owned && owned.length > 0) return await this.enrichContainers(owned);
         return await this.enrichContainers(mapped);
       }
@@ -5409,7 +5468,7 @@ class DockerController {
   /**
    * The deployed containers of every Compose project on this node (one-off
    * runs left out), each with whether it is proven to be this stack's own, by
-   * the rule every claim check uses (see `foreignWorkingDir`). A project name can
+   * the rule every claim check uses (see `foreignContainer`). A project name can
    * come from a decrypted value, so callers must not show, log or store it.
    */
   public async listProjectMembers(stackName: string): Promise<ProjectMember[]> {
@@ -5434,7 +5493,8 @@ class DockerController {
         project: normalizeComposeProjectName(labels['com.docker.compose.project'] ?? ''),
         service: labels['com.docker.compose.service'] ?? '',
         number: labels['com.docker.compose.container-number'] ?? '',
-        own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null,
+        own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null
+          || await this.hookOwner(c, stackName, absDirToStack, all) === 'stack',
       };
     }));
   }

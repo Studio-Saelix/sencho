@@ -2937,7 +2937,7 @@ export async function containerActionForStack(
 ): Promise<ContainerActionOutcome> {
   try {
     const dockerController = DockerController.getInstance(nodeId);
-    const containers = withoutSetAside(await dockerController.getContainersByStack(stackName) ?? []);
+    const containers = withoutSetAside(await dockerController.getContainersByStack(stackName, { withRunningHooks: action === 'stop' }) ?? []);
     if (containers.length === 0) return { kind: 'no-containers' };
     // Before the op, and here rather than in each caller, because this is the one
     // function every stack-scoped container op runs through (the single-stack

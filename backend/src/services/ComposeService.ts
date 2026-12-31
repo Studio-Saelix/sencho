@@ -7,6 +7,7 @@ import { parse as parseYaml } from 'yaml';
 import WebSocket from 'ws';
 import DockerController, { type TakeDownConfirmation } from './DockerController';
 import { withoutSetAside } from '../helpers/setAsideContainer';
+import { isPreStartHookContainer, PRE_START_HOOK_FILTER } from '../helpers/preStartHook';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
 import { MeshService } from './MeshService';
@@ -481,8 +482,6 @@ const DOCKER_ANONYMOUS_VOLUME_NAME = /^[0-9a-f]{64}$/;
 const COMPOSE_SERVICE_LABEL = 'com.docker.compose.service';
 const COMPOSE_CONFIG_HASH_LABEL = 'com.docker.compose.config-hash';
 const COMPOSE_ONEOFF_LABEL = 'com.docker.compose.oneoff';
-const COMPOSE_HOOK_LABEL = 'com.docker.compose.hook';
-const COMPOSE_PRE_START_HOOK = 'pre_start';
 
 /**
  * True when a secret volume could be one Docker created anonymously, the only
@@ -503,11 +502,6 @@ function couldBeAnonymousVolume(
   const labels = labelsByName.get(name);
   if (labels && Object.prototype.hasOwnProperty.call(labels, DOCKER_ANONYMOUS_VOLUME_LABEL)) return true;
   return DOCKER_ANONYMOUS_VOLUME_NAME.test(name);
-}
-
-/** True for a retained `pre_start` hook runner, which Compose removes apart from the service containers. */
-function isPreStartHookContainer(labels: Record<string, string> | undefined): boolean {
-  return labels?.[COMPOSE_HOOK_LABEL] === COMPOSE_PRE_START_HOOK;
 }
 
 /**
@@ -766,7 +760,7 @@ export class ComposeService {
         try {
           hooks = await DockerController.getInstance(this.nodeId).getDocker().listContainers({
             all: true,
-            filters: { label: [`${COMPOSE_HOOK_LABEL}=${COMPOSE_PRE_START_HOOK}`] },
+            filters: { label: [PRE_START_HOOK_FILTER] },
           });
         } catch (listError) {
           return this.hookCleanupUnreadable(stackName, listError);

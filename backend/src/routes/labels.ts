@@ -306,7 +306,7 @@ labelsRouter.post('/:id/action', authMiddleware, async (req: Request, res: Respo
               req.nodeId, stackName, action === 'stop' ? 'stop' : 'restart', 'system',
               async () => {
                 const dockerController = DockerController.getInstance(req.nodeId);
-                const containers = withoutSetAside(await dockerController.getContainersByStack(stackName));
+                const containers = withoutSetAside(await dockerController.getContainersByStack(stackName, { withRunningHooks: action === 'stop' }));
                 // This route drives the Engine API itself instead of
                 // containerActionForStack, so it ends the gates itself: a stop
                 // runs containers against a 10s Docker timeout, and a gate poll

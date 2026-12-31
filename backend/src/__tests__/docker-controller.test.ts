@@ -6153,6 +6153,111 @@ describe('DockerController - teardown project claim', () => {
     });
   });
 
+  // Compose records no folder on the container of a `pre_start` hook. The runs
+  // against a real engine are in docker-integration/failed-pre-start-hook.test.ts.
+  describe('with the container of a pre_start hook', () => {
+    const OWN = '/test/compose/shop';
+    const service = (id: string, dir: string, labels: Record<string, string> = {}) => ({
+      Id: id, State: 'created', Names: [`/${id}`], Mounts: [{ Type: 'volume', Name: `${id}_data` }],
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.service': 'web',
+        'com.docker.compose.project.working_dir': dir,
+        'com.docker.compose.project.config_files': `${dir}/compose.yaml`,
+        ...labels,
+      },
+    });
+    const hook = (state: string, labels: Record<string, string> = {}) => ({
+      Id: 'hook', State: state, Names: ['/hook'], Mounts: [{ Type: 'volume', Name: 'hook_data' }],
+      Labels: { 'com.docker.compose.project': 'shop', 'com.docker.compose.service': 'web', 'com.docker.compose.hook': 'pre_start', ...labels },
+    });
+    const containers = (volumesFrom: string[] | null, ...listed: unknown[]) => {
+      mockDocker.listContainers.mockResolvedValue(listed as never);
+      mockDocker.getContainer.mockReturnValue({ inspect: vi.fn().mockResolvedValue({ HostConfig: { VolumesFrom: volumesFrom } }) } as never);
+      return DockerController.getInstance(1);
+    };
+    /** Whether each action goes ahead, with `confirmed` as the answer of a take down that keeps volumes. */
+    const claims = async (controller: ReturnType<typeof containers>, confirmed?: string[]) => ({
+      deploy: (await controller.upProjectClaim('shop', 'shop')).safe,
+      rollback: (await controller.upProjectClaim('shop', 'shop', { rollback: true })).safe,
+      delete: (await controller.teardownProjectClaim('shop', 'shop', { forDelete: true })).safe,
+      withVolumes: (await controller.teardownProjectClaim('shop', 'shop', { requireVolumeAttribution: true })).safe,
+      down: (await controller.teardownProjectClaim('shop', 'shop', { confirmed: new Set(confirmed) })).safe,
+    });
+    const ALL = { deploy: true, rollback: true, delete: true, withVolumes: true, down: true };
+    const NONE = { deploy: false, rollback: false, delete: false, withVolumes: false, down: false };
+
+    beforeEach(() => {
+      allStacksRef.current = ['shop'];
+      composeDirRef.current = '/test/compose';
+      CacheService.getInstance().flush();
+      mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
+      vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+        if (String(filePath).endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+      vi.spyOn(fs, 'stat').mockImplementation(async (target) => {
+        if (String(target).startsWith('/test/compose/')) return { isDirectory: () => true } as never;
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+    });
+
+    describe.each(['exited', 'running'])('that is %s', (state) => {
+      it('goes ahead when its service container is this stack\'s own', async () => {
+        const controller = containers(['side', 'web'], hook(state), service('web', OWN), service('side', '/srv/gone'));
+        // Only the container of another folder is left to refuse for.
+        expect((await controller.upProjectClaim('shop', 'shop')).containerIds).toEqual(['side']);
+
+        const own = containers(['side', 'web:rw'], hook(state), service('web', OWN));
+        expect(await claims(own)).toEqual(ALL);
+        expect((await own.listProjectMembers('shop')).map(({ id, own: isOwn }) => [id, isOwn])).toEqual([['hook', true], ['web', true]]);
+        expect([...await own.stackVolumeNames('shop', [])]).toEqual(['hook_data', 'web_data']);
+      });
+
+      it.each([
+        ['belongs to another folder', ['web'], service('web', '/srv/gone')],
+        ['belongs to another folder that takes its volumes from this stack too', ['web', 'theirs'], service('web', OWN)],
+        ['is of another service', ['web'], service('web', OWN, { 'com.docker.compose.service': 'db' })],
+        ['is of another project', ['web'], service('web', OWN, { 'com.docker.compose.project': 'blog' })],
+        ['is not recorded', null, service('web', OWN)],
+      ] as const)('is refused when its service container %s', async (_label, volumesFrom, listed) => {
+        const controller = containers(volumesFrom && [...volumesFrom], hook(state), listed);
+        expect(await claims(controller)).toEqual(NONE);
+        expect((await controller.upProjectClaim('shop', 'shop')).containerIds).toContain('hook');
+        expect((await controller.listProjectMembers('shop')).find(({ id }) => id === 'hook')?.own).toBe(false);
+        expect([...await controller.stackVolumeNames('shop', [])]).not.toContain('hook_data');
+      });
+
+      it('is refused when it cannot be inspected, or records the folder of another project itself', async () => {
+        const controller = containers(['web'], hook(state), service('web', OWN));
+        mockDocker.getContainer.mockReturnValue({ inspect: vi.fn().mockRejectedValue(new Error('timeout')) } as never);
+        expect(await claims(controller)).toEqual(NONE);
+        expect(await claims(containers(['web'], hook(state, { 'com.docker.compose.project.working_dir': '/srv/gone' }), service('web', OWN)))).toEqual(NONE);
+      });
+    });
+
+    it('needs a confirmation once its service container is gone, and only while it is stopped', async () => {
+      expect(await claims(containers(['web'], hook('exited')), ['hook'])).toEqual({ ...NONE, down: true });
+      expect((await containers(['web'], hook('exited')).teardownProjectClaim('shop', 'shop')).confirm?.map(({ id }) => id)).toEqual(['hook']);
+      expect(await claims(containers(['web'], hook('running')), ['hook'])).toEqual(NONE);
+    });
+
+    it('is listed for a stop while it runs, unless its service container is another project\'s', async () => {
+      const side = { ...service('side', OWN, { 'com.docker.compose.service': 'side' }), State: 'running' };
+      const listed = async (options: { withRunningHooks?: boolean } | undefined, state: string, ...others: unknown[]) => {
+        const controller = containers(['web'], hook(state), side, ...others);
+        spyOrphanDc(controller, 'fetchComposePsContainers').mockResolvedValue([{ ID: 'side', Name: 'side', Service: 'side', State: 'running' }]);
+        return (await controller.getContainersByStack('shop', options)).map(({ Id }) => Id);
+      };
+      const stop = { withRunningHooks: true };
+      expect(await listed(stop, 'running', service('web', OWN))).toEqual(['side', 'hook']);
+      expect(await listed(stop, 'running')).toEqual(['side', 'hook']);
+      expect(await listed(stop, 'running', service('web', '/srv/gone'))).toEqual(['side']);
+      expect(await listed(stop, 'exited', service('web', OWN))).toEqual(['side']);
+      expect(await listed(undefined, 'running', service('web', OWN))).toEqual(['side']);
+    });
+  });
+
   it('removes confirmed containers without force and without their volumes', async () => {
     const remove = vi.fn().mockResolvedValue(undefined);
     mockDocker.getContainer.mockReturnValue({ remove } as never);

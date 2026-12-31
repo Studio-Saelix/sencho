@@ -953,6 +953,37 @@ describe('StackUpdateRecoveryService', () => {
     vi.useRealTimers();
   });
 
+  it('does not take the container of a pre_start hook for a replica of its service', async () => {
+    mockListContainers.mockResolvedValue([
+      { Id: 'hook', State: 'exited', Labels: { 'com.docker.compose.service': 'web', 'com.docker.compose.hook': 'pre_start' } },
+      { Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } },
+    ]);
+    mockGetContainer.mockImplementation((...args: unknown[]) => ({
+      inspect: vi.fn().mockResolvedValue({
+        Id: String(args[0]),
+        State: { Status: args[0] === 'hook' ? 'exited' : 'running', ExitCode: 0 },
+        Image: args[0] === 'hook' ? 'sha256:migrate' : 'sha256:oldimg',
+      }),
+    }));
+    vi.spyOn(DatabaseService.prototype, 'getGlobalSettings').mockReturnValue({});
+
+    const insert = vi.spyOn(DatabaseService.prototype, 'insertStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
+    await StackUpdateRecoveryService.getInstance().captureCandidate({ nodeId: 1, stackName: 'my-stack', createdBy: 'test' });
+    const web = (JSON.parse(insert.mock.calls[0][0].services_json) as Array<{ serviceName: string; scale: number; replicas: Array<{ containerId: string }> }>)
+      .find(({ serviceName }) => serviceName === 'web');
+    expect(web).toMatchObject({ scale: 1, replicas: [{ containerId: 'c1' }] });
+
+    // Nor for a container that keeps the restored stack from running.
+    vi.useFakeTimers();
+    const probe = StackUpdateRecoveryService.getInstance().probeRecoveredStack(1, 'my-stack', JSON.stringify([{
+      serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest',
+      referenceKind: 'moving_tag', replicas: [capturedWebReplica],
+    }]));
+    await vi.advanceTimersByTimeAsync(3100);
+    await expect(probe).resolves.toBe(true);
+    vi.useRealTimers();
+  });
+
   it('refuses capture when a service has mixed replica image IDs', async () => {
     mockListContainers.mockResolvedValue([
       { Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } },
