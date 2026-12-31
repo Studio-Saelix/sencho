@@ -21,9 +21,10 @@ The overview opens with a status masthead that reads your **action posture** at 
 to "what can and should I do right now?":
 
 - **Action needed**: something concrete to act on that Sencho can support right now, such as a
-  newer image available to review for Critical or High findings, a detected secret, a dangerous
-  Compose setting, a known-exploited (CISA KEV) CVE, elevated exploit risk on a network-exposed
-  workload, or exposure that conflicts with declared Networking intent.
+  newer image available to review for Critical or High findings, a detected secret, an
+  unacknowledged Critical or High finding from a stack config scan (which does not check Compose
+  files), a known-exploited (CISA KEV) CVE, elevated exploit risk on a network-exposed workload, or
+  exposure that conflicts with declared Networking intent.
 - **Monitoring**: no Action needed blocker, but material residual risk, a pending review, or
   relevant uncertainty remains. Residual Critical/High include undecided findings and accepted or
   ignored residual risk. Package fixes may exist without an applicable container-image update,
@@ -54,8 +55,8 @@ recorded which image the skip cleared stays unknown until the next check rewrite
 Critical/High even when Security posture is Monitoring.
 
 When your role can manage the node and its scanner is ready, a **Scan this node** button sits above
-the review queue. It opens a popover to pick any combination of image vulnerabilities, image secrets, and Compose
-misconfigurations, then runs a node-wide scan in the [deploy progress](/features/deploy-progress)
+the review queue. It opens a popover to pick any combination of image vulnerabilities, image secrets, and stack config
+files (not Compose files), then runs a node-wide scan in the [deploy progress](/features/deploy-progress)
 modal; a partial failure across images or stacks surfaces as a warning toast rather than reading as
 clean.
 
@@ -111,7 +112,7 @@ ones to act on first. The exploit-risk charts populate once exploit intelligence
 are scanned. Each chart reads on its own, so the posture and review queue stay usable while a chart
 is still loading; a chart still reading shows a placeholder, and one whose read failed says it is
 unavailable instead of reporting no history. A signal rail summarizes the supporting numbers (scanned
-images, fixable findings, secrets, Compose misconfigurations, stale scans, failed scans), and a status
+images, fixable findings, secrets, config scan misconfigurations, stale scans, failed scans), and a status
 strip shows scanner health and the active node's deploy enforcement posture.
 
 If a node does not report an overview (for example an older remote node), the page falls back to a
@@ -179,15 +180,17 @@ probability, the CVSS score, and vendor "will not fix" status, alongside whether
 ## Compose risks
 
 <Frame>
-  <img src="/images/security/compose-risks.png" alt="Security page Compose risks tab in its empty state, with intro text describing privileged containers, Docker socket mounts, host networking, and broad capabilities, and a 'No Compose risks found' message prompting a node scan or per-stack config scan." />
+  <img src="/images/security/compose-risks.png" alt="Security page Compose risks tab in its empty state. The intro says Compose files are not checked and that an empty list does not mean a stack is safe, above a 'No config scan findings' message." />
 </Frame>
 
-Compose risks surface the security misconfigurations Trivy finds in your stack definitions rather than
-image CVEs, such as privileged containers, Docker socket mounts, host networking, or broad
-capabilities. Each entry opens its scan report with the specific findings and how to fix them. This is
-a security audit of the Compose file; for deploy-readiness checks (port conflicts, missing bind paths,
-unset variables, no healthcheck), use [Compose Doctor](/features/compose-doctor) from the stack page
-instead.
+The Compose risks tab does not check your Compose files. It lists what Trivy's config scan finds in the
+other files of each stack folder, such as Dockerfiles and Kubernetes manifests. A `compose.yaml` that
+sets `privileged: true`, `network_mode: host` or `cap_add: [ALL]`, or that mounts the Docker socket or
+the host's root folder, produces no finding, so an empty list does not mean your stacks are safe.
+
+[Compose Doctor](/features/compose-doctor), on the stack page, reports privileged containers, host
+networking and Docker socket mounts. It does not report added capabilities or a mount of the host's
+root folder. Each entry on this tab opens its scan report with the findings and how to fix them.
 
 ## Secrets
 

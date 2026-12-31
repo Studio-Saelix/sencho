@@ -157,7 +157,7 @@ The progress view opens for the following actions:
 - **Save & Pull Images** from the compose editor's save menu.
 - **Install** from the App Store.
 - **Apply** from a Git Source panel when the apply request includes a deploy.
-- **Scan this node** from the Security page's Overview tab, covering the vulnerability, secret, and compose-misconfiguration scan types you select. See [Vulnerability Scanning](/features/vulnerability-scanning#scanning-a-whole-node-at-once) for what each scan type checks.
+- **Scan this node** from the Security page's Overview tab, covering the vulnerability, secret, and stack config scan types you select. See [Vulnerability Scanning](/features/vulnerability-scanning#scanning-a-whole-node-at-once) for what each scan type checks.
 
 Of those, **Deploy**, **Update**, **Install**, **Take down**, and Git **Apply** route through `docker compose up` or `docker compose down`, and **Save & Pull Images** routes through `docker compose pull`; all of them produce a populated structured-log body. **Restart** and **Stop** call the Docker Engine directly to act on existing containers; they bypass compose, so the modal opens, registers `0 lines`, and finishes. **Scan this node** streams its own sanitized progress lines (counts and rule IDs, never raw secret values) as LOG rows.
 

@@ -224,7 +224,7 @@ The order is deliberate and worst-first: a known problem outranks a condition th
 | An update is available and needs a look | **Review update** | Opens the update review. **Update** there applies it, the same way the stack's own update button does. A stack with nothing to update, or one whose update is blocked, gets **Open stack** instead, so the block is fixed at its cause. An update started here is refused when a rendered service sets `io.sencho.update: disabled`, the same as the stack's own **Update** action. |
 | Rollback is not ready because no compose file is captured | **Capture recovery point** | Captures one now, so the stack can be rolled back. |
 | A fleet snapshot missed a node | **Take fleet snapshot** | Takes a new snapshot. |
-| A node has never been scanned, or its scans are old | **Scan node** | Scans the node's images and stacks for vulnerabilities, secrets, and misconfigurations. A scan takes a few minutes and runs while you keep working. |
+| A node has never been scanned, or its scans are old | **Scan node** | Scans the node's images for vulnerabilities and secrets, and files such as Dockerfiles in its stack folders for misconfigurations. Compose files are not checked. A scan takes a few minutes and runs while you keep working. |
 | The security scanner is missing | **Install scanner** | Asks you to confirm, then installs it on that node. |
 | Policy sync is paused because the node follows another hub | **Re-anchor to this hub** | Asks you to confirm, naming the hub the node follows now, then makes this hub the one that pushes policy to it. |
 
