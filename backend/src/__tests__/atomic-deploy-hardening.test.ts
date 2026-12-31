@@ -63,7 +63,7 @@ vi.mock('../services/FileSystemService', () => ({
       getBackupInfo: mockGetBackupInfo,
       restoreStackFiles: mockRestoreStackFiles,
       snapshotStackFiles: mockSnapshotStackFiles,
-      keepReplacedMounts: async () => ({ root: '/tmp/compose', files: new Map() }),
+      keepReplacedMounts: async () => ({ root: '/tmp/compose', files: new Map(), unchanged: new Set() }),
       keptPathsOf: async () => [],
       stillKeptFiles: async (_stack: string, files: string[]) => files,
       admitStackFileWork: mockAdmitStackFileWork,

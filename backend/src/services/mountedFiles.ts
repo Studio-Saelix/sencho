@@ -2,6 +2,8 @@
  * Which files of a stack a service may have mounted. A rollback keeps what it
  * replaces in those. When it cannot be told, a file counts as mounted.
  */
+import { promises as fsPromises } from 'fs';
+import path from 'path';
 import DockerController from './DockerController';
 import { isComposeBasename } from './FileSystemService';
 import { COMPOSE_OVERRIDE_FILENAMES } from '../utils/composeFilenames';
@@ -16,6 +18,19 @@ const COMPOSE_KINDS = new Set<RollbackEntryKind | undefined>(['compose-root', 'e
 
 /** What one version of a stack says about its mounts. */
 type Declared = Pick<RollbackGenerationManifest, 'applicationDataPaths' | 'applicationDataPathPrefixes' | 'dynamicApplicationDataSources'>;
+
+/**
+ * The paths a bind source can have in the stack folder. Docker names a source by
+ * its path on the host, which ends as the path Sencho sees does. A folder on the
+ * way can have the name of the stack too, so every place where it occurs counts.
+ */
+function pathsInStack(source: string, stackName: string): string[] {
+  const folder = `/${stackName}/`;
+  const paths: string[] = [];
+  for (let at = source.indexOf(folder); at >= 0; at = source.indexOf(folder, at + 1)) paths.push(source.slice(at + folder.length));
+  if (source.endsWith(`/${stackName}`)) paths.push('');
+  return paths;
+}
 
 /** The fixed end of a path that starts with a variable, or null when it says too little to go by. */
 function fixedEnd(template: string): string | null {
@@ -74,13 +89,64 @@ export class MountedFiles {
     }
   }
 
-  /** Docker names a source by its path on the host, which ends as the path Sencho sees does. */
   private addContainerSources(stackName: string, sources: readonly string[]): void {
-    for (const source of sources) {
-      if (source.endsWith(`/${stackName}`)) this.folders.add('');
-      const at = source.lastIndexOf(`/${stackName}/`);
-      if (at >= 0) this.sources.add(source.slice(at + stackName.length + 2));
+    for (const rel of sources.flatMap((source) => pathsInStack(source, stackName))) this.addSource(rel);
+  }
+
+  private addSource(rel: string): void {
+    if (rel === '') this.folders.add('');
+    else this.sources.add(rel);
+  }
+
+  /**
+   * The captured files that a container has mounted while a recovery point is
+   * taken. The captured files need not say so: an edit that is about to be
+   * deployed can have dropped the mount. Undefined when it cannot be told, also
+   * when a container mounts something in the stack folder that the files do not
+   * name. That path is not recorded, as it can come from an encrypted value.
+   */
+  static async atCapture(
+    nodeId: number,
+    stackName: string,
+    stackRoot: string,
+    inventory: ResolvedRollbackInventory,
+  ): Promise<string[] | undefined> {
+    const [mounted, declared] = [new MountedFiles(), new MountedFiles()];
+    declared.declare(inventory);
+    const entries = new Set(inventory.entries.map((entry) => entry.relativePath));
+    const root = path.resolve(stackRoot);
+    try {
+      for (const source of await DockerController.getInstance(nodeId).listBindSources()) {
+        const there: string[] = [];
+        for (const rel of pathsInStack(source, stackName)) {
+          const target = path.resolve(root, rel);
+          if (rel !== '' && !target.startsWith(root + path.sep)) continue;
+          // Another folder on the host can end the same way.
+          if (rel === '' || await fsPromises.lstat(target).then(() => true, () => false)) there.push(rel);
+        }
+        if (there.length > 0 && !there.some((rel) => entries.has(rel) || declared.has(rel))) return undefined;
+        for (const rel of there) mounted.addSource(rel);
+      }
+    } catch (error) {
+      console.warn('[MountedFiles] Could not list the mounts of the containers for %s: %s', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return undefined;
     }
+    return inventory.entries.filter((entry) => mounted.has(entry.relativePath, entry.dependencyKind)).map((entry) => entry.relativePath);
+  }
+
+  /** Add what a recovery point says about its version, and about the containers that ran when it was taken. */
+  declareCaptured(manifest: RollbackGenerationManifest): void {
+    this.declare(manifest);
+    if (manifest.mountedAtCapture === undefined) this.isUnknown = true;
+    for (const rel of manifest.mountedAtCapture ?? []) this.addSource(rel);
+  }
+
+  /** Whether the recovery point holds a single file that its version or a container then mounted. */
+  static holdsMountedFile({ entries, applicationDataPaths, mountedAtCapture }: Pick<RollbackGenerationManifest, 'entries' | 'applicationDataPaths' | 'mountedAtCapture'>): boolean {
+    const mounted = new MountedFiles();
+    mounted.declare({ applicationDataPaths });
+    for (const rel of mountedAtCapture ?? []) mounted.addSource(rel);
+    return entries.some((entry) => entry.state === 'present' && mounted.has(entry.relativePath, entry.dependencyKind));
   }
 
   /** Whether a service may have `rel` mounted. `kind` is what the captured version used the file for. */

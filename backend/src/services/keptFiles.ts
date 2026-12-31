@@ -33,7 +33,7 @@ export function isKeptFolderName(name: string): boolean {
 export interface KeptFile {
   /** Where the file really is, every link followed. */
   place: string;
-  /** In the folder for kept files, or beside the file when that is another filesystem. */
+  /** In the folder for kept files, or beside the file when that is another filesystem or not a real folder. */
   candidates: string[];
 }
 
@@ -66,14 +66,18 @@ async function makeFolder(target: string): Promise<void> {
   await fsPromises.chown(target, uid, gid).catch(() => undefined);
 }
 
-/** Make the folders above `rel` that are missing. */
+/** Make the folders above `rel` that are missing. A link in their place would lead the file somewhere else. */
 async function makeParents(root: string, rel: string): Promise<void> {
   const parents: string[] = [];
   for (let dir = path.dirname(rel); dir !== '.'; dir = path.dirname(dir)) parents.unshift(dir);
   for (const dir of parents) {
-    await makeFolder(inside(root, dir)).catch((e: NodeJS.ErrnoException) => {
-      if (e.code !== 'EEXIST') throw e;
-    });
+    const target = inside(root, dir);
+    try {
+      await makeFolder(target);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      if (!(await fsPromises.lstat(target)).isDirectory()) throw Object.assign(new Error(`"${dir}" is not a folder`), { code: 'ENOTDIR' });
+    }
   }
 }
 
@@ -136,7 +140,7 @@ export async function keepFile(root: string, file: KeptFile): Promise<string> {
       return candidate;
     } catch (e) {
       failure = e;
-      if ((e as NodeJS.ErrnoException).code !== 'EXDEV') break;
+      if (!['EXDEV', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) break;
     }
   }
   throw failure;

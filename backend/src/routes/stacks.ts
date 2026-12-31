@@ -4019,9 +4019,9 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
         keptFiles = await fsSvc.keptPathsOf(stackName, kept);
         if (deliveryPrepId) {
           const { materializePreparedSourceToStack } = await import('../helpers/registryDeliveryMaterialize');
-          await materializePreparedSourceToStack(deliveryPrepId, req.nodeId, stackName);
+          await materializePreparedSourceToStack(deliveryPrepId, req.nodeId, stackName, kept.unchanged);
         } else {
-          await fsSvc.restoreStackFiles(stackName);
+          await fsSvc.restoreStackFiles(stackName, kept.unchanged);
         }
       } finally {
         // Also after a restore that stopped part way, so that can be undone.

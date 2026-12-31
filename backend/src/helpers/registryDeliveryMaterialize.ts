@@ -1,10 +1,15 @@
 import { promises as fsPromises } from 'fs';
 import path from 'path';
-import { FileSystemService, copyFileIfDifferent } from '../services/FileSystemService';
+import { FileSystemService, restoreFile } from '../services/FileSystemService';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
 import { isValidStackName } from '../utils/validation';
 
-export async function copyPreparedPayloadDirectory(srcDir: string, destDir: string): Promise<void> {
+/** `unchanged` names the files, relative to `destDir`, whose content is to stay as it is. */
+export async function copyPreparedPayloadDirectory(
+  srcDir: string,
+  destDir: string,
+  unchanged: ReadonlySet<string> = new Set(),
+): Promise<void> {
   const destRoot = path.resolve(destDir);
   await fsPromises.mkdir(destRoot, { recursive: true, mode: 0o700 });
   const entries = await fsPromises.readdir(srcDir, { withFileTypes: true });
@@ -14,11 +19,11 @@ export async function copyPreparedPayloadDirectory(srcDir: string, destDir: stri
     const dest = path.resolve(destRoot, entry.name);
     if (!dest.startsWith(destRoot + path.sep)) continue;
     if (entry.isDirectory()) {
-      await copyTree(src, dest, destRoot);
+      await copyTree(src, dest, destRoot, unchanged);
       continue;
     }
     if (entry.isFile()) {
-      await copyFileIfDifferent(src, dest);
+      await restoreFile(src, dest, unchanged.has(entry.name));
       await fsPromises.chmod(dest, 0o600);
     }
   }
@@ -40,11 +45,13 @@ async function listPayloadPaths(rootDir: string, relDir = ''): Promise<string[]>
  * Used when hop-1 discovery stored the exact bytes the operation will execute.
  * Refused before the first write when a link in the stack directory would carry
  * any part of the payload into another stack or out of the compose directory.
+ * `unchanged` is what `keepReplacedMounts` found to hold the payload's content.
  */
 export async function materializePreparedSourceToStack(
   prepId: string,
   nodeId: number,
   stackName: string,
+  unchanged?: ReadonlySet<string>,
 ): Promise<void> {
   if (!isValidStackName(stackName)) {
     throw new Error('Invalid stack name');
@@ -60,10 +67,10 @@ export async function materializePreparedSourceToStack(
   await fsSvc.assertRestoreLinksAllowed(stackName, await listPayloadPaths(payloadPath));
   await fsPromises.mkdir(stackDir, { recursive: true, mode: 0o700 });
 
-  await copyPreparedPayloadDirectory(payloadPath, stackDir);
+  await copyPreparedPayloadDirectory(payloadPath, stackDir, unchanged);
 }
 
-async function copyTree(srcDir: string, destDir: string, stackRoot: string): Promise<void> {
+async function copyTree(srcDir: string, destDir: string, stackRoot: string, unchanged: ReadonlySet<string>): Promise<void> {
   await fsPromises.mkdir(destDir, { recursive: true, mode: 0o700 });
   const entries = await fsPromises.readdir(srcDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -72,11 +79,11 @@ async function copyTree(srcDir: string, destDir: string, stackRoot: string): Pro
     const dest = path.resolve(destDir, entry.name);
     if (!dest.startsWith(stackRoot + path.sep)) continue;
     if (entry.isDirectory()) {
-      await copyTree(src, dest, stackRoot);
+      await copyTree(src, dest, stackRoot, unchanged);
       continue;
     }
     if (entry.isFile()) {
-      await copyFileIfDifferent(src, dest);
+      await restoreFile(src, dest, unchanged.has(path.relative(stackRoot, dest)));
       await fsPromises.chmod(dest, 0o600);
     }
   }

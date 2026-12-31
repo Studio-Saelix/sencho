@@ -24,6 +24,10 @@ vi.mock('../utils/debug', () => ({
   isDebugEnabled: () => false,
 }));
 
+vi.mock('../services/DockerController', () => ({
+  default: { getInstance: () => ({ listBindSources: async () => [] }) },
+}));
+
 import { RollbackGenerationStore } from '../services/RollbackGenerationStore';
 import { MountedFiles } from '../services/mountedFiles';
 import type { ResolvedRollbackInventory } from '../types/rollbackGeneration';

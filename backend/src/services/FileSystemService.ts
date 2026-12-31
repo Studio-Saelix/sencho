@@ -243,16 +243,12 @@ async function listFiles(dir: string, rel = ''): Promise<string[]> {
 }
 
 /**
- * Copy over a file, or only its permissions when it holds the same already. The
- * copy empties the file first, which would lose what a container appends to it
- * in that moment.
+ * Copy over a file, or only its permissions when its content is to stay. That is
+ * for a file that may be mounted and already held what is restored: a service
+ * can have written to it since.
  */
-export async function copyFileIfDifferent(source: string, target: string): Promise<void> {
-  const [wanted, there] = await Promise.all([
-    fsPromises.readFile(source),
-    fsPromises.readFile(target).catch(() => null),
-  ]);
-  if (!there?.equals(wanted)) return fsPromises.copyFile(source, target);
+export async function restoreFile(source: string, target: string, keepContent: boolean): Promise<void> {
+  if (!keepContent) return fsPromises.copyFile(source, target);
   const [from, to] = await Promise.all([fsPromises.stat(source), fsPromises.stat(target)]);
   if (((from.mode ^ to.mode) & 0o777) !== 0) await fsPromises.chmod(target, from.mode & 0o777);
 }
@@ -576,6 +572,8 @@ export interface ReplacedMounts {
   /** The real compose folder, which the other paths are relative to. */
   root: string;
   files: Map<string, KeptFile>;
+  /** Files that hold what is restored already, by their path in the stack folder. The restore leaves their content alone. */
+  unchanged: Set<string>;
   /** The folder that was made for them. Undefined when nothing was kept. */
   folder?: string;
 }
@@ -2891,7 +2889,8 @@ export class FileSystemService {
     return (await prepareFileWorkAdmission([...new Set(paths)], stackDir)).admit();
   }
 
-  async restoreStackFiles(stackName: string): Promise<void> {
+  /** `unchanged` is what `keepReplacedMounts` found to hold the restored content already. */
+  async restoreStackFiles(stackName: string, unchanged: ReadonlySet<string> = new Set()): Promise<void> {
     const debug = isDebugEnabled();
     const t0 = Date.now();
     const stackDir = this.resolveStackDir(stackName);
@@ -3018,7 +3017,7 @@ export class FileSystemService {
       if (!target.startsWith(baseResolved + path.sep)) {
         throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
       }
-      await copyFileIfDifferent(path.join(backupDir, item), target);
+      await restoreFile(path.join(backupDir, item), target, unchanged.has(item));
     }
     if (debug) console.debug(`[FileSystemService:debug] Restore completed in ${Date.now() - t0}ms`, { stackName, restored: items.filter(i => !BACKUP_MARKER_FILES.has(i)).length, removedOrphans });
   }
@@ -3052,6 +3051,7 @@ export class FileSystemService {
       : restored);
     const removed = payloadDir ? [] : [...PROTECTED_STACK_FILES].filter((file) => !restored.includes(file));
     const places = new Map<string, string>();
+    const unchanged = new Set<string>();
     for (const rel of [...restored, ...removed]) {
       if (!mounted.has(rel)) continue;
       const live = this.stackEntryPath(stackName, rel);
@@ -3060,11 +3060,11 @@ export class FileSystemService {
       const real = await this.realPlace(live);
       const isFile = await fsPromises.lstat(real).then((stat) => stat.isFile(), () => false);
       if (!isFile || !real.startsWith(root + path.sep)) continue;
-      if (restored.includes(rel) && await this.fileHolds(real, await fsPromises.readFile(path.join(sourceDir, rel)))) continue;
-      places.set(rel, path.relative(root, real));
+      if (restored.includes(rel) && await this.fileHolds(real, await fsPromises.readFile(path.join(sourceDir, rel)))) unchanged.add(rel);
+      else places.set(rel, path.relative(root, real));
     }
     const files = new Map<string, KeptFile>();
-    if (places.size === 0) return { root, files };
+    if (places.size === 0) return { root, files, unchanged };
     const [first] = places.keys();
     let folder: string;
     try {
@@ -3083,7 +3083,7 @@ export class FileSystemService {
       await dropEmptyKeptFolder(root, folder);
       throw e;
     }
-    return { root, files, folder };
+    return { root, files, unchanged, folder };
   }
 
   /** Put a copy of the kept file at its old place, with the same mode and owner. */

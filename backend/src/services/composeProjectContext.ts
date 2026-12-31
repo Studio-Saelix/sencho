@@ -138,7 +138,7 @@ class AuthoredComposeProjectContext implements ComposeProjectContext {
       const fsSvc = FileSystemService.getInstance(this.nodeId);
       const kept = await fsSvc.keepReplacedMounts(this.stackName, await mountedFilesForBackup(this.nodeId, this.stackName));
       for (const file of await fsSvc.keptPathsOf(this.stackName, kept)) onKept?.(file);
-      await fsSvc.restoreStackFiles(this.stackName);
+      await fsSvc.restoreStackFiles(this.stackName, kept.unchanged);
       return;
     }
 

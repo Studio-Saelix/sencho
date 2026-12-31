@@ -476,6 +476,7 @@ export class RollbackGenerationStore {
         }
       }
 
+      const mountedAtCapture = await MountedFiles.atCapture(nodeId, stackName, realStackRoot, inventory);
       const manifest: RollbackGenerationManifest = {
         schemaVersion: ROLLBACK_GENERATION_SCHEMA_VERSION,
         capabilityVersion: 1,
@@ -495,6 +496,7 @@ export class RollbackGenerationStore {
         ...(inventory.applicationDataPathPrefixes.length > 0
           ? { applicationDataPathPrefixes: [...inventory.applicationDataPathPrefixes] }
           : {}),
+        ...(mountedAtCapture ? { mountedAtCapture } : {}),
         invocation: inventory.invocation,
         git: inventory.git,
         priorRecords: {
@@ -1673,7 +1675,7 @@ export class RollbackGenerationStore {
     deletes: readonly string[],
     { mounted = MountedFiles.unknown(), replaceMountedOnly }: RestoreGenerationOptions,
   ): Promise<MountedFilePlan> {
-    mounted.declare(manifest);
+    mounted.declareCaptured(manifest);
     const kinds = new Map(manifest.entries.map((entry) => [posixRel(entry.relativePath), entry]));
     const plan: MountedFilePlan = { keep: new Map(), inPlace: new Set(), leftAlone: new Set(), restored: new Map() };
     const places = new Map<string, string>();

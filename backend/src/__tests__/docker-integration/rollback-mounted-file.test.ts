@@ -323,6 +323,87 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     expect((await call('post', `/${stack}/rollback`)).status).toBe(200);
   });
 
+  describe('a mounted file that the files of the stack only name as an env file', () => {
+    const LINES = 'trap "exit 0" TERM; i=0; while :; do i=$((i+1)); echo "L_${HOSTNAME}_$i=1" >> /state.db; echo "L_${HOSTNAME}_$i=1" >> /journal/all; usleep 50000; done';
+    const IDLE = 'trap "exit 0" TERM; while :; do usleep 50000; done';
+
+    const envFileText = (image: string, version: string, folder: string, isMounted: boolean) => (
+      composeText(null, version, { image, volumes: isMounted ? [`./${folder}/app.env:/state.db`] : [] })
+        .replace('    volumes:', `    env_file: [./${folder}/app.env]\n    volumes:`)
+    );
+
+    async function created(name: string, folder?: string): Promise<{ stack: string; folder: string }> {
+      const stack = `${RUN}${name}`;
+      const dir = folder ?? stack;
+      expect((await call('post', '', { stackName: stack })).status).toBe(200);
+      for (const made of ['journal', dir]) fs.mkdirSync(inStack(stack, made));
+      fs.writeFileSync(inStack(stack, dir, 'app.env'), 'SEED=1\n');
+      return { stack, folder: dir };
+    }
+
+    /** The lines this container wrote that are in no file any more. */
+    function lostLines(stack: string, folder: string, writer: string): string[] {
+      const held = new Set([inStack(stack, folder, 'app.env'), ...keptCopies(stack).map((rel) => inStack(stack, rel))].flatMap(linesOf));
+      const written = linesOf(inStack(stack, 'journal', 'all')).filter((line) => line.includes(writer.slice(0, 12)));
+      expect(written.length).toBeGreaterThan(5);
+      return written.filter((line) => !held.has(line));
+    }
+
+    async function writingThenEdited(name: string, nextImage: string): Promise<{ stack: string; folder: string; writer: string }> {
+      const { stack, folder } = await created(name, 'conf');
+      await save(stack, envFileText(appImage(`${RUN}lines:1`, LINES), '1', folder, true));
+      await deploy(stack);
+      await pause(500);
+      const writer = container(stack);
+      await save(stack, envFileText(nextImage, '2', folder, false));
+      return { stack, folder, writer };
+    }
+
+    it('is kept by a rollback after an update dropped the mount', async () => {
+      const { stack, folder, writer } = await writingThenEdited('m', appImage(`${RUN}idle:1`, IDLE));
+      await deploy(stack);
+
+      const res = await call('post', `/${stack}/rollback`);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expectNamed(stack, res.body);
+      expect(lostLines(stack, folder, writer)).toEqual([]);
+    });
+
+    it('is kept when the update that dropped the mount fails and is rolled back', async () => {
+      const { stack, folder, writer } = await writingThenEdited('n', appImage(`${RUN}broken:1`, 'exit 3'));
+
+      const res = await call('post', `/${stack}/deploy`);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(true);
+      expect(keptCopies(stack)).toHaveLength(1);
+      expect(res.body.error).toContain(`"${keptCopies(stack)[0]}"`);
+      expect(lostLines(stack, folder, writer)).toEqual([]);
+    });
+
+    it('is kept when another container mounts it from a folder with the name of the stack', async () => {
+      const { stack, folder } = await created('o');
+      const image = appImage(`${RUN}idle:2`, IDLE);
+      for (const version of ['1', '2']) {
+        await save(stack, envFileText(image, version, folder, false));
+        await deploy(stack);
+      }
+      const other = docker([
+        'run', '-d', '--name', `${RUN}-other`, '-v', `${inStack(stack, folder, 'app.env')}:/state.db`,
+        '-v', `${inStack(stack, 'journal')}:/journal`, IMAGE, 'sh', '-c', LINES,
+      ]);
+      await pause(500);
+
+      const res = await call('post', `/${stack}/rollback`);
+      docker(['stop', other]);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expectNamed(stack, res.body);
+      expect(lostLines(stack, folder, other)).toEqual([]);
+    });
+  });
+
   describe('from a file backup without a recovery point', () => {
     const MOUNTED_ENV = ['./.env:/state.db'];
 
