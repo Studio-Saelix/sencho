@@ -30,6 +30,7 @@ vi.mock('../services/FileSystemService', () => ({
       hasComposeFile: vi.fn().mockResolvedValue(true),
       refuseIfComposeFenced: vi.fn().mockResolvedValue(undefined),
       admitStackFileWork: vi.fn().mockResolvedValue({ recheck: () => null, release: () => undefined }),
+      stillKeptFiles: async (_stack: string, files: string[]) => files,
     }),
   },
 }));

@@ -550,7 +550,7 @@ describe('a held image that changes while the policy is being checked', () => {
     expect(error?.message).toMatch(/service "web".*Deploy the version you want again\./);
     expect(started).not.toHaveBeenCalled();
     expect(restoreFromContext).toHaveBeenCalled();
-    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT);
+    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT, expect.objectContaining({ mayHaveRun: false }));
     expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'active', is_current: 1 });
   });
 

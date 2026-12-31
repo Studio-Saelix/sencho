@@ -12,6 +12,8 @@ import path from 'path';
 import type { Express } from 'express';
 import request from 'supertest';
 import '../helpers/allowLoopbackTargets';
+import { startHttpsGitRepo, type HttpsGitRepo } from '../helpers/httpsGitRepo';
+import { buildSopsAgeDotenvDocument } from '../helpers/sopsFixtures';
 import { cleanupTestDb, loginAsTestAdmin, setupTestDb } from '../helpers/setupTestDb';
 
 function docker(args: string[]): string {
@@ -37,18 +39,30 @@ const WRITER = `trap 'exit 0' TERM; ${APPEND}`;
 /** Writes nothing until the journal folder holds a file named go. */
 const WAITING_WRITER = `trap 'exit 0' TERM; while [ ! -e /journal/go ]; do usleep 20000; done; ${APPEND}`;
 
-function composeText(command: string, version: string, volumes = ['./state.db:/state.db']): string {
+function composeText(
+  command: string | null,
+  version: string,
+  { volumes = ['./state.db:/state.db'], journal = './journal', image = IMAGE } = {},
+): string {
   return [
     'services:',
     '  web:',
-    `    image: ${IMAGE}`,
+    `    image: ${image}`,
     '    pull_policy: never',
     '    stop_grace_period: 2s',
     `    environment: { APP_VERSION: "${version}" }`,
-    `    command: ["sh", "-c", ${JSON.stringify(command)}]`,
-    `    volumes: ${JSON.stringify([...volumes, './journal:/journal'])}`,
+    ...(command === null ? [] : [`    command: ["sh", "-c", ${JSON.stringify(command)}]`]),
+    `    volumes: ${JSON.stringify([...volumes, `${journal}:/journal`])}`,
     '',
   ].join('\n');
+}
+
+/** A local image that runs `script` when the Compose file names no command. */
+function appImage(tag: string, script: string): string {
+  const id = docker(['create', '--name', `${RUN}-build`, IMAGE]);
+  docker(['commit', '--change', `CMD ${JSON.stringify(['sh', '-c', script])}`, id, tag]);
+  docker(['rm', id]);
+  return tag;
 }
 
 describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own folder', () => {
@@ -71,7 +85,11 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     if (networks.length > 0) docker(['network', 'rm', ...networks]);
   });
 
-  afterAll(() => cleanupTestDb(tmpDir));
+  afterAll(() => {
+    const images = docker(['images', '--format', '{{.Repository}}:{{.Tag}}']).split('\n').filter((name) => name.startsWith(RUN));
+    if (images.length > 0) docker(['rmi', '-f', ...images]);
+    cleanupTestDb(tmpDir);
+  });
 
   const call = async (method: 'get' | 'post' | 'put', url: string, body: object = {}) => (
     request(app)[method](`/api/stacks${url}`).set('Cookie', cookie).send(body)
@@ -115,25 +133,338 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
   }
 
   /** Stop the app, then look for every line it wrote. */
-  function expectNothingLost(stack: string): void {
+  function expectNothingLost(stack: string, journalFolder = inStack(stack, 'journal')): void {
     const id = container(stack);
     if (id) docker(['stop', id]);
     const held = new Set([inStack(stack, 'state.db'), ...keptCopies(stack).map((rel) => inStack(stack, rel))].flatMap(linesOf));
-    const journal = linesOf(inStack(stack, 'journal', 'all'));
+    const journal = linesOf(path.join(journalFolder, 'all'));
     expect(journal.length).toBeGreaterThan(5);
     expect(journal.filter((line) => !held.has(line))).toEqual([]);
   }
 
+  const inode = (file: string) => fs.statSync(file).ino;
+  const services = async () => ({
+    compose: (await import('../../services/ComposeService')).ComposeService,
+    recovery: (await import('../../services/StackUpdateRecoveryService')).StackUpdateRecoveryService.getInstance(),
+    files: (await import('../../services/FileSystemService')).FileSystemService.getInstance(),
+  });
+
+  /** Run `step` once the files are restored and before Compose acts, while the app still runs. */
+  async function beforeRestoredUp(step: () => Promise<unknown>): Promise<void> {
+    const { compose } = await services();
+    const real = compose.prototype.composeUpWithRecoveryOverride;
+    vi.spyOn(compose.prototype, 'composeUpWithRecoveryOverride').mockImplementation(async function (this: InstanceType<typeof compose>, ...args) {
+      await step();
+      return real.apply(this, args);
+    });
+  }
+
+  function expectNamed(stack: string, body: { message?: string; keptFiles?: string[] }): string[] {
+    const kept = keptCopies(stack);
+    expect(kept.length).toBeGreaterThan(0);
+    expect([...(body.keptFiles ?? [])].sort()).toEqual(kept);
+    for (const file of kept) expect(body.message).toContain(`"${file}"`);
+    return kept;
+  }
+
   it('keeps what the app wrote to a mounted file before and during a rollback, and names the copy', async () => {
     const stack = await deployedTwice('a');
+    await beforeRestoredUp(() => pause(400));
+    const writer = container(stack);
+
     const res = await call('post', `/${stack}/rollback`);
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(container(stack)).not.toBe(writer);
+    expectNothingLost(stack);
+    expect(expectNamed(stack, res.body)).toHaveLength(1);
+  });
+
+  it('keeps both copies when Rollback is pressed twice, and starts the app on the restored file each time', async () => {
+    const stack = await deployedTwice('b');
+    const first = await call('post', `/${stack}/rollback`);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    await pause(400);
+    const between = container(stack);
+
+    const second = await call('post', `/${stack}/rollback`);
+
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(container(stack)).not.toBe(between);
+    expect(keptCopies(stack)).toEqual([...first.body.keptFiles, ...second.body.keptFiles].sort());
+    await pause(300);
+    expect(docker(['exec', container(stack), 'stat', '-c', '%i', '/state.db'])).toBe(String(inode(inStack(stack, 'state.db'))));
+    expectNothingLost(stack);
+  });
+
+  it('leaves a file with the captured content in place, so what the app writes during the rollback stays in it', async () => {
+    const stack = await deployedTwice('c', WAITING_WRITER);
+    const before = inode(inStack(stack, 'state.db'));
+    await beforeRestoredUp(async () => {
+      fs.writeFileSync(inStack(stack, 'journal', 'go'), '');
+      await pause(500);
+    });
+
+    const res = await call('post', `/${stack}/rollback`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.keptFiles).toBeUndefined();
+    expect(keptCopies(stack)).toEqual([]);
+    expect(inode(inStack(stack, 'state.db'))).toBe(before);
+    expectNothingLost(stack);
+  });
+
+  it('puts the same file back when the rollback is refused after the files moved', async () => {
+    const stack = await deployedTwice('d');
+    const before = inode(inStack(stack, 'state.db'));
+    const { compose } = await services();
+    const { ComposeProjectClaimError } = await import('../../services/ComposeService');
+    const up = vi.spyOn(compose.prototype, 'composeUpWithRecoveryOverride').mockImplementation(async () => {
+      await pause(400);
+      throw new ComposeProjectClaimError('Another folder uses this project.');
+    });
+
+    const res = await call('post', `/${stack}/rollback`);
+    up.mockRestore();
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(inode(inStack(stack, 'state.db'))).toBe(before);
+    expect(fs.existsSync(inStack(stack, 'rollback-kept'))).toBe(false);
+    await pause(300);
+    execFileSync('docker', ['compose', '-p', stack, 'up', '-d', '--force-recreate'], { cwd: inStack(stack), stdio: 'pipe' });
+    await pause(300);
+    expectNothingLost(stack);
+  });
+
+  it('keeps what the restored version wrote when the check after the start fails', async () => {
+    const stack = await deployedTwice('e');
+    const before = inode(inStack(stack, 'state.db'));
+    const { recovery } = await services();
+    vi.spyOn(recovery, 'probeRecoveredStack').mockImplementation(async () => {
+      await pause(600);
+      return false;
+    });
+
+    const res = await call('post', `/${stack}/rollback`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(500);
+    expect(res.body.code).toBe('RECOVERY_PROBE_FAILED');
+    expect(inode(inStack(stack, 'state.db'))).toBe(before);
+    await pause(300);
     expectNothingLost(stack);
     const kept = keptCopies(stack);
     expect(kept).toHaveLength(1);
-    expect(res.body.keptFiles).toEqual(kept);
-    expect(res.body.message).toContain(kept[0]);
+    expect(res.body.error).toContain(`"${kept[0]}"`);
+  });
+
+  it('loses nothing when Sencho stops after the files moved and starts again', async () => {
+    const stack = await deployedTwice('f');
+    const before = inode(inStack(stack, 'state.db'));
+    const { recovery } = await services();
+    const { resolveComposeProjectContextForGeneration } = await import('../../services/composeProjectContext');
+    const { NodeRegistry } = await import('../../services/NodeRegistry');
+    const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+    const context = await resolveComposeProjectContextForGeneration(nodeId, stack, recovery.getCurrent(nodeId, stack)!.content_path!);
+    await context.restoreFromContext();
+    await pause(300);
+    execFileSync('docker', ['compose', '-p', stack, 'up', '-d', '--force-recreate'], { cwd: inStack(stack), stdio: 'pipe' });
+    await pause(400);
+
+    // A new process does not know this restore as one of its own.
+    const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
+    vi.spyOn(RollbackGenerationStore, 'isRestoreInFlight').mockReturnValue(false);
+    await recovery.reconcileInterruptedRestoresAtStartup();
+
+    await pause(300);
+    expect(inode(inStack(stack, 'state.db'))).toBe(before);
+    expectNothingLost(stack);
+  });
+
+  it('keeps the file when a failed deploy is rolled back, and says so in its error', async () => {
+    const stack = `${RUN}g`;
+    expect((await call('post', '', { stackName: stack })).status).toBe(200);
+    fs.mkdirSync(inStack(stack, 'journal'));
+    fs.writeFileSync(inStack(stack, 'state.db'), 'seed\n');
+    const running = appImage(`${RUN}app:1`, WRITER.replaceAll('$$', '$'));
+    await save(stack, composeText(null, '1', { image: running }));
+    await deploy(stack);
+    await pause(300);
+    await save(stack, composeText(null, '1', { image: appImage(`${RUN}app:2`, 'echo broken >> /state.db; exit 3') }));
+
+    const res = await call('post', `/${stack}/deploy`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(500);
+    expect(res.body.rolledBack, JSON.stringify(res.body)).toBe(true);
+    const kept = keptCopies(stack);
+    expect(kept).toHaveLength(1);
+    expect(res.body.error).toContain(`"${kept[0]}"`);
+    expect(linesOf(inStack(stack, kept[0]))).toContain('broken');
+    await pause(300);
+    expectNothingLost(stack);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses the rollback and changes nothing when the copy cannot be made', async () => {
+    const stack = await deployedTwice('h');
+    fs.mkdirSync(inStack(stack, 'rollback-kept'), { mode: 0o500 });
+    const [before, writer] = [inode(inStack(stack, 'state.db')), container(stack)];
+    const compose = fs.readFileSync(inStack(stack, 'compose.yaml'), 'utf8');
+
+    const res = await call('post', `/${stack}/rollback`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+    expect(res.body.error).toContain('"state.db"');
+    expect(res.body.error).toContain('Sencho may not write there. No files were changed.');
+    expect([inode(inStack(stack, 'state.db')), container(stack)]).toEqual([before, writer]);
+    expect(fs.readFileSync(inStack(stack, 'compose.yaml'), 'utf8')).toBe(compose);
+    expectNothingLost(stack);
+
+    fs.chmodSync(inStack(stack, 'rollback-kept'), 0o700);
+    expect((await call('post', `/${stack}/rollback`)).status).toBe(200);
+  });
+
+  describe('from a file backup without a recovery point', () => {
+    const MOUNTED_ENV = ['./.env:/state.db'];
+
+    async function withFileBackup(name: string): Promise<string> {
+      const stack = `${RUN}${name}`;
+      expect((await call('post', '', { stackName: stack })).status).toBe(200);
+      fs.mkdirSync(inStack(stack, 'journal'));
+      fs.writeFileSync(inStack(stack, '.env'), 'APP=1\n');
+      await save(stack, composeText(WAITING_WRITER, '1', { volumes: MOUNTED_ENV }));
+      const { files } = await services();
+      await files.backupStackFiles(stack);
+      await deploy(stack);
+      const { DatabaseService } = await import('../../services/DatabaseService');
+      DatabaseService.getInstance().getDb().prepare('DELETE FROM stack_update_recovery_generations WHERE stack_name = ?').run(stack);
+      return stack;
+    }
+    const linesLost = (stack: string) => {
+      docker(['stop', container(stack)]);
+      const held = new Set([inStack(stack, '.env'), ...keptCopies(stack).map((rel) => inStack(stack, rel))].flatMap(linesOf));
+      const journal = linesOf(inStack(stack, 'journal', 'all'));
+      expect(journal.length).toBeGreaterThan(5);
+      return journal.filter((line) => !held.has(line));
+    };
+
+    it('keeps the replaced file and names it', async () => {
+      const stack = await withFileBackup('i');
+      fs.writeFileSync(inStack(stack, 'journal', 'go'), '');
+      await pause(400);
+      const writer = container(stack);
+
+      const res = await call('post', `/${stack}/rollback`);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(container(stack)).not.toBe(writer);
+      expectNamed(stack, res.body);
+      await pause(300);
+      expect(linesLost(stack)).toEqual([]);
+    });
+
+    it('puts the same file back when the deploy is refused before Compose runs', async () => {
+      const stack = await withFileBackup('j');
+      fs.writeFileSync(inStack(stack, 'journal', 'go'), '');
+      await pause(400);
+      const before = inode(inStack(stack, '.env'));
+      const { compose } = await services();
+      vi.spyOn(compose.prototype, 'deployStack').mockImplementation(async () => {
+        await pause(400);
+        throw new Error('a required variable is not set');
+      });
+
+      const res = await call('post', `/${stack}/rollback`);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.failureClass).toBe('pre_mutation');
+      expect(inode(inStack(stack, '.env'))).toBe(before);
+      expect(keptCopies(stack)).toEqual([]);
+      expect(linesLost(stack)).toEqual([]);
+    });
+  });
+
+  describe('from Git', () => {
+    let repo: HttpsGitRepo | null = null;
+    afterEach(async () => {
+      await repo?.close();
+      repo = null;
+    });
+    // Git holds every file a service mounts by a relative path, so the journal is outside the stack.
+    const journalOf = (stack: string) => path.join(tmpDir, `journal-${stack}`);
+    const project = (stack: string, version: string, color: string, env?: string): Record<string, string> => ({
+      'compose.yaml': composeText(WAITING_WRITER, version, {
+        volumes: ['./state.db:/state.db', './app.conf:/app.conf:ro'], journal: journalOf(stack),
+      }),
+      'state.db': 'seed\n',
+      'app.conf': `color=${color}\n`,
+      ...(env === undefined ? {} : { '.env': env }),
+    });
+
+    async function gitStack(stack: string, files: Record<string, string>): Promise<void> {
+      const root = path.join(tmpDir, `git-${stack}`);
+      fs.mkdirSync(root, { recursive: true });
+      fs.mkdirSync(journalOf(stack));
+      repo = await startHttpsGitRepo(root);
+      repo.commit(files);
+      const syncEnv = '.env' in files;
+      const res = await call('post', '/from-git', {
+        stack_name: stack, repo_url: repo.url, branch: 'main', compose_path: 'compose.yaml', auth_type: 'none', ca_bundle: repo.caPem,
+        sync_env: syncEnv, env_path: syncEnv ? '.env' : undefined, deploy_now: true, skip_scan: true,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.deployed, JSON.stringify(res.body)).toBe(true);
+    }
+
+    async function applyCommit(stack: string, files: Record<string, string>): Promise<void> {
+      const commitSha = repo!.commit(files);
+      const pull = await call('post', `/${stack}/git-source/pull`);
+      expect(pull.status, JSON.stringify(pull.body)).toBe(200);
+      const res = await call('post', `/${stack}/git-source/apply`, {
+        commitSha, planFingerprint: pull.body.planFingerprint ?? pull.body.plan?.fingerprint, deploy: true,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.deployed, JSON.stringify(res.body)).toBe(true);
+    }
+
+    /** The app writes to its data file, then the stack goes back to the version with the blue config file. */
+    async function expectRolledBack(stack: string): Promise<void> {
+      fs.writeFileSync(path.join(journalOf(stack), 'go'), '');
+      await pause(400);
+
+      const res = await call('post', `/${stack}/rollback`);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(docker(['exec', container(stack), 'cat', '/app.conf'])).toBe('color=blue');
+      const kept = expectNamed(stack, res.body);
+      expect(kept.map((file) => path.basename(file)).sort()).toEqual(['app.conf', 'state.db']);
+      const conf = kept.find((file) => file.endsWith('/app.conf'))!;
+      expect(fs.readFileSync(inStack(stack, conf), 'utf8')).toBe('color=red\n');
+      await pause(300);
+      expectNothingLost(stack, journalOf(stack));
+    }
+
+    it('rolls a mounted config file and a data file back, and keeps what both held', async () => {
+      const stack = `${RUN}k`;
+      await gitStack(stack, project(stack, '1', 'blue'));
+      await applyCommit(stack, project(stack, '2', 'red'));
+
+      await expectRolledBack(stack);
+    });
+
+    it('does the same for a stack with encrypted values', async () => {
+      const stack = `${RUN}l`;
+      const age = await import('age-encryption');
+      const identity = await age.generateIdentity();
+      const recipient = await age.identityToRecipient(identity);
+      const env = (value: string) => buildSopsAgeDotenvDocument({ values: { APP_VALUE: value }, identity, recipient });
+      await gitStack(stack, project(stack, '0', 'grey', 'APP_VALUE=plain\n'));
+      expect((await call('post', `/${stack}/git-source/sops-identities/import`, { identity })).status).toBe(201);
+      await applyCommit(stack, project(stack, '1', 'blue', await env('one')));
+      await applyCommit(stack, project(stack, '2', 'red', await env('two')));
+      const mounted = docker(['inspect', '--format', '{{range .Mounts}}{{println .Source}}{{end}}', container(stack)]).split('\n');
+      expect(mounted).toContain(inStack(stack, 'state.db'));
+
+      await expectRolledBack(stack);
+    });
   });
 });
-void WAITING_WRITER;

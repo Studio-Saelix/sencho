@@ -192,6 +192,19 @@ describe('the files Sencho writes into the folder of a Git stack', () => {
         return { stackName, sha, plan };
     }
 
+    it('does not block on the files a rollback kept, and still does when the operator put a file beside them', async () => {
+        const kept = async (name: string) => {
+            await fsp.mkdir(inStack(name, 'rollback-kept/20260102T030405Z-undone/data'), { recursive: true });
+            await fsp.writeFile(inStack(name, 'rollback-kept/20260102T030405Z-undone/data/state.db'), 'newer\n');
+        };
+        expect((await planWith(kept)).plan.blocked).toBe(false);
+        const { plan } = await planWith(async (name) => {
+            await kept(name);
+            await fsp.writeFile(inStack(name, 'rollback-kept/notes.txt'), 'mine\n');
+        });
+        expect(plan.blocked).toBe(true);
+    });
+
     it.each([
         ['a recovery name with an id Sencho does not know', '.sencho-recovery-0123456789ab.yml', 'services: {}\n'],
         ['a recovery name that is not an id', '.sencho-recovery-mine.yml', 'services: {}\n'],

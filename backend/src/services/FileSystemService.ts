@@ -243,15 +243,18 @@ async function listFiles(dir: string, rel = ''): Promise<string[]> {
 }
 
 /**
- * Copy over a file unless it holds the same already. The copy empties the file
- * first, which would lose what a container appends to it in that moment.
+ * Copy over a file, or only its permissions when it holds the same already. The
+ * copy empties the file first, which would lose what a container appends to it
+ * in that moment.
  */
 export async function copyFileIfDifferent(source: string, target: string): Promise<void> {
   const [wanted, there] = await Promise.all([
     fsPromises.readFile(source),
     fsPromises.readFile(target).catch(() => null),
   ]);
-  if (!there?.equals(wanted)) await fsPromises.copyFile(source, target);
+  if (!there?.equals(wanted)) return fsPromises.copyFile(source, target);
+  const [from, to] = await Promise.all([fsPromises.stat(source), fsPromises.stat(target)]);
+  if (((from.mode ^ to.mode) & 0o777) !== 0) await fsPromises.chmod(target, from.mode & 0o777);
 }
 
 /** Mode and owner of a regular file at `filePath`, or undefined for anything else. */
@@ -570,9 +573,11 @@ export interface StackFilesUndo {
 
 /** The files a backup restore is about to replace that were kept first. */
 export interface ReplacedMounts {
-  /** The real compose folder, which the paths in `files` are relative to. */
+  /** The real compose folder, which the other paths are relative to. */
   root: string;
   files: Map<string, KeptFile>;
+  /** The folder that was made for them. Undefined when nothing was kept. */
+  folder?: string;
 }
 
 export class FileSystemService {
@@ -3020,7 +3025,8 @@ export class FileSystemService {
    * restore writes into the file it finds, so each one is first replaced by a
    * copy, which the restore may then overwrite. `payloadDir` holds what is
    * restored, when that is not the backup slot. Refuses with `RollbackCopyError`,
-   * and every file as it was, when one cannot be kept.
+   * and every file as it was, when one cannot be kept, and where the restore
+   * would refuse a link.
    */
   async keepReplacedMounts(
     stackName: string,
@@ -3030,6 +3036,10 @@ export class FileSystemService {
     const root = await fsPromises.realpath(path.resolve(this.baseDir));
     const sourceDir = payloadDir ?? this.getBackupDir(stackName);
     const restored = payloadDir ? await listFiles(payloadDir) : await this.backupSlotFiles(stackName);
+    // Every folder of a payload path is checked before the path itself, so the refusal names the link.
+    await this.assertRestoreLinksAllowed(stackName, payloadDir
+      ? restored.flatMap((rel) => rel.split('/').map((_, i, parts) => parts.slice(0, i + 1).join('/')))
+      : restored);
     const removed = payloadDir ? [] : [...PROTECTED_STACK_FILES].filter((file) => !restored.includes(file));
     const places = new Map<string, string>();
     for (const rel of [...restored, ...removed]) {
@@ -3063,7 +3073,7 @@ export class FileSystemService {
       await dropEmptyKeptFolder(root, folder);
       throw e;
     }
-    return { root, files };
+    return { root, files, folder };
   }
 
   /** Put a copy of the kept file at its old place, with the same mode and owner. */
@@ -3140,8 +3150,10 @@ export class FileSystemService {
 
     for (const file of files) before.set(file, await this.stackEntryBefore(stackName, file));
 
+    let dropKeptFolder = async (): Promise<void> => undefined;
     return {
-      adoptKept: ({ root, files: keptFiles }) => {
+      adoptKept: ({ root, files: keptFiles, folder }) => {
+        if (folder) dropKeptFolder = () => dropEmptyKeptFolder(root, folder);
         for (const [file, keptFile] of keptFiles) {
           const was = before.get(file);
           if (was) was.kept = { root, file: keptFile };
@@ -3156,7 +3168,7 @@ export class FileSystemService {
           };
         }
       },
-      revert: () => this.putStackFilesBack(stackName, before),
+      revert: () => this.putStackFilesBack(stackName, before).finally(dropKeptFolder),
     };
   }
 

@@ -3744,6 +3744,12 @@ async function undoRefusedRollback(
   }
 }
 
+/** The alert for a rollback that went through. It stays after the message in the browser is gone, so it names the kept files too. */
+function rolledBackAlert(stackName: string, keptFiles: readonly string[]): string {
+  const kept = keptFilesNote(keptFiles);
+  return `${stackName} rolled back${kept && `. ${kept}`}`;
+}
+
 stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) => {
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:deploy', 'stack', stackName)) return;
@@ -3970,7 +3976,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
         ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
         ...policyEvidenceFor(res),
       });
-      notifyActionSuccess('deploy_success', `${stackName} rolled back`, stackName, req.user?.username ?? 'system');
+      notifyActionSuccess('deploy_success', rolledBackAlert(stackName, keptFiles), stackName, req.user?.username ?? 'system');
       return;
     }
 
@@ -4043,7 +4049,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       ...(keptFiles.length > 0 ? { keptFiles } : {}),
       ...policyEvidenceFor(res),
     });
-    notifyActionSuccess('deploy_success', `${stackName} rolled back`, stackName, req.user?.username ?? 'system');
+    notifyActionSuccess('deploy_success', rolledBackAlert(stackName, keptFiles), stackName, req.user?.username ?? 'system');
   } catch (error: unknown) {
     // A data restore's fence refusing the rollback is answered below as a
     // refusal, not logged as a failed rollback.

@@ -24,6 +24,11 @@ export function isKeptFilePath(rel: string): boolean {
   return rel === KEPT_FILES_DIR || rel.startsWith(`${KEPT_FILES_DIR}/`);
 }
 
+/** Whether `name` is that of the folder one rollback, or the undo of one, keeps its files in. */
+export function isKeptFolderName(name: string): boolean {
+  return /^\d{8}T\d{6}Z(?:-\d+)?(?:-undone)?$/.test(name);
+}
+
 /** Where one file is and may have been kept. Paths are relative to the real stack folder. */
 export interface KeptFile {
   /** Where the file really is, every link followed. */

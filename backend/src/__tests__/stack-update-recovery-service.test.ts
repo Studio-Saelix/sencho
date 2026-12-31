@@ -51,6 +51,7 @@ vi.mock('../services/FileSystemService', () => ({
       readStackFile: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       refuseIfComposeFenced: (...args: unknown[]) => mockRefuseIfComposeFenced(...args),
       admitStackFileWork: (...args: unknown[]) => mockAdmitStackFileWork(...args),
+      stillKeptFiles: async (_stack: string, files: string[]) => files,
     }),
   },
 }));
@@ -1597,7 +1598,7 @@ describe('StackUpdateRecoveryService', () => {
     expect(setSpec).not.toHaveBeenCalled();
     expect(RollbackGenerationStore.commitRestoreTransaction).not.toHaveBeenCalled();
     expect(RollbackGenerationStore.restoreCapturedGitManifest).not.toHaveBeenCalled();
-    expect(RollbackGenerationStore.reconcileInterruptedRestore).toHaveBeenCalledWith(1, 'my-stack', genId);
+    expect(RollbackGenerationStore.reconcileInterruptedRestore).toHaveBeenCalledWith(1, 'my-stack', genId, expect.anything());
     expect(updateGen).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
   });
 
