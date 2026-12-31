@@ -39,8 +39,14 @@ function layerOf(args: string[]): Record<string, Hook[]> | null {
   const file = args.find((arg) => arg.endsWith('hook-images.yml'));
   if (!file) return null;
   expect(args.indexOf(file)).toBeGreaterThan(args.indexOf(override));
-  expect(fs.statSync(file).mode & 0o077).toBe(0);
-  const text = fs.readFileSync(file, 'utf8');
+  const fd = fs.openSync(file, 'r');
+  let text: string;
+  try {
+    expect(fs.fstatSync(fd).mode & 0o077).toBe(0);
+    text = fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
   return Object.fromEntries([...text.matchAll(/^ {2}(".*"):\n {4}pre_start: !override (.*)$/gm)]
     .map(([, name, hooks]) => [JSON.parse(name), JSON.parse(hooks)]));
 }
