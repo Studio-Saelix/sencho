@@ -9,6 +9,7 @@ import { RegistryService } from './RegistryService';
 import { NodeRegistry } from './NodeRegistry';
 import { NotificationService } from './NotificationService';
 import { sanitizeNotificationMessage } from '../utils/notificationMessage';
+import { hookImages } from './candidateImage';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
 import { detectImageUpdate, type ImageUpdateDetectResult, type PreviewImageCheckStatus } from './imageUpdateDetect';
 import { isDebugEnabled } from '../utils/debug';
@@ -202,6 +203,7 @@ export interface ComposeImageParseResult {
 export function parseComposeServiceImages(
     yamlContent: string,
     envVars: Record<string, string>,
+    imagesOf: (service: Record<string, unknown>) => unknown[] = (service) => [service.image],
 ): ComposeImageParseResult {
     let parsed: unknown;
     try {
@@ -220,23 +222,24 @@ export function parseComposeServiceImages(
     const out: ComposeServiceImage[] = [];
     for (const [service, svc] of Object.entries(services as Record<string, unknown>)) {
         if (!svc || typeof svc !== 'object') continue;
-        const raw = (svc as Record<string, unknown>).image;
-        if (!raw || typeof raw !== 'string') continue;
+        for (const raw of imagesOf(svc as Record<string, unknown>)) {
+            if (!raw || typeof raw !== 'string') continue;
 
-        let ref = raw.replace(
-            /\$\{([^}]+)\}/g,
-            (_: string, expr: string) => {
-                const defaultMatch = expr.match(/^([^:-]+)(?::?-)(.+)$/);
-                if (defaultMatch) {
-                    return envVars[defaultMatch[1]] ?? defaultMatch[2];
+            let ref = raw.replace(
+                /\$\{([^}]+)\}/g,
+                (_: string, expr: string) => {
+                    const defaultMatch = expr.match(/^([^:-]+)(?::?-)(.+)$/);
+                    if (defaultMatch) {
+                        return envVars[defaultMatch[1]] ?? defaultMatch[2];
+                    }
+                    return envVars[expr] ?? '';
                 }
-                return envVars[expr] ?? '';
-            }
-        );
+            );
 
-        ref = ref.trim();
-        if (!ref || ref.includes('${') || ref.startsWith('sha256:')) continue;
-        out.push({ service, image: ref });
+            ref = ref.trim();
+            if (!ref || ref.includes('${') || ref.startsWith('sha256:')) continue;
+            out.push({ service, image: ref });
+        }
     }
     return { images: out, error: null };
 }
@@ -246,6 +249,14 @@ export function extractServiceImagesFromCompose(
     envVars: Record<string, string>,
 ): ComposeServiceImage[] {
     return parseComposeServiceImages(yamlContent, envVars).images;
+}
+
+/** The images the `pre_start` hooks of a Compose file name, resolved like those of its services. */
+export function extractHookImagesFromCompose(
+    yamlContent: string,
+    envVars: Record<string, string>,
+): string[] {
+    return parseComposeServiceImages(yamlContent, envVars, (service) => hookImages(service.pre_start, '')).images.map(e => e.image);
 }
 
 export function extractImagesFromCompose(
