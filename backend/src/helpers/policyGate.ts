@@ -23,7 +23,7 @@ import { deployPulls } from '../utils/deployPulls';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
-import { NODE_WIDE_EVIDENCE_TARGET, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
+import { NODE_WIDE_EVIDENCE_TARGET, UNREADABLE_IMAGE_REFERENCE, UNREADABLE_PROJECT, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
 
 export { allowedPolicyEvidence, type AllowedPolicyEvidence };
 
@@ -113,6 +113,20 @@ export function describePolicyBlock(
   policy: ScanPolicy | undefined,
   violations: PolicyViolation[],
   action: BlockableAction = 'deploy',
+  evidence?: EvidenceGateDecision,
+): string {
+  const block = describeBlock(policy, violations, action, evidence);
+  // Unlike a failed scan, which is tried again, this stays until the operator
+  // acts, so the message says on what.
+  const causes = new Set(violations.flatMap(({ error }) =>
+    (error === UNREADABLE_PROJECT || error?.startsWith(UNREADABLE_IMAGE_REFERENCE) ? [error] : [])));
+  return causes.size > 0 ? `${block}. ${[...causes].join(' ')}` : block;
+}
+
+function describeBlock(
+  policy: ScanPolicy | undefined,
+  violations: PolicyViolation[],
+  action: BlockableAction,
   evidence?: EvidenceGateDecision,
 ): string {
   const name = policy?.name ?? 'policy';
@@ -207,7 +221,7 @@ export function buildPolicyGateOptions(
 export function buildSystemPolicyGateOptions(
   actor: string,
   overrides: Partial<Pick<PolicyEnforcementOptions,
-    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended' | 'projectPlatforms'>> = {},
+    'bypass' | 'auditPath' | 'auditMethod' | 'onAllowed' | 'imageSource' | 'unattended' | 'projectPlatforms' | 'overlayDir'>> = {},
 ): PolicyEnforcementOptions {
   return {
     bypass: overrides.bypass ?? false,
@@ -218,6 +232,7 @@ export function buildSystemPolicyGateOptions(
     unattended: overrides.unattended ?? true,
     ...(overrides.imageSource ? { imageSource: overrides.imageSource } : {}),
     ...(overrides.projectPlatforms ? { projectPlatforms: overrides.projectPlatforms } : {}),
+    ...(overrides.overlayDir ? { overlayDir: overrides.overlayDir } : {}),
   };
 }
 

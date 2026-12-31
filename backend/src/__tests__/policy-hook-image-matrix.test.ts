@@ -8,6 +8,7 @@
  * gate, the pull and the check after it run in the order the operation uses. The
  * outcome is compared with what the same operation starts without a policy.
  */
+import path from 'path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScanPolicy, VulnerabilityScan } from '../services/DatabaseService';
 
@@ -25,6 +26,7 @@ vi.mock('../services/ComposeService', async () => {
   const { ComposeService } = await vi.importActual<typeof import('../services/ComposeService')>('../services/ComposeService');
   const compose = Object.assign(Object.create(ComposeService.prototype), {
     nodeId: 1, resolveValidatedStackDir: () => '/nonexistent/web', captureCompose: stubs.printed, projectPlatforms: stubs.platforms,
+    buildComposeArgsWithRecoveryOverride: async () => ['compose'],
   });
   return { ComposeService: { getInstance: () => compose } };
 });
@@ -68,6 +70,7 @@ vi.mock('../services/candidateImage', async () => ({
 }));
 
 import { enforcePolicyForImageRefs, enforcePolicyPreDeploy, type PolicyEnforcementResult } from '../services/PolicyEnforcement';
+import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
 import { evaluatedDeployCandidateVerification, PulledCandidateBlockedError, verifyPulledCandidates } from '../helpers/policyGate';
 
 const NODE = 'linux/amd64';
@@ -1462,18 +1465,25 @@ describe('single cases', () => {
 
   describe('named only in the files a Git deploy decrypts', () => {
     const SECRET = 'registry.example.com/decrypted-value:1';
-    /** The stack folder names the image of the service, and the decrypted copy also names the hook. */
-    const deploy = async (hook = SECRET) => {
+    const COPY = path.join(gitSecretsAreaBase(), 'web');
+    /**
+     * The stack folder names the image of the service, and the decrypted copy also
+     * names the hook. `moved` is the image the tag of the hook names by the time of the pull.
+     */
+    const deploy = async (hook = SECRET, moved?: string) => {
       services = [{ name: 'web', image: WEB, policy: '', hook }];
       const [web] = describeProject();
-      stubs.model.mockResolvedValue({ renderable: true, services: [{ ...web, hookImages: undefined }], projectName: 'my-stack' });
-      stubs.printed.mockResolvedValue(hook === SECRET ? WEB : `${WEB}\n${hook}`);
-      const gate = await enforcePolicyPreDeploy('web', 1, {
-        bypass: false, actor: 'u', imageSource: 'compose', projectPlatforms: stubs.platforms,
-      });
+      stubs.model.mockImplementation(async (_nodeId: number, _stack: string, read?: { stackDirOverride?: string }) => ({
+        renderable: true, projectName: 'my-stack',
+        services: [read?.stackDirOverride === COPY || hook !== SECRET ? web : { ...web, hookImages: undefined }],
+      }));
+      const gate = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose', overlayDir: COPY });
+      expect(stubs.platforms).toHaveBeenCalledWith('web', { overlayDir: COPY });
       if (!gate.ok) return JSON.stringify(gate.violations);
       const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
-      compose.images(true);
+      if (moved) registry.set(hook, { index: moved, variants: [NODE] });
+      for (const { ref, platform } of boundary?.pullRefs ?? []) compose.pullImage(ref, platform);
+      compose.images(boundary?.imagesFirst === 'pull');
       return boundary?.verifyPulled?.().then(() => null, (error: unknown) => {
         expect(error).toBeInstanceOf(PulledCandidateBlockedError);
         return `${(error as Error).message} ${JSON.stringify((error as PulledCandidateBlockedError).gate)}`;
@@ -1484,19 +1494,26 @@ describe('single cases', () => {
     beforeEach(() => { registry.set(SECRET, { index: NEW, variants: [NODE] }); });
 
     it('is checked, and the log of a clean deploy names its service', async () => {
-      expect(await deploy()).toBeNull();
+      expect(await deploy(SECRET, OLD)).toBeNull();
       expect(logged()).toContain('(hook image of service web)');
       expect(logged()).not.toContain('decrypted-value');
-      const [scan] = stubs.scan.mock.calls.filter(([ref]) => ref === SECRET);
-      expect(scan[3]).toMatchObject({ shownAs: '(hook image of service web in stack web)' });
+      const scans = stubs.scan.mock.calls.filter(([ref]) => ref === SECRET);
+      expect(scans).toHaveLength(2);
+      for (const scan of scans) expect(scan[3]).toMatchObject({ shownAs: '(hook image of service web in stack web)' });
     });
 
-    it.each([[true], [false]])('is refused by the name of its service (held before the deploy: %s)', async (held) => {
+    it.each([
+      ['held before the deploy', true, undefined],
+      ['not held before the deploy', false, undefined],
+      ['replaced in the registry between the check and the pull', false, OLD],
+    ])('is refused by the name of its service (%s)', async (_name, held, moved) => {
       if (held) node.set(SECRET, { index: NEW, variants: [NODE] });
-      refused.add(`${NEW} ${NODE}`);
-      const refusal = await deploy();
+      refused.add(`${moved ?? NEW} ${NODE}`);
+      const refusal = await deploy(SECRET, moved);
       expect(refusal).toContain('(hook image of service web)');
-      if (!held) expect(refusal).toContain('blocked deploy');
+      // Only an image that changed after the check is refused after the pull.
+      if (moved) expect(refusal).toContain('blocked deploy');
+      else expect(node.has(SECRET)).toBe(held);
       expect(`${refusal} ${logged()}`).not.toContain('decrypted-value');
     });
 

@@ -15,7 +15,8 @@ import type { CapturedImageTarget } from './capturedImageTarget';
 import { classifyReferenceKind } from './imageReferenceKind';
 import { FleetSyncService } from './FleetSyncService';
 import { NotificationService } from './NotificationService';
-import { runWithDecryptedComposeOutput } from '../helpers/decryptedComposeOutput';
+import { runWithDecryptedComposeOutput, WITHHELD_DECRYPTED_RENDER_OUTPUT } from '../helpers/decryptedComposeOutput';
+import { isGitProject } from '../helpers/gitComposeOutput';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import TrivyService from './TrivyService';
 import { isSeverityAtLeast } from '../utils/severity';
@@ -41,6 +42,8 @@ import {
     isCleanEvidenceDecision,
     NODE_WIDE_EVIDENCE_TARGET,
     summarizeEvidenceApplications,
+    UNREADABLE_IMAGE_REFERENCE,
+    UNREADABLE_PROJECT,
     type EvidenceAvailabilityOutcome,
     type EvidenceGateDecision,
     type EvidenceRuleApplication,
@@ -144,9 +147,16 @@ export interface PolicyEnforcementOptions {
      */
     composeInvocation?: RollbackInvocationRecord | null;
     /**
-     * Reads the platform each service will run as. Defaults to the project in the
-     * stack folder. An operation that runs another project (a decrypted copy, or
-     * files that are not in the stack folder yet) reads it from that one, so the
+     * The decrypted copy this operation runs, when it runs one instead of the
+     * stack folder. The gate then reads the images, the service model and the
+     * platforms from it, and names an image that is not in plain text in the
+     * repository by its service.
+     */
+    overlayDir?: string;
+    /**
+     * Reads the platform each service will run as. Defaults to the project the
+     * operation runs: `overlayDir`, or else the stack folder. An operation on
+     * files that are not in the stack folder yet reads it from those, so the
      * gate and the command that follows see the same setting.
      */
     projectPlatforms?: () => Promise<ProjectPlatforms>;
@@ -1856,15 +1866,14 @@ async function evaluatePreDeploy(
         return decideScannerUnavailable(policy, loadGateSettings().evidencePolicy, nodeId, stackName, opts);
     }
 
+    const { overlayDir } = opts;
+    const compose = ComposeService.getInstance(nodeId);
     let imageRefs: string[] = [];
     try {
-        imageRefs = await ComposeService.getInstance(nodeId).listStackImages(
-            stackName,
-            opts.composeInvocation ?? null,
-            true,
-        );
+        imageRefs = await compose.listStackImages(stackName, overlayDir ? null : opts.composeInvocation ?? null, true, overlayDir);
     } catch (err) {
-        const message = getErrorMessage(err, 'compose parse failed');
+        // An error about the decrypted copy can quote a value of it.
+        const message = overlayDir ? WITHHELD_DECRYPTED_RENDER_OUTPUT : getErrorMessage(err, 'compose parse failed');
         console.error('[Policy] listStackImages failed for %s:', sanitizeForLog(stackName), sanitizeForLog(message));
         return {
             ok: false,
@@ -1885,15 +1894,30 @@ async function evaluatePreDeploy(
     }
 
     const model = await candidateModelFor(nodeId, stackName, opts);
-    if (!opts.projectPlatforms) return evaluateImageRefs(stackName, nodeId, imageRefs, opts, policy, false, model, [], true);
-    const platforms = opts.projectPlatforms();
-    const read = await platforms.catch(() => null);
+    if (!overlayDir) return evaluateImageRefs(stackName, nodeId, imageRefs, opts, policy, false, model, [], true);
+    const platforms = compose.projectPlatforms(stackName, { overlayDir });
     return evaluateImageRefs(stackName, nodeId, imageRefs, {
         ...opts,
         projectPlatforms: () => platforms,
-        // An image of a hook that the stack folder does not name comes from the decrypted copy.
-        imageNames: imageNamesByService((read?.services ?? []).flatMap(({ hooks }) => hooks), read, new Set(imageRefs)),
+        imageNames: imageNamesByService(
+            imageRefs, await platforms.catch(() => null), await plainTextImages(nodeId, stackName),
+        ),
     }, policy, false, model, [], true);
+}
+
+/**
+ * The images the stack folder names in plain text, whatever their profile. Its
+ * encrypted files are still encrypted there, so a reference found here is one
+ * the repository shows. Empty when the folder does not render: no image is then
+ * known to be in plain text.
+ */
+async function plainTextImages(nodeId: number, stackName: string): Promise<Set<string>> {
+    const model = await buildEffectiveServiceModel(nodeId, stackName, { allProfiles: true });
+    if (!model.renderable) return new Set();
+    return new Set([...model.jobImages ?? [], ...model.services.flatMap((spec) => [
+        ...(spec.declaredImage ? [spec.declaredImage] : []),
+        ...(spec.hookImages ?? []),
+    ])]);
 }
 
 /**
@@ -1939,7 +1963,9 @@ async function candidateModelFor(
     opts: PolicyEnforcementOptions,
 ): Promise<Awaited<ReturnType<typeof buildEffectiveServiceModel>> | null> {
     if ((opts.imageSource ?? 'installed') === 'installed') return null;
-    return buildEffectiveServiceModel(nodeId, stackName);
+    return opts.overlayDir
+        ? buildEffectiveServiceModel(nodeId, stackName, { stackDirOverride: opts.overlayDir })
+        : buildEffectiveServiceModel(nodeId, stackName);
 }
 
 export async function enforcePolicyForImageRefs(
@@ -1979,8 +2005,65 @@ function storedImageName(shownAs: string, stackName: string): string {
     return `${shownAs.slice(0, -1)} in stack ${stackName})`;
 }
 
+/**
+ * The gate for the services a rollback starts that its rollback point does not
+ * hold: a profile an encrypted value activates is not in the files as they are
+ * stored, so the point has no captured image for it. `readProject` reads the
+ * decrypted copy the rollback runs. Such a service runs the image its files
+ * name, as the node holds it. One with zero replicas does not start, so its image
+ * decides nothing. A copy that cannot be read counts as a failed scan, because
+ * the services it starts are then not known.
+ */
+export async function enforcePolicyForUncapturedServices(
+    stackName: string,
+    nodeId: number,
+    captured: ReadonlySet<string>,
+    readProject: () => Promise<ProjectPlatforms>,
+    opts: PolicyEnforcementOptions,
+): Promise<PolicyEnforcementResult> {
+    const pass: PolicyEnforcementResult = { ok: true, bypassed: false, violations: [] };
+    if (!judgesImages(nodeId, stackName)) return pass;
+    const project = await runWithDecryptedComposeOutput({ stackName, nodeId }, readProject).catch(() => {
+        // The error can quote a decrypted value.
+        console.warn('[Policy] The services a rollback of %s starts could not be read', sanitizeForLog(stackName));
+        return null;
+    });
+    const services = (project?.services ?? []).filter(({ name, zeroReplicas }) => !zeroReplicas && !captured.has(name))
+        // This call covers the image of each service, also as the variant its own hook starts.
+        .map((service) => ({ ...service, hooks: service.hooks.filter((ref) => ref === service.image) }));
+    if (project && services.length === 0) return pass;
+    const imageRefs = project ? [...new Set(services.map(({ image }) => image))] : [UNREAD_CANDIDATE];
+    return enforcePolicyForImageRefs(stackName, nodeId, imageRefs, {
+        ...opts,
+        projectPlatforms: async () => ({ services, fallback: project?.fallback ?? null }),
+        imageNames: project
+            ? imageNamesByService(imageRefs, { services, fallback: null }, await plainTextImages(nodeId, stackName))
+            : new Map([[UNREAD_CANDIDATE, '(images of this project)']]),
+    });
+}
+
+/** Whether a blocking policy and a scanner judge the images of this stack. */
+function judgesImages(nodeId: number, stackName: string): boolean {
+    if (!TrivyService.getInstance().isTrivyAvailable()) return false;
+    const policy = DatabaseService.getInstance().getMatchingPolicy(nodeId, stackName, FleetSyncService.getSelfIdentity());
+    return Boolean(policy?.enabled && policy.block_on_deploy);
+}
+
 /** Why an evaluation that names an image by its service says no more about a failure. */
 const LEFT_OUT_IMAGE_ERROR = 'the message is left out, because it can quote a decrypted value';
+
+/**
+ * Why a reference Sencho cannot read was not scanned, with what to do about it.
+ * For a stack whose encrypted files run only from a decrypted copy, that is to
+ * deploy it from Git, not to change the reference.
+ */
+async function unreadableReferenceReason(stackName: string, nodeId: number, fromGit: boolean, decrypted: boolean): Promise<string> {
+    const refusal = fromGit && !decrypted
+        ? await ComposeService.getInstance(nodeId).directRunRefusal(stackName)
+        : null;
+    return `${UNREADABLE_IMAGE_REFERENCE} ${refusal
+        ?? 'Check the image and the variables it uses in the Compose files.'}`;
+}
 
 /**
  * The evaluator every public entry point and the candidate path share. It does
@@ -2088,19 +2171,43 @@ async function evaluateNamedImageRefs(
         if (!validateImageRef(ref)) {
             // A reference that cannot be parsed is not an image, so the scanner
             // never gets a chance to produce an answer. Recorded as
-            // `not_evaluated` so the decision record shows a gap rather than a
-            // silent omission; whether it blocks stays a caller decision, not
-            // this branch's.
+            // `not_evaluated`, and decided by the setting for a failed scan. A
+            // caller that proves every image refuses it whatever the setting.
+            // The text can come from a file outside the repository, so a
+            // project from Git shows its service instead.
+            const fromGit = !captured && await isGitProject(stackName, nodeId);
+            const target = fromGit && imageRef === ref
+                ? imageNamesByService([ref], platforms && !('failure' in platforms) ? platforms : null).get(ref) ?? imageRef
+                : imageRef;
+            const unread = ref === UNREAD_CANDIDATE;
+            const reason = captured
+                ? 'Not a valid image reference, so no scan was attempted'
+                : unread ? UNREADABLE_PROJECT : await unreadableReferenceReason(stackName, nodeId, fromGit, opts.imageNames !== undefined);
             evidenceRecords.push({
                 source: 'vulnerability_scan',
                 state: 'not_evaluated',
-                target: imageRef,
+                target,
                 collectedAt: null,
-                reason: 'Not a valid image reference, so no scan was attempted',
+                reason,
             });
             if (failClosedInvalidRefs) {
-                violations.push(unavailableViolation(imageRef, 'Invalid image reference; the image could not be scanned'));
+                violations.push(unavailableViolation(target, captured ? 'Invalid image reference; the image could not be scanned' : reason));
+                continue;
             }
+            const rule = failureRule(evidencePolicy, opts);
+            evidenceApplications.push({
+                source: 'vulnerability_scan',
+                state: 'not_evaluated',
+                outcome: rule.outcome,
+                rule: ruleClause(rule.key, rule.outcome),
+                target,
+            });
+            if (rule.outcome === 'warn' && opts.recordAllowedEvidence !== false) {
+                notifyEvidenceWarningOnce(nodeId, stackName, rule.key, unread
+                    ? 'the Compose project of this version could not be read'
+                    : `the reference of ${target} could not be read`);
+            }
+            if (rule.outcome === 'block') violations.push(unavailableViolation(target, reason));
             continue;
         }
         if (captured) {
@@ -2556,8 +2663,10 @@ export async function evaluateCandidatePolicy(
     imageRefs: string[],
     opts: PolicyEnforcementOptions,
 ): Promise<CandidatePolicyEvaluation> {
-    const result = await evaluateImageRefs(stackName, nodeId, imageRefs, {
+    const candidate = await candidateImages(stackName, nodeId, imageRefs, opts);
+    const result = await evaluateImageRefs(stackName, nodeId, candidate.imageRefs, {
         ...opts,
+        ...candidate.opts,
         // The candidate is a registry image the source will pull, and nobody is
         // at the keyboard to answer for it, so it is resolved and scanned by
         // digest and held under the Candidate not evaluated rule when unproven.
@@ -2647,6 +2756,43 @@ export async function evaluateCandidatePolicy(
     }
 
     return { status: 'allowed', policy: result.policy, evidence: result.evidence };
+}
+
+/** Stands for the images of a project that does not render. No image is written like this. */
+const UNREAD_CANDIDATE = '(candidate)';
+
+/**
+ * The images a candidate runs, as its own render says: with its profiles,
+ * merged files and hooks, and with its encrypted values decrypted. `imageRefs`
+ * are those of its files as they are stored, so any other is named by its
+ * service. They stand in for the render only when it fails, and nothing about
+ * them is then proven. Read only when a policy and a scanner will judge them.
+ */
+async function candidateImages(
+    stackName: string,
+    nodeId: number,
+    imageRefs: string[],
+    opts: PolicyEnforcementOptions,
+): Promise<{ imageRefs: string[]; opts: Pick<PolicyEnforcementOptions, 'projectPlatforms' | 'imageNames'> }> {
+    const unread = { imageRefs, opts: {} };
+    if (!opts.projectPlatforms || !judgesImages(nodeId, stackName)) return unread;
+    const read = opts.projectPlatforms();
+    const project = await read.catch(() => null);
+    if (!project) {
+        return {
+            imageRefs: imageRefs.length > 0 ? imageRefs : [UNREAD_CANDIDATE],
+            opts: { projectPlatforms: () => read, imageNames: new Map() },
+        };
+    }
+    // What a service builds comes from no registry, so there is nothing to resolve.
+    // Nor is there for a local ID, which the deploy that follows judges for a hook.
+    const built = new Set(project.services.filter((service) => service.generated).map((service) => service.image));
+    const refs = [...new Set(project.services.flatMap((service) => [service.image, ...service.hooks]))]
+        .filter((ref) => !built.has(ref) && !ref.startsWith('sha256:'));
+    return {
+        imageRefs: refs,
+        opts: { projectPlatforms: () => read, imageNames: imageNamesByService(refs, project, new Set(imageRefs)) },
+    };
 }
 
 /**
