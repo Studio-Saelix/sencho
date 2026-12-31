@@ -88,7 +88,7 @@ If it belongs to another project, leave it alone and give this stack its own pro
 
 1. Copy out any data written inside the container or in anonymous volumes. It is lost in the next step.
 2. Choose **Stop** in the stack header, then **Take down** from the stack's sidebar context menu with the volume option left unticked. Named volumes are kept.
-3. The dialog lists the containers it needs you to confirm, with their service and folder. One-off containers and services the Compose file no longer declares are in the list too when Sencho cannot find their folder, and so is a stopped one-off container that another stack left. Containers Sencho knows are this stack's own are not listed: the take down removes them as usual. Check that no listed container belongs to another project, then choose **Remove and take down**.
+3. The dialog lists the containers it needs you to confirm, with their service and folder. One-off containers and services the Compose file no longer declares are in the list too when Sencho cannot find their folder, and so is a stopped one-off container that another stack left. A `pre_start` hook whose service container is gone is listed even while it runs, marked **still running**, because **Stop** leaves it alone; confirming it ends it. Containers Sencho knows are this stack's own are not listed: the take down removes them as usual. Check that no listed container belongs to another project, then choose **Remove and take down**.
 4. Deploy, or delete the stack.
 
 A refused rollback asks for `docker rm -f <container id>` on the host only. The previous version can run under an earlier project name of the stack, and **Take down** acts on the project of the current files.

@@ -1316,10 +1316,10 @@ export class StackUpdateRecoveryService {
     }
   }
 
-  /** The stack's own containers under every project name, without those a rollback kept. */
+  /** The stack's own containers under every project name, without hooks and those a rollback kept. */
   private async listOwnContainers(nodeId: number, stackName: string): Promise<ProjectMember[]> {
     return (await DockerController.getInstance(nodeId).listProjectMembers(stackName))
-      .filter((member) => member.own && !isSetAside(member));
+      .filter((member) => member.own && !member.hook && !isSetAside(member));
   }
 
   /** `listOwnContainers`, or null when they could not be listed. */

@@ -228,6 +228,7 @@ beforeEach(async () => {
   const { default: DockerController } = await import('../services/DockerController');
   vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue(docker as never);
   vi.spyOn(DockerController.prototype, 'getLegacyOrphanContainersByStack').mockResolvedValue([]);
+  vi.spyOn(DockerController.prototype, 'removeOwnHooks').mockResolvedValue(undefined);
   vi.spyOn(DockerController.prototype, 'listProjectMembers').mockImplementation(async () => (await docker.listContainers()).map((c) => ({
     id: c.Id, name: c.Names[0].slice(1), fixedName: true, live: !['exited', 'created'].includes(c.State), project: c.Labels['com.docker.compose.project'],
     service: c.Labels['com.docker.compose.service'], number: c.Labels['com.docker.compose.container-number'], own: true,

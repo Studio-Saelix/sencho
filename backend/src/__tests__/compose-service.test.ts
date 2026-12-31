@@ -21,6 +21,7 @@ const {
   mockNoEnvTeardownProjectIsSafe,
   mockTeardownProjectClaim,
   mockUpProjectClaim,
+  mockRemoveOwnHooks,
   mockListProjectMembers,
   mockRemoveConfirmedContainers,
   mockReadComposeProjectIdentity,
@@ -78,6 +79,7 @@ const {
   mockNoEnvTeardownProjectIsSafe: vi.fn().mockResolvedValue({ safe: true }),
   mockTeardownProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
   mockUpProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
+  mockRemoveOwnHooks: vi.fn().mockResolvedValue(undefined),
   mockListProjectMembers: vi.fn(),
   mockRemoveConfirmedContainers: vi.fn().mockResolvedValue(undefined),
   mockReadComposeProjectIdentity: vi.fn().mockResolvedValue({ project: 'my-stack', unknown: false }),
@@ -225,6 +227,7 @@ vi.mock('../services/DockerController', () => ({
       noEnvTeardownProjectIsSafe: mockNoEnvTeardownProjectIsSafe,
       teardownProjectClaim: mockTeardownProjectClaim,
       upProjectClaim: mockUpProjectClaim,
+      removeOwnHooks: mockRemoveOwnHooks,
       recordStackComposeFile: vi.fn(),
       removeConfirmedContainers: mockRemoveConfirmedContainers,
       listProjectMembers: mockListProjectMembers,
@@ -458,6 +461,7 @@ beforeEach(() => {
   mockEvaluateDockerEndpointGuard.mockResolvedValue(null);
   mockReadComposeProjectIdentity.mockResolvedValue({ project: 'my-stack', unknown: false });
   mockUpProjectClaim.mockResolvedValue({ safe: true });
+  mockRemoveOwnHooks.mockReset().mockResolvedValue(undefined);
   mockListProjectMembers.mockResolvedValue([]);
   mockTeardownProjectClaim.mockResolvedValue({ safe: true });
   mockLoadStackBuildServices.mockResolvedValue([]);
@@ -2058,6 +2062,46 @@ describe('ComposeService - same-named Compose project', () => {
     });
 
     it.each([
+      ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true), { project: 'shop', madeFor: ['orphan-1'] }],
+      ['update', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true), { project: 'shop', madeFor: ['orphan-1'] }],
+      ['service update', (svc: ComposeService) => svc.updateService('my-stack', 'web', true), { project: 'shop', service: 'web' }],
+      ['local service up', (svc: ComposeService) => svc.recreateServiceFromLocal('my-stack', 'web'), { project: 'shop', service: 'web' }],
+      ['recovery up', (svc: ComposeService) => svc.composeUpWithRecoveryOverride('my-stack', '/recovery.yaml'), { project: 'shop' }],
+    ])('removes the leftover hooks of the stack just before the up of a %s, and starts nothing when that fails', async (_label, run, scope) => {
+      vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+        rendered: JSON.stringify({ name: 'shop', services: { web: { image: 'nginx' } } }), stderr: '', code: 0, timedOut: false,
+      });
+      mockGetLegacyOrphanContainersByStack.mockResolvedValue([{ Id: 'orphan-1' }]);
+      mockClassifyLegacyOrphansForUpdate.mockResolvedValue({ status: 'orphans', ids: ['orphan-1'] });
+      mockRemoveContainers.mockImplementation(async (ids: string[]) => ids.map((id) => ({ id, success: true })));
+      const ups = () => commands().filter((line) => / up -d /.test(line)).length;
+      const go = async () => {
+        const running = run(ComposeService.getInstance(1));
+        running.catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(3100);
+        await running;
+      };
+      try {
+        mockRemoveOwnHooks.mockImplementation(async () => { expect(ups()).toBe(0); });
+        await go();
+        expect(mockRemoveOwnHooks).toHaveBeenCalledExactlyOnceWith('my-stack', scope);
+        expect(ups()).toBe(1);
+
+        mockHandoff.mockClear();
+        mockRemoveContainers.mockClear();
+        mockRemoveOwnHooks.mockRejectedValue(new Error('hook not removed'));
+        await expect(go()).rejects.toThrow('hook not removed');
+        expect(ups()).toBe(1);
+        expect(mockHandoff).not.toHaveBeenCalled();
+        expect(mockRemoveContainers).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(ComposeService.prototype.renderConfig).mockRestore();
+        mockGetLegacyOrphanContainersByStack.mockResolvedValue([]);
+        mockClassifyLegacyOrphansForUpdate.mockResolvedValue({ status: 'none' });
+      }
+    });
+
+    it.each([
       ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true), / up --no-start --no-recreate$/],
       ['update', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true), /^compose pull$/],
       ['service update', (svc: ComposeService) => svc.updateService('my-stack', 'built', true), /^compose build --pull built$/],
@@ -2071,6 +2115,7 @@ describe('ComposeService - same-named Compose project', () => {
       expect(commands().at(-1)).toMatch(fetch);
       expect(mockHandoff).not.toHaveBeenCalled();
       expect(mockRemoveContainers).not.toHaveBeenCalled();
+      expect(mockRemoveOwnHooks).not.toHaveBeenCalled();
       expect(mockSupersedeForContainerOp).not.toHaveBeenCalled();
       if (label !== 'service update') expect(mockAbandon).toHaveBeenCalledWith('recovery-1');
       vi.mocked(ComposeService.prototype.renderConfig).mockRestore();
@@ -2878,6 +2923,17 @@ describe('ComposeService - deployStack', () => {
     expect(error!.message).toContain('CONTAINER_CRASHED');
     expect(error!.message).not.toContain('SECRET_TOKEN');
     expect(mockContainerLogs).not.toHaveBeenCalled();
+  });
+
+  it.each(['deployStack', 'updateStack'] as const)('does not take a failed pre_start hook for a crash of %s', async (run) => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([{
+      Id: 'hook-1', State: 'exited', Labels: { 'com.docker.compose.project': 'my-stack', 'com.docker.compose.hook': 'pre_start' },
+    }]);
+    mockContainerInspect.mockResolvedValue({ State: { ExitCode: 1 } });
+    const done = ComposeService.getInstance(1)[run]('my-stack').then(() => null, (e: Error) => e);
+    await vi.runAllTimersAsync();
+    expect(await done).toBeNull();
   });
 
   it('rolls back on failure when atomic=true', async () => {

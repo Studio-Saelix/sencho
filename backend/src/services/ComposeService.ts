@@ -2390,7 +2390,7 @@ export class ComposeService {
 
   /**
    * Interactive compose down (Take down UI / POST /down). Plain `down` by default.
-   * `confirmContainers` names, by full id, the stopped containers the operator
+   * `confirmContainers` names, by full id, the containers the operator
    * confirmed as this stack's own although nothing ties them to it.
    */
   async runDown(
@@ -3191,6 +3191,8 @@ export class ComposeService {
           // pulled or built, so the claim is checked again before the first
           // step that changes anything.
           await this.assertDeployProjectClaimSafe(stackName, ctx);
+          await DockerController.getInstance(this.nodeId)
+            .removeOwnHooks(stackName, { project, madeFor: legacyOrphans.map(({ Id }) => Id) });
           // Nothing has been refused past this point: the previous rollback point
           // is superseded here and not earlier, once the deploy is committed to
           // running.
@@ -3246,7 +3248,7 @@ export class ComposeService {
       });
 
       for (const containerInfo of containers) {
-        if (containerInfo.State === 'exited') {
+        if (containerInfo.State === 'exited' && !isPreStartHookContainer(containerInfo.Labels)) {
           const container = dockerController.getDocker().getContainer(containerInfo.Id);
           const inspectData = await container.inspect();
           const exitCode = inspectData.State.ExitCode;
@@ -3661,6 +3663,7 @@ export class ComposeService {
       // step for a restore that is going ahead runs only once none did.
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
+        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project });
         // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
         DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
         await beforeUp?.(project);
@@ -4462,6 +4465,7 @@ export class ComposeService {
       // and pulled, so the claim is checked again before the handoff. A refusal
       // abandons the candidate and keeps the previous rollback point.
       await this.assertUpProjectClaimSafe(stackName);
+      await dockerController.removeOwnHooks(stackName, { project, madeFor: classified.status === 'orphans' ? classified.ids : [] });
 
       if (!recoverySvc.handoff(candidate.id, this.nodeId, stackName)) {
         await recoverySvc.abandon(candidate.id);
@@ -4521,7 +4525,7 @@ export class ComposeService {
       });
 
       for (const containerInfo of containers) {
-        if (containerInfo.State === 'exited') {
+        if (containerInfo.State === 'exited' && !isPreStartHookContainer(containerInfo.Labels)) {
           const container = dockerController.getDocker().getContainer(containerInfo.Id);
           const inspectData = await container.inspect();
           const exitCode = inspectData.State.ExitCode;
@@ -4764,12 +4768,13 @@ export class ComposeService {
       // against a fresh render immediately before the container is recreated.
       if (beforeUp) await beforeUp();
       // A project can also have started under this name in the meantime.
-      await this.assertUpProjectClaimSafe(stackName);
+      const project = await this.assertUpProjectClaimSafe(stackName);
       // The pull or build this update needs already ran above, and the gate
       // checked the image it produced. This `up` therefore fetches nothing, also
       // for `pull_policy: always`, and builds nothing: an image removed since
       // that check is an error.
       const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]);
+      await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
       await this.runPartialCompose(stackName, () => (
         this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs())
       ), true);
@@ -4803,7 +4808,7 @@ export class ComposeService {
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
     // The up replaces the containers of this service under the project name,
     // whichever folder started them.
-    await this.assertUpProjectClaimSafe(stackName, render);
+    const project = await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -4814,6 +4819,7 @@ export class ComposeService {
       const args = await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]);
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
+        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
         if (beforeUp) await beforeUp();
         await this.runPartialCompose(stackName, () => (
           this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease)

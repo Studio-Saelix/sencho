@@ -6236,13 +6236,59 @@ describe('DockerController - teardown project claim', () => {
       });
     });
 
-    it('needs a confirmation once its service container is gone, and only while it is stopped', async () => {
-      expect(await claims(containers(['web'], hook('exited')), ['hook'])).toEqual({ ...NONE, down: true });
-      expect((await containers(['web'], hook('exited')).teardownProjectClaim('shop', 'shop')).confirm?.map(({ id }) => id)).toEqual(['hook']);
-      expect(await claims(containers(['web'], hook('running')), ['hook'])).toEqual(NONE);
+    it.each([['exited', undefined], ['running', true]] as const)('needs a confirmation once its service container is gone, also when it is %s', async (state, runs) => {
+      const controller = containers(['web'], hook(state));
+      expect(await claims(controller)).toEqual(NONE);
+      expect(await claims(controller, ['hook'])).toEqual({ ...NONE, down: true });
+      const { confirm } = await controller.teardownProjectClaim('shop', 'shop');
+      expect(confirm?.map(({ id, running }) => [id, running])).toEqual([['hook', runs]]);
+      // Any other container of an unknown folder that runs needs the host.
+      expect((await claims(containers(null, { ...service('web', '/srv/gone'), State: 'running' }), ['web'])).down).toBe(false);
     });
 
-    it('is listed for a stop while it runs, unless its service container is another project\'s', async () => {
+    describe('that is removed before an up', () => {
+      const remove = vi.fn();
+      const removed = async (scope: { project: string; service?: string; madeFor?: string[] }, ...others: unknown[]) => {
+        const controller = containers(null, ...others);
+        const made: Record<string, string> = { hook: 'web', 'hook-side': 'side', 'hook-old': 'old', 'hook-gone': 'gone' };
+        const ids: string[] = [];
+        mockDocker.getContainer.mockImplementation(((id: string) => ({
+          inspect: vi.fn().mockResolvedValue({ HostConfig: { VolumesFrom: ['side', made[id]] } }),
+          remove: async (options: unknown) => { ids.push(id); await remove(options); },
+        })) as never);
+        await controller.removeOwnHooks('shop', scope);
+        return ids;
+      };
+      const side = service('side', OWN, { 'com.docker.compose.service': 'side' });
+      const ofSide = { ...hook('running', { 'com.docker.compose.service': 'side' }), Id: 'hook-side' };
+      beforeEach(() => { remove.mockReset().mockResolvedValue(undefined); });
+
+      it('goes with its volumes kept, when it is proven and in scope', async () => {
+        const old = service('old', OWN, { 'com.docker.compose.project': 'earlier' });
+        const ofOld = { ...hook('exited', { 'com.docker.compose.project': 'earlier' }), Id: 'hook-old' };
+        const all = [hook('exited'), service('web', OWN), ofSide, side, ofOld, old, { ...hook('exited'), Id: 'hook-gone' }];
+        expect(await removed({ project: 'shop' }, ...all)).toEqual(['hook', 'hook-side']);
+        expect(remove).toHaveBeenCalledWith({ force: true, v: false });
+        expect(await removed({ project: 'shop', service: 'web' }, ...all)).toEqual(['hook']);
+        expect(await removed({ project: 'shop', madeFor: ['old'] }, ...all)).toEqual(['hook', 'hook-side', 'hook-old']);
+        expect(await removed({ project: 'shop' }, hook('running'), service('web', '/srv/gone'))).toEqual([]);
+        expect(await removed({ project: 'shop' }, service('web', OWN))).toEqual([]);
+      });
+
+      it('goes on when it is already gone, and otherwise fails without the name of the container', async () => {
+        const all = [hook('exited'), service('web', OWN), ofSide, side];
+        for (const statusCode of [404, 409]) {
+          remove.mockRejectedValueOnce(Object.assign(new Error('gone'), { statusCode }));
+          expect(await removed({ project: 'shop' }, ...all)).toEqual(['hook', 'hook-side']);
+        }
+        remove.mockRejectedValue(Object.assign(new Error('cannot remove secret-web-1'), { statusCode: 500 }));
+        const failed = await removed({ project: 'shop' }, ...all).catch((error: Error) => error) as Error;
+        expect(failed.message).toContain('(hook, status 500)');
+        expect(failed.message).not.toContain('secret');
+      });
+    });
+
+    it('is listed for a stop while it runs, when it is proven to be this stack\'s', async () => {
       const side = { ...service('side', OWN, { 'com.docker.compose.service': 'side' }), State: 'running' };
       const listed = async (options: { withRunningHooks?: boolean } | undefined, state: string, ...others: unknown[]) => {
         const controller = containers(['web'], hook(state), side, ...others);
@@ -6251,20 +6297,40 @@ describe('DockerController - teardown project claim', () => {
       };
       const stop = { withRunningHooks: true };
       expect(await listed(stop, 'running', service('web', OWN))).toEqual(['side', 'hook']);
-      expect(await listed(stop, 'running')).toEqual(['side', 'hook']);
+      expect(await listed(stop, 'running')).toEqual(['side']);
       expect(await listed(stop, 'running', service('web', '/srv/gone'))).toEqual(['side']);
       expect(await listed(stop, 'exited', service('web', OWN))).toEqual(['side']);
       expect(await listed(undefined, 'running', service('web', OWN))).toEqual(['side']);
     });
+
+    // Without a listing from Compose, the containers come from their labels.
+    it.each([
+      ['lists nothing', (spy: ReturnType<typeof spyOrphanDc>) => spy.mockResolvedValue([])],
+      ['fails', (spy: ReturnType<typeof spyOrphanDc>) => spy.mockRejectedValue(new Error('compose ps failed'))],
+    ] as const)('is held to the same rule for a stop when Compose %s', async (_label, answer) => {
+      const listed = async (options: { withRunningHooks?: boolean } | undefined, dir: string) => {
+        const controller = containers(['web'], hook('running'), { ...service('web', dir), State: 'created' });
+        answer(spyOrphanDc(controller, 'fetchComposePsContainers'));
+        return (await controller.getContainersByStack('shop', options)).map(({ Id }) => Id);
+      };
+      const stop = { withRunningHooks: true };
+      expect(await listed(stop, OWN)).toContain('hook');
+      expect(await listed(stop, '/test/compose/other')).not.toContain('hook');
+      expect(await listed(undefined, OWN)).toContain('hook');
+    });
   });
 
-  it('removes confirmed containers without force and without their volumes', async () => {
+  it('removes confirmed containers without their volumes, and only a hook by force', async () => {
     const remove = vi.fn().mockResolvedValue(undefined);
-    mockDocker.getContainer.mockReturnValue({ remove } as never);
+    const inspect = vi.fn().mockResolvedValue({ Config: { Labels: {} } });
+    mockDocker.getContainer.mockReturnValue({ remove, inspect } as never);
     vi.spyOn(DockerController.prototype as unknown as { assertNotDockerEndpointContainer: () => Promise<void> }, 'assertNotDockerEndpointContainer')
       .mockResolvedValue(undefined);
     await DockerController.getInstance(1).removeConfirmedContainers(['a']);
-    expect(remove).toHaveBeenCalledWith({ force: false, v: false });
+    expect(remove).toHaveBeenLastCalledWith({ force: false, v: false });
+    inspect.mockResolvedValueOnce({ Config: { Labels: { 'com.docker.compose.hook': 'pre_start' } } });
+    await DockerController.getInstance(1).removeConfirmedContainers(['a']);
+    expect(remove).toHaveBeenLastCalledWith({ force: true, v: false });
 
     // Already gone is done; started again since the confirmation is not.
     remove.mockRejectedValueOnce(Object.assign(new Error('gone'), { statusCode: 404 }));

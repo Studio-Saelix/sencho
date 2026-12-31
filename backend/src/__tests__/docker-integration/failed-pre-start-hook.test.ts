@@ -13,6 +13,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import request from 'supertest';
+import '../helpers/allowLoopbackTargets';
+import { startHttpsGitRepo, type HttpsGitRepo } from '../helpers/httpsGitRepo';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from '../helpers/setupTestDb';
 
 const IMAGE = 'alpine:3.20';
@@ -24,7 +26,8 @@ function docker(...args: string[]): string {
   return execFileSync('docker', args, { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-const compose = (hook: string, image = IMAGE) => [
+/** Without a `hook`, no service of the file has one. */
+const compose = (hook: string | null, image = IMAGE) => [
   'services:',
   '  web:',
   `    image: ${image}`,
@@ -34,10 +37,12 @@ const compose = (hook: string, image = IMAGE) => [
   '    volumes: ["data:/data"]',
   // Puts the id of another container in the hook's VolumesFrom too.
   '    volumes_from: ["side"]',
-  '    pre_start:',
-  `      - image: ${HOOK_IMAGE}`,
-  '        init: true',
-  `        command: ${hook}`,
+  ...(hook === null ? [] : [
+    '    pre_start:',
+    `      - image: ${HOOK_IMAGE}`,
+    '        init: true',
+    `        command: ${hook}`,
+  ]),
   '  side:',
   `    image: ${IMAGE}`,
   '    init: true',
@@ -86,6 +91,13 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
     expect(service(stack, 'web').map(running)).toEqual([true]);
     expect(hooks(stack)).toEqual([]);
   };
+  /** Nothing of the hook is in the way of what comes next. */
+  const expectStaysUsable = async (stack: string) => {
+    for (const action of ['deploy', 'update']) await expectOk('post', `${stack}/${action}`);
+    expectServing(stack);
+    await expectOk('delete', stack);
+    expect(list(stack)).toEqual([]);
+  };
   const write = (stack: string, yaml: string) => {
     fs.mkdirSync(path.join(composeDir, stack), { recursive: true });
     fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), yaml);
@@ -98,6 +110,7 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
   };
   // Compose keeps a hook that failed. One that runs outlives a Compose that is killed.
   const leaveHook = async (stack: string, state: 'failed' | 'running', dir = path.join(composeDir, stack)) => {
+    fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'compose.yaml'), compose(state === 'failed' ? '["false"]' : SLEEP));
     // The plugin itself: killed through the CLI, it would still clean up.
     const plugin = docker('info', '-f', '{{range .ClientInfo.Plugins}}{{if eq .Name "compose"}}{{.Path}}{{end}}{{end}}');
@@ -112,6 +125,20 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
     expect(more).toEqual([]);
     expect(running(hook)).toBe(state === 'running');
     return hook;
+  };
+
+  /** Kill the Compose that works in this folder, so that it cleans nothing up. */
+  const killCompose = (dir: string) => {
+    const pids = fs.readdirSync('/proc').filter((pid) => {
+      try {
+        return /^\d+$/.test(pid) && fs.readlinkSync(`/proc/${pid}/cwd`) === fs.realpathSync(dir)
+          && fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0].endsWith('docker-compose');
+      } catch {
+        return false;
+      }
+    });
+    expect(pids).toHaveLength(1);
+    process.kill(Number(pids[0]), 'SIGKILL');
   };
 
   beforeAll(async () => {
@@ -155,12 +182,82 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
       expect(list(stack)).toEqual([]);
     });
 
-    it('goes on with a manual rollback', async () => {
-      const stack = newStack(compose('["true"]'));
+    it.each(['with', 'without'])('goes on with a manual rollback to a version %s a hook', async (which) => {
+      const stack = newStack(compose(which === 'with' ? '["true"]' : null));
       for (let deploys = 0; deploys < 2; deploys += 1) await expectOk('post', `${stack}/deploy`);
       await leaveHook(stack, state);
       await expectOk('post', `${stack}/rollback`);
       expectServing(stack);
+      await expectStaysUsable(stack);
+    });
+
+    // Compose clears old hooks only while a service of the file has one.
+    it.each(['deploy', 'update', 'services/web/update'])('goes on with %s once the file has no hook', async (action) => {
+      const stack = newStack(compose(null));
+      await expectOk('post', `${stack}/deploy`);
+      const hook = await leaveHook(stack, state);
+      write(stack, compose(null));
+      // Of another service, so the hook and what shows whose it is stay.
+      await expectOk('post', `${stack}/services/side/update`);
+      expect(hooks(stack)).toEqual([hook]);
+      await expectOk('post', `${stack}/${action}`);
+      expectServing(stack);
+      await expectStaysUsable(stack);
+    });
+
+    it('is cleared by a deploy under a new project name that removes its service container', async () => {
+      const stack = newStack(compose('["true"]'));
+      projects.push(`${stack}two`);
+      await leaveHook(stack, state);
+      write(stack, `name: ${stack}two\n${compose(null)}`);
+      await expectOk('post', `${stack}/deploy`);
+      expect(hooks(stack)).toEqual([]);
+      write(stack, compose(null));
+      await expectOk('post', `${stack}/deploy`);
+    });
+  });
+
+  describe('of a stack from Git', () => {
+    let repo: HttpsGitRepo;
+    afterEach(() => repo.close());
+
+    // A Git deploy checks the registry first.
+    const PUBLIC = 'mirror.gcr.io/library/busybox:1.36.1';
+    const version = (hook: string | null, more = '') => compose(hook).replace(/image: .*/g, `image: ${PUBLIC}`) + more;
+    const apply = async (stack: string, yaml: string) => {
+      const commitSha = repo.commit({ 'compose.yaml': yaml });
+      const pull = await call('post', `${stack}/git-source/pull`, {});
+      expect(pull.status, JSON.stringify(pull.body)).toBe(200);
+      const res = await call('post', `${stack}/git-source/apply`, {
+        commitSha, planFingerprint: pull.body.planFingerprint ?? pull.body.plan?.fingerprint, deploy: true,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      return res.body;
+    };
+
+    it('goes on after a commit adds a failing hook and the next one takes it out', async () => {
+      const stack = `hookleft${randomUUID().slice(0, 8)}`;
+      projects.push(stack);
+      docker('pull', '-q', PUBLIC);
+      const root = path.join(tmpDir, stack);
+      fs.mkdirSync(root);
+      repo = await startHttpsGitRepo(root);
+      repo.commit({ 'compose.yaml': version(null) });
+      const created = await request(app).post('/api/stacks/from-git').set('Cookie', cookie).send({
+        stack_name: stack, repo_url: repo.url, branch: 'main', compose_path: 'compose.yaml', auth_type: 'none',
+        ca_bundle: repo.caPem, sync_env: false, deploy_now: true, skip_scan: true,
+      });
+      expect(created.body, JSON.stringify(created.body)).toMatchObject({ deployed: true });
+
+      const failed = await apply(stack, version('["false"]'));
+      expect(failed.deployed).toBe(false);
+      expect(await apply(stack, version(null, '# fixed\n'))).toMatchObject({ deployed: true });
+      expectServing(stack);
+      expect(await apply(stack, version(null, '# next\n'))).toMatchObject({ deployed: true });
+      await expectOk('post', `${stack}/rollback`);
+      expectServing(stack);
+      await expectOk('delete', stack);
+      expect(list(stack)).toEqual([]);
     });
   });
 
@@ -182,6 +279,28 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
     expect(failed.body).toMatchObject({ rolledBack: true });
     expectServing(stack);
     expect(docker('inspect', '-f', '{{.Image}}', ...service(stack, 'web'))).toBe(before);
+  });
+
+  // A blueprint takes its recovery point before it writes the new file.
+  it.each(['failed', 'running'] as const)('gets a version without a hook back by itself when the hook of the new one %s', async (state) => {
+    const { BlueprintService } = await import('../../services/BlueprintService');
+    const stack = `hookleft${randomUUID().slice(0, 8)}`;
+    projects.push(stack);
+    const apply = (revision: number, yaml: string) => {
+      CacheService.getInstance().flush();
+      return BlueprintService.getInstance().applyLocalUnderLock(1, stack, yaml,
+        JSON.stringify({ blueprintId: 7, revision, lastApplied: 0 }), '/api/blueprints/apply-local', { captureRecovery: true });
+    };
+    await apply(1, compose(null));
+    const failing = expect(apply(2, compose(state === 'failed' ? '["false"]' : SLEEP))).rejects.toMatchObject({ previousVersionRestored: true });
+    if (state === 'running') {
+      await vi.waitFor(() => expect(hooks(stack).map(running)).toEqual([true]), { timeout: 60_000, interval: 250 });
+      killCompose(path.join(composeDir, stack));
+    }
+    await failing;
+    expectServing(stack);
+    expect(fs.readFileSync(path.join(composeDir, stack, 'compose.yaml'), 'utf8')).toBe(compose(null));
+    await expectStaysUsable(stack);
   });
 
   it('deploys after a first deploy whose hook failed', async () => {
@@ -220,19 +339,24 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
       expect(refused.status, `${method} ${url}: ${JSON.stringify(refused.body)}`).toBe(409);
       expect(refused.body.code).toBe('project_claim_conflict');
     }
-    // What the refusal says to do.
+    // Nothing shows whose it is, so only an answer that names it ends it.
     await expectOk('post', `${stack}/stop`);
-    expect(running(hook)).toBe(false);
+    expect(running(hook)).toBe(state === 'running');
     const asked = await call('post', `${stack}/down`);
-    expect(asked.body.confirmContainers.map(({ id }: { id: string }) => id)).toEqual([hook]);
+    expect(asked.body.confirmContainers).toEqual([expect.objectContaining({ id: hook })]);
+    expect(asked.body.confirmContainers[0].running).toBe(state === 'running' ? true : undefined);
     await expectOk('post', `${stack}/down`, { confirmContainers: [hook] });
     await expectOk('post', `${stack}/deploy`);
     expectServing(stack);
   });
 
-  it.each(['failed', 'running'] as const)('leaves a hook that %s alone when another folder started its service container', async (state) => {
+  it.each([
+    ['failed', 'a folder'], ['running', 'a folder'], ['failed', 'another stack'], ['running', 'another stack'],
+  ] as const)('leaves a hook that %s alone when %s started its service container', async (state, where) => {
     const stack = newStack(compose('["true"]'));
-    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'elsewhere-'));
+    const elsewhere = where === 'a folder'
+      ? fs.mkdtempSync(path.join(os.tmpdir(), 'elsewhere-'))
+      : path.join(composeDir, `${stack}-other`);
     const hook = await leaveHook(stack, state, elsewhere);
     const theirs = list(stack).sort();
 

@@ -20,6 +20,9 @@
  * started would keep the name or port that a replaced container needs again. An
  * `up` that is cut short can also leave one stopped, or a second copy of it.
  *
+ * A `pre_start` hook of the replaced version is stopped and never started again:
+ * that would run it a second time.
+ *
  * Only containers proven to be this stack's own are touched, and never their
  * volumes. A project name can come from a decrypted value, so messages name
  * containers by id only.
@@ -341,7 +344,7 @@ export class ReplacedProject {
         this.report(withoutNames('give the name back to', member, error));
       }
     }
-    const stopped = this.aside.filter((member) => member.live);
+    const stopped = this.aside.filter((member) => member.live && !member.hook);
     const down = await this.startAll([...undone.toStart, ...stopped]);
     const notes: Array<string | null> = [];
     if (undone.unknown) {
@@ -388,7 +391,7 @@ export class ReplacedProject {
       const halfMade = new Set(created.map(slotOf));
       const toStart: ProjectMember[] = [];
       await Promise.all(now.filter((member) => !created.includes(member)).map(async (member) => {
-        const shouldRun = live.get(member.id) ?? ran.has(slotOf(member));
+        const shouldRun = !member.hook && (live.get(member.id) ?? ran.has(slotOf(member)));
         // Compose stops a container once its copy exists. It can still be stopping, and looks as if it runs until then.
         const stopping = member.live && shouldRun && halfMade.has(slotOf(member));
         if (shouldRun && (!member.live || stopping)) toStart.push(member);
