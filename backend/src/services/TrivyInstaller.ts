@@ -20,7 +20,7 @@ const MIN_TRIVY_VERSION = '0.50.0';
 // is reproducible and supply-chain stable rather than whatever "latest" resolves
 // to at install time. Opting into auto-update (trivy_auto_update) tracks the
 // newest release instead. Keep this at or above MIN_TRIVY_VERSION.
-const PINNED_TRIVY_VERSION = '0.70.0';
+const PINNED_TRIVY_VERSION = '0.77.0';
 
 export type TrivySource = 'managed' | 'host' | 'none';
 

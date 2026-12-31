@@ -7,6 +7,8 @@
  * The download itself (doInstall) is mocked so these stay offline and fast.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 
 let tmpDir: string;
@@ -15,7 +17,7 @@ let TrivyInstaller: typeof import('../services/TrivyInstaller').default;
 
 // The pinned default the installer must use when auto-update is off. Kept in
 // sync with PINNED_TRIVY_VERSION in TrivyInstaller.ts.
-const PINNED = '0.70.0';
+const PINNED = '0.77.0';
 
 type InstallerInternals = { doInstall: (version: string) => Promise<{ version: string }> };
 
@@ -85,5 +87,22 @@ describe('TrivyInstaller managed version selection', () => {
     vi.spyOn(installer, 'fetchLatestVersion').mockResolvedValue('0.49.0');
 
     await expect(installer.install()).rejects.toThrow(/below minimum/);
+  });
+});
+
+describe('CI scanner version', () => {
+  // The action bundles its own default version, and Dependabot moves the action
+  // but not this input, so a step without it would scan with another release.
+  it('runs the managed default in every workflow step that uses the Trivy action', () => {
+    const workflows = path.join(__dirname, '..', '..', '..', '.github', 'workflows');
+    const versions = readdirSync(workflows)
+      .filter((file) => file.endsWith('.yml'))
+      .flatMap((file) => readFileSync(path.join(workflows, file), 'utf8')
+        .split(/^ *- (?=name:|uses:)/m)
+        .filter((step) => step.includes('uses: aquasecurity/trivy-action@'))
+        .map((step) => `${file}: ${/^ +version: '(.+)'$/m.exec(step)?.[1] ?? 'not pinned'}`));
+
+    expect(versions.length).toBeGreaterThan(0);
+    expect(versions.filter((entry) => !entry.endsWith(`: v${PINNED}`))).toEqual([]);
   });
 });
