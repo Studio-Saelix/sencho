@@ -103,7 +103,7 @@ interface PreRestoreIndex {
 interface UndoNotes {
   /** Where the undo keeps files, for a restore that made no folder. */
   folder?: string;
-  /** The kept files that an alert has named. */
+  /** The kept files that an alert has named, or has to name when the undo is done. */
   told?: string[];
 }
 
@@ -141,6 +141,11 @@ export interface UndoRestoreOptions {
    * to it, also of those that an earlier try of this undo kept.
    */
   onKept?: (file: string) => void;
+  /**
+   * Called when everything is back, before the record of the open restore goes.
+   * So it is called once more when Sencho is stopped in between, and never left out.
+   */
+  onUndone?: () => Promise<void>;
 }
 
 /**
@@ -653,6 +658,7 @@ export class RollbackGenerationStore {
     try {
       await this.revertFromPreRestoreSnapshot(nodeId, stackName, genResolved, undo);
       await this.restoreGitSideStateFromIntent(stackName, intent);
+      await undo.onUndone?.();
       await fsPromises.rm(intentPath, { force: true });
       await this.dropUndoNotes(genResolved);
     } catch (e) {
@@ -1535,8 +1541,10 @@ export class RollbackGenerationStore {
     nodeId: number,
     stackName: string,
     genResolved: string,
-    { mayHaveRun = true, onKept }: UndoRestoreOptions,
+    { mayHaveRun = true, onKept: tell }: UndoRestoreOptions,
   ): Promise<boolean> {
+    const named = new Set<string>();
+    const onKept = (file: string): void => { named.add(file); tell?.(file); };
     const preRoot = path.resolve(genResolved, PRE_RESTORE_DIR);
     if (!preRoot.startsWith(genResolved + path.sep)) return false;
     try {
@@ -1596,14 +1604,14 @@ export class RollbackGenerationStore {
     };
     const setAside = async (rel: string, place: string, restoredSha256: string | null): Promise<void> => {
       const file = await setAsideWritten(realStackRoot, folder, rel, place, restoredSha256, mayHaveRun);
-      if (file) onKept?.(file);
+      if (file) onKept(file);
     };
     // An earlier try that stopped part way, perhaps before a restart of Sencho, has kept these.
     if (keptFolder) {
       for (const { relativePath, keptFile, restoredSha256 } of index.entries) {
         const rel = posixRel(relativePath);
         if (!rel || (!keptFile && restoredSha256 === undefined)) continue;
-        for (const file of await setAsideBefore(realStackRoot, keptFolder, rel, keptFile?.place ?? rel)) onKept?.(file);
+        for (const file of await setAsideBefore(realStackRoot, keptFolder, rel, keptFile?.place ?? rel)) onKept(file);
       }
     }
 
@@ -1722,6 +1730,10 @@ export class RollbackGenerationStore {
           ? undefined
           : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}) },
       );
+    }
+    // Without the snapshot a later try cannot find them, and the rest of the undo can still fail.
+    if (named.size > 0) {
+      await this.addUndoNotes(genResolved, { told: [...new Set([...(await this.undoNotes(genResolved)).told ?? [], ...named])] });
     }
     await fsPromises.rm(preRoot, { recursive: true, force: true });
     if (keptFolder) await dropEmptyKeptFolder(realStackRoot, keptFolder);

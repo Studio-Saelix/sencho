@@ -924,15 +924,57 @@ export class StackUpdateRecoveryService {
     });
   }
 
-  /** Nobody waits for an answer when a leftover restore is undone, for example after Sencho was stopped in it, so an alert names the kept files. */
-  private async reportKeptBySweep(row: StackUpdateRecoveryGenerationRow, kept: readonly string[], isUndone: boolean): Promise<void> {
+  /** Nobody waits for an answer when a leftover restore is undone, for example after Sencho was stopped in it, so an alert says so. Answers whether it was saved. */
+  private async reportLeftoverUndo(row: StackUpdateRecoveryGenerationRow, kept: readonly string[], isUndone: boolean): Promise<boolean> {
     const { NotificationService } = await import('./NotificationService');
-    await NotificationService.getInstance().dispatchAlert(
+    const { persisted } = await NotificationService.getInstance().dispatchAlert(
       'warning',
       'deploy_failure',
-      `${isUndone ? 'Sencho undid' : 'Sencho could not undo all of'} a rollback of ${row.stack_name} that had not finished. ${keptFilesNote(kept, true, !isUndone)}`,
+      `${isUndone ? 'Sencho undid' : 'Sencho could not undo all of'} a rollback of ${row.stack_name} that had not finished. `
+        + (keptFilesNote(kept, true, !isUndone) || 'The files of the stack are back in their normal place, and nothing more has to be done for them.'),
       { stackName: row.stack_name, nodeId: row.node_id },
     );
+    return persisted;
+  }
+
+  /**
+   * Finish a restore that was left open, if there is one, and answer whether it
+   * did. Each path that can finish one comes here: a message about an undo that
+   * is not done tells the user to wait for the alert that it is.
+   */
+  private async finishLeftoverRestore(
+    row: StackUpdateRecoveryGenerationRow,
+    contentPath: string,
+    onKept?: (file: string) => void,
+  ): Promise<boolean> {
+    // A start that cannot undo everything ends Sencho, so an alert can also be from
+    // another process. A name that is free again can be given to another file.
+    const named = [
+      ...this.toldUnfinishedUndos.get(row.id) ?? [],
+      ...await RollbackGenerationStore.toldKeptFiles(row.node_id, row.stack_name, contentPath),
+    ];
+    const told = new Set(named.length > 0 ? await FileSystemService.getInstance(row.node_id).stillKeptFiles(row.stack_name, named) : []);
+    const kept = new Set(told);
+    let isUndone = false;
+    try {
+      return await RollbackGenerationStore.reconcileInterruptedRestore(row.node_id, row.stack_name, contentPath, {
+        onKept: (file) => { kept.add(file); onKept?.(file); },
+        onUndone: async () => {
+          // On a full disk it can fail. The undo then stays open, and the next try says it.
+          if (!await this.reportLeftoverUndo(row, [...kept], true)) throw new Error('The undo is done, but the alert that says so could not be saved');
+          isUndone = true;
+          this.toldUnfinishedUndos.delete(row.id);
+        },
+      });
+    } finally {
+      // It is tried again at every sweep, so this is told only with a file that no alert has named.
+      if (!isUndone && kept.size > told.size) {
+        await this.reportLeftoverUndo(row, [...kept], false);
+        // In memory too, as a full disk can be what stops the undo.
+        this.toldUnfinishedUndos.set(row.id, kept);
+        await RollbackGenerationStore.recordToldKeptFiles(row.node_id, row.stack_name, contentPath, [...kept]);
+      }
+    }
   }
 
   private async sweepInterruptedRestores(db: DatabaseService): Promise<void> {
@@ -943,20 +985,8 @@ export class StackUpdateRecoveryService {
         // A restore this process is still driving (compose up, the probe) owns
         // its intent; reverting under it would split the files from the Git side.
         if (RollbackGenerationStore.isRestoreInFlight(row.node_id, row.stack_name, row.content_path)) continue;
-        // A start that cannot undo everything ends Sencho, so an alert can also be from another process.
-        const told = new Set([
-          ...this.toldUnfinishedUndos.get(row.id) ?? [],
-          ...await RollbackGenerationStore.toldKeptFiles(row.node_id, row.stack_name, row.content_path),
-        ]);
-        const kept: string[] = [];
-        let isUndone = false;
         try {
-          const reverted = await RollbackGenerationStore.reconcileInterruptedRestore(
-            row.node_id,
-            row.stack_name,
-            row.content_path,
-            { onKept: (file) => { kept.push(file); } },
-          );
+          const reverted = await this.finishLeftoverRestore(row, row.content_path);
           // A candidate is not the current point yet, and only a candidate can
           // become it, so it stays one for the leftovers to settle.
           if (reverted && row.status !== 'candidate') db.updateStackUpdateRecoveryGeneration(row.id, { status: 'recovery_required' });
@@ -966,8 +996,6 @@ export class StackUpdateRecoveryService {
             row.content_path,
           )) {
             failures.push(row.id);
-          } else {
-            isUndone = true;
           }
         } catch (e) {
           console.warn(
@@ -977,16 +1005,6 @@ export class StackUpdateRecoveryService {
           );
           if (row.status !== 'candidate') this.markGenerationRecoveryRequiredBestEffort(db, row.id);
           failures.push(row.id);
-        }
-        // An undo that cannot finish is tried again at every sweep. It is told when it
-        // has kept a file that no alert has named, and once more when it is done.
-        const all = new Set([...told, ...kept]);
-        if (all.size > told.size || (isUndone && all.size > 0)) await this.reportKeptBySweep(row, [...all], isUndone);
-        if (isUndone) this.toldUnfinishedUndos.delete(row.id);
-        else if (all.size > told.size) {
-          // In memory too, as a full disk can be what stops the undo.
-          this.toldUnfinishedUndos.set(row.id, all);
-          await RollbackGenerationStore.recordToldKeptFiles(row.node_id, row.stack_name, row.content_path, [...all]);
         }
       }
     }
@@ -2242,12 +2260,7 @@ export class StackUpdateRecoveryService {
     // restore can overwrite pre-restore/ with an already-restored tree.
     if (row.content_path) {
       try {
-        const reverted = await RollbackGenerationStore.reconcileInterruptedRestore(
-          row.node_id,
-          row.stack_name,
-          row.content_path,
-          { onKept },
-        );
+        const reverted = await this.finishLeftoverRestore(row, row.content_path, onKept);
         if (reverted && !isUndoOnly) db.updateStackUpdateRecoveryGeneration(generationId, { status: 'recovery_required' });
       } catch (e) {
         console.warn(

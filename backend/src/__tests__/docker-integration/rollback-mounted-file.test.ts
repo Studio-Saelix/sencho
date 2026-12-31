@@ -424,6 +424,38 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     await followTheMessage(stack, await expectWritesToKept(stack, alert));
   });
 
+  it.each([['w', 'the next try'], ['x', 'the next start of Sencho'], ['y', 'the Rollback button']])(
+    'says that the undo is done when the disk was full in the rollback and in its undo (%s), and %s finishes it', async (name, finish) => {
+      const stack = await deployedTwice(name);
+      const before = inode(inStack(stack, 'state.db'));
+      const { FileSystemService } = await import('../../services/FileSystemService');
+      const write = FileSystemService.prototype.writeStackFile;
+      const full = vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockImplementation(async function (this: InstanceType<typeof FileSystemService>, ...args) {
+        if (args[1] === 'compose.yaml') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+        return write.apply(this, args);
+      });
+      const failed = await call('post', `/${stack}/rollback`);
+      full.mockRestore();
+      expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+      expect(failed.body.error).toContain('Wait for the alert that says Sencho undid it');
+      expect(keptCopies(stack)).toHaveLength(1);
+
+      const { StackUpdateRecoveryService } = await import('../../services/StackUpdateRecoveryService');
+      if (finish === 'the next start of Sencho') StackUpdateRecoveryService.resetForTests();
+      if (finish === 'the Rollback button') expect((await call('post', `/${stack}/rollback`)).status).toBe(200);
+      else await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup();
+
+      await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
+      if (finish !== 'the Rollback button') {
+        expect(inode(inStack(stack, 'state.db'))).toBe(before);
+        expect(keptCopies(stack)).toEqual([]);
+      }
+      await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup();
+      await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
+      expectNothingLost(stack);
+    },
+  );
+
   it('finishes the undo when the user followed the steps before it was done, and keeps both files', async () => {
     const stack = await deployedTwice('v', WRITER, { volumes: ['./state.db:/state.db', './z.db:/z.db'] }, ['z.db']);
     const [file, other] = [inStack(stack, 'state.db'), inStack(stack, 'z.db')];
@@ -454,7 +486,8 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     const alert = await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
     const second = first.replace('-undone/', '-undone-2/');
     expect(keptCopies(stack).filter((kept) => kept.endsWith('/state.db'))).toEqual([second, first].sort());
-    expect(alert).toContain(`"${first}", "${second}"`);
+    expect(alert).toContain(`"${first}"`);
+    expect(alert.split(`"${second}"`)[0]).not.toContain(first);
     expect(alert).toContain('the name with the highest number after "-undone" is the latest version');
     expect(fs.existsSync(file)).toBe(false);
     expect(linesOf(other)).toEqual(['seed', 'newer']);

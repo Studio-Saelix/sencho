@@ -1,6 +1,6 @@
 /** What a rollback says about the files it kept, and that another node's answer is repeated whole. */
 import { describe, expect, it } from 'vitest';
-import { keptFilesNote, keptFilesNoteIn } from '../helpers/keptFilesNote';
+import { keptFilesNote, keptFilesNoteIn, keptFilesNoteWithin } from '../helpers/keptFilesNote';
 import { rollbackErrorNote, rollbackNoteIn } from '../helpers/rollbackNote';
 
 const REPLACED = 'rollback-kept/20260114T093012Z/data/app.db';
@@ -39,6 +39,23 @@ describe('the note about kept files', () => {
     expect(keptFilesNote([UNDONE, again])).toContain(LATEST);
     expect(keptFilesNote([again])).not.toContain('content that the rollback replaced');
     expect(keptFilesNote([UNDONE])).not.toContain(LATEST);
+  });
+
+  it('names the latest version of each file when there are too many to name', () => {
+    const versions = (rel: string) => [1, 2, 3].map((nth) => `rollback-kept/20260114T093012Z-undone${nth === 1 ? '' : `-${nth}`}/${rel}`);
+    const beside = Array.from({ length: 10 }, (_, i) => `${BESIDE}${i === 0 ? '' : `-${i + 1}`}`);
+    const files = [...versions('data/app.db'), ...versions('data/other-undone-2'), ...beside];
+    const note = keptFilesNote(files);
+
+    for (const latest of [files[2], files[5], `${BESIDE}-10`]) {
+      expect(note).toContain(`"${latest}"`);
+      expect(keptFilesNoteWithin(note, note.length - 1)).toContain(`"${latest}"`);
+    }
+    expect(note).toContain('and 11 more');
+  });
+
+  it('does not take the number in the name of a file for the number of a version', () => {
+    expect(keptFilesNote(['rollback-kept/20260114T093012Z-undone/x.before-rollback-1-undone-2'])).not.toContain('highest number');
   });
 
   it('says to wait before the steps while the undo is not done', () => {

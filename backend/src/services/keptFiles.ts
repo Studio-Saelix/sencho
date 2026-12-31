@@ -238,6 +238,21 @@ function undoneFileAt(folder: string, rel: string, place: string, nth: number): 
   return keptFileAt(`${folder}-undone${nth === 1 ? '' : `-${nth}`}`, rel, place);
 }
 
+/** The numbers that `undoneFileAt` has files under, the lowest first. The user can have deleted some. */
+async function undoneNumbers(root: string, folder: string, rel: string, place: string): Promise<number[]> {
+  const numbers = new Set<number>();
+  for (const candidate of [`${folder}-undone`, `${place}.before-rollback-${path.basename(folder)}-undone`]) {
+    const first = path.basename(candidate);
+    // Where the names cannot be listed, a taken one still shows when it is used.
+    for (const name of await fsPromises.readdir(path.dirname(inside(root, candidate))).catch(() => [])) {
+      if (!name.startsWith(first)) continue;
+      const nth = name === first ? 1 : Number(/^-(\d{1,9})$/.exec(name.slice(first.length))?.[1]);
+      if (nth > 0 && await keptPathOf(root, undoneFileAt(folder, rel, place, nth))) numbers.add(nth);
+    }
+  }
+  return [...numbers].sort((a, b) => a - b);
+}
+
 /**
  * Before an undo replaces or removes a file that the restore wrote: keep it when
  * it no longer holds what the restore wrote, or when a container may still be
@@ -257,7 +272,15 @@ export async function setAsideWritten(
   if (!there?.isFile()) return null;
   if (!mayBeInUse && restoredSha256 !== null && await holds(inside(root, place), restoredSha256)) return null;
   const kept = await folder();
-  for (let nth = 1; ; nth += 1) {
+  const numbers = await undoneNumbers(root, kept, rel, place);
+  for (const nth of numbers) {
+    const earlier = await keptPathOf(root, undoneFileAt(kept, rel, place, nth));
+    const held = earlier && await statOf(inside(root, earlier));
+    // A try that was cut short has done this step already.
+    if (held && isSameFile(there, held)) return earlier;
+  }
+  // Not a lower number that is free, as the highest one is said to be the latest version.
+  for (let nth = Math.max(0, ...numbers) + 1; ; nth += 1) {
     try {
       return await keepFile(root, undoneFileAt(kept, rel, place, nth));
     } catch (e) {
@@ -269,11 +292,11 @@ export async function setAsideWritten(
 /** Where earlier tries of the same undo have set `rel` aside, the first one first. */
 export async function setAsideBefore(root: string, folder: string, rel: string, place: string): Promise<string[]> {
   const found: string[] = [];
-  for (let nth = 1; ; nth += 1) {
+  for (const nth of await undoneNumbers(root, folder, rel, place)) {
     const kept = await keptPathOf(root, undoneFileAt(folder, rel, place, nth));
-    if (!kept) return found;
-    found.push(kept);
+    if (kept) found.push(kept);
   }
+  return found;
 }
 
 /** Whether the file has this checksum, read in pieces as a mounted file can be large. False when it cannot be read. */

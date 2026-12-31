@@ -42,9 +42,20 @@ function isUndoneFile(file: string): boolean {
   return /^rollback-kept\/[^/]+-undone(?:-\d+)?\//.test(file) || /\.before-rollback-[^/]+-undone(?:-\d+)?$/.test(file);
 }
 
-/** Whether a kept file is one more version of a file that an earlier try of the undo had kept. */
-function isLaterVersion(file: string): boolean {
-  return isUndoneFile(file) && /^rollback-kept\/[^/]+-undone-\d+\/|-undone-\d+$/.test(file);
+/** The name of a kept file without the number that a later try of the undo gave it, and that number. */
+function versionOf(file: string): { name: string; nth: number } {
+  const inFolder = /^(rollback-kept\/[^/]+-undone)-(\d+)(\/.*)$/s.exec(file);
+  if (inFolder) return { name: inFolder[1] + inFolder[3], nth: Number(inFolder[2]) };
+  const beside = file.startsWith('rollback-kept/') ? null : /\.before-rollback-[^/]+-undone-(\d+)$/.exec(file);
+  return beside ? { name: file.slice(0, -beside[1].length - 1), nth: Number(beside[1]) } : { name: file, nth: 1 };
+}
+
+/** The latest version of each file first, so that a note that cannot name them all leaves out older ones. */
+function latestFirst(files: readonly string[]): string[] {
+  const latest = new Map<string, number>();
+  for (const { name, nth } of files.map(versionOf)) latest.set(name, Math.max(nth, latest.get(name) ?? 0));
+  const isLatest = (file: string) => latest.get(versionOf(file).name) === versionOf(file).nth;
+  return [...files.filter(isLatest), ...files.filter((file) => !isLatest(file))];
 }
 
 /** One sentence of the note. `names` are quoted, and `total` can be higher than their number. */
@@ -71,8 +82,8 @@ export function keptFilesNote(files: readonly string[] | undefined, hasFailed = 
   const replaced = files.filter((file) => !isUndoneFile(file));
   return [
     filesNote(REPLACED_LEAD, replaced),
-    filesNote(replaced.length > 0 ? ALSO_UNDONE_LEAD : UNDONE_LEAD, undone),
-    undone.some(isLaterVersion) ? KEPT_TWICE : '',
+    filesNote(replaced.length > 0 ? ALSO_UNDONE_LEAD : UNDONE_LEAD, latestFirst(undone)),
+    undone.some((file) => versionOf(file).nth > 1) ? KEPT_TWICE : '',
     isUndoPending ? NOT_DONE_YET : '',
     hasFailed || undone.length > 0 ? MAY_BE_IN_USE : '',
   ].filter(Boolean).join(' ');
