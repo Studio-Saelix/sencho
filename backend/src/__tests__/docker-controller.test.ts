@@ -3512,6 +3512,21 @@ describe('DockerController - getLegacyOrphanContainersByStack', () => {
     fallbackSpy.mockRestore();
   });
 
+  it('looks for legacy orphans when the project has only what a rollback kept', async () => {
+    const dc = DockerController.getInstance(1);
+    const kept = { ID: 'kept-1', Name: 'shop-web-1-replaced-abcdef012345', State: 'exited' };
+    const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([kept]);
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([ownLegacy('legacy-c1')]);
+
+    await expect(dc.getLegacyOrphanContainersByStack('my-stack')).resolves.toEqual([{ Id: 'legacy-c1' }]);
+    await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({ status: 'orphans', ids: ['legacy-c1'] });
+    // Started again, it is a container like any other.
+    fetchSpy.mockResolvedValue([{ ...kept, State: 'running' }]);
+    await expect(dc.getLegacyOrphanContainersByStack('my-stack')).resolves.toEqual([]);
+    fetchSpy.mockRestore();
+    fallbackSpy.mockRestore();
+  });
+
   it('returns legacy orphan IDs when compose ps is empty', async () => {
     const dc = DockerController.getInstance(1);
     const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
@@ -5678,6 +5693,50 @@ describe('DockerController - teardown project claim', () => {
       safe: false,
       reason: 'the Compose project has containers in another stack folder (original)',
       remedy: leftoverRemedy('shop', 'original'),
+    });
+  });
+
+  describe('with containers of another project in the stack folder', () => {
+    const bound = (id: string, name: string, state: string) => ({
+      Id: id.padEnd(64, '0'),
+      State: state,
+      Names: [`/${name}`],
+      Labels: {
+        'com.docker.compose.project': 'shop-next',
+        'com.docker.compose.project.working_dir': '/test/compose/shop',
+        'com.docker.compose.project.config_files': '/test/compose/shop/compose.yaml',
+      },
+    });
+    const claimWith = async (containers: unknown[], options?: { forDelete?: boolean; requireVolumeAttribution?: boolean }) => {
+      allStacksRef.current = ['shop'];
+      CacheService.getInstance().flush();
+      vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+        if (String(filePath).includes('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+      mockDocker.listContainers.mockResolvedValue(containers);
+      return DockerController.getInstance(1).teardownProjectClaim('shop', 'shop', options);
+    };
+    const kept = bound('abc', 'shop-next-web-1-replaced-abcdef012345', 'exited');
+
+    it('lets a stop, a restart and a plain take down go past those a rollback kept', async () => {
+      expect(await claimWith([kept])).toEqual({ safe: true });
+    });
+
+    it.each([{ forDelete: true }, { requireVolumeAttribution: true }])('refuses with their ids for %o', async (options) => {
+      expect(await claimWith([kept], options)).toEqual({
+        safe: false,
+        reason: 'a rollback kept stopped containers of the version it replaced',
+        remedy: 'remove them on the host if nobody needs them',
+        containerIds: ['abc000000000'],
+      });
+    });
+
+    it.each([
+      ['one of them was started again', { ...kept, State: 'running' }],
+      ['another container is there too', bound('def', 'shop-next-web-1', 'exited')],
+    ])('still refuses all of it when %s', async (_what, container) => {
+      expect(await claimWith([kept, container])).toMatchObject({ safe: false, reason: expect.stringContaining('would orphan') });
     });
   });
 

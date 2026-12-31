@@ -53,6 +53,7 @@ import { mapWithConcurrency } from '../utils/mapWithConcurrency';
 import { enabledProxyApiFlags } from '../helpers/socketProxyIdentity';
 import { isValidDockerNetworkName } from './network/dockerNetworkName';
 import { RECOVERY_HELPER_IMAGE_LABEL } from '../helpers/recoveryHelperImage';
+import { isSetAside } from '../helpers/setAsideContainer';
 
 export type {
   PruneItemOutcome,
@@ -234,6 +235,23 @@ interface OwnershipIndex {
   resolvedBase: string;
   unknownStacks: string[];
   ambiguousProjects: Set<string>;
+}
+
+/** One deployed Compose container, as `listProjectMembers` reports it. */
+export interface ProjectMember {
+  id: string;
+  name: string;
+  /** Its name is not the one Compose makes from the project, so it comes from `container_name`. */
+  fixedName: boolean;
+  /** Not created, exited or dead. */
+  live: boolean;
+  /** Normalized Compose project; can come from a decrypted value. */
+  project: string;
+  service: string;
+  /** Compose's number of the replica. */
+  number: string;
+  /** Proven to have been started by the asked stack. */
+  own: boolean;
 }
 
 /** The fields of the typed `docker df` sections that the Resources figures read. */interface DfVolumeEntry {
@@ -1766,12 +1784,21 @@ class DockerController {
     + 'or remove them on the host with `docker rm -f <container id>` (named volumes are kept; data inside the containers and in anonymous volumes is lost)';
 
   /**
+   * The same for a rollback. Its project can be the stack's previous one, and a
+   * take down acts on the project of the current files only.
+   */
+  private static readonly REMOVE_ON_HOST = 'remove them on the host with `docker rm -f <container id>` '
+    + '(named volumes are kept; data inside the containers and in anonymous volumes is lost)';
+
+  /**
    * What to do about a container whose folder is not on disk. The labels of a
    * moved stack and of another project outside Sencho's view are the same, so
    * the remedy asks whose it is first.
    */
-  private static readonly REMOVED_FOLDER_REMEDY = 'check that it does not belong to another project, whose folder Sencho may not see. '
-    + `If it does, give this stack a different Compose project name. If it is this stack's own, ${DockerController.TAKE_DOWN_ONCE}`;
+  private static removedFolderRemedy(wayOut: string): string {
+    return 'check that it does not belong to another project, whose folder Sencho may not see. '
+      + `If it does, give this stack a different Compose project name. If it is this stack's own, ${wayOut}`;
+  }
 
   /**
    * Why a container's decrypt folder was not accepted as this stack's
@@ -1783,6 +1810,7 @@ class DockerController {
     labels: Record<string, string>,
     stackName: string,
     container: 'a container' | 'a running container' | 'a stopped container',
+    clearOwn: string,
   ): { reason: string; remedy: string; decryptFolder: 'unrecorded' | 'unverified' } | null {
     const workingDir = labels['com.docker.compose.project.working_dir'] ?? '';
     const claim = claimStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
@@ -1790,7 +1818,7 @@ class DockerController {
     // included, so only removing it helps there.
     const wayOut = container === 'a container'
       ? 'remove it'
-      : DockerController.TAKE_DOWN_ONCE;
+      : clearOwn;
     const operationId = decryptOverlayOperationId(workingDir, this.nodeId, stackName);
     if (claim === 'unrecorded') {
       return {
@@ -1820,6 +1848,7 @@ class DockerController {
     stackName: string,
     project: string,
     absDirToStack: Map<string, string>,
+    clearOwn = DockerController.TAKE_DOWN_ONCE,
   ): Promise<ForeignContainer | null> {
     const labels = container.Labels ?? {};
     const folder = await this.foreignWorkingDir(labels, stackName, absDirToStack);
@@ -1828,7 +1857,7 @@ class DockerController {
     const state = stopped ? 'stopped' : 'running';
     const subject = `the Compose project has a ${state} container (${DockerController.containerDisplayName(container)})`;
     let refusal: ForeignContainerRefusal | null = this.decryptFolderRefusal(
-      labels, stackName, folder.onDisk ? 'a container' : `a ${state} container`,
+      labels, stackName, folder.onDisk ? 'a container' : `a ${state} container`, clearOwn,
     );
     if (!refusal && folder.onDisk) {
       refusal = {
@@ -1838,7 +1867,7 @@ class DockerController {
     }
     refusal ??= {
       reason: `${subject} ${DockerController.unplacedFolderReason(folder)}`,
-      remedy: DockerController.REMOVED_FOLDER_REMEDY,
+      remedy: DockerController.removedFolderRemedy(clearOwn),
     };
     return { container, refusal, onDisk: folder.onDisk, stopped, confirmable: stopped && !folder.onDisk };
   }
@@ -2125,6 +2154,10 @@ class DockerController {
    * live files may render another project than the one they run under, so the
    * delete counts that stack's own overlays as it counts the stack folder.
    *
+   * The containers a rollback set aside run under another project and stay where
+   * they are, so they refuse only what would lose track of them (`forDelete`) or
+   * of a volume they share (`requireVolumeAttribution`).
+   *
    * Any action is refused for a container it cannot tie to this stack, running
    * or stopped. `confirmed` holds the full ids an operator confirmed for a take
    * down that keeps volumes: a stopped container in it is accepted and returned
@@ -2176,16 +2209,29 @@ class DockerController {
     // container, and a later delete of a copy that claims its project would
     // stop it and remove its volume. Refuse while it is still bound here.
     const ownStackDir = path.join(baseDirForProject, stackName);
+    const setAside: string[] = [];
     for (const container of allContainers) {
       const labels = container.Labels ?? {};
       const boundProject = labels['com.docker.compose.project'];
       if (!boundProject || normalizeComposeProjectName(boundProject) === project) continue;
       if (DockerController.containerHasStackDirEvidence(labels, ownStackDir)) {
+        if (isSetAside({ name: DockerController.containerDisplayName(container), live: !DockerController.isStoppedContainer(container) })) {
+          setAside.push(String(container.Id ?? '').slice(0, 12));
+          continue;
+        }
         return {
           safe: false,
           reason: `the stack folder still holds a container of Compose project "${boundProject}", which this delete would orphan`,
         };
       }
+    }
+    if (setAside.length > 0 && (options.forDelete || options.requireVolumeAttribution)) {
+      return {
+        safe: false,
+        reason: 'a rollback kept stopped containers of the version it replaced',
+        remedy: 'remove them on the host if nobody needs them',
+        containerIds: setAside,
+      };
     }
     if (options.forDelete) {
       const leftBehind = allContainers.flatMap((container) => {
@@ -2334,11 +2380,13 @@ class DockerController {
    * container. A project claimed by another stack, or a container carrying the
    * project but started from another folder, refuses before Compose runs.
    * Unlike a teardown, a container this folder holds under a different project
-   * is not a reason to refuse: an `up` does not stop it.
+   * is not a reason to refuse: an `up` does not stop it. `rollback` gives the
+   * remedy that also reaches the project of the stack's previous version.
    */
   public async upProjectClaim(
     stackName: string,
     project: string,
+    { rollback = false }: { rollback?: boolean } = {},
   ): Promise<{
     safe: boolean;
     reason?: string;
@@ -2396,7 +2444,10 @@ class DockerController {
           remedy: DockerController.leftoverContainersRemedy(normalizedProject, paths.stack),
         };
       }
-      const foreign = await this.foreignContainer(container, stackName, normalizedProject, absDirToStack);
+      const foreign = await this.foreignContainer(
+        container, stackName, normalizedProject, absDirToStack,
+        rollback ? DockerController.REMOVE_ON_HOST : DockerController.TAKE_DOWN_ONCE,
+      );
       if (foreign) unplaced.push(foreign);
     }
     if (unplaced.length > 0) return { safe: false, ...DockerController.foreignContainersRefusal(unplaced) };
@@ -5088,7 +5139,7 @@ class DockerController {
       // Fail closed: do not run smartFallback (see method JSDoc).
       return [];
     }
-    if (composeContainers.length > 0) return [];
+    if (DockerController.hasDeployedContainer(composeContainers)) return [];
     // Empty successful ps: only then may smartFallback report leftovers (name + stack-dir evidence).
     try {
       return toIds(await this.ownLegacyOrphans(stackName, stackDir));
@@ -5142,7 +5193,7 @@ class DockerController {
     try {
       const composeContainers = await this.fetchComposePsContainers(stackName, stackDir);
       // Compose already manages this stack: no legacy orphan cleanup (same as deploy).
-      if (composeContainers.length > 0) return { status: 'none' };
+      if (DockerController.hasDeployedContainer(composeContainers)) return { status: 'none' };
       // Empty successful ps: only then may smartFallback report leftovers (name + stack-dir evidence).
       return await fallbackOrphans();
     } catch (error) {
@@ -5353,6 +5404,48 @@ class DockerController {
         ...(match === 'other' ? {} : { decrypt: match }),
       }];
     });
+  }
+
+  /**
+   * The deployed containers of every Compose project on this node (one-off
+   * runs left out), each with whether it is proven to be this stack's own, by
+   * the rule every claim check uses (see `foreignWorkingDir`). A project name can
+   * come from a decrypted value, so callers must not show, log or store it.
+   */
+  public async listProjectMembers(stackName: string): Promise<ProjectMember[]> {
+    if (!isValidStackName(stackName)) {
+      throw new Error('Invalid stack path');
+    }
+    const [all, absDirToStack] = await Promise.all([
+      this.docker.listContainers({ all: true, filters: { label: ['com.docker.compose.project'] } }),
+      this.teardownDirMap(),
+    ]);
+    const deployed = all.filter((c) => !DockerController.isComposeOneOff(c.Labels ?? {}));
+    return Promise.all(deployed.map(async (c) => {
+      const labels = c.Labels ?? {};
+      const name = c.Names?.[0]?.replace(/^\//, '') ?? '';
+      const parts = ['project', 'service', 'container-number'].map((key) => labels[`com.docker.compose.${key}`] ?? '');
+      return {
+        id: c.Id,
+        name,
+        // Compose joins the parts with `_` in its compatibility mode.
+        fixedName: name !== parts.join('-') && name !== parts.join('_'),
+        live: !PRUNEABLE_CONTAINER_STATES.has((c.State ?? '').toLowerCase()),
+        project: normalizeComposeProjectName(labels['com.docker.compose.project'] ?? ''),
+        service: labels['com.docker.compose.service'] ?? '',
+        number: labels['com.docker.compose.container-number'] ?? '',
+        own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null,
+      };
+    }));
+  }
+
+  /** Docker then leaves a stopped container stopped when it or the host restarts. */
+  public async disableContainerRestart(containerId: string): Promise<void> {
+    await this.docker.getContainer(containerId).update({ RestartPolicy: { Name: 'no' } });
+  }
+
+  public async renameContainer(containerId: string, name: string): Promise<void> {
+    await this.docker.getContainer(containerId).rename({ name });
   }
 
   /** UI listing path: smartFallback, or empty list if it throws. */
@@ -5659,6 +5752,13 @@ class DockerController {
     return PRUNEABLE_CONTAINER_STATES.has(String(container.State ?? '').trim().toLowerCase());
   }
 
+  /** Whether Compose lists a container of the project that is not one a rollback set aside. */
+  private static hasDeployedContainer(containers: readonly ComposePsContainer[]): boolean {
+    return containers.some((container) => (
+      !isSetAside({ name: container.Name ?? '', live: !DockerController.isStoppedContainer(container) })
+    ));
+  }
+
   /** A container's name without Docker's leading slash, or its id when it has none. */
   private static containerDisplayName(container: { Id?: string; Names?: string[] }): string {
     const name = (container.Names ?? [])
@@ -5696,6 +5796,12 @@ class DockerController {
     return firstFile ? underStack(firstFile) : false;
   }
 
+  /** Every stack folder of this node, one that cannot be read included, by its path. */
+  private async teardownDirMap(): Promise<Map<string, string>> {
+    const roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
+    return DockerController.buildAbsDirMap([...roster.stacks, ...roster.unreadable], this.composeBaseDir());
+  }
+
   /**
    * The `smartFallback` matches this stack can show are its own, by the rule its
    * project's containers are judged by. The others stay, and Compose reports the
@@ -5704,8 +5810,7 @@ class DockerController {
   private async ownLegacyOrphans(stackName: string, stackDir: string): Promise<Array<{ Id?: string }>> {
     const found = await this.smartFallback(stackName, stackDir);
     if (found.length === 0) return [];
-    const roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
-    const absDirToStack = DockerController.buildAbsDirMap([...roster.stacks, ...roster.unreadable], this.composeBaseDir());
+    const absDirToStack = await this.teardownDirMap();
     const own: Array<{ Id?: string }> = [];
     for (const container of found) {
       const foreign = await this.foreignWorkingDir(container.Labels ?? {}, stackName, absDirToStack);
@@ -6013,7 +6118,8 @@ class DockerController {
         await container.remove({ force: true });
         results.push({ id, success: true });
       } catch (error: any) {
-        console.error('Failed to remove container %s:', sanitizeForLog(id), sanitizeForLog(error.message));
+        // Docker's own text can name the container, and so a project name from a decrypted value.
+        console.error('Failed to remove container %s (status %s)', sanitizeForLog(id), sanitizeForLog(String(error.statusCode ?? 'unknown')));
         results.push({
           id,
           success: false,
@@ -6061,6 +6167,21 @@ class DockerController {
     const container = this.docker.getContainer(containerId);
     const stats = await container.stats({ stream: false });
     return typeof stats === 'string' ? stats : JSON.stringify(stats);
+  }
+
+  /** How a container runs now, or null when it is gone. `endedWell` is for one that exited without an error. */
+  public async getContainerRun(containerId: string): Promise<{ restarts: number; running: boolean; endedWell: boolean } | null> {
+    try {
+      const { RestartCount, State } = await this.docker.getContainer(containerId).inspect();
+      return {
+        restarts: RestartCount ?? 0,
+        running: State.Running && !State.Restarting,
+        endedWell: State.Status === 'exited' && State.ExitCode === 0,
+      };
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 404) return null;
+      throw error;
+    }
   }
 
   /** Return the cumulative restart count for a container via inspect(). */

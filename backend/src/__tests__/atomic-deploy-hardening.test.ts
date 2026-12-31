@@ -235,7 +235,7 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
     // The up runs the caller's step once its own guards pass, just before it
     // spawns Compose; this stand-in does the same.
     mockComposeUpWithRecoveryOverride.mockImplementation(async (...args: unknown[]) => {
-      await (args[5] as (() => Promise<void>) | undefined)?.();
+      await (args[5] as ((project: string | null) => Promise<void>) | undefined)?.('web');
       order.push('compose up');
       return undefined;
     });

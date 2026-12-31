@@ -242,6 +242,65 @@ describe('buildRollbackItems', () => {
     expect(item.detail).toMatch(pattern);
   });
 
+  it.each([
+    ['recorded nothing running', { noContainers: true, allStopped: true }, /recorded no running containers/],
+    ['holds a stopped stack and the stack runs', { allStopped: true, wouldStop: { outOfReach: [] }, stoppedServices: ['web'] }, /no service was running.*stop the stack first, then roll back/],
+    ['holds a stopped stack and Stop does not find what runs', { allStopped: true, wouldStop: { outOfReach: ['abcdef0123456789'] } }, /stop the containers on the host first, because Stop does not find them \(container ids: abcdef012345\), then roll back/],
+    ['lacks a service that was running', { servicesNotInFiles: 'refused' as const }, /do not define a service that was running/],
+    ['holds a version that still runs under an earlier project name', { earlierVersionRuns: true, otherVolumes: true }, /still runs under the name the project had before/],
+  ])('is not ready when the generation %s', (_what, recorded, pattern) => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', ...recorded },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('blocked');
+    expect(item.detail).toMatch(pattern);
+    expect(aggregateRollbackOverall(items)).toBe('not_ready');
+  });
+
+  it('is partial when the generation holds a stopped stack', () => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', allStopped: true },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item).toMatchObject({ state: 'warning', detail: expect.stringContaining('leaves the stack stopped') });
+    expect(aggregateRollbackOverall(items)).toBe('partial');
+  });
+
+  it.each([
+    ['', {}, /exact restore\. Not running when it was taken, so a rollback leaves stopped: job, web\.$/],
+    [' and leaves another one out', { servicesNotInFiles: 'left_out' as const }, /leaves that one out\. Not running .*: job, web\.$/],
+    [' and starts the rest under a changed name', { otherVolumes: true }, /its own volumes\. Not running .*: job, web\.$/],
+  ])('is partial, and names them, when a rollback leaves some services stopped%s', (_also, recorded, pattern) => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', stoppedServices: ['job', 'web'], ...recorded },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('warning');
+    expect(item.detail).toMatch(pattern);
+    expect(aggregateRollbackOverall(items)).toBe('partial');
+  });
+
+  it('is partial when a rollback leaves out a removed service', () => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', servicesNotInFiles: 'left_out' },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('warning');
+    expect(item.detail).toContain('brings back the other services');
+    expect(aggregateRollbackOverall(items)).toBe('partial');
+  });
+
+  it('is partial when a rollback starts the previous version under a changed project name', () => {
+    const items = buildRollbackItems(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', otherVolumes: true },
+    }), Date.now());
+    const item = items.find((entry) => entry.id === 'recovery_generation')!;
+    expect(item.state).toBe('warning');
+    expect(item.detail).toContain('has its own volumes');
+    expect(aggregateRollbackOverall(items)).toBe('partial');
+  });
+
   it.each(['omits_inputs', 'unreadable', 'not_recorded'] as const)('makes no exact-restore claim for %s coverage', (restoreCoverage) => {
     const item = itemById(baseInputs({
       recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage },

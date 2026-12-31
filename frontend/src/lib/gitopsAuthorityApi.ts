@@ -206,6 +206,8 @@ export type RolloutRollbackTargetResult = {
   nodeId: number;
   status: 'restored' | 'failed';
   error?: string;
+  /** What the previous version had and lacks now, on a restore that did not bring back all of it. */
+  notRestored?: string;
   /** Services left stopped because they were not running when the node captured them. */
   stoppedServices?: string[];
 };
@@ -333,12 +335,13 @@ export async function rollbackGitOpsRollout(
   const results: RolloutRollbackTargetResult[] = [];
   for (const entry of rawResults) {
     if (typeof entry !== 'object' || entry === null) continue;
-    const { nodeId, status, error, stoppedServices } = entry as Record<string, unknown>;
+    const { nodeId, status, error, stoppedServices, notRestored } = entry as Record<string, unknown>;
     if (typeof nodeId !== 'number' || (status !== 'restored' && status !== 'failed')) continue;
     results.push({
       nodeId,
       status,
       ...(typeof error === 'string' ? { error } : {}),
+      ...(typeof notRestored === 'string' && notRestored ? { notRestored } : {}),
       ...(Array.isArray(stoppedServices) ? { stoppedServices: stoppedServices.map(String) } : {}),
     });
   }

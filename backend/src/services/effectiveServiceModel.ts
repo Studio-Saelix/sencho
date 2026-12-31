@@ -170,6 +170,12 @@ export interface EffectiveModelSource {
   allProfiles?: boolean;
 }
 
+/** The services the stack's files declare, one behind a profile that is off included; empty when they do not render. */
+export async function readServiceNamesOfAllProfiles(nodeId: number, stackName: string): Promise<string[]> {
+  const { rendered } = await ComposeService.getInstance(nodeId).renderConfig(stackName, { allProfiles: true });
+  return rendered === null ? [] : parseEffectiveServices(JSON.parse(rendered)).map((service) => service.name);
+}
+
 /** The service model and the Sencho label resolution of one stack, both from the same render. */
 export interface EffectiveStackFacts {
   model: EffectiveServiceModelResult;

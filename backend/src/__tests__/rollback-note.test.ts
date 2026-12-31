@@ -2,9 +2,11 @@
 import { describe, expect, it } from 'vitest';
 import { describePolicyBlock } from '../helpers/policyGate';
 import {
-  UNCONFIRMED_ROLLBACK_NOTE, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
+  UNCONFIRMED_ROLLBACK_NOTE, completedRollbackNote, incompleteRollbackNote, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
 } from '../helpers/rollbackNote';
 import { decideEvidenceGate } from '../services/securityEvidence';
+import { VOLUMES_OF_EARLIER_NAME } from '../services/recoveryEarlierProject';
+import { NOTHING_TO_ROLL_BACK_TO, PROJECT_NOT_RECORDED, servicesNotInFilesRefusal, servicesNotRestored } from '../services/StackUpdateRecoveryService';
 import type { ScanPolicy } from '../services/DatabaseService';
 import type { PolicyViolation } from '../services/PolicyEnforcement';
 import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
@@ -31,6 +33,11 @@ describe('the note about a failed automatic rollback', () => {
     ['an image that could not be evaluated', describePolicyBlock(policy, [unscanned], 'rollback')],
     ['a held image that changed', 'The held image for service "web-1.a" is no longer the one this rollback point captured. Deploy the version you want again.'],
     ['a held image that could not be read', 'The held image for service "web" could not be checked.'],
+    ['a point that recorded nothing running', NOTHING_TO_ROLL_BACK_TO],
+    ['a point whose files lack a service', servicesNotInFilesRefusal(['web-1.a'])],
+    ['a point whose files lack services', servicesNotInFilesRefusal(['web', 'db_1'])],
+    ['a point whose files lack a service that is not named', servicesNotInFilesRefusal([])],
+    ['a point that does not record its project', PROJECT_NOT_RECORDED],
   ])('repeats the refusal for %s, and nothing added to it', (_name, message) => {
     expect(refused(message)).toBe(`${START}: ${message.replace(/\.$/, '')}. It did not restore the previous version.`);
     for (const text of [`${message}: ${RAW_ROLLBACK_ERROR}`, `${RAW_ROLLBACK_ERROR} ${message}`]) {
@@ -68,13 +75,45 @@ describe('the note about a failed automatic rollback', () => {
 
   it.each(Object.entries(QUOTED_ROLLBACK_CODES))('words %s itself, whatever the message holds', (code, reason) => {
     const error = Object.assign(new Error(RAW_ROLLBACK_ERROR), { code, failureClass: 'post_mutation' });
-    expect(rollbackErrorNote(error)).toBe(`${START}${reason ? `: ${reason}` : ''}. It may not have started the previous version.`);
+    // No version was started then, so nothing about it is in doubt.
+    const ending = ['NO_PREVIOUS_VERSION', 'PREVIOUS_VERSION_RUNS'].includes(code) ? 'It did not restore' : 'It may not have started';
+    expect(rollbackErrorNote(error)).toBe(`${START}${reason ? `: ${reason}` : ''}. ${ending} the previous version.`);
   });
 
   it.each(['EACCES', undefined, 'ROLLBACK_PROHIBITED', 'constructor'])('says only that it failed for the code %s with an unknown message', (code) => {
     expect(rollbackNote({ code, error: RAW_ROLLBACK_ERROR }, false)).toBe(`${START}. It may not have started the previous version.`);
     expect(rollbackNote({ code, error: 'x'.repeat(100_000) }, false)).toBe(`${START}. It may not have started the previous version.`);
     expect(rollbackErrorNote(RAW_ROLLBACK_ERROR)).not.toContain('S3cretPw');
+  });
+
+  describe('of a rollback that left services out', () => {
+    it.each([
+      [['web-1.a'], 'without the service "web-1.a", which ran before: its files do not define it.'],
+      [['web', 'db_1'], 'without the services "web", "db_1", which ran before: its files do not define them.'],
+      [[], 'without one or more services that ran before: its files do not define them.'],
+    ])('names %j and leaves the advice out', (services, ending) => {
+      const error = Object.assign(new Error(servicesNotRestored(services)), { code: 'SERVICES_NOT_RESTORED' });
+      const note = rollbackErrorNote(error);
+      expect(note).toBe(`The rollback is incomplete. The previous version is back ${ending}`);
+      expect(rollbackNoteIn(withRollbackNote('crash', note))).toBe(note);
+      expect(withoutRollbackNote(withRollbackNote('crash', note))).toBe('crash');
+    });
+
+    it('says that the volumes differ, alone and after the services', () => {
+      const volumes = 'The previous version runs under the changed project name, which has its own volumes.';
+      expect(incompleteRollbackNote(VOLUMES_OF_EARLIER_NAME)).toBe(`The rollback is incomplete. ${volumes}`);
+      expect(incompleteRollbackNote(`${servicesNotRestored(['web'])} ${VOLUMES_OF_EARLIER_NAME}`)).toBe(
+        'The rollback is incomplete. The previous version is back without the service "web", which ran before: '
+        + `its files do not define it. ${volumes}`,
+      );
+    });
+
+    it('repeats nothing it does not know', () => {
+      for (const text of [RAW_ROLLBACK_ERROR, `${RAW_ROLLBACK_ERROR} ${servicesNotRestored(['web'])}`, 'x'.repeat(100_000)]) {
+        expect(incompleteRollbackNote(text))
+          .toBe('The rollback is incomplete. The previous version is back without one or more services that ran before.');
+      }
+    });
   });
 
   it.each(['NODE_UNREACHABLE', 'RECOVERY_POINT_UNCONFIRMED'])('claims nothing when the restore may have worked (%s)', (code) => {
@@ -92,6 +131,17 @@ describe('the note about a failed automatic rollback', () => {
     }
     expect(withoutRollbackNote(text)).toBe(crash);
     expect(withoutRollbackNote(null)).toBeNull();
+  });
+
+  it('says of a rollback that worked what it left out and what it left stopped, on one line that comes off as a whole', () => {
+    const names = Array.from({ length: 22 }, (_, index) => `job-${index}`);
+    const note = completedRollbackNote({ notRestored: servicesNotRestored(['cache']), stoppedServices: names })!;
+    expect(note).toBe('The rollback is incomplete. The previous version is back without the service "cache", which ran before: its files do not define it. '
+      + `The automatic rollback left stopped what was not running when the recovery point was taken: ${names.slice(0, 20).join(', ')} and 2 more.`);
+    expect(withoutRollbackNote(withRollbackNote('crash', note))).toBe('crash');
+    const stopped = completedRollbackNote({ stoppedServices: ['web'] })!;
+    expect(withoutRollbackNote(withRollbackNote('crash', stopped))).toBe('crash');
+    expect(completedRollbackNote({ stoppedServices: [] })).toBeNull();
   });
 
   it('says that it is the earlier one under a newer failure, once, and not after that failure is gone', () => {

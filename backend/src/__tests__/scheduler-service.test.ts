@@ -599,12 +599,14 @@ describe('SchedulerService - executeRestart', () => {
     mockGetContainersByStack.mockResolvedValue([
       { Id: 'c1', Service: 'web' },
       { Id: 'c2', Service: 'db' },
+      // A rollback stopped and kept this one.
+      { Id: 'c3', Service: 'web', Names: ['/my-stack-web-1-replaced-0123456789ab'], State: 'exited' },
     ]);
 
     const svc = SchedulerService.getInstance();
     await svc.triggerTask(60, { userId: 1, username: 'admin', role: 'admin' } as const);
 
-    expect(mockRestartContainer).toHaveBeenCalledTimes(2);
+    expect(mockRestartContainer.mock.calls.map(([id]) => id)).toEqual(['c1', 'c2']);
   });
 
   it('skips the whole restart while a data restore owns the stack', async () => {
