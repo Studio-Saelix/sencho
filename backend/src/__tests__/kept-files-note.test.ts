@@ -33,11 +33,34 @@ describe('the note about kept files', () => {
     expect(keptFilesNote([REPLACED], true)).toContain(IN_USE);
   });
 
+  it.each([UNDONE.replace('-undone', '-undone-2'), `${BESIDE}-2`])('says which version is the latest when a file is there more than once: %s', (again) => {
+    const LATEST = 'the name with the highest number after "-undone" is the latest version';
+
+    expect(keptFilesNote([UNDONE, again])).toContain(LATEST);
+    expect(keptFilesNote([again])).not.toContain('content that the rollback replaced');
+    expect(keptFilesNote([UNDONE])).not.toContain(LATEST);
+  });
+
+  it('says to wait before the steps while the undo is not done', () => {
+    const note = keptFilesNote([UNDONE], true, true);
+
+    expect(note).toContain('Wait for the alert that says Sencho undid it before you follow the next steps.');
+    expect(note.indexOf('Wait for the alert')).toBeLessThan(note.indexOf('first stop the stack'));
+    expect(keptFilesNote([UNDONE], true)).not.toContain('Wait for the alert');
+  });
+
+  it('does not take a sentence that Compose printed directly before it for a part of it', () => {
+    const note = keptFilesNote([UNDONE], true);
+
+    expect(keptFilesNoteIn(`${keptFilesNote([REPLACED])} ${note}`)).toBe(note);
+  });
+
   it.each([
     ['a rollback that went through', keptFilesNote([REPLACED])],
     ['a failed one', keptFilesNote([REPLACED], true)],
     ['an undone one', keptFilesNote([REPLACED, UNDONE])],
     ['a name with quotes and a backslash', keptFilesNote(['rollback-kept/20260114T093012Z-undone/a "b" \\ c.db'])],
+    ['an undo of several tries that is not done', keptFilesNote([REPLACED, UNDONE, `${BESIDE}-2`], true, true)],
     ['more files than it names', keptFilesNote(Array.from({ length: 7 }, (_, i) => `${UNDONE}${i}`))],
   ])('is repeated whole from the answer of another node after %s, and nothing around it', (_what, note) => {
     expect(keptFilesNoteIn(`Rollback failed: password=1. ${note} secret=1`)).toBe(note);

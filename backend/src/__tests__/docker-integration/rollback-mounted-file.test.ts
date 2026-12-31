@@ -119,11 +119,11 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
   }
 
   /** Deployed twice, so there is a version to go back to; the app has the file open for its whole life. */
-  async function deployedTwice(name: string, command = WRITER, options: Parameters<typeof composeText>[2] = {}): Promise<string> {
+  async function deployedTwice(name: string, command = WRITER, options: Parameters<typeof composeText>[2] = {}, files: string[] = []): Promise<string> {
     const stack = `${RUN}${name}`;
     expect((await call('post', '', { stackName: stack })).status).toBe(200);
     fs.mkdirSync(inStack(stack, 'journal'));
-    fs.writeFileSync(inStack(stack, 'state.db'), 'seed\n');
+    for (const file of ['state.db', ...files]) fs.writeFileSync(inStack(stack, file), 'seed\n');
     await save(stack, composeText(command, '1', options));
     await deploy(stack);
     await save(stack, composeText(command, '2', options));
@@ -387,9 +387,8 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     expect(linesOf(inStack(stack, 'journal', 'all')).length).toBeGreaterThan(journal);
   });
 
-  it('loses nothing when Sencho stops after the files moved and starts again', async () => {
-    const stack = await deployedTwice('f');
-    const before = inode(inStack(stack, 'state.db'));
+  /** Leave the stack as a Sencho that is stopped once the restored version runs, and answer what its next start does. */
+  async function senchoStoppedInRollback(stack: string): Promise<() => Promise<void>> {
     const { recovery } = await services();
     const { resolveComposeProjectContextForGeneration } = await import('../../services/composeProjectContext');
     const { NodeRegistry } = await import('../../services/NodeRegistry');
@@ -399,19 +398,76 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     await pause(300);
     execFileSync('docker', ['compose', '-p', stack, 'up', '-d', '--force-recreate'], { cwd: inStack(stack), stdio: 'pipe' });
     await pause(400);
-    docker(['pause', container(stack)]);
-    const run = runOf(stack);
-
     // A new process does not know this restore as one of its own.
     const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
     vi.spyOn(RollbackGenerationStore, 'isRestoreInFlight').mockReturnValue(false);
-    await recovery.reconcileInterruptedRestoresAtStartup();
+    return async () => {
+      const { StackUpdateRecoveryService } = await import('../../services/StackUpdateRecoveryService');
+      StackUpdateRecoveryService.resetForTests();
+      await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup();
+    };
+  }
+
+  it('loses nothing when Sencho stops after the files moved and starts again', async () => {
+    const stack = await deployedTwice('f');
+    const before = inode(inStack(stack, 'state.db'));
+    const startSencho = await senchoStoppedInRollback(stack);
+    docker(['pause', container(stack)]);
+    const run = runOf(stack);
+
+    await startSencho();
 
     expect(runOf(stack)).toBe(run);
     docker(['unpause', container(stack)]);
     const alert = await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
     expect(inode(inStack(stack, 'state.db'))).toBe(before);
     await followTheMessage(stack, await expectWritesToKept(stack, alert));
+  });
+
+  it('finishes the undo when the user followed the steps before it was done, and keeps both files', async () => {
+    const stack = await deployedTwice('v', WRITER, { volumes: ['./state.db:/state.db', './z.db:/z.db'] }, ['z.db']);
+    const [file, other] = [inStack(stack, 'state.db'), inStack(stack, 'z.db')];
+    fs.appendFileSync(other, 'newer\n');
+    // The newer version deleted its file. It writes to the open one until the rollback replaces it.
+    const deleted = path.join(tmpDir, 'deleted.db');
+    fs.linkSync(file, deleted);
+    fs.rmSync(file);
+    const startSencho = await senchoStoppedInRollback(stack);
+    fs.renameSync(other, path.join(tmpDir, 'moved.db'));
+    fs.mkdirSync(path.join(other, 'in-the-way'), { recursive: true });
+
+    await expect(startSencho()).rejects.toThrow('Unresolved interrupted restore intent');
+    const [first] = keptCopies(stack).filter((kept) => kept.endsWith('-undone/state.db'));
+    const warning = await alertWith(`Sencho could not undo all of a rollback of ${stack}`);
+    expect(warning).toContain(`"${first}"`);
+    expect(warning).toContain('Wait for the alert that says Sencho undid it');
+    const id = container(stack);
+    docker(['stop', id]);
+    fs.copyFileSync(inStack(stack, first), file);
+    fs.rmSync(other, { recursive: true });
+    fs.renameSync(path.join(tmpDir, 'moved.db'), other);
+    docker(['start', id]);
+    await expectUsesStackFile(stack);
+
+    await startSencho();
+
+    const alert = await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
+    const second = first.replace('-undone/', '-undone-2/');
+    expect(keptCopies(stack).filter((kept) => kept.endsWith('/state.db'))).toEqual([second, first].sort());
+    expect(alert).toContain(`"${first}", "${second}"`);
+    expect(alert).toContain('the name with the highest number after "-undone" is the latest version');
+    expect(fs.existsSync(file)).toBe(false);
+    expect(linesOf(other)).toEqual(['seed', 'newer']);
+    const written = linesOf(inStack(stack, second)).length;
+    await pause(400);
+    expect(linesOf(inStack(stack, second)).length).toBeGreaterThan(written);
+    await call('post', `/${stack}/stop`);
+    fs.copyFileSync(inStack(stack, second), file);
+    expect((await call('post', `/${stack}/start`)).status).toBe(200);
+    await expectUsesStackFile(stack);
+    expectNothingLost(stack, undefined, [deleted]);
+    await startSencho();
+    await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
   });
 
   it('keeps the file when a failed deploy is rolled back, and says so in its error', async () => {

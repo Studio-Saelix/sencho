@@ -5,10 +5,20 @@
  */
 const REPLACED_LEAD = 'Sencho kept content that the rollback replaced, in the stack folder: ';
 /** For a rollback that was undone: these are the files it had put in place, and not the ones from before it. */
-const UNDONE_LEAD = 'Sencho took the files that the rollback had restored out of their normal place, '
+const UNDONE_REST = 'the files that the rollback had restored out of their normal place, '
   + 'and kept them, with everything written to them since, in the stack folder: ';
+const UNDONE_LEAD = `Sencho took ${UNDONE_REST}`;
+/** After the other sentence. Its own words show that the two are one note, and the first is not a text that Compose printed. */
+const ALSO_UNDONE_LEAD = `Sencho also took ${UNDONE_REST}`;
 /** How a note starts, as a pattern. The leads hold no character that a pattern gives a meaning. */
 export const KEPT_FILES_NOTE_LEAD = `(?:${REPLACED_LEAD}|${UNDONE_LEAD})`;
+
+/** For a file that an undo of several tries kept each time: its place can hold a new file at every try. */
+const KEPT_TWICE = 'If a file is there more than once, the name with the highest number after "-undone" is the latest version.';
+
+/** While an undo is not done: a later try moves a file that the user has put in the normal place out of it again. */
+const NOT_DONE_YET = 'Sencho will try again to undo the whole rollback, and its log says what is in the way. '
+  + 'Wait for the alert that says Sencho undid it before you follow the next steps.';
 
 /**
  * For a rollback that did not go through. A container follows the file it was
@@ -23,11 +33,18 @@ const MAX_NAMES = 5;
 const QUOTED = '"(?:[^"\\\\\\n]|\\\\.)*"';
 const FILES = `${QUOTED}(?:, ${QUOTED}){0,${MAX_NAMES - 1}}(?: and \\d+ more)?\\.`;
 /** The sentences as `keptFilesNote` puts them together: one of either kind, or both in this order. */
-const NOTE = new RegExp(`${REPLACED_LEAD}${FILES}(?: ${UNDONE_LEAD}${FILES})?|${UNDONE_LEAD}${FILES}`, 'g');
+const NOTE = new RegExp(`${REPLACED_LEAD}${FILES}(?: ${ALSO_UNDONE_LEAD}${FILES})?|${UNDONE_LEAD}${FILES}`, 'g');
+/** What can follow them, in this order. */
+const ADVICE = [KEPT_TWICE, NOT_DONE_YET, MAY_BE_IN_USE];
 
 /** Whether a kept file is one that a rollback had restored before it was undone. */
 function isUndoneFile(file: string): boolean {
-  return /^rollback-kept\/[^/]+-undone\//.test(file) || /\.before-rollback-[^/]+-undone$/.test(file);
+  return /^rollback-kept\/[^/]+-undone(?:-\d+)?\//.test(file) || /\.before-rollback-[^/]+-undone(?:-\d+)?$/.test(file);
+}
+
+/** Whether a kept file is one more version of a file that an earlier try of the undo had kept. */
+function isLaterVersion(file: string): boolean {
+  return isUndoneFile(file) && /^rollback-kept\/[^/]+-undone-\d+\/|-undone-\d+$/.test(file);
 }
 
 /** One sentence of the note. `names` are quoted, and `total` can be higher than their number. */
@@ -45,14 +62,18 @@ function filesNote(lead: string, files: readonly string[]): string {
 /**
  * The text that names the kept files, by path relative to the stack folder.
  * Empty when there are none. `hasFailed` is for a rollback that did not go
- * through, which can leave containers running on the kept files.
+ * through, which can leave containers running on the kept files, and
+ * `isUndoPending` for one whose undo Sencho tries again.
  */
-export function keptFilesNote(files: readonly string[] | undefined, hasFailed = false): string {
+export function keptFilesNote(files: readonly string[] | undefined, hasFailed = false, isUndoPending = false): string {
   if (!files || files.length === 0) return '';
   const undone = files.filter(isUndoneFile);
+  const replaced = files.filter((file) => !isUndoneFile(file));
   return [
-    filesNote(REPLACED_LEAD, files.filter((file) => !isUndoneFile(file))),
-    filesNote(UNDONE_LEAD, undone),
+    filesNote(REPLACED_LEAD, replaced),
+    filesNote(replaced.length > 0 ? ALSO_UNDONE_LEAD : UNDONE_LEAD, undone),
+    undone.some(isLaterVersion) ? KEPT_TWICE : '',
+    isUndoPending ? NOT_DONE_YET : '',
     hasFailed || undone.length > 0 ? MAY_BE_IN_USE : '',
   ].filter(Boolean).join(' ');
 }
@@ -65,8 +86,15 @@ export function keptFilesNote(files: readonly string[] | undefined, hasFailed = 
 export function keptFilesNoteIn(text: string | null | undefined): string {
   const found = [...(text ?? '').matchAll(NOTE)].at(-1);
   if (!text || !found) return '';
-  const end = found.index + found[0].length;
-  return text.startsWith(` ${MAY_BE_IN_USE}`, end) ? `${found[0]} ${MAY_BE_IN_USE}` : found[0];
+  return ADVICE.reduce((note, advice) => (
+    text.startsWith(` ${advice}`, found.index + note.length) ? `${note} ${advice}` : note
+  ), found[0]);
+}
+
+/** A note with each file name passed through `change`, for one that can hold a secret. */
+export function withNoteNames(note: string, change: (name: string) => string): string {
+  const files = note.match(NOTE)?.[0] ?? '';
+  return files.replace(new RegExp(QUOTED, 'g'), (name) => `"${change(name.slice(1, -1))}"`) + note.slice(files.length);
 }
 
 /**
@@ -76,15 +104,14 @@ export function keptFilesNoteIn(text: string | null | undefined): string {
  */
 export function keptFilesNoteWithin(text: string, max: number): string {
   const note = keptFilesNoteIn(text);
-  const steps = note.endsWith(MAY_BE_IN_USE) ? MAY_BE_IN_USE : '';
-  const parts = [...note.matchAll(new RegExp(`${KEPT_FILES_NOTE_LEAD}${FILES}`, 'g'))].map(([part]) => {
-    const lead = part.startsWith(UNDONE_LEAD) ? UNDONE_LEAD : REPLACED_LEAD;
+  const files = note.match(NOTE)?.[0] ?? '';
+  const parts = [...files.matchAll(new RegExp(`(${REPLACED_LEAD}|${ALSO_UNDONE_LEAD}|${UNDONE_LEAD})${FILES}`, 'g'))].map(([part, lead]) => {
     const names = part.match(new RegExp(QUOTED, 'g')) ?? [];
     return { lead, names, total: names.length + Number(/ and (\d+) more\.$/.exec(part)?.[1] ?? 0) };
   });
   let fitting = note;
   for (let shown = MAX_NAMES - 1; fitting.length > max && shown >= 0; shown -= 1) {
-    fitting = [...parts.map(({ lead, names, total }) => filesSentence(lead, names, total, shown)), steps].filter(Boolean).join(' ');
+    fitting = parts.map(({ lead, names, total }) => filesSentence(lead, names, total, shown)).join(' ') + note.slice(files.length);
   }
   return fitting;
 }

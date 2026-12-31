@@ -98,7 +98,7 @@ async function restore(generationId: string, inv: ResolvedRollbackInventory): Pr
   return kept;
 }
 
-const undo = (generationId: string, onKept?: (file: string, isEarlier?: boolean) => void) => (
+const undo = (generationId: string, onKept?: (file: string) => void) => (
   RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId, { onKept })
 );
 const refusal = (code: string) => Object.assign(new Error(`refused: ${code}`), { code });
@@ -313,25 +313,136 @@ describe('keeping a file and putting it back', () => {
     expect(Object.values(await contents())).toContain('old\nrestored\n');
   });
 
-  it('names what an undo that stopped part way had kept again when a later one finishes', async () => {
+  describe('an undo that needs more than one try', () => {
     const both = inventory({ 'data/x.db': 'bind-mount', 'data/y.db': 'bind-mount' });
-    const id = await capture({ 'data/x.db': 'old\n', 'data/y.db': 'old\n' }, both);
-    await write('data/x.db', 'newer\n');
-    await write('data/y.db', 'newer\n');
-    await restore(id, both);
-    await fsp.rm(inStack('data/y.db'));
-    await fsp.mkdir(inStack('data/y.db'));
-    const first: string[] = [];
-    await expect(undo(id, (file) => first.push(file))).rejects.toThrow();
-    expect(first).toEqual([expect.stringMatching(/^rollback-kept\/[^/]+-undone\/data\/x\.db$/)]);
+    const UNDONE = /^rollback-kept\/[^/]+-undone\/data\/x\.db$/;
+    /** Restore a version in which `x` and `y` were `old`. The newer one had deleted `x` unless it is given. */
+    const interrupted = async (x: string | null) => {
+      const id = await capture({ 'data/x.db': 'old\n', 'data/y.db': 'old\n' }, both);
+      if (x === null) await fsp.rm(inStack('data/x.db'));
+      else await write('data/x.db', x);
+      await write('data/y.db', 'newer\n');
+      await restore(id, both);
+      return id;
+    };
+    const block = async () => {
+      await fsp.rm(inStack('data/y.db'));
+      await write('data/y.db/in-the-way', '');
+    };
+    const unblock = () => fsp.rm(inStack('data/y.db'), { recursive: true });
+    const tryUndo = async (id: string, isDone: boolean): Promise<string[]> => {
+      const named: string[] = [];
+      const result = undo(id, (file) => named.push(file));
+      if (isDone) await result;
+      else await expect(result).rejects.toThrow();
+      return [...new Set(named)];
+    };
 
-    await fsp.rmdir(inStack('data/y.db'));
-    const second: Array<[string, boolean | undefined]> = [];
-    await undo(id, (file, isEarlier) => second.push([file, isEarlier]));
+    it('names what an earlier try had kept again when a later one finishes', async () => {
+      const id = await interrupted('newer\n');
+      await block();
+      const first = await tryUndo(id, false);
+      expect(first).toEqual([expect.stringMatching(UNDONE)]);
 
-    expect(second).toEqual([[first[0], true]]);
-    expect(await read(inStack('data/x.db'))).toBe('newer\n');
-    expect(await read(inStack('data/y.db'))).toBe('newer\n');
+      await unblock();
+      expect(await tryUndo(id, true)).toEqual(first);
+      expect(await read(inStack('data/x.db'))).toBe('newer\n');
+      expect(await read(inStack('data/y.db'))).toBe('newer\n');
+    });
+
+    it.each(['with hard links', 'without hard links', 'on another filesystem'])(
+      'keeps every file that the user put in the normal place before it was done, %s', async (where) => {
+        const link = fsp.link.bind(fsp);
+        vi.spyOn(fsp, 'link').mockImplementation(async (from, to) => {
+          if (where === 'without hard links') throw refusal('EPERM');
+          if (where === 'on another filesystem' && String(to).includes('/rollback-kept/')) throw refusal('EXDEV');
+          return link(from, to);
+        });
+        const id = await interrupted(null);
+        await block();
+        const goOnWith = async (kept: string, line: string) => {
+          await fsp.copyFile(inStack(kept), inStack('data/x.db'));
+          await fsp.appendFile(inStack('data/x.db'), line);
+        };
+
+        const first = await tryUndo(id, false);
+        expect(first).toHaveLength(1);
+        await goOnWith(first[0], 'second\n');
+        const second = await tryUndo(id, false);
+        expect(second).toEqual([first[0], expect.stringMatching(/-undone-2(?:\/|$)/)]);
+        await goOnWith(second[1], 'third\n');
+        await unblock();
+        const third = await tryUndo(id, true);
+
+        expect(third).toEqual([...second, expect.stringMatching(/-undone-3(?:\/|$)/)]);
+        expect(await Promise.all(third.map((file) => read(inStack(file))))).toEqual(['old\n', 'old\nsecond\n', 'old\nsecond\nthird\n']);
+        expect(Object.keys(await contents())).not.toContain('data/x.db');
+        expect(await read(inStack('data/y.db'))).toBe('newer\n');
+      },
+    );
+
+    it.each([['deleted', null], ['changed', 'newer\n']])(
+      'goes on when Docker made an empty folder in the place of a file that the newer version had %s', async (_what, x) => {
+        const id = await interrupted(x);
+        await fsp.rm(inStack('data/x.db'));
+        await fsp.mkdir(inStack('data/x.db'));
+
+        await tryUndo(id, true);
+
+        const { 'data/x.db': live = null } = await contents();
+        expect(live).toBe(x);
+        expect(await fsp.readdir(inStack('data'))).toEqual(x === null ? ['y.db'] : ['x.db', 'y.db']);
+      },
+    );
+
+    it('puts a kept file back when its folder is gone', async () => {
+      const id = await interrupted('newer\n');
+      await fsp.rm(inStack('data'), { recursive: true });
+
+      await tryUndo(id, true);
+
+      expect(await read(inStack('data/x.db'))).toBe('newer\n');
+    });
+
+    it('keeps the file beside its place when something else has the name of the folder for kept files', async () => {
+      const id = await capture({ 'data/x.db': 'old\n' }, inv);
+      await fsp.rm(inStack('data/x.db'));
+      await restore(id, inv);
+      await write('rollback-kept', 'mine\n');
+
+      const [kept] = await tryUndo(id, true);
+
+      expect(kept).toMatch(/^data\/x\.db\.before-rollback-[^/]+-undone$/);
+      expect(await contents()).toEqual({ 'compose.yaml': 'services: {}\n', 'rollback-kept': 'mine\n', [kept]: 'old\n' });
+    });
+
+    it('finds what an earlier try kept when the restore itself had kept nothing', async () => {
+      const id = await capture({ 'data/x.db': 'old\n' }, inv);
+      await fsp.rm(inStack('data/x.db'));
+      await restore(id, inv);
+      const unlink = fsp.unlink.bind(fsp);
+      const failing = vi.spyOn(fsp, 'unlink').mockImplementation(async (target) => {
+        if (String(target) === inStack('data/x.db')) throw refusal('EIO');
+        return unlink(target);
+      });
+      const first = await tryUndo(id, false).finally(() => failing.mockRestore());
+
+      expect(first).toEqual([expect.stringMatching(UNDONE)]);
+      expect(await tryUndo(id, true)).toEqual(first);
+      expect((await fsp.readdir(inStack('rollback-kept'))).map((name) => `rollback-kept/${name}/data/x.db`)).toEqual(first);
+    });
+
+    it('remembers which files were told until it is done', async () => {
+      const id = await interrupted('newer\n');
+      await block();
+      const told = await tryUndo(id, false);
+      await RollbackGenerationStore.recordToldKeptFiles(1, STACK, id, told);
+      expect(await RollbackGenerationStore.toldKeptFiles(1, STACK, id)).toEqual(told);
+
+      await unblock();
+      await tryUndo(id, true);
+      expect(await RollbackGenerationStore.toldKeptFiles(1, STACK, id)).toEqual([]);
+    });
   });
 });
 

@@ -26,7 +26,7 @@ export function isKeptFilePath(rel: string): boolean {
 
 /** Whether `name` is that of the folder one rollback, or the undo of one, keeps its files in. */
 export function isKeptFolderName(name: string): boolean {
-  return /^\d{8}T\d{6}Z(?:-\d+)?(?:-undone)?$/.test(name);
+  return /^\d{8}T\d{6}Z(?:-\d+)?(?:-undone(?:-\d+)?)?$/.test(name);
 }
 
 /** Where one file is and may have been kept. Paths are relative to the real stack folder. */
@@ -50,7 +50,8 @@ async function statOf(target: string): Promise<Stats | null> {
   try {
     return await fsPromises.lstat(target);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    // ENOTDIR: a folder above it is a file now.
+    if (['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return null;
     throw e;
   }
 }
@@ -81,6 +82,10 @@ async function makeParents(root: string, rel: string): Promise<void> {
   }
 }
 
+function timeStamp(): string {
+  return new Date().toISOString().replace(/[-:]|\.\d+/g, '');
+}
+
 /**
  * Make a new, empty folder for the files one rollback replaces, and answer its
  * path relative to `root`. `stack` is the stack folder when `root` is above it.
@@ -96,7 +101,7 @@ export async function reserveKeptFolder(root: string, stack = ''): Promise<strin
       throw Object.assign(new Error(`${KEPT_FILES_DIR} is not a folder`), { code: 'ENOTDIR' });
     }
   }
-  const stamp = new Date().toISOString().replace(/[-:]|\.\d+/g, '');
+  const stamp = timeStamp();
   for (let n = 1; ; n += 1) {
     const rel = `${top}/${stamp}${n === 1 ? '' : `-${n}`}`;
     try {
@@ -108,6 +113,19 @@ export async function reserveKeptFolder(root: string, stack = ''): Promise<strin
   }
 }
 
+/**
+ * The same for an undo, which must go on when something else is in the place of
+ * the folder: the files are then kept beside their places, under the same name.
+ */
+export async function reserveUndoFolder(root: string, stack = ''): Promise<string> {
+  try {
+    return await reserveKeptFolder(root, stack);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOTDIR') throw e;
+    return path.posix.join(stack, KEPT_FILES_DIR, timeStamp());
+  }
+}
+
 /** Where `rel`, which really is at `place`, goes when it is kept in `folder`. */
 export function keptFileAt(folder: string, rel: string, place: string): KeptFile {
   return { place, candidates: [`${folder}/${rel}`, `${place}.before-rollback-${path.basename(folder)}`] };
@@ -116,6 +134,7 @@ export function keptFileAt(folder: string, rel: string, place: string): KeptFile
 /**
  * Give the file a second name, or move it where links are not possible (some
  * filesystems, or a file of another user). Either way it stays the same file.
+ * Fails with EEXIST when the name belongs to something else.
  */
 async function linkOrMove(source: string, target: string): Promise<void> {
   try {
@@ -126,7 +145,9 @@ async function linkOrMove(source: string, target: string): Promise<void> {
     const there = await statOf(target);
     if (!there) return fsPromises.rename(source, target);
     // An undo that was cut short has done this step already.
-    if (!isSameFile(there, await fsPromises.lstat(source))) throw e;
+    if (!isSameFile(there, await fsPromises.lstat(source))) {
+      throw Object.assign(new Error('The name for the kept file is taken', { cause: e }), { code: 'EEXIST' });
+    }
   }
 }
 
@@ -184,19 +205,45 @@ export async function returnFile(root: string, file: KeptFile): Promise<void> {
   const kept = await keptPathOf(root, file);
   if (!kept) return;
   const [source, target] = [inside(root, kept), inside(root, file.place)];
-  const there = await statOf(target);
+  let there = await statOf(target);
+  if (await dropEmptyFolder(target)) there = null;
   if (there && !there.isFile()) {
     throw Object.assign(new Error(`"${file.place}" is no longer a file; refusing to replace it`), { code: 'DIRECTORY_COLLISION' });
   }
   // Renaming one name of a file over another name of it does nothing.
   if (there && isSameFile(there, await fsPromises.lstat(source))) await fsPromises.unlink(source);
-  else await fsPromises.rename(source, target);
+  else {
+    await fsPromises.mkdir(path.dirname(target), { recursive: true });
+    await fsPromises.rename(source, target);
+  }
+}
+
+/**
+ * Docker makes an empty folder in the place of a mounted file that is missing
+ * when a container starts, which can be between two tries of an undo. Removes
+ * that, and answers whether it did. Anything with content stays.
+ */
+export async function dropEmptyFolder(target: string): Promise<boolean> {
+  try {
+    await fsPromises.rmdir(target);
+    return true;
+  } catch {
+    // Not a folder, not empty, or not there: the caller looks at what it is.
+    return false;
+  }
+}
+
+/** Where an undo sets `rel` aside. The first name can be taken by an earlier try of the same undo. */
+function undoneFileAt(folder: string, rel: string, place: string, nth: number): KeptFile {
+  return keptFileAt(`${folder}-undone${nth === 1 ? '' : `-${nth}`}`, rel, place);
 }
 
 /**
  * Before an undo replaces or removes a file that the restore wrote: keep it when
  * it no longer holds what the restore wrote, or when a container may still be
- * writing to it. Answers the path of the kept file, if any.
+ * writing to it. Answers the path of the kept file, if any. After an earlier try
+ * the place can hold a new file, such as a copy that the user made, so each one
+ * gets its own name.
  */
 export async function setAsideWritten(
   root: string,
@@ -209,17 +256,24 @@ export async function setAsideWritten(
   const there = await statOf(inside(root, place));
   if (!there?.isFile()) return null;
   if (!mayBeInUse && restoredSha256 !== null && await holds(inside(root, place), restoredSha256)) return null;
-  return keepFile(root, keptFileAt(`${await folder()}-undone`, rel, place));
+  const kept = await folder();
+  for (let nth = 1; ; nth += 1) {
+    try {
+      return await keepFile(root, undoneFileAt(kept, rel, place, nth));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+  }
 }
 
-/** What an earlier try of the same undo has set aside from `folder`, as paths relative to `root`. */
-export async function setAsideBefore(root: string, folder: string): Promise<string[]> {
-  const undone = inside(root, `${folder}-undone`);
-  // A link there leads to files that no undo has set aside.
-  if (!(await statOf(undone))?.isDirectory()) return [];
-  const entries = await fsPromises.readdir(undone, { recursive: true, withFileTypes: true });
-  return entries.filter((entry) => entry.isFile())
-    .map((entry) => path.relative(path.resolve(root), path.join(entry.parentPath, entry.name)).split(path.sep).join('/'));
+/** Where earlier tries of the same undo have set `rel` aside, the first one first. */
+export async function setAsideBefore(root: string, folder: string, rel: string, place: string): Promise<string[]> {
+  const found: string[] = [];
+  for (let nth = 1; ; nth += 1) {
+    const kept = await keptPathOf(root, undoneFileAt(folder, rel, place, nth));
+    if (!kept) return found;
+    found.push(kept);
+  }
 }
 
 /** Whether the file has this checksum, read in pieces as a mounted file can be large. False when it cannot be read. */

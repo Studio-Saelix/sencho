@@ -85,6 +85,8 @@ vi.mock('../services/RollbackGenerationStore', () => ({
     reconcileInterruptedRestore: vi.fn().mockResolvedValue(false),
     restoreCapturedGitManifest: vi.fn().mockResolvedValue(undefined),
     hasPendingRestoreIntent: vi.fn().mockResolvedValue(false),
+    toldKeptFiles: vi.fn().mockResolvedValue([]),
+    recordToldKeptFiles: vi.fn().mockResolvedValue(undefined),
     isRestoreInFlight: vi.fn().mockReturnValue(false),
     attachImages: vi.fn().mockResolvedValue(undefined),
     clearMark: vi.fn().mockResolvedValue(undefined),
@@ -1647,8 +1649,11 @@ describe('StackUpdateRecoveryService', () => {
     const KEPT = 'rollback-kept/20260114T093012Z-undone/data/app.db';
     const LATER = 'rollback-kept/20260114T093012Z-undone/data/later.db';
 
-    /** The alerts after one sweep for each entry of `undos`, which says what that try keeps and whether it finishes. */
-    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; earlier?: string[] }>): Promise<string[]> {
+    /**
+     * The alerts after one sweep for each entry of `undos`, which says what is kept after
+     * that try, whether it finishes, and whether it is the first of a new Sencho process.
+     */
+    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; isRestart?: boolean }>, canSave = true): Promise<string[]> {
       const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
       const { NotificationService } = await import('../services/NotificationService');
       const alert = vi.spyOn(NotificationService.prototype, 'dispatchAlert').mockResolvedValue({ persisted: true });
@@ -1658,11 +1663,15 @@ describe('StackUpdateRecoveryService', () => {
         { id, node_id: 1, stack_name: 'my-stack', content_path: id, status: 'active' },
       ] as never);
       vi.spyOn(DatabaseService.prototype, 'updateStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
-      for (const { keeps, finishes, earlier = [] } of undos) {
+      let saved: string[] = [];
+      vi.mocked(RollbackGenerationStore.toldKeptFiles).mockImplementation(async () => saved);
+      vi.mocked(RollbackGenerationStore.recordToldKeptFiles).mockImplementation(async (_node, _stack, _path, told) => { if (canSave) saved = told; });
+      for (const { keeps, finishes, isRestart = false } of undos) {
+        if (isRestart) StackUpdateRecoveryService.resetForTests();
         vi.mocked(RollbackGenerationStore.reconcileInterruptedRestore).mockImplementationOnce(async (_node, _stack, _path, options) => {
-          for (const file of earlier) options?.onKept?.(file, true);
           for (const file of keeps) options?.onKept?.(file);
           if (!finishes) throw new Error('disk full');
+          saved = [];
           return true;
         });
         await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup().catch(() => undefined);
@@ -1683,7 +1692,12 @@ describe('StackUpdateRecoveryService', () => {
 
       expect(messages).toEqual([expect.stringContaining('Sencho could not undo all of a rollback of my-stack that had not finished.')]);
       expect(messages[0]).toContain(`"${KEPT}"`);
-      expect(messages[0]).not.toContain('undid');
+      expect(messages[0]).not.toContain('Sencho undid a rollback');
+      expect(messages[0]).toContain('Wait for the alert that says Sencho undid it before you follow the next steps.');
+    });
+
+    it('tells it once also when it cannot save that', async () => {
+      expect(await sweeps('gen-full', [{ keeps: [KEPT], finishes: false }, { keeps: [KEPT], finishes: false }], false)).toHaveLength(1);
     });
 
     it('says that the undo is done when a later try finishes it and keeps nothing new, and then no more', async () => {
@@ -1693,15 +1707,16 @@ describe('StackUpdateRecoveryService', () => {
 
       expect(messages).toEqual([expect.stringContaining('could not undo all'), expect.stringContaining('Sencho undid a rollback of my-stack')]);
       expect(messages[1]).toContain(`"${KEPT}"`);
+      expect(messages[1]).not.toContain('Wait for the alert');
     });
 
     it('does not repeat after a restart of Sencho what the try before it told, but says when the undo is done', async () => {
       const messages = await sweeps('gen-restarted', [
-        { earlier: [KEPT], keeps: [], finishes: false }, { earlier: [KEPT], keeps: [], finishes: true },
+        { keeps: [KEPT], finishes: false }, { keeps: [KEPT], finishes: false, isRestart: true }, { keeps: [KEPT], finishes: true, isRestart: true },
       ]);
 
-      expect(messages).toEqual([expect.stringContaining('Sencho undid a rollback of my-stack')]);
-      expect(messages[0]).toContain(`"${KEPT}"`);
+      expect(messages).toEqual([expect.stringContaining('could not undo all'), expect.stringContaining('Sencho undid a rollback of my-stack')]);
+      expect(messages[1]).toContain(`"${KEPT}"`);
     });
 
     it('names a file that only a later failing try kept', async () => {

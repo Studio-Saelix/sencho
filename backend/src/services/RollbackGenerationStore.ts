@@ -28,17 +28,19 @@ import {
 } from '../types/rollbackGeneration';
 import { GitProjectManifestService } from './GitProjectManifestService';
 import {
-  dropEmptyKeptFolder, holds, isKeptFilePath, isKeptInPlace, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, returnFile, setAsideBefore, setAsideWritten,
+  dropEmptyFolder, dropEmptyKeptFolder, holds, isKeptFilePath, isKeptInPlace, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, reserveUndoFolder,
+  returnFile, setAsideBefore, setAsideWritten,
   type KeptFile,
 } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
-import { RollbackCopyError } from '../helpers/keptFilesNote';
+import { RollbackCopyError, keptFilesOf } from '../helpers/keptFilesNote';
 import type { GitProjectManifest, InputSensitivity } from '../types/gitProjectManifest';
 
 const GENERATION_JSON = 'generation.json';
 const FILES_DIR = 'files';
 const PRE_RESTORE_DIR = 'pre-restore';
 const RESTORE_INTENT_FILE = 'restore-intent.json';
+const UNDO_NOTES_FILE = 'undo-notes.json';
 const FILES_REPLACED_FILE = 'files-replaced';
 
 /**
@@ -97,6 +99,14 @@ interface PreRestoreIndex {
   keptFolder?: string;
 }
 
+/** What the next try of an undo has to know, perhaps after a restart. It is beside the intent, and without one it says nothing. */
+interface UndoNotes {
+  /** Where the undo keeps files, for a restore that made no folder. */
+  folder?: string;
+  /** The kept files that an alert has named. */
+  told?: string[];
+}
+
 /** What a restore does with the files a service may have mounted, by stack-relative path. */
 interface MountedFilePlan {
   /** Kept before the restore replaces or deletes them. */
@@ -128,9 +138,9 @@ export interface UndoRestoreOptions {
   mayHaveRun?: boolean;
   /**
    * Told the path of each file kept because the restored version may have written
-   * to it. `isEarlier` is for one that an earlier try of this undo had kept.
+   * to it, also of those that an earlier try of this undo kept.
    */
-  onKept?: (file: string, isEarlier?: boolean) => void;
+  onKept?: (file: string) => void;
 }
 
 /**
@@ -644,12 +654,54 @@ export class RollbackGenerationStore {
       await this.revertFromPreRestoreSnapshot(nodeId, stackName, genResolved, undo);
       await this.restoreGitSideStateFromIntent(stackName, intent);
       await fsPromises.rm(intentPath, { force: true });
+      await this.dropUndoNotes(genResolved);
     } catch (e) {
       this.settleRestoreBracket(bracketKey, false);
       throw e;
     }
     this.settleRestoreBracket(bracketKey, true);
     return true;
+  }
+
+  private static async undoNotes(genResolved: string): Promise<UndoNotes> {
+    try {
+      await fsPromises.access(path.join(genResolved, RESTORE_INTENT_FILE));
+      const notes = JSON.parse(await fsPromises.readFile(path.join(genResolved, UNDO_NOTES_FILE), 'utf8')) as Record<string, unknown> | null;
+      return { ...(typeof notes?.folder === 'string' ? { folder: notes.folder } : {}), told: keptFilesOf(notes?.told) };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn('[RollbackGenerationStore] Could not read the notes of an unfinished undo: %s', sanitizeForLog((e as Error).message));
+      }
+      return {};
+    }
+  }
+
+  /** The undo goes on without them: a later try then keeps files in another folder, or an alert is repeated. */
+  private static async addUndoNotes(genResolved: string, notes: UndoNotes): Promise<void> {
+    try {
+      await writePrivate(path.join(genResolved, UNDO_NOTES_FILE), JSON.stringify({ ...await this.undoNotes(genResolved), ...notes }));
+    } catch (e) {
+      console.warn('[RollbackGenerationStore] Could not save the notes of an unfinished undo: %s', sanitizeForLog((e as Error).message));
+    }
+  }
+
+  private static async dropUndoNotes(genResolved: string): Promise<void> {
+    await fsPromises.rm(path.join(genResolved, UNDO_NOTES_FILE), { force: true }).catch((e: unknown) => {
+      console.warn('[RollbackGenerationStore] Could not remove the notes of an undo: %s', sanitizeForLog((e as Error).message));
+    });
+  }
+
+  /** The kept files that an alert has named while the undo of this generation's restore was not done. */
+  static async toldKeptFiles(nodeId: number, stackName: string, generationId: string): Promise<string[]> {
+    assertSafeStackName(stackName);
+    assertSafeGenerationId(generationId);
+    return (await this.undoNotes(path.resolve(this.getGenerationDir(nodeId, stackName, generationId)))).told ?? [];
+  }
+
+  static async recordToldKeptFiles(nodeId: number, stackName: string, generationId: string, told: string[]): Promise<void> {
+    assertSafeStackName(stackName);
+    assertSafeGenerationId(generationId);
+    await this.addUndoNotes(path.resolve(this.getGenerationDir(nodeId, stackName, generationId)), { told });
   }
 
   /** Whether a restore of this generation has rewritten the live files and not yet been committed or reverted by this process. */
@@ -906,6 +958,7 @@ export class RollbackGenerationStore {
       if (plan.folder) await dropEmptyKeptFolder(realStackRoot, plan.folder);
       throw e;
     }
+    await this.dropUndoNotes(genResolved);
     const intent: RollbackRestoreIntent = {
       generationId,
       stackName,
@@ -1033,6 +1086,7 @@ export class RollbackGenerationStore {
         await this.revertFromPreRestoreSnapshot(nodeId, stackName, genResolved, { mayHaveRun: false, onKept: options.onKept });
         await this.restoreGitSideStateFromIntent(stackName, intent);
         await fsPromises.rm(intentPath, { force: true });
+        await this.dropUndoNotes(genResolved);
         this.settleRestoreBracket(bracketKey, true);
       } catch (revertErr) {
         this.settleRestoreBracket(bracketKey, false);
@@ -1531,14 +1585,27 @@ export class RollbackGenerationStore {
     }
 
     const { real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
+    // A restore that kept nothing has made no folder, but an earlier try of this undo can have.
+    let keptFolder = index.keptFolder ?? (await this.undoNotes(genResolved)).folder;
+    const folder = async (): Promise<string> => {
+      if (!keptFolder) {
+        keptFolder = await reserveUndoFolder(realStackRoot);
+        await this.addUndoNotes(genResolved, { folder: keptFolder });
+      }
+      return keptFolder;
+    };
     const setAside = async (rel: string, place: string, restoredSha256: string | null): Promise<void> => {
-      // A restore that kept nothing has made no folder.
-      const folder = async () => (index.keptFolder ??= await reserveKeptFolder(realStackRoot));
       const file = await setAsideWritten(realStackRoot, folder, rel, place, restoredSha256, mayHaveRun);
       if (file) onKept?.(file);
     };
     // An earlier try that stopped part way, perhaps before a restart of Sencho, has kept these.
-    if (index.keptFolder) for (const file of await setAsideBefore(realStackRoot, index.keptFolder)) onKept?.(file, true);
+    if (keptFolder) {
+      for (const { relativePath, keptFile, restoredSha256 } of index.entries) {
+        const rel = posixRel(relativePath);
+        if (!rel || (!keptFile && restoredSha256 === undefined)) continue;
+        for (const file of await setAsideBefore(realStackRoot, keptFolder, rel, keptFile?.place ?? rel)) onKept?.(file);
+      }
+    }
 
     for (const entry of index.entries) {
       const rel = posixRel(entry.relativePath);
@@ -1580,6 +1647,10 @@ export class RollbackGenerationStore {
       if (entry.state === 'absent') {
         const liveKind = await this.lstatManagedPath(nodeId, stackName, rel);
         if (liveKind === 'missing') continue;
+        if (liveKind === 'directory' && entry.restoredSha256 !== undefined) {
+          await this.assertManagedParentContained(nodeId, stackName, rel);
+          if (await dropEmptyFolder(path.join(realStackRoot, rel))) continue;
+        }
         if (liveKind !== 'file') {
           throw Object.assign(
             new Error(
@@ -1653,7 +1724,7 @@ export class RollbackGenerationStore {
       );
     }
     await fsPromises.rm(preRoot, { recursive: true, force: true });
-    if (index.keptFolder) await dropEmptyKeptFolder(realStackRoot, index.keptFolder);
+    if (keptFolder) await dropEmptyKeptFolder(realStackRoot, keptFolder);
     return true;
   }
 

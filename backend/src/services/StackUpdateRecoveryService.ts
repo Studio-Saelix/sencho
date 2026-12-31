@@ -930,7 +930,7 @@ export class StackUpdateRecoveryService {
     await NotificationService.getInstance().dispatchAlert(
       'warning',
       'deploy_failure',
-      `${isUndone ? 'Sencho undid' : 'Sencho could not undo all of'} a rollback of ${row.stack_name} that had not finished. ${keptFilesNote(kept, true)}`,
+      `${isUndone ? 'Sencho undid' : 'Sencho could not undo all of'} a rollback of ${row.stack_name} that had not finished. ${keptFilesNote(kept, true, !isUndone)}`,
       { stackName: row.stack_name, nodeId: row.node_id },
     );
   }
@@ -943,7 +943,11 @@ export class StackUpdateRecoveryService {
         // A restore this process is still driving (compose up, the probe) owns
         // its intent; reverting under it would split the files from the Git side.
         if (RollbackGenerationStore.isRestoreInFlight(row.node_id, row.stack_name, row.content_path)) continue;
-        const told = new Set(this.toldUnfinishedUndos.get(row.id));
+        // A start that cannot undo everything ends Sencho, so an alert can also be from another process.
+        const told = new Set([
+          ...this.toldUnfinishedUndos.get(row.id) ?? [],
+          ...await RollbackGenerationStore.toldKeptFiles(row.node_id, row.stack_name, row.content_path),
+        ]);
         const kept: string[] = [];
         let isUndone = false;
         try {
@@ -951,9 +955,7 @@ export class StackUpdateRecoveryService {
             row.node_id,
             row.stack_name,
             row.content_path,
-            // What an earlier try kept was told then. A start that cannot undo everything
-            // ends Sencho, so that can have been in another process.
-            { onKept: (file, isEarlier) => { if (isEarlier) told.add(file); else kept.push(file); } },
+            { onKept: (file) => { kept.push(file); } },
           );
           // A candidate is not the current point yet, and only a candidate can
           // become it, so it stays one for the leftovers to settle.
@@ -977,11 +979,15 @@ export class StackUpdateRecoveryService {
           failures.push(row.id);
         }
         // An undo that cannot finish is tried again at every sweep. It is told when it
-        // has kept another file, and once more when it is done.
+        // has kept a file that no alert has named, and once more when it is done.
         const all = new Set([...told, ...kept]);
         if (all.size > told.size || (isUndone && all.size > 0)) await this.reportKeptBySweep(row, [...all], isUndone);
         if (isUndone) this.toldUnfinishedUndos.delete(row.id);
-        else if (all.size > 0) this.toldUnfinishedUndos.set(row.id, all);
+        else if (all.size > told.size) {
+          // In memory too, as a full disk can be what stops the undo.
+          this.toldUnfinishedUndos.set(row.id, all);
+          await RollbackGenerationStore.recordToldKeptFiles(row.node_id, row.stack_name, row.content_path, [...all]);
+        }
       }
     }
     if (failures.length > 0) {
@@ -2514,7 +2520,9 @@ export class StackUpdateRecoveryService {
       const containersNote = isCommitted
         ? await currentVersion?.keep('an error came up after the previous version was restored')
         : await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED');
-      const runtimeNote = [containersNote, keptFilesNote(await keptNow(), true)].filter(Boolean).join(' ') || null;
+      const isUndoPending = generationContentPath !== null
+        && await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, generationContentPath).catch(() => false);
+      const runtimeNote = [containersNote, keptFilesNote(await keptNow(), true, isUndoPending)].filter(Boolean).join(' ') || null;
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, a data restore's fence on a compose file the recovery up names,
       // or a held tag that moved while the images were judged, refused that up

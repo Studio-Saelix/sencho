@@ -54,7 +54,7 @@ import { isDataRestoreFenceError, DataRestoreFenceError } from '../helpers/dataR
 import { linkSpellings, UNPLACEABLE_LINK_CHAIN } from '../helpers/linkSpellings';
 import { RestoreEntryChangedError, RestoreLinkRefusedError, RestoreUndoIncompleteError, type RestoreLinkDestination } from '../helpers/restoreLinkRefusal';
 import { RollbackCopyError } from '../helpers/keptFilesNote';
-import { dropEmptyKeptFolder, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, returnFile, setAsideWritten, stillKept, type KeptFile } from './keptFiles';
+import { dropEmptyKeptFolder, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, reserveUndoFolder, returnFile, setAsideWritten, stillKept, type KeptFile } from './keptFiles';
 
 /**
  * Identity of a file as it was published: the inode and mtime a staged file
@@ -3202,7 +3202,7 @@ export class FileSystemService {
       revert: async ({ mayHaveRun = false, onKept } = {}) => {
         const root = await fsPromises.realpath(path.resolve(this.baseDir));
         // A restore that kept nothing has made no folder.
-        const folder = async () => (keptFolder ??= await reserveKeptFolder(root, stackName));
+        const folder = async () => (keptFolder ??= await reserveUndoFolder(root, stackName));
         const setAside: SetAside = async (file, place) => {
           if (!mayHaveRun) return;
           const kept = await setAsideWritten(root, folder, file, path.relative(root, place), null, true);

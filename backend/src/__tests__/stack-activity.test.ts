@@ -120,6 +120,36 @@ describe('sanitizeNotificationMessage', () => {
       expect(sanitizeNotificationMessage(quoted.repeat(20)).length).toBeLessThanOrEqual(1000);
     });
 
+    it.each([
+      ['a sentence about other files, directly before it', `${keptFilesNote([`rollback-kept/20250101T000000Z/${'q'.repeat(900)}`])} `],
+      ['a value with an open quote', 'service "web" refused DB_PASSWORD="abc. '],
+    ])('names the real file after %s', (_what, quoted) => {
+      const [file] = undone(1);
+      const note = keptFilesNote([file], true);
+      const out = sanitizeNotificationMessage(`${compose}${quoted}${note}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out.endsWith(`… [truncated] ${note}`)).toBe(true);
+      expect(sanitizeNotificationMessage(`Failed. ${quoted}${note}`)).toContain(`"${file}"`);
+    });
+
+    it('redacts a secret in the text around it and in a sentence that looks like it', () => {
+      const out = sanitizeNotificationMessage(`API_KEY=one ${keptFilesNote(['rollback-kept/API_KEY=two'])} API_KEY=three`);
+
+      expect(out).toBe(`API_KEY=<redacted> ${keptFilesNote(['rollback-kept/API_KEY=<redacted>'])} API_KEY=<redacted>`);
+    });
+
+    it('keeps the advice to wait, the steps and the limit in the longest note', () => {
+      const long = 'x'.repeat(900);
+      const files = [`rollback-kept/20260114T093012Z/${long}`, ...undone(1, long), `rollback-kept/20260114T093012Z-undone-2/data/0/${long}`];
+      const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(files, true, true)}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      for (const part of ['1 file.', '2 files.', 'highest number', 'Wait for the alert', 'do not delete them', 'and start the stack.']) {
+        expect(out).toContain(part);
+      }
+    });
+
     it('counts a file whose name alone is too long', () => {
       const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(undone(1, 'x'.repeat(900)), true)}`);
 
