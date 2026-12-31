@@ -39,7 +39,7 @@ import {
     classifyScanEvidence,
     classifyScannerEvidence,
     decideEvidenceGate,
-    IMAGE_ID_CHANGED,
+    IMAGE_ID_MISMATCH,
     isCleanEvidenceDecision,
     NODE_WIDE_EVIDENCE_TARGET,
     summarizeEvidenceApplications,
@@ -73,7 +73,7 @@ import {
     type ProjectPlatforms,
 } from './candidateImage';
 import { platformCacheKey } from './gitops/platformNames';
-import { isImageId } from './imageReferenceKind';
+import { isIdOfImage, isImageId } from './imageReferenceKind';
 import { buildEffectiveServiceModel, type EffectiveServiceSpec } from './effectiveServiceModel';
 import {
     resolveSecurityEvidencePolicy,
@@ -274,6 +274,11 @@ export interface JudgedImageId {
     shownAs?: string;
     /** The image Docker found for the ID, and the variant it starts. Null for none. */
     heldAs: { id: string | null; platform: string | null };
+    /**
+     * Services a deploy pulls nothing for, because the ID is all they need. Not
+     * one that is built or owns hooks: its pull policy also decides about those.
+     */
+    keptBy?: string[];
 }
 
 /** One registry candidate a gate decision covered. */
@@ -747,10 +752,10 @@ export async function jobImages(nodeId: number, jobs: readonly ProjectJob[], hel
  * the node holds once everything is pulled and built.
  *
  * An image given by its ID is evaluated as the one the node holds, in every mode.
- * A pull for it could only bring another image under the text of the ID, so a
- * deploy fetches nothing for it when it can, and each one is returned in
- * `imageIds` for `verifyPulledCandidates` to confirm once everything is pulled
- * and built.
+ * One Docker finds another image for is refused. A pull for it could only bring
+ * another image under the text of the ID, so each one is returned in `imageIds`,
+ * with the services a deploy pulls nothing for, and for `verifyPulledCandidates`
+ * to confirm once everything is pulled and built.
  *
  * A service that declares both `image:` and `build:` is not build-only: Compose
  * still tries its image under `always`, a due interval, or a missing local copy,
@@ -787,13 +792,18 @@ async function planCandidates(
     ));
     const imageIds: JudgedImageId[] = mode === 'installed' ? [] : [...heldById].map(([ref, held]) => (
         { ref, heldAs: { id: held?.id ?? null, platform: held?.platform ?? null } }));
+    /** Whether Docker finds, by a tag with the text of the ID, an image with another ID. */
+    const isMismatch = (ref: string): boolean => {
+        const id = heldById.get(ref)?.id;
+        return !!id && !isIdOfImage(ref, id);
+    };
     let noPullOnUp = false;
     if (imageRefs.length === 0) return { plan, pullServices, noPullOnUp, hookImages, referencePulls, imageIds };
     if ('failure' in platforms) {
         // Nothing says which variant would run, so there is no image to resolve
         // or scan. `up` must not fetch one on its own either.
         for (const ref of imageRefs) {
-            plan.set(ref, [{ kind: 'installed', why: 'not_pulled', unproven: platforms.failure }]);
+            plan.set(ref, [{ kind: 'installed', why: 'not_pulled', unproven: isMismatch(ref) ? IMAGE_ID_MISMATCH : platforms.failure }]);
         }
         return { plan, pullServices, noPullOnUp: mode === 'compose', hookImages, referencePulls, imageIds };
     }
@@ -825,9 +835,16 @@ async function planCandidates(
     // A pull policy that fetches a missing image leaves one alone that the node holds, but not a `latest` one.
     const pullFails = (spec: EffectiveServiceSpec): boolean => spec.hookImages?.some((image) => unpullable(image)
         && !(!isLatestImageTag(image) && ['missing', 'if_not_present'].includes(normalizedPullPolicy(spec.pullPolicy)) && heldHookImages.get(image))) === true;
-    // Without a pull, the ID keeps naming the image that is evaluated. Beside a
-    // hook `compose pull` cannot pull, `up` still has to fetch what is left.
-    if (mode === 'compose' && imageIds.length > 0 && !services?.some(pullFails)) noPullOnUp = true;
+    if (mode === 'compose' && imageIds.length > 0) {
+        // Without a pull, the ID keeps naming the image that is evaluated. With no
+        // service to keep from pulling, nothing pulls.
+        if (!services) noPullOnUp = true;
+        for (const image of imageIds) {
+            const keptBy = services?.filter((spec) => spec.declaredImage === image.ref && !spec.hasBuild && !spec.hookImages?.length)
+                .map((spec) => spec.name) ?? [];
+            if (keptBy.length > 0) image.keptBy = keptBy;
+        }
+    }
     const pulledByReference = new Set(registryMode ? [] : services?.filter(pullFails).map((spec) => spec.name));
     const resolveEntry = async (
         ref: string,
@@ -942,6 +959,7 @@ async function planCandidates(
     const imageIdEntries = async (ref: string): Promise<CandidatePlanEntry[]> => {
         const held = heldById.get(ref);
         if (!held) return [{ kind: 'installed', why: 'not_pulled', unproven: IMAGE_ID_NOT_HELD }];
+        if (isMismatch(ref)) return [{ kind: 'installed', why: 'not_pulled', unproven: IMAGE_ID_MISMATCH }];
         const evaluated: CandidatePlanEntry = { kind: 'installed', why: 'not_pulled' };
         // Without an answer from Docker the scan fails, and says so.
         if (!held.id) return [evaluated];
@@ -2373,6 +2391,12 @@ async function evaluateNamedImageRefs(
             : 'installed';
         const storedAs = shownAs ? storedImageName(shownAs, stackName) : undefined;
         const named = storedAs ? { shownAs: storedAs } : {};
+        if (unproven === IMAGE_ID_MISMATCH) {
+            // No setting applies: what would start is not the image the project names.
+            evidenceRecords.push(imageIdRecord(imageRef, unproven, subject));
+            violations.push(unavailableViolation(imageRef, unproven));
+            continue;
+        }
         try {
             if (unproven) throw new Error(unproven);
             scan = await svc.scanImagePreflight(
@@ -2729,32 +2753,37 @@ export function evaluateRemoteCandidateSupport(
     return retainAllowedDecision(result, stackName, nodeId, opts);
 }
 
+/** The record of an image given by its ID that is refused for `reason`, without a scan. */
+function imageIdRecord(target: string, reason: string, subject: 'installed' | 'candidate'): SecurityEvidenceRecord {
+    return { source: 'vulnerability_scan', state: 'failed', target, collectedAt: null, subject, reason };
+}
+
 /**
- * Refuse an operation whose pull changed what Docker finds for an image given by
- * its ID (`images`, as they are shown). No setting applies: the image that would
- * start is not the one the project names. An authorized bypass does.
+ * Refuse an operation after whose pulls Docker does not find the image that was
+ * evaluated for an ID (`images`, as they are shown, with the reason of each). No
+ * setting applies: the image that would start was not checked. An authorized
+ * bypass does.
  */
 export function refuseChangedImageIds(
     stackName: string,
     nodeId: number,
-    images: string[],
+    images: ReadonlyMap<string, string>,
     opts: PolicyEnforcementOptions,
 ): PolicyEnforcementResult {
     const policy = DatabaseService.getInstance().getMatchingPolicy(nodeId, stackName, FleetSyncService.getSelfIdentity());
     if (!policy?.enabled || !policy.block_on_deploy) {
         return { ok: true, bypassed: false, policy: policy ?? undefined, violations: [] };
     }
-    const violations = images.map((image) => unavailableViolation(image, IMAGE_ID_CHANGED));
-    const evidence = decideEvidenceGate(images.map((target) => ({
-        source: 'vulnerability_scan', state: 'failed', target, collectedAt: null, subject: 'candidate', reason: IMAGE_ID_CHANGED,
-    })), []);
+    const names = [...images.keys()];
+    const violations = [...images].map(([image, reason]) => unavailableViolation(image, reason));
+    const evidence = decideEvidenceGate([...images].map(([image, reason]) => imageIdRecord(image, reason, 'candidate')), []);
     if (opts.bypass) {
-        recordBypassAudit(stackName, nodeId, policy, images, opts, evidence);
+        recordBypassAudit(stackName, nodeId, policy, names, opts, evidence);
         return { ok: true, bypassed: true, policy, violations, evidence };
     }
     console.warn(
-        '[Policy] Blocked "%s": the pull changed what Docker finds for an image given by its ID: %s (policy "%s")',
-        sanitizeForLog(stackName), images.map(logEntry).join(', '), sanitizeForLog(policy.name),
+        '[Policy] Blocked "%s": after the pulls, Docker does not find the image that was checked for an ID: %s (policy "%s")',
+        sanitizeForLog(stackName), names.map(logEntry).join(', '), sanitizeForLog(policy.name),
     );
     return { ok: false, bypassed: false, policy, violations, evidence };
 }
@@ -2805,6 +2834,11 @@ export async function evaluateCandidatePolicy(
     }
     if (hasGenuineViolation) {
         return { status: 'blocked', policy: result.policy, evidence: result.evidence, violations: result.violations };
+    }
+
+    // Not a matter of evidence, so the rule below does not apply either.
+    if (result.violations.some((v) => v.error === IMAGE_ID_MISMATCH)) {
+        return { status: 'unavailable', policy: result.policy, evidence: result.evidence, reason: IMAGE_ID_MISMATCH };
     }
 
     // Anything the gate could not establish as `current` is unproven, and this

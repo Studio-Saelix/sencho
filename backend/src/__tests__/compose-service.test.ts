@@ -2464,6 +2464,28 @@ describe('ComposeService - deployStack', () => {
     expect(ups[1]).toEqual(expect.arrayContaining(['--pull', 'never', '--no-build']));
   });
 
+  it('pulls nothing in the image step for the services whose image is given by its ID', async () => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([]);
+    const steps: unknown[] = [];
+    const base = mockSpawn.getMockImplementation()!;
+    mockSpawn.mockImplementation((command: string, args: string[], opts: { cwd?: string }) => {
+      if (args.includes('--no-start')) steps.push(JSON.parse(String(mockPromisesWriteFile.mock.calls.at(-1)?.[1])).services);
+      return base(command, args, opts);
+    });
+    for (const keepImages of [['web', 'api'], undefined]) {
+      const promise = ComposeService.getInstance(1).deployStack('my-stack', undefined, false, undefined, {
+        pullServices: [], pullRefs: [], imagesFirst: 'pull', keepImages, verifyPulled: async () => undefined,
+      });
+      await vi.advanceTimersByTimeAsync(3100);
+      await promise;
+    }
+    const marker = [expect.stringMatching(/^sencho-image-step-/), expect.objectContaining({ pull_policy: 'never' })];
+    expect(steps.map((services) => Object.entries(services as object))).toEqual([
+      [['web', { pull_policy: 'never' }], ['api', { pull_policy: 'never' }], marker], [marker],
+    ]);
+  });
+
   it.each([
     ['the image step fails', 'image step', []],
     ['the fetched image is refused', 'verify', []],

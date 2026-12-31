@@ -135,6 +135,28 @@ describe.skipIf(!hasDocker)('an image a project gives by its ID', () => {
     expect(scanned).toEqual([id, id]);
   });
 
+  it('is refused in every operation while a tag with its text names another image', async () => {
+    const short = id.slice(0, 'sha256:'.length + 12);
+    const tag = `docker.io/library/${short}`;
+    // The classic image store does not take such a tag.
+    if (!works(() => docker(['build', '-q', '--label', 'other=1', '-t', tag, '-'], `FROM ${TAG}\n`))) return;
+    try {
+      expect(docker(['image', 'inspect', short, '--format', '{{.Id}}'])).not.toBe(id);
+      write('compose.yaml', web(short));
+      for (const imageSource of ['compose', 'registry', 'installed'] as const) {
+        expect(await gate(imageSource)).toMatchObject({ ok: false, violations: [{ imageRef: short, error: expect.stringContaining('docker rmi') }] });
+        expect(scanned).toEqual([]);
+      }
+      // The whole ID is read before a tag.
+      write('compose.yaml', web(id));
+      expect((await gate('compose')).ok).toBe(true);
+    } finally {
+      works(() => docker(['rmi', tag]));
+    }
+    write('compose.yaml', web(short));
+    expect((await gate('compose')).ok).toBe(true);
+  });
+
   it('is refused with what to do when the node does not hold it', async () => {
     write('compose.yaml', web(ABSENT));
     const result = await gate('compose');

@@ -107,6 +107,13 @@ describe('a scan of an image named by its ID', () => {
     await expect(scan(ref)).rejects.toThrow('did not read the image this ID names');
   });
 
+  it.each([['whole', ID], ['shortened', ID.slice(0, 19)]])('fails when Docker and the scanner both find another image by a tag with its text (%s)', async (_name, ref) => {
+    stored(ref, OTHER);
+    holds(OTHER);
+    reads(OTHER);
+    await expect(scan(ref)).rejects.toThrow('did not read the image this ID names');
+  });
+
   it('is not what a name of hex digits is, when the node holds no such image', async () => {
     holds(null, 404);
     await expect(scan('cafe')).resolves.toMatchObject({ status: 'completed' });
@@ -156,10 +163,10 @@ describe('a stored scan', () => {
 
 describe('the scan after a deploy', () => {
   const SHORT = ID.slice(0, 'sha256:'.length + 12);
-  const deployed = async () => {
+  const deployed = async (runs = ID) => {
     const docker = {
-      listContainers: async () => [{ Image: SHORT }],
-      getImage: () => ({ inspect: async () => ({ Id: ID, RepoDigests: [], Os: 'linux', Architecture: 'amd64' }) }),
+      listContainers: async () => [{ Image: SHORT, ImageID: runs }],
+      getImage: () => ({ inspect: async () => ({ Id: runs, RepoDigests: [], Os: 'linux', Architecture: 'amd64' }) }),
     };
     vi.spyOn(DockerController, 'getInstance').mockReturnValue({ getDocker: () => docker } as unknown as DockerController);
     vi.spyOn(svc(), 'isTrivyAvailable').mockReturnValue(true);
@@ -174,6 +181,13 @@ describe('the scan after a deploy', () => {
     expect(db().getVulnerabilityScans(1, { limit: 10 }).items).toEqual([expect.objectContaining({ image_ref: SHORT, triggered_by: 'deploy' })]);
     expect(await deployed()).toMatchObject({ status: 'ok' });
     expect(runs()).toHaveLength(1);
+  });
+
+  it('covers the image that runs when a tag with the text of the ID names another one', async () => {
+    reads(OTHER);
+    expect(await deployed(OTHER)).toMatchObject({ status: 'ok' });
+    expect(runs()).toEqual([OTHER]);
+    expect(db().getVulnerabilityScans(1, { limit: 10 }).items).toEqual([expect.objectContaining({ image_ref: OTHER, status: 'completed' })]);
   });
 
   it('does not take a stored scan that read another image', async () => {

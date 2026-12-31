@@ -2088,9 +2088,11 @@ describe('an image given by its ID', () => {
     const clean = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource });
     expect(clean).toMatchObject({ ok: true, violations: [], evidence: { records: [{ target: ID, state: 'current', subject: 'installed' }] } });
     expect(clean.pullServices).toBeUndefined();
-    // A pull can change what the ID names, so the image is confirmed after it, and a deploy pulls nothing for it.
-    expect(clean.evaluatedCandidates).toEqual(imageSource === 'installed' ? undefined : [{ ref: ID, heldAs: { id: ID, platform: 'linux/amd64' } }]);
-    expect(clean.noPullOnUp === true).toBe(imageSource === 'compose');
+    // A pull can change what the ID names, so the image is confirmed after it, and a deploy pulls nothing for its service.
+    expect(clean.evaluatedCandidates).toEqual(imageSource === 'installed' ? undefined : [
+      { ref: ID, heldAs: { id: ID, platform: 'linux/amd64' }, ...(imageSource === 'compose' ? { keptBy: ['web'] } : {}) },
+    ]);
+    expect(clean.noPullOnUp).toBeUndefined();
 
     trivyStub.scanImagePreflight.mockResolvedValue(mkScan({ highest_severity: 'CRITICAL', critical_count: 1 }));
     const refused = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource });
@@ -2098,6 +2100,45 @@ describe('an image given by its ID', () => {
     expect(refused.violations).toEqual([expect.objectContaining({ imageRef: ID, reasons: ['severity'] })]);
     expect(scanned()).toEqual([[ID, null], [ID, null]]);
     expect(candidates.resolve).not.toHaveBeenCalled();
+  });
+
+  it('keeps a deploy from pulling only for services that need nothing but the ID', async () => {
+    project([spec(), spec({ name: 'api' }), spec({ name: 'built', hasBuild: true }), spec({ name: 'hooked', hookImages: ['tool:1'] })], [ID]);
+    const result = await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource: 'compose' });
+    expect(result.evaluatedCandidates).toContainEqual(expect.objectContaining({ ref: ID, keptBy: ['web', 'api'] }));
+  });
+
+  describe('when Docker finds another image for it, by a tag with its text', () => {
+    const SHORT = ID.slice(0, 'sha256:'.length + 12);
+    const LENIENT = ['allow', 'warn'].map((rule) => ({ security_scan_failure: rule, security_candidate_unproven: rule }));
+    const refusal = [expect.objectContaining({ imageRef: SHORT, error: expect.stringContaining('docker rmi docker.io/library/sha256:<hex>') })];
+    beforeEach(() => {
+      project([spec({ declaredImage: SHORT })], [SHORT]);
+      dockerStub.inspect.mockResolvedValue({ Id: `sha256:${'e'.repeat(64)}`, Os: 'linux', Architecture: 'amd64', RepoDigests: [] });
+    });
+
+    it.each(['compose', 'registry', 'installed'] as const)('is refused without a scan, whatever the evidence settings say (%s)', async (imageSource) => {
+      for (const settings of [{}, ...LENIENT]) {
+        dbStub.getGlobalSettings.mockReturnValue(settings);
+        expect(await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource })).toMatchObject({ ok: false, violations: refusal });
+      }
+      composeStub.projectPlatforms.mockRejectedValue(new Error('no answer'));
+      expect(await enforcePolicyPreDeploy('web', 1, { ...OPTIONS, imageSource })).toMatchObject({ ok: false, violations: refusal });
+      expect(trivyStub.scanImagePreflight).not.toHaveBeenCalled();
+    });
+
+    it('is let through by an authorized bypass, which is recorded', async () => {
+      expect(await enforcePolicyPreDeploy('web', 1, { bypass: true, actor: 'admin', imageSource: 'compose' })).toMatchObject({ ok: true, bypassed: true });
+      expect(dbStub.insertAuditLog).toHaveBeenCalledTimes(1);
+    });
+
+    it('holds a source accepted without a person, whatever the evidence settings say', async () => {
+      for (const settings of [{}, ...LENIENT]) {
+        dbStub.getGlobalSettings.mockReturnValue(settings);
+        expect(await evaluateCandidatePolicy('web', 1, [SHORT], { ...OPTIONS, projectPlatforms: async () => projectPlatforms(null) }))
+          .toMatchObject({ status: 'unavailable', reason: expect.stringContaining('docker rmi') });
+      }
+    });
   });
 
   it('is judged whatever the pull policy of its service', async () => {

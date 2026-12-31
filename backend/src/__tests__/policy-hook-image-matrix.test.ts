@@ -161,9 +161,9 @@ const compose = {
       }
     }
   },
-  /** What `up` fetches and builds before it touches a container. */
-  images(pull: boolean) {
-    if (pull) compose.pullFor(services, false, false, true);
+  /** What `up` fetches and builds before it touches a container. Nothing is pulled for the services in `keep`. */
+  images(pull: boolean, keep: readonly string[] = []) {
+    if (pull) compose.pullFor(services.map((service) => (keep.includes(service.name) ? { ...service, policy: 'never' } : service)), false, false, true);
     compose.build(services.filter(({ image, policy }) => (pull && policy === 'build') || !node.has(image)));
   },
   build(selected: Service[]) {
@@ -213,7 +213,7 @@ async function execute(operation: Operation, gate: PolicyEnforcementResult | nul
         compose.pullFor(services.filter(({ name }) => boundary.pullServices.includes(name)), true, false);
         for (const { ref, platform } of boundary.pullRefs) compose.pullImage(ref, platform);
       }
-      compose.images(!boundary || boundary.imagesFirst === 'pull');
+      compose.images(!boundary || boundary.imagesFirst === 'pull', boundary?.keepImages);
       if (check) await boundary?.verifyPulled?.();
       compose.up(services);
     } else {
@@ -254,7 +254,7 @@ async function run(operation: Operation, between: () => void = () => undefined):
   const options = { bypass: false, actor: 'u', imageSource: operation === 'deploy' ? 'compose' as const : 'registry' as const };
   const gate = operation === 'update of web'
     ? await enforcePolicyForImageRefs(
-        'web', 1, [WEB, ...(services[0].hook ? [services[0].hook] : [])], options, undefined, false,
+        'web', 1, [services[0].image, ...(services[0].hook ? [services[0].hook] : [])], options, undefined, false,
         { renderable: true, services: [specs[0]] },
       )
     : await enforcePolicyPreDeploy('web', 1, options);
@@ -1195,7 +1195,7 @@ it.each(['', 'missing', 'daily'])(
 it.each([['sha256:' + '5'.repeat(64), true, true], ['sha256:' + '5'.repeat(64), false, false], ['myapp:local', true, true], ['myapp:latest', true, false], ['myapp', true, false]])(
   'pulls for a service with pull policy "missing" and the local hook image %s (held: %s) by its own name: %s', async (localHook, holds, byName) => {
     services = [{ name: 'web', image: X, policy: 'missing', hook: localHook }, { name: 'maker', image: localHook, policy: 'never', build: true }];
-    node = new Map(holds ? [[localHook, { index: BUILT, variants: [NODE] }]] : []);
+    node = new Map(holds ? [[localHook, { index: localHook.startsWith('sha256:') ? localHook : BUILT, variants: [NODE] }]] : []);
     describeProject();
     const gate = await enforcePolicyPreDeploy('web', 1, { bypass: false, actor: 'u', imageSource: 'compose' });
     const boundary = evaluatedDeployCandidateVerification('web', 1, gate.evaluatedCandidates, { bypass: false, actor: 'u' }, gate.pullServices, gate.noPullOnUp);
@@ -1380,11 +1380,13 @@ describe('single cases', () => {
     expect((await run(operation)).outcome).toBe(outcome);
   });
 
+  const short = OLD.slice(0, 'sha256:'.length + 12);
+
   // A mirror can answer for the ID as a tag, and Docker reads that tag before a shortened ID.
   describe.each(['a service', 'a hook'])('a shortened ID that a registry mirror answers for, run by %s', (runBy) => {
-    const short = 'sha256:' + '5'.repeat(12);
     const arrange = (policy: string) => {
-      services = [runBy === 'a hook' ? { name: 'web', image: WEB, policy, hook: short } : { name: 'web', image: short, policy }];
+      services = [runBy === 'a hook' ? { name: 'web', image: WEB, policy, hook: short } : { name: 'web', image: short, policy }, BESIDE];
+      node.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] });
       node.set(short, { index: OLD, variants: [NODE] });
       registry.set(short, { index: NEW, variants: [NODE] });
       // The evidence settings do not decide this: the image is not the one the project names.
@@ -1402,6 +1404,51 @@ describe('single cases', () => {
       expect(started).not.toContain(`${NEW} ${NODE}`);
       expect(outcome).toBe(node.get(short)?.index === OLD ? 'started' : 'refused after the pull');
       if (operation === 'stack update') expect(outcome).toBe(policy === 'never' ? 'started' : 'refused after the pull');
+    });
+
+    it.each(['deploy', 'stack update', 'update of web'] as const)('refuses every later %s too, until the tag the pull left is gone', async (retry) => {
+      for (const first of ['stack update', 'update of web'] as const) {
+        arrange('');
+        expect((await run(first)).outcome).toBe('refused after the pull');
+        for (let attempt = 0; attempt < 2; attempt++) {
+          stubs.scan.mockClear();
+          const { outcome, gate } = await run(retry);
+          expect(outcome).toBe('refused before the pull');
+          expect(gate.violations).toEqual([expect.objectContaining({ imageRef: short, error: expect.stringContaining('docker rmi') })]);
+          expect(stubs.scan.mock.calls.map(([ref]) => ref)).not.toContain(short);
+        }
+        node.set(short, { index: OLD, variants: [NODE] });
+        registry.delete(short);
+        expect((await run('deploy')).outcome).toBe('started');
+        expect(started).toContain(`${OLD} ${NODE}`);
+      }
+    });
+  });
+
+  it.each(['deploy', 'stack update'] as const)('refuses a job that names its image by an ID whose text is a tag of another image (%s)', async (operation) => {
+    services = [BESIDE];
+    jobs = [{ image: short, policy: 'never' }];
+    node.set(BESIDE.image, { index: WEB_INDEX, variants: [NODE] }).set(short, { index: NEW, variants: [NODE] });
+    state.settings = { security_scan_failure: 'allow', security_candidate_unproven: 'allow' };
+    expect((await run(operation)).outcome).toBe('refused before the pull');
+    node.set(short, { index: OLD, variants: [NODE] });
+    expect((await run(operation)).outcome).toBe('started');
+    expect(started).toContain(`${OLD} ${NODE}`);
+  });
+
+  // Docker can fetch what Sencho cannot read, for example through a mirror.
+  describe.each(['', 'always', 'missing', 'never'])('beside a service that gives its image by an ID (pull policy "%s")', (policy) => {
+    it.each<[string, string, Image | null]>([
+      ['is not on the node', '', null],
+      ['always pulls', 'always', { index: OLD, variants: [NODE] }],
+    ])('still pulls the image of a service that %s when a failed scan is accepted', async (_name, other, held) => {
+      services = [{ name: 'web', image: short, policy }, { name: 'api', image: X, policy: other }];
+      node = new Map([[short, { index: OLD, variants: [NODE] }], ...(held ? [[X, held] as const] : [])]);
+      registry.set(short, { index: BUILT, variants: [NODE] }).set(X, { index: NEW, variants: [NODE] });
+      failLookupOf(X);
+      state.settings = { security_scan_failure: 'allow' };
+      expect((await run('deploy')).outcome).toBe('started');
+      expect([...started].sort()).toEqual([`${OLD} ${NODE}`, `${NEW} ${NODE}`]);
     });
   });
 

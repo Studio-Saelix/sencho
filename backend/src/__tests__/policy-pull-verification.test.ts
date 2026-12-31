@@ -250,15 +250,15 @@ describe('an image given by its ID, after the pull', () => {
     expect(enforcement.enforcePolicyForImageRefs).not.toHaveBeenCalled();
   });
 
-  it.each<[string, () => void]>([
-    ['another image', () => { docker.id = MOVED; }],
-    ['another variant', () => { docker.architecture = 'arm64'; }],
-    ['nothing', () => { docker.absent = true; }],
-  ])('refuses, with what to do, when Docker finds %s', async (_name, change) => {
+  it.each<[string, () => void, string]>([
+    ['another image', () => { docker.id = MOVED; }, 'docker rmi docker.io/library/sha256:<hex>'],
+    ['another variant', () => { docker.architecture = 'arm64'; }, 'Try again'],
+    ['nothing', () => { docker.absent = true; }, 'Try again'],
+  ])('refuses, with what to do, when Docker finds %s', async (_name, change, advice) => {
     change();
     const refusal = await verify().catch((error: unknown) => error);
     expect(refusal).toBeInstanceOf(PulledCandidateBlockedError);
-    expect((refusal as PulledCandidateBlockedError).message).toContain('docker rmi docker.io/library/sha256:<hex>');
+    expect((refusal as PulledCandidateBlockedError).message).toContain(advice);
     expect((refusal as PulledCandidateBlockedError).gate.violations).toEqual([expect.objectContaining({ imageRef: SHORT })]);
     // The image that landed is not the one the project names, so a clean scan of it would not help.
     expect(enforcement.enforcePolicyForImageRefs).not.toHaveBeenCalled();
@@ -290,6 +290,11 @@ describe('an image given by its ID, after the pull', () => {
   it('is confirmed after everything a deploy fetches and builds', () => {
     expect(evaluatedDeployCandidateVerification('web', 1, judged, OPTIONS, undefined, true))
       .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'build', verifyPulled: expect.any(Function) });
+  });
+
+  it('leaves the pulls of the other services to up', () => {
+    expect(evaluatedDeployCandidateVerification('web', 1, [{ ...judged[0], keptBy: ['web'] }], OPTIONS))
+      .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'pull', keepImages: ['web'], verifyPulled: expect.any(Function) });
   });
 });
 

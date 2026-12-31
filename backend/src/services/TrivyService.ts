@@ -31,7 +31,7 @@ import {
 } from './gitops/platformNames';
 import { exportHeldVariant, readsStartedVariant, type HeldVariant } from './heldVariantExport';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
-import { isImageId } from './imageReferenceKind';
+import { isIdOfImage, isImageId } from './imageReferenceKind';
 
 const execFileAsync = promisify(execFile);
 
@@ -859,14 +859,16 @@ class TrivyService {
 
     /**
      * The whole ID Docker gives for a reference that is an image ID: undefined
-     * when the reference is not one, null when that cannot be told. Hex alone can
-     * also be a name, so it is not an ID when Docker holds no such image.
+     * when the reference is not one, null when that cannot be told or when Docker
+     * finds an image with another ID, by a tag with this text. Hex alone can also
+     * be a name, so it is not an ID when Docker holds no such image.
      */
     private async getIdAsked(imageRef: string, nodeId: number): Promise<string | null | undefined> {
         if (!isImageId(imageRef) && !BARE_HEX.test(imageRef)) return undefined;
         try {
             const docker = DockerController.getInstance(nodeId).getDocker();
             const id = (await docker.getImage(imageRef).inspect()).Id || null;
+            if (isImageId(imageRef)) return id !== null && isIdOfImage(imageRef, id) ? id : null;
             return id === null || namesImageById(imageRef, id) ? id : undefined;
         } catch (err) {
             diag(`getIdAsked: read failed: ${getErrorMessage(err, 'unknown')}`);

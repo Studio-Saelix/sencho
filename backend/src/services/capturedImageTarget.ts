@@ -20,7 +20,7 @@ import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './Databa
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
 import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
-import { isImageId } from './imageReferenceKind';
+import { isIdOfImage, isImageId } from './imageReferenceKind';
 import type { StackRecoveryServiceCapture } from './recoveryServicesJson';
 import { parseImageRef } from './registry-api';
 import { RollbackGenerationStore } from './RollbackGenerationStore';
@@ -122,7 +122,7 @@ interface CapturedImageIdentity {
 function provenNames(nodeId: number, image: CapturedImageIdentity): string[] {
   const names = new Set<string>();
   const usable = (ref: string | null | undefined): ref is string => validateImageRef(ref)
-    && (!isImageId(ref) || image.imageId.startsWith(ref)) && !isSenchoRollbackHoldRef(ref);
+    && (!isImageId(ref) || isIdOfImage(ref, image.imageId)) && !isSenchoRollbackHoldRef(ref);
   if (usable(image.imageRef)) names.add(image.imageRef);
   const declared = image.declaredImageRef;
   if (usable(declared) && !names.has(declared)) {
