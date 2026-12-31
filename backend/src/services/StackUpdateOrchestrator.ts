@@ -835,7 +835,7 @@ export class StackUpdateOrchestrator {
     const compose = ComposeService.getInstance(nodeId);
     const [platforms, images] = await Promise.all([
       readTwice('the platforms of the services', () => compose.servicePlatforms(stackName)),
-      declared ? null : readTwice('the image names of the service', () => compose.listStackImages(stackName, null, false, serviceName)),
+      declared ? null : readTwice('the image names of the service', () => compose.listStackImages(stackName, null, false, undefined, serviceName)),
     ]);
     return { variant: platforms?.get(serviceName) ?? null, images: images ?? [] };
   }
@@ -1150,6 +1150,8 @@ export class StackUpdateOrchestrator {
       repoDigest: captured.find(r => r.repoDigest)?.repoDigest,
       imageRef: captured.find(r => r.imageRef)?.imageRef,
       declaredImageRef: recovery.declared_image_ref,
+      // Only a service that names its image has such a recovery.
+      built: false,
     }, () => ComposeService.getInstance(nodeId).servicePlatforms(stackName));
   }
 

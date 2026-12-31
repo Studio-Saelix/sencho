@@ -23,6 +23,21 @@ export interface StackRecoveryServiceCapture {
   declaredImageRef: string | null;
   referenceKind: ImageReferenceKind;
   replicas: StackRecoveryReplicaCapture[];
+  /**
+   * True for a service that ran at capture but that the captured files do not
+   * declare, such as the old name of a renamed service. `scale` is how many ran.
+   * It has no replicas: nothing is held for it, because the files cannot start it.
+   */
+  notInFiles?: true;
+  /** The captured files set the service to no replicas, so it is expected to have had none. */
+  zeroReplicas?: true;
+  /**
+   * Set when a replica did not run and nobody is known to have stopped it: its
+   * container never started or kept restarting, it was stopped for a successor
+   * that had not started, or it was down while a Compose run of the stack had
+   * not finished. Absent on points of earlier releases.
+   */
+  unsettled?: true;
 }
 
 export type ParsedServicesJson =
@@ -98,6 +113,9 @@ function parseServiceCapture(raw: unknown): StackRecoveryServiceCapture | null {
     declaredImageRef: asNullableString(s.declaredImageRef),
     referenceKind: s.referenceKind as ImageReferenceKind,
     replicas,
+    ...(s.notInFiles === true ? { notInFiles: true } : {}),
+    ...(s.zeroReplicas === true ? { zeroReplicas: true } : {}),
+    ...(s.unsettled === true ? { unsettled: true as const } : {}),
   };
 }
 
@@ -122,6 +140,54 @@ export function parseServicesJsonStrict(raw: string): ParsedServicesJson {
 export function parseServicesJson(raw: string): StackRecoveryServiceCapture[] {
   const parsed = parseServicesJsonStrict(raw);
   return parsed.ok ? parsed.services : [];
+}
+
+/** States of a container that does not run although nobody stopped it. */
+export const UNSETTLED_STATES: ReadonlySet<string> = new Set(['created', 'restarting', 'removing']);
+
+/** The services that did not run at this capture although nobody is known to have stopped them. */
+export function unsettledServicesOf(servicesJson: string): string[] {
+  return parseServicesJson(servicesJson).filter((svc) => svc.unsettled).map((svc) => svc.serviceName);
+}
+
+/**
+ * The way to a rollback that is refused while the stack runs. `outOfReach` are the
+ * ids of the containers that Stop does not find: it reads the files as they are on
+ * disk, so it misses what runs under a name saved after the deploy or an encrypted one.
+ */
+export function stopThenRollBack(outOfReach: readonly string[]): string {
+  const step = outOfReach.length > 0
+    ? 'stop the containers on the host first, because Stop does not find them '
+      + `(container ids: ${outOfReach.map((id) => id.slice(0, 12)).join(', ')})`
+    : 'stop the stack first';
+  return `To go back anyway, ${step}, then roll back.`;
+}
+
+/** What to do first when the stack's own Rollback is the way to a point at which nothing ran: it is refused while the stack runs. */
+export function stopFirstAdvice(servicesJson: string): string {
+  return recordedNothingRunning(servicesJson) && !recordedNoContainers(servicesJson)
+    ? 'Stop the stack before that, because no service was running when the recovery point was taken. '
+    : '';
+}
+
+/** Why a point names no version, for an answer that refuses it; null when its services were as they should be. */
+export function unsettledPointReason(servicesJson: string): string | null {
+  const names = unsettledServicesOf(servicesJson);
+  if (names.length === 0) return null;
+  return `The recovery point was taken while a service was not running normally (${names.join(', ')}), so it names no version. `
+    + 'The stack\'s own Rollback can still restore it, but leaves that service as it was. '
+    + `${stopFirstAdvice(servicesJson)}Rolling the Blueprint out again starts it.`;
+}
+
+/**
+ * The services a restore of this capture leaves stopped, because none of their
+ * containers ran. One that its files set to no replicas is as they say. One with neither an image nor a build is run by a provider
+ * program and never has a container.
+ */
+export function stoppedServicesOf(servicesJson: string): string[] {
+  return parseServicesJson(servicesJson)
+    .filter((svc) => svc.scale === 0 && !svc.zeroReplicas && (svc.hasBuild || svc.declaredImageRef !== null))
+    .map((svc) => svc.serviceName);
 }
 
 export function collectImageIds(services: StackRecoveryServiceCapture[]): string[] {
@@ -176,4 +242,40 @@ export function scrapeRollbackTagsLenient(raw: string): string[] {
   } catch {
     return [];
   }
+}
+
+/** Whether a capture found no container at all, so it holds no version to bring back, not even a stopped one. */
+export function recordedNoContainers(servicesJson: string): boolean {
+  return recordedNothingRunning(servicesJson)
+    && parseServicesJson(servicesJson).every((service) => service.replicas.length === 0);
+}
+
+/** Whether a capture found no running container, so a restore of it starts nothing. */
+export function recordedNothingRunning(servicesJson: string): boolean {
+  const parsed = parseServicesJsonStrict(servicesJson);
+  return parsed.ok && parsed.services.every((service) => service.scale === 0);
+}
+
+export interface ServicesNotInFiles {
+  /** The services that ran at capture and that the captured files cannot bring back. */
+  names: string[];
+  /** There are such services, and none that the files define ran: a restore would start nothing. */
+  noneLeft: boolean;
+  /**
+   * There are such services, and the files define one that should have had a
+   * container at capture and had none. That is what a renamed service looks
+   * like; when services were only removed, every service in the files had one.
+   */
+  looksRenamed: boolean;
+}
+
+export function recordedServicesNotInFiles(servicesJson: string): ServicesNotInFiles {
+  const services = parseServicesJson(servicesJson);
+  const names = services.filter((service) => service.notInFiles).map((service) => service.serviceName);
+  const inFiles = services.filter((service) => !service.notInFiles);
+  return {
+    names,
+    noneLeft: names.length > 0 && inFiles.every((service) => service.scale === 0),
+    looksRenamed: names.length > 0 && inFiles.some((service) => service.replicas.length === 0 && !service.zeroReplicas),
+  };
 }

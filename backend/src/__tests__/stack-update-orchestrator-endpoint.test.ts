@@ -567,7 +567,7 @@ describe('the image the Compose file names', () => {
   it('goes on with an update when a hook runs the image just built and another service declares the other spelling of its name', async () => {
     const model = files({ declaredImage: null, hasBuild: true, hookImages: ['project-socket-proxy'] });
     state.model = { ...model, projectName: 'project' } as EffectiveServiceModelResult;
-    state.listStackImages.mockImplementation(async (_stack: string, _invocation: unknown, _keepIds: boolean, service?: string) =>
+    state.listStackImages.mockImplementation(async (_stack: string, _invocation: unknown, _keepIds: boolean, _overlayDir: unknown, service?: string) =>
       (service === 'socket-proxy' ? ['project-socket-proxy'] : ['project-socket-proxy', 'project_socket-proxy']));
     const run = composeRuns(() => { state.tags['project-socket-proxy'] = 'sha256:built'; });
 

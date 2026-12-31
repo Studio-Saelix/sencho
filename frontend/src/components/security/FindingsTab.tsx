@@ -39,9 +39,9 @@ const COPY: Record<FindingsKind, {
     icon: FileWarning,
     detailTab: 'misconfigs',
     countField: 'misconfig_count',
-    emptyTitle: 'No Compose risks found',
-    emptyBody: 'Run a node scan or a per-stack config scan to surface security misconfigurations like privileged containers, Docker socket mounts, or host networking.',
-    intro: 'Compose risks are the security misconfigurations Trivy finds in your stack definitions: privileged containers, Docker socket mounts, host networking, or broad capabilities. This is a security audit of the compose file. For deploy-readiness checks like port conflicts, missing bind paths, unset variables, or no healthcheck, run Compose Doctor from the stack page instead. Open a result for the specific findings and how to fix them.',
+    emptyTitle: 'No config scan findings',
+    emptyBody: 'Run a node scan, or Scan config on a stack, to check the other files in its folder. Compose files are not checked.',
+    intro: 'Compose files are not checked. This list shows what Trivy finds in other files in each stack folder, such as Dockerfiles and Kubernetes manifests. Privileged containers, host networking, added capabilities and host or Docker socket mounts set in a Compose file are not listed, so an empty list does not mean a stack is safe. Compose Doctor on the stack page reports privileged containers, host networking and Docker socket mounts. Open a result for the findings and how to fix them.',
   },
 };
 

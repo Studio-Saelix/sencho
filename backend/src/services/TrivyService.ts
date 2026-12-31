@@ -29,6 +29,7 @@ import {
     imagePlatformLabel,
     platformCacheKey,
 } from './gitops/platformNames';
+import { exportHeldVariant, readsStartedVariant, type HeldVariant } from './heldVariantExport';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
 
 const execFileAsync = promisify(execFile);
@@ -205,6 +206,8 @@ interface TrivyRawOutput {
             architecture?: unknown;
             variant?: unknown;
         };
+        /** The layers of the image Trivy analysed. */
+        DiffIDs?: string[];
     };
     Results?: TrivyRawResult[];
 }
@@ -459,6 +462,8 @@ export function parseTrivyOutput(raw: string): {
      * "reported something else".
      */
     imagePlatform: string | null;
+    /** The layers of the analysed image, empty when the report names none. */
+    layers: string[];
 } {
     let parsed: TrivyRawOutput;
     try {
@@ -547,7 +552,7 @@ export function parseTrivyOutput(raw: string): {
     });
     const packagesRead = osInfo !== null
         || (parsed.Results ?? []).some((r) => r.Class === 'os-pkgs' || r.Class === 'lang-pkgs');
-    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform };
+    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform, layers: parsed.Metadata?.DiffIDs ?? [] };
 }
 
 /**
@@ -1188,7 +1193,13 @@ class TrivyService {
                 }
             }
             const { env, cleanup } = await this.buildEnv();
+            let held: HeldVariant | null = null;
             try {
+                held = options.scanRef || scanFromRegistry || !digest || !cachePlatform
+                    ? null
+                    : await exportHeldVariant(
+                        nodeId, imageRef, digest, cachePlatform, TRIVY_TEMP_DIR_PREFIX, AbortSignal.timeout(SCAN_TIMEOUT_MS),
+                    );
                 const args = [
                     'image',
                     '--format',
@@ -1205,7 +1216,7 @@ class TrivyService {
                     ...(scanFromRegistry && requestedPlatform
                         ? ['--image-src', 'remote', '--platform', requestedPlatform]
                         : []),
-                    scanTarget,
+                    ...(held?.file ? ['--input', held.file] : [scanTarget]),
                 ];
                 const execStart = Date.now();
                 const { stdout } = await execFileAsync(binary, args, {
@@ -1216,21 +1227,25 @@ class TrivyService {
                 diag(
                     `scanImage: trivy exited after ${Date.now() - execStart}ms, output=${stdout.length} bytes`,
                 );
-                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform } = parseTrivyOutput(stdout);
+                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform, layers } = parseTrivyOutput(stdout);
+                if (held && !readsStartedVariant(held, layers)) {
+                    throw new Error(`The scan of ${imageRef} is not of the variant Docker starts, or that could not be confirmed`);
+                }
                 // The row, its cache key and its evidence will carry the
                 // requested platform. Refuse to write findings that describe
                 // another child: a missing report is "cannot prove", not a
                 // match.
-                if (requestedPlatform && requestedKey) {
+                const namedPlatform = requestedKey ? requestedPlatform : held && cachePlatform;
+                if (namedPlatform) {
                     if (!imagePlatform) {
                         throw new Error(
                             `Trivy did not report the platform it scanned for ${imageRef}; `
-                            + `refusing to file the findings under ${requestedPlatform}`,
+                            + `refusing to file the findings under ${namedPlatform}`,
                         );
                     }
-                    if (!scanReadPlatformMatches(requestedPlatform, imagePlatform)) {
+                    if (!scanReadPlatformMatches(namedPlatform, imagePlatform)) {
                         throw new Error(
-                            `Trivy scanned ${imagePlatform} for ${imageRef}, not ${requestedPlatform}; `
+                            `Trivy scanned ${imagePlatform} for ${imageRef}, not ${namedPlatform}; `
                             + 'refusing to file the findings under a platform they do not describe',
                         );
                     }
@@ -1292,6 +1307,7 @@ class TrivyService {
                 };
             } finally {
                 cleanup();
+                if (held?.file) await fs.promises.rm(path.dirname(held.file), { recursive: true, force: true });
             }
         } finally {
             this.scanningImages.delete(key);

@@ -14,6 +14,7 @@ import path from 'path';
 import { CryptoService } from './CryptoService';
 import { FileSystemService, isModeApplicationError, type DeclarationSetPublication } from './FileSystemService';
 import { isValidStackName } from '../utils/validation';
+import { PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
 import { sanitizeForLog } from '../utils/safeLog';
 import {
   ROLLBACK_GENERATION_SCHEMA_VERSION,
@@ -528,6 +529,7 @@ export class RollbackGenerationStore {
       }
     }
     manifest.images = images;
+    manifest.capturedSelectedProject = true;
     const manifestPath = path.resolve(genResolved, GENERATION_JSON);
     if (!manifestPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
@@ -1171,6 +1173,53 @@ export class RollbackGenerationStore {
         throw Object.assign(new Error('Symlink escapes stack root'), { code: 'SYMLINK_ESCAPE' });
       }
       return roots;
+    }
+  }
+
+  /** Checksum of the stack's compose file, or null when there is none or it cannot be read. */
+  static async composeFileSha256(nodeId: number, stackName: string): Promise<string | null> {
+    try {
+      return await this.liveFileSha256(nodeId, stackName, PRIMARY_COMPOSE_FILENAME);
+    } catch (error) {
+      console.warn('[RollbackGeneration] Could not read the compose file of %s: %s', sanitizeForLog(stackName), sanitizeForLog((error as Error).message));
+      return null;
+    }
+  }
+
+  /** Checksum of the compose file a generation holds, or null when it holds none or cannot be read. */
+  static async capturedComposeSha256(nodeId: number, stackName: string, generationId: string): Promise<string | null> {
+    try {
+      const { entries } = await this.readVerifiedGeneration(nodeId, stackName, generationId);
+      const entry = entries.find(({ relativePath }) => relativePath === PRIMARY_COMPOSE_FILENAME);
+      return entry?.state === 'present' ? entry.contentSha256 : null;
+    } catch (error) {
+      console.warn('[RollbackGeneration] Could not read the compose file captured for %s: %s', sanitizeForLog(stackName), sanitizeForLog((error as Error).message));
+      return null;
+    }
+  }
+
+  /** Checksum of a stack file as it is now, comparable with a captured entry's; null when it is absent. */
+  static async liveFileSha256(nodeId: number, stackName: string, rel: string): Promise<string | null> {
+    assertSafeStackName(stackName);
+    const { lexical: stackRoot, real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
+    const candidate = path.resolve(stackRoot, posixRel(rel));
+    if (!candidate.startsWith(stackRoot + path.sep)) {
+      throw Object.assign(new Error('Path escapes stack root'), { code: 'INVALID_PATH' });
+    }
+    try {
+      const real = await fsPromises.realpath(candidate);
+      if (!real.startsWith(realStackRoot + path.sep)) {
+        throw Object.assign(new Error('Path escapes stack root'), { code: 'INVALID_PATH' });
+      }
+      const fh = await fsPromises.open(real, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      try {
+        return sha256Of((await readSnapshotBytes(fh, rel)).bytes);
+      } finally {
+        await fh.close();
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
     }
   }
 

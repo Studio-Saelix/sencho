@@ -2301,7 +2301,10 @@ export function useStackActions(options: UseStackActionsOptions) {
       overlayState.setPolicyBlock(null);
       const body: unknown = await res.json().catch(() => null);
       const message = isRecord(body) && typeof body.message === 'string' ? body.message.trim() : '';
-      toast.success(message || 'Stack rolled back from recovery generation.');
+      const text = message || 'Stack rolled back from recovery generation.';
+      // It names what is missing, or containers to act on, so it stays longer.
+      if (isRecord(body) && body.notRestored) toast.warning(text, { duration: 30_000 });
+      else toast.success(text);
       stackListState.recordActionSuccess(stackFile);
       // The rollback already succeeded; a failure of the cosmetic refetches below
       // (containers redeployed by the rollback, restored compose content, backup
@@ -2476,7 +2479,7 @@ export function useStackActions(options: UseStackActionsOptions) {
         throw new Error(data.error || 'Scan failed');
       }
       toast.success(
-        `Config scan complete: ${data.misconfig_count ?? 0} misconfigurations found`,
+        `Config scan complete: ${data.misconfig_count ?? 0} misconfigurations found. Compose files are not checked.`,
       );
       overlayState.setStackMisconfigScanId(data.id as number);
     } catch (error) {

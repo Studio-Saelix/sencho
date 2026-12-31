@@ -59,6 +59,7 @@ import { formatOperatorSentences, runBoundedGitManagedPostAccept } from '../serv
 import { GitOpsTransitions, GitOpsTransitionError } from '../services/gitops/transitions';
 import { SourceController } from '../services/gitops/SourceController';
 import { targetRestoreInFlight } from '../services/gitops/recoveryClaim';
+import { incompleteRollbackNote } from '../helpers/rollbackNote';
 import { noteRollbackOnDeployment } from '../services/gitops/blueprintDeploymentProducers';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import { HEALTH_ROLLOUT_POLICIES, isHealthRolloutPolicy } from '../services/gitops/healthPolicy';
@@ -1884,7 +1885,8 @@ async function runRollbackTarget(
   }
 
   if (outcome.ok) {
-    noteRollbackOnDeployment(ctx.app.blueprint_id, nodeId, null);
+    const { notRestored } = outcome;
+    noteRollbackOnDeployment(ctx.app.blueprint_id, nodeId, notRestored ? incompleteRollbackNote(notRestored) : null);
     const store = GitOpsStore.getInstance();
     try {
       tx.rollbackCompleted({
@@ -1905,7 +1907,9 @@ async function runRollbackTarget(
         mutationPossible: false,
         failureClass: 'pre_mutation',
         settleMissed: false,
+        ...(outcome.stoppedServices ? { stoppedServices: outcome.stoppedServices } : {}),
         ...(outcome.policyEvidence ? { policyEvidence: outcome.policyEvidence } : {}),
+        ...(notRestored ? { notRestored } : {}),
       };
     } catch (error) {
       console.error(
@@ -2007,7 +2011,11 @@ gitopsApplicationsRouter.post('/:id/rollout/rollback', async (req: Request, res:
   }
   const resolved = resolveRollbackTargets(app, parsedScope.scope, generationId);
   if (!resolved.ok) {
-    res.status(409).json({ error: resolved.error, code: resolved.code });
+    res.status(409).json({
+      error: resolved.error,
+      code: resolved.code,
+      ...(resolved.skipped?.length ? { skipped: resolved.skipped } : {}),
+    });
     return;
   }
   // Exact authorization on every resolved target, before any restore starts:
@@ -2131,11 +2139,14 @@ gitopsApplicationsRouter.post('/:id/rollout/rollback', async (req: Request, res:
     ok: !failedAny,
     // The mutation classification decides application state; it is not part of
     // the per-target result an operator reads.
-    results: results.map(({ nodeId, status, error, policyEvidence }) => ({
+    results: results.map(({ nodeId, status, error, stoppedServices, policyEvidence, notRestored }) => ({
       nodeId,
       status,
       error,
+      ...(stoppedServices ? { stoppedServices } : {}),
       ...(policyEvidence ? { policyEvidence } : {}),
+      ...(notRestored ? { notRestored } : {}),
     })),
+    skipped: resolved.skipped,
   });
 });

@@ -65,6 +65,8 @@ export type EffectiveServiceModelResult =
        * `config --images` names without any service declaring it.
        */
       projectName?: string | null;
+      /** The images its jobs name. Set only when it has one. */
+      jobImages?: string[];
     }
   | { renderable: false; code: 'effective_model_render_failed'; error: string; variables?: string[] };
 
@@ -130,6 +132,13 @@ function parseEffectiveServices(parsed: unknown): EffectiveServiceSpec[] {
   return Object.entries(rawServices).map(([name, svc]) => parseServiceSpec(name, svc));
 }
 
+/** The images the jobs of the rendered model name. */
+function parseJobImages(parsed: unknown): string[] {
+  const jobs = (parsed as { jobs?: unknown } | null)?.jobs;
+  if (!jobs || typeof jobs !== 'object') return [];
+  return Object.values(jobs).flatMap((job: { image?: unknown } | null) => asString(job?.image) ?? []);
+}
+
 /** Compose's project name from the rendered model, when it states one. */
 function parseProjectName(parsed: unknown): string | null {
   const root = (parsed && typeof parsed === 'object') ? parsed as Record<string, unknown> : {};
@@ -145,8 +154,26 @@ function parseProjectName(parsed: unknown): string | null {
  * caller that skips the `renderable` check cannot silently mutate against a
  * stale or partial model.
  */
-export async function buildEffectiveServiceModel(nodeId: number, stackName: string): Promise<EffectiveServiceModelResult> {
-  return (await readEffectiveStackFacts(nodeId, stackName)).model;
+export async function buildEffectiveServiceModel(
+  nodeId: number,
+  stackName: string,
+  source?: EffectiveModelSource,
+): Promise<EffectiveServiceModelResult> {
+  return (await readEffectiveStackFacts(nodeId, stackName, source)).model;
+}
+
+/** What to render when it is not the project in the stack folder with its active profiles. */
+export interface EffectiveModelSource {
+  /** The decrypted copy a deploy from Git runs. */
+  stackDirOverride?: string;
+  /** Every service, whatever its profile. */
+  allProfiles?: boolean;
+}
+
+/** The services the stack's files declare, one behind a profile that is off included; empty when they do not render. */
+export async function readServiceNamesOfAllProfiles(nodeId: number, stackName: string): Promise<string[]> {
+  const { rendered } = await ComposeService.getInstance(nodeId).renderConfig(stackName, { allProfiles: true });
+  return rendered === null ? [] : parseEffectiveServices(JSON.parse(rendered)).map((service) => service.name);
 }
 
 /** The service model and the Sencho label resolution of one stack, both from the same render. */
@@ -178,17 +205,23 @@ function unreadableLabels(result: Awaited<ReturnType<ComposeService['renderConfi
  * previews and unattended triggers read both from here, so the services, the
  * image refs, the detection labels and the update policy describe one model.
  */
-export async function readEffectiveStackFacts(nodeId: number, stackName: string): Promise<EffectiveStackFacts> {
+export async function readEffectiveStackFacts(
+  nodeId: number,
+  stackName: string,
+  source?: EffectiveModelSource,
+): Promise<EffectiveStackFacts> {
   try {
-    const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
+    const compose = ComposeService.getInstance(nodeId);
+    const result = await (source ? compose.renderConfig(stackName, source) : compose.renderConfig(stackName));
     if (result.rendered !== null) {
       let parsed: unknown;
       try {
         parsed = JSON.parse(result.rendered);
       } catch (parseErr) {
-        // JSON.parse errors carry no file content, so the message is safe to log.
+        // A JSON.parse error can quote the start of the text, which can hold a decrypted value here.
         console.warn('[EffectiveServiceModel] Effective model parse failed for %s:',
-          sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(parseErr, 'unknown')));
+          sanitizeForLog(stackName),
+          source?.stackDirOverride ? 'the render is not JSON' : sanitizeForLog(getErrorMessage(parseErr, 'unknown')));
         return {
           model: {
             renderable: false,
@@ -198,11 +231,13 @@ export async function readEffectiveStackFacts(nodeId: number, stackName: string)
           labels: null,
         };
       }
+      const jobImages = parseJobImages(parsed);
       return {
         model: {
           renderable: true,
           services: parseEffectiveServices(parsed),
           projectName: parseProjectName(parsed),
+          ...(jobImages.length > 0 ? { jobImages } : {}),
         },
         labels: unreadableLabels(result) ? null : resolveSenchoLabels(parsed),
       };
