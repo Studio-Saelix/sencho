@@ -18,6 +18,7 @@ vi.mock('../services/DatabaseService', () => ({ DatabaseService: { getInstance: 
 
 import { applyAutomaticStackUpdate } from '../services/automaticStackUpdate';
 import { StackOpLockService } from '../services/StackOpLockService';
+import type { ScanPolicy } from '../services/DatabaseService';
 import { DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 
 beforeEach(() => {
@@ -77,6 +78,32 @@ describe('automatic stack apply pipeline', () => {
       'Auto-update blocked for "web": Policy "prod-gate" blocked update: 1 image(s) matched severity threshold images=[nginx:1]',
     );
     expect(mocks.execute).not.toHaveBeenCalled();
+  });
+
+  it('answers and alerts a refusal of the images the update fetched as any other policy refusal', async () => {
+    const { PulledCandidateBlockedError } = await import('../helpers/policyGate');
+    mocks.execute.mockRejectedValue(new PulledCandidateBlockedError({
+      policy: { name: 'prod-gate' } as ScanPolicy,
+      violations: [{
+        imageRef: 'nginx:1', severity: 'CRITICAL', criticalCount: 1, highCount: 0,
+        kevCount: 0, fixableCount: 0, reasons: ['severity'], scanId: 1,
+      }],
+    }));
+    const result = await applyAutomaticStackUpdate({ ...input, verificationOwner: 'hub_authority' });
+
+    const block = 'Policy "prod-gate" blocked update: 1 image(s) matched severity threshold images=[nginx:1]';
+    expect(result).toEqual({ result: 'policy_blocked', applied: false, healthGateId: null, message: `Stack "web": ${block}` });
+    expect(mocks.alert.mock.calls).toEqual([
+      ['warning', 'scan_finding', `Auto-update blocked for "web": ${block}`, { stackName: 'web', actor: 'system:image-update' }],
+    ]);
+    expect(mocks.beginStack).not.toHaveBeenCalled();
+    expect(StackOpLockService.getInstance().get(1, 'web')).toBeUndefined();
+  });
+
+  it('still fails, with no policy alert, when the update itself fails', async () => {
+    mocks.execute.mockRejectedValue(new Error('registry unavailable'));
+    await expect(applyAutomaticStackUpdate({ ...input, verificationOwner: 'hub_authority' })).rejects.toThrow('registry unavailable');
+    expect(mocks.alert).not.toHaveBeenCalled();
   });
 
   it('verifies before policy and consumes immediately before mutation without target recheck', async () => {

@@ -27,7 +27,7 @@ import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJs
 const { restoreFromContext, project } = vi.hoisted(() => ({
   restoreFromContext: vi.fn(),
   /** What Compose answers for the project files: each service's platform, and the project's default one. */
-  project: { services: {} as Record<string, { platform?: string }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null, images: null as string | null },
+  project: { services: {} as Record<string, { platform?: string; pre_start?: unknown[] }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null, images: null as string | null },
 }));
 
 vi.mock('../services/composeProjectContext', async () => {
@@ -410,6 +410,25 @@ describe('services that share one image ID on different platforms', () => {
     expect(scanned).toContain(`${asked} linux/386`);
   });
 
+  it.each([
+    ['refuses it for the variant the hook runs', 'critical', 'clean'],
+    ['refuses it for the variant the service runs', 'clean', 'critical'],
+    ['restores it when both pass', 'clean', 'clean'],
+  ] as const)('judges a built image that a hook runs too by both variants, without the name Compose gave it: %s', async (_name, hookRuns, serviceRuns) => {
+    variants.set(SHARED, { 'linux/amd64': hookRuns, 'linux/386': serviceRuns });
+    project.services = { api: { platform: 'linux/386', pre_start: [{ command: ['true'] }] } };
+    local.set(HOLD_API, SHARED);
+    insertPoint([{ ...service('api', [replica(SHARED, HOLD_API, `demo-old@${SHARED}`)]), hasBuild: true }],
+      { content_path: '11111111-1111-4111-8111-111111111111' });
+    const passes = hookRuns === 'clean' && serviceRuns === 'clean';
+    expect(await panel() === 'prohibited').toBe(!passes);
+    scanned.length = 0;
+    const outcome = await rollback();
+    expect(outcome).toMatchObject(passes ? { rolledBack: true } : { policy: true, refused: expect.stringContaining('matched') });
+    expect([...scanned].sort()).toEqual([SHARED, `${SHARED} linux/386`]);
+    expect(JSON.stringify(outcome)).not.toContain('demo-old');
+  });
+
   it('needs no project files when the node holds a single variant', async () => {
     variants.set(SHARED, { 'linux/amd64': 'clean' });
     project.fails = true;
@@ -574,6 +593,50 @@ describe('a held image that changes while the policy is being checked', () => {
     });
     expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'post_mutation' });
     expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'recovery_required' });
+  });
+});
+
+describe('the policy and the containers an earlier rollback kept', () => {
+  const kept = { id: 'kept-1', name: `${STACK}-web-1-replaced-abcdef012345`, fixedName: true, live: false, project: STACK, service: 'web', number: '1', own: true };
+  const running = { ...kept, id: 'running-1', name: `${STACK}-web-1`, live: true };
+  const watchRemovals = () => {
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([kept, running]);
+    return vi.spyOn(m.docker, 'removeContainers').mockResolvedValue([{ id: kept.id, success: true }] as never);
+  };
+
+  it.each(['manual', 'rollout'] as const)('leaves them and what runs alone when it refuses a %s rollback', async (cause) => {
+    local.set(HOLD_WEB, BLOCKED);
+    insertPoint([service('web', [replica(BLOCKED, HOLD_WEB)])]);
+    const removed = watchRemovals();
+    const up = vi.fn();
+    const { ReplacedProject } = await import('../services/recoveryReplacedProject');
+    const stepAside = vi.spyOn(ReplacedProject.prototype, 'stepAside');
+    await expect(m.recovery.compensateWithCandidateOutcome(GEN, up, undefined, cause))
+      .rejects.toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation', message: expect.stringContaining('blocked rollback') });
+    for (const step of [up, stepAside, removed, restoreFromContext]) expect(step).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['keeps them when a deploy is refused for an image it fetched', true],
+    ['removes them once a deploy passes', false],
+  ])('%s', async (_name, refused) => {
+    const inner = m.compose as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    for (const step of ['assertSopsOverlayOrRefuse', 'ensureExternalNetworksForDeploy', 'noteComposeVersionSkew', 'supersedeGatesForContainerOp', 'retireStaleServiceRecoveries', 'assertProjectClaimForUp', 'refreshExposureCache']) {
+      vi.spyOn(inner, step).mockResolvedValue(undefined);
+    }
+    vi.spyOn(m.compose, 'evaluateDockerEndpoint').mockResolvedValue(null);
+    vi.spyOn(m.docker, 'getLegacyOrphanContainersByStack').mockResolvedValue([]);
+    const removed = watchRemovals();
+    const error = await m.compose.deployStack(STACK, undefined, false, undefined, {
+      pullServices: [], pullRefs: [], imagesFirst: 'build',
+      verifyPulled: async () => { if (refused) throw new Error('blocked deploy'); },
+    }).then(() => null, (e: Error) => e);
+    if (refused) {
+      expect(error?.message).toContain('blocked deploy');
+      expect(removed).not.toHaveBeenCalled();
+    } else {
+      expect(removed).toHaveBeenCalledWith([kept.id]);
+    }
   });
 });
 

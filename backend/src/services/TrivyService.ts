@@ -19,6 +19,7 @@ import TrivyInstaller, { type TrivySource } from './TrivyInstaller';
 import { FleetSyncService } from './FleetSyncService';
 import { getErrorMessage } from '../utils/errors';
 import { isDebugEnabled } from '../utils/debug';
+import { decryptedComposeOutputWithheld } from '../helpers/decryptedComposeOutput';
 import { SEVERITY_ORDER } from '../utils/severity';
 import { isSenchoRollbackHoldRef } from '../utils/senchoRollbackHold';
 import type { PolicyBlockReason } from '../utils/policy-risk';
@@ -28,6 +29,7 @@ import {
     imagePlatformLabel,
     platformCacheKey,
 } from './gitops/platformNames';
+import { exportHeldVariant, readsStartedVariant, type HeldVariant } from './heldVariantExport';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
 
 const execFileAsync = promisify(execFile);
@@ -88,6 +90,12 @@ export interface ImageScanOptions {
     /** The exact reference handed to `trivy image`; defaults to `imageRef`. */
     scanRef?: string;
     /**
+     * The name the stored row carries when `imageRef` holds a decrypted value.
+     * The error of a failed scan is then left out of the row, because it can
+     * quote the reference.
+     */
+    shownAs?: string;
+    /**
      * Cache reuse rule. `digest` (the default, and every path except the deploy
      * gate) reuses a completed row for the digest and, when the platform is
      * known, that child, inside the TTL. `database` additionally requires the
@@ -132,8 +140,9 @@ export async function sweepStaleTrivyTempDirs(): Promise<void> {
     }
 }
 
+/** Says nothing in an operation that reads decrypted values: most lines name the image. */
 function diag(msg: string, ...args: unknown[]): void {
-    if (isDebugEnabled()) console.log(`[Trivy:diag] ${sanitizeForLog(msg)}`, ...args);
+    if (isDebugEnabled() && !decryptedComposeOutputWithheld()) console.log(`[Trivy:diag] ${sanitizeForLog(msg)}`, ...args);
 }
 
 interface TrivyRawVulnerability {
@@ -197,6 +206,8 @@ interface TrivyRawOutput {
             architecture?: unknown;
             variant?: unknown;
         };
+        /** The layers of the image Trivy analysed. */
+        DiffIDs?: string[];
     };
     Results?: TrivyRawResult[];
 }
@@ -451,12 +462,17 @@ export function parseTrivyOutput(raw: string): {
      * "reported something else".
      */
     imagePlatform: string | null;
+    /** The layers of the analysed image, empty when the report names none. */
+    layers: string[];
 } {
     let parsed: TrivyRawOutput;
     try {
         parsed = JSON.parse(raw) as TrivyRawOutput;
     } catch (e) {
-        console.error('[Trivy] Failed to parse output; first 200 chars:', raw.slice(0, 200));
+        console.error(
+            '[Trivy] Failed to parse output; first 200 chars:',
+            decryptedComposeOutputWithheld() ? '(left out: it can name an image of a project with decrypted values)' : raw.slice(0, 200),
+        );
         throw new Error('Malformed Trivy output: ' + (e as Error).message);
     }
     const vulnSeen = new Set<string>();
@@ -536,7 +552,7 @@ export function parseTrivyOutput(raw: string): {
     });
     const packagesRead = osInfo !== null
         || (parsed.Results ?? []).some((r) => r.Class === 'os-pkgs' || r.Class === 'lang-pkgs');
-    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform };
+    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform, layers: parsed.Metadata?.DiffIDs ?? [] };
 }
 
 /**
@@ -1023,6 +1039,7 @@ class TrivyService {
             nodeId,
             scannersUsed,
             request.cachePlatform ?? undefined,
+            options.shownAs,
         );
         if (!cached) return null;
         const reusable = await this.canReuseCachedScan(
@@ -1083,6 +1100,7 @@ class TrivyService {
                     nodeId,
                     scannersUsed,
                     cachePlatform ?? undefined,
+                    options.shownAs,
                 );
                 if (cached && (await this.canReuseCachedScan(cached, options.cacheRule ?? 'digest', startedAt))) {
                     diag(
@@ -1175,7 +1193,13 @@ class TrivyService {
                 }
             }
             const { env, cleanup } = await this.buildEnv();
+            let held: HeldVariant | null = null;
             try {
+                held = options.scanRef || scanFromRegistry || !digest || !cachePlatform
+                    ? null
+                    : await exportHeldVariant(
+                        nodeId, imageRef, digest, cachePlatform, TRIVY_TEMP_DIR_PREFIX, AbortSignal.timeout(SCAN_TIMEOUT_MS),
+                    );
                 const args = [
                     'image',
                     '--format',
@@ -1192,7 +1216,7 @@ class TrivyService {
                     ...(scanFromRegistry && requestedPlatform
                         ? ['--image-src', 'remote', '--platform', requestedPlatform]
                         : []),
-                    scanTarget,
+                    ...(held?.file ? ['--input', held.file] : [scanTarget]),
                 ];
                 const execStart = Date.now();
                 const { stdout } = await execFileAsync(binary, args, {
@@ -1203,21 +1227,25 @@ class TrivyService {
                 diag(
                     `scanImage: trivy exited after ${Date.now() - execStart}ms, output=${stdout.length} bytes`,
                 );
-                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform } = parseTrivyOutput(stdout);
+                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform, layers } = parseTrivyOutput(stdout);
+                if (held && !readsStartedVariant(held, layers)) {
+                    throw new Error(`The scan of ${imageRef} is not of the variant Docker starts, or that could not be confirmed`);
+                }
                 // The row, its cache key and its evidence will carry the
                 // requested platform. Refuse to write findings that describe
                 // another child: a missing report is "cannot prove", not a
                 // match.
-                if (requestedPlatform && requestedKey) {
+                const namedPlatform = requestedKey ? requestedPlatform : held && cachePlatform;
+                if (namedPlatform) {
                     if (!imagePlatform) {
                         throw new Error(
                             `Trivy did not report the platform it scanned for ${imageRef}; `
-                            + `refusing to file the findings under ${requestedPlatform}`,
+                            + `refusing to file the findings under ${namedPlatform}`,
                         );
                     }
-                    if (!scanReadPlatformMatches(requestedPlatform, imagePlatform)) {
+                    if (!scanReadPlatformMatches(namedPlatform, imagePlatform)) {
                         throw new Error(
-                            `Trivy scanned ${imagePlatform} for ${imageRef}, not ${requestedPlatform}; `
+                            `Trivy scanned ${imagePlatform} for ${imageRef}, not ${namedPlatform}; `
                             + 'refusing to file the findings under a platform they do not describe',
                         );
                     }
@@ -1279,6 +1307,7 @@ class TrivyService {
                 };
             } finally {
                 cleanup();
+                if (held?.file) await fs.promises.rm(path.dirname(held.file), { recursive: true, force: true });
             }
         } finally {
             this.scanningImages.delete(key);
@@ -1353,6 +1382,7 @@ class TrivyService {
                 platform: opts.platform,
                 scanRef: opts.scanRef,
                 cacheRule: opts.cacheRule,
+                shownAs: opts.shownAs,
             });
             // A cache hit is the existing row's answer, not a new observation.
             // The placeholder row the caller opened for progress must not become
@@ -1477,7 +1507,7 @@ class TrivyService {
             const msg = getErrorMessage(error, 'Scan failed');
             db.updateVulnerabilityScan(scanId, {
                 status: 'failed',
-                error: msg,
+                error: opts.shownAs ? 'The scan failed. Its message is left out, because it can quote a decrypted value.' : msg,
                 scan_duration_ms: Date.now() - startedAt,
             });
             diag(`finishScan: scanId=${scanId} failed: ${msg}`);
@@ -1503,7 +1533,7 @@ class TrivyService {
             );
             return cached;
         }
-        const scanId = this.beginScan(imageRef, nodeId, triggeredBy, stackContext, opts.scanners);
+        const scanId = this.beginScan(opts.shownAs ?? imageRef, nodeId, triggeredBy, stackContext, opts.scanners);
         return this.finishScan(scanId, imageRef, nodeId, opts);
     }
 
@@ -1540,7 +1570,7 @@ class TrivyService {
         imageRef: string,
         nodeId: number,
         stackName: string | null,
-        opts: { scanRef?: string; digest?: string | null; platform?: string | null; useCache?: boolean } = {},
+        opts: { scanRef?: string; digest?: string | null; platform?: string | null; useCache?: boolean; shownAs?: string } = {},
     ): Promise<VulnerabilityScan> {
         const key = CONTENT_ADDRESSED_REF.test(imageRef)
             ? JSON.stringify([nodeId, imageRef, opts.scanRef, opts.digest, opts.platform, opts.useCache ?? true])
@@ -1564,6 +1594,7 @@ class TrivyService {
                 ...(opts.scanRef ? { scanRef: opts.scanRef } : {}),
                 ...(opts.digest ? { digest: opts.digest } : {}),
                 ...(opts.platform ? { platform: opts.platform } : {}),
+                ...(opts.shownAs ? { shownAs: opts.shownAs } : {}),
             },
         );
         if (key === null) return scan;

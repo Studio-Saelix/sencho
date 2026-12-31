@@ -17,7 +17,7 @@ const enforcement = vi.hoisted(() => ({
   enforcePolicyPreDeploy: vi.fn(),
   evaluateRemoteCandidateSupport: vi.fn(),
 }));
-const docker = vi.hoisted(() => ({ repoDigests: [] as string[] }));
+const docker = vi.hoisted(() => ({ id: undefined as string | undefined, repoDigests: [] as string[], architecture: 'amd64' }));
 
 vi.mock('../services/PolicyEnforcement', async () => {
   const actual = await vi.importActual<typeof import('../services/PolicyEnforcement')>('../services/PolicyEnforcement');
@@ -27,7 +27,7 @@ vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
       getDocker: () => ({
-        getImage: () => ({ inspect: async () => ({ RepoDigests: docker.repoDigests }) }),
+        getImage: () => ({ inspect: async () => ({ Id: docker.id, RepoDigests: docker.repoDigests, Os: 'linux', Architecture: docker.architecture }) }),
       }),
     }),
   },
@@ -54,6 +54,8 @@ const OPTIONS = { bypass: false, actor: 'u' };
 beforeEach(() => {
   vi.clearAllMocks();
   docker.repoDigests = [`registry.example.com/web@${INDEX}`];
+  docker.architecture = 'amd64';
+  docker.id = undefined;
 });
 
 describe('verifyPulledCandidates', () => {
@@ -87,6 +89,47 @@ describe('verifyPulledCandidates', () => {
     );
   });
 
+  it('re-evaluates the moved image of a service when only a job names it as well', async () => {
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    const job = { image: CANDIDATES[0].ref, platform: null, ownPlatform: false, pullPolicy: 'never' };
+    await verifyPulledCandidates('web', 1, [...CANDIDATES, { ref: CANDIDATES[0].ref, variants: [], decided: [{ digests: [MOVED], platform: 'linux/amd64' }], jobs: [job] }], OPTIONS);
+    expect(enforcement.enforcePolicyForImageRefs).toHaveBeenCalledWith('web', 1, [CANDIDATES[0].ref], expect.objectContaining({ imageSource: 'installed' }));
+  });
+
+  // The classic image store keeps one variant per tag, and the digest stays with the variant pulled first.
+  it.each([
+    ['386', 'linux/amd64', 'linux/386'], ['arm', 'linux/arm64', 'linux/arm'],
+    ['amd64', 'linux/386', 'linux/386'], ['amd64', 'linux/arm64', 'linux/arm64'], ['arm64', 'linux/arm/v7', 'linux/arm/v7'],
+  ])('evaluates the variant Docker starts when the node holds %s and the service names %s', async (architecture, platform, evaluated) => {
+    docker.repoDigests = [];
+    docker.architecture = architecture;
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    await verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform }], OPTIONS);
+    const { projectPlatforms } = enforcement.enforcePolicyForImageRefs.mock.calls[0][3];
+    expect((await projectPlatforms()).services).toEqual([expect.objectContaining({ platform: evaluated })]);
+  });
+
+  it('evaluates the variant a service names when the image store can hold several', async () => {
+    docker.id = MOVED;
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    docker.architecture = '386';
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    await verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform: 'linux/amd64' }], OPTIONS);
+    const { projectPlatforms } = enforcement.enforcePolicyForImageRefs.mock.calls[0][3];
+    expect((await projectPlatforms()).services).toEqual([expect.objectContaining({ platform: 'linux/amd64' })]);
+  });
+
+  it('refuses the variant Docker starts instead when it is blocked', async () => {
+    docker.repoDigests = [];
+    docker.architecture = '386';
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({
+      ok: false, bypassed: false, policy: { name: 'prod-gate' }, violations: [], evidence: { outcome: 'block', records: [], applications: [], summary: '' },
+    });
+    await expect(verifyPulledCandidates('web', 1, [{ ...CANDIDATES[0], platform: 'linux/amd64' }], OPTIONS))
+      .rejects.toBeInstanceOf(PulledCandidateBlockedError);
+  });
+
   it('lets the re-gate through when an admin bypass is in play', async () => {
     docker.repoDigests = [`registry.example.com/web@${MOVED}`];
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({
@@ -114,6 +157,39 @@ describe('verifyPulledCandidates', () => {
     );
   });
 
+  it('re-evaluates a moved image as the variant it was evaluated as', async () => {
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+
+    await verifyPulledCandidates('web', 1, [
+      { ...CANDIDATES[0], platform: 'linux/arm64' }, { ...CANDIDATES[0], platform: 'linux/386' },
+    ], OPTIONS);
+
+    const [, , refs, options] = enforcement.enforcePolicyForImageRefs.mock.calls[0];
+    expect(refs).toEqual(['registry.example.com/web:latest']);
+    expect((await options.projectPlatforms()).services.map((service: { platform: string }) => service.platform))
+      .toEqual(['linux/arm64', 'linux/386']);
+  });
+
+  it.each([
+    ['an image of a service', CANDIDATES[0]],
+    ['an image of a hook', { ref: CANDIDATES[0].ref, variants: [null], decided: [], jobs: [] }],
+  ])('keeps the name %s is shown under', async (_name, candidate) => {
+    docker.repoDigests = [`registry.example.com/web@${MOVED}`];
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await verifyPulledCandidates('web', 1, [{ ...candidate, shownAs: '(image of service web)' }], OPTIONS);
+
+    const [, , refs, options] = enforcement.enforcePolicyForImageRefs.mock.calls[0];
+    expect(refs).toEqual([CANDIDATES[0].ref]);
+    expect(options.imageNames.get(CANDIDATES[0].ref)).toBe('(image of service web)');
+    const logged = warn.mock.calls.flat().join(' ');
+    warn.mockRestore();
+    expect(logged).toContain('(image of service web)');
+    expect(logged).not.toContain(CANDIDATES[0].ref);
+  });
+
   it('treats an image that is not on the node after the pull as moved', async () => {
     docker.repoDigests = [];
     enforcement.enforcePolicyForImageRefs.mockResolvedValue({
@@ -121,6 +197,26 @@ describe('verifyPulledCandidates', () => {
     });
     await verifyPulledCandidates('web', 1, CANDIDATES, OPTIONS);
     expect(enforcement.enforcePolicyForImageRefs).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['nothing when the node starts the variant that was evaluated', INDEX, 'arm64', ['linux/arm64', null], []],
+    ['the variant the node starts when it is another', INDEX, 'amd64', ['linux/arm64', null], [null]],
+    ['the variant of the service and the one the node starts when the tag moved', MOVED, 'amd64', ['linux/arm64', null], ['linux/arm64', null]],
+    ['a moved image once when both are the same variant', MOVED, 'arm64', ['linux/arm64', null], ['linux/arm64']],
+    ['only the variant the node starts when no service runs the image', MOVED, 'amd64', [null], [null]],
+  ])('evaluates for a hook %s', async (_name, digest, architecture, variants, platforms) => {
+    docker.repoDigests = [`registry.example.com/web@${digest}`];
+    docker.architecture = architecture;
+    enforcement.enforcePolicyForImageRefs.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
+
+    await verifyPulledCandidates('web', 1, [
+      { ref: CANDIDATES[0].ref, variants, jobs: [], decided: [{ digests: [INDEX], platform: 'linux/arm64' }] },
+      { ...CANDIDATES[0], platform: 'linux/arm64' },
+    ], OPTIONS);
+
+    const read = enforcement.enforcePolicyForImageRefs.mock.calls[0]?.[3].projectPlatforms;
+    expect(((await read?.())?.services ?? []).map((service: { platform: string | null }) => service.platform)).toEqual(platforms);
   });
 
   it('does nothing when the gate evaluated no candidate', async () => {
@@ -146,8 +242,39 @@ describe('evaluatedDeployCandidateVerification', () => {
     // unverified ordinary `up`.
     const verification = evaluatedDeployCandidateVerification('web', 1, [CANDIDATES[0]], OPTIONS);
     expect(verification?.pullServices).toEqual([]);
-    expect(verification?.pullRefs).toEqual(['registry.example.com/web:latest']);
+    expect(verification?.pullRefs).toEqual([{ ref: 'registry.example.com/web:latest' }]);
     expect(verification?.verifyPulled).toBeTypeOf('function');
+  });
+
+  it('pulls one reference for each platform the services ask for', () => {
+    const pin = { ref: `registry.example.com/web@sha256:${'e'.repeat(64)}`, pullByReference: true as const };
+    const verification = evaluatedDeployCandidateVerification('web', 1, [
+      { ...pin, platform: 'linux/amd64' }, { ...pin, platform: 'linux/arm64' }, { ...pin, platform: 'linux/arm64' },
+    ], OPTIONS, undefined, true);
+    expect(verification?.pullRefs).toEqual([{ ref: pin.ref, platform: 'linux/amd64' }, { ref: pin.ref, platform: 'linux/arm64' }]);
+  });
+
+  describe('with the image of a hook', () => {
+    const hook = { ref: 'registry.example.com/tool:1', variants: [null], jobs: [], decided: [] };
+    const localId = { ...hook, ref: `sha256:${'d'.repeat(64)}`, unpullable: true as const };
+    const web = { ...CANDIDATES[0], services: ['web'] };
+
+    it('leaves the pulls to up when the gate evaluated no registry image', () => {
+      expect(evaluatedDeployCandidateVerification('web', 1, [hook], OPTIONS, ['web']))
+        .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'pull', verifyPulled: expect.any(Function) });
+    });
+
+    it('keeps up from fetching over an evaluated registry image', () => {
+      expect(evaluatedDeployCandidateVerification('web', 1, [hook, web], OPTIONS))
+        .toEqual({ pullServices: ['web'], pullRefs: [], imagesFirst: 'build', verifyPulled: expect.any(Function) });
+      expect(evaluatedDeployCandidateVerification('web', 1, [hook], OPTIONS, undefined, true))
+        .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'build', verifyPulled: expect.any(Function) });
+    });
+
+    it('lets up fetch the other images of a service with a hook that names a local ID', () => {
+      expect(evaluatedDeployCandidateVerification('web', 1, [localId, web], OPTIONS)?.imagesFirst).toBe('pull');
+      expect(evaluatedDeployCandidateVerification('web', 1, [localId, web], OPTIONS, undefined, true)?.imagesFirst).toBe('build');
+    });
   });
 
   it('does not open a pull boundary when nothing was evaluated', () => {

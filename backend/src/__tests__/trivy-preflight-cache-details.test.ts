@@ -33,9 +33,9 @@ function db() {
 }
 
 /** Seed a consistent cached vuln scan: total_vulnerabilities matches its detail rows. */
-function seedCachedScan(): number {
+function seedCachedScan(imageRef = 'big:1'): number {
   const scanId = db().createVulnerabilityScan({
-    node_id: 1, image_ref: 'big:1', image_digest: DIGEST, platform: 'linux/amd64', scanned_at: Date.now(),
+    node_id: 1, image_ref: imageRef, image_digest: DIGEST, platform: 'linux/amd64', scanned_at: Date.now(),
     total_vulnerabilities: TOTAL, critical_count: TOTAL, high_count: 0, medium_count: 0, low_count: 0,
     unknown_count: 0, fixable_count: 0, secret_count: 0, misconfig_count: 0, scanners_used: 'vuln',
     highest_severity: 'CRITICAL', os_info: null, trivy_version: null, scan_duration_ms: null,
@@ -90,5 +90,17 @@ describe('TrivyService cache-hit detail copy', () => {
     expect(storedDetailCount).toBe(persisted.total_vulnerabilities);
     // The severity aggregates must survive the cache round-trip too.
     expect(persisted.critical_count).toBe(TOTAL);
+  });
+
+  it('reuses a scan stored under the name of a service for that same name only', async () => {
+    const name = '(hook image of service web in stack app)';
+    const scanId = seedCachedScan(name);
+    vi.spyOn(svc(), 'getImageDigest').mockResolvedValue(DIGEST);
+    vi.spyOn(svc(), 'getImagePlatform').mockResolvedValue('linux/amd64');
+    const options = { digest: DIGEST, platform: 'linux/amd64' };
+
+    expect((await svc().scanImagePreflight('big:1', 1, 'app', { shownAs: name })).id).toBe(scanId);
+    expect(await svc().findReusableScan('big:1', 1, { ...options, shownAs: '(hook image of service api in stack app)' })).toBeNull();
+    expect(await svc().findReusableScan('big:1', 1, options)).toBeNull();
   });
 });

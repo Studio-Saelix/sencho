@@ -7413,7 +7413,9 @@ paths:
             the backup is then taken. `project_claim_conflict`: the snapshot files
             were restored, but the stack was not redeployed, because its Compose
             project is claimed by another stack or holds containers that are not
-            known to be this stack's.
+            known to be this stack's. `policy_blocked`: the snapshot files were
+            restored, but the stack was not redeployed, because a deploy policy
+            refused its images.
           content:
             application/json:
               schema:
@@ -7424,7 +7426,7 @@ paths:
                     type: string
                   code:
                     type: string
-                    enum: [SNAPSHOT_FILE_UNAVAILABLE, RECOVERY_POINT_UNCERTAIN, project_claim_conflict]
+                    enum: [SNAPSHOT_FILE_UNAVAILABLE, RECOVERY_POINT_UNCERTAIN, project_claim_conflict, policy_blocked]
         "500":
           $ref: "#/components/responses/InternalError"
   /api/scheduled-tasks:

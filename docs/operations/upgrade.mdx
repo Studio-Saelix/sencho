@@ -24,7 +24,7 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, asks every user to sign in once, needs one deploy of each stack from Git that used files outside its repository, needs free disk space on the first start where there are stacks from Git, and needs one Apply for each deployed Blueprint when you upgrade directly from a release before 0.98.0, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, asks every user to sign in once, needs one deploy of each stack from Git that used files outside its repository, needs free disk space on the first start where there are stacks from Git, can need a `docker pull` of an image built on a node before a deploy policy lets it deploy, and needs one Apply for each deployed Blueprint when you upgrade directly from a release before 0.98.0, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
@@ -96,6 +96,16 @@ Where there are, or were, stacks from Git, check free disk space before you upgr
 ### Scripts that change a node's address
 
 A script that changes a node's `api_url` through `PUT /api/nodes/{id}` must send `api_token` in the same request. Without it, or with an empty value, the request answers `400` with code `NODE_TOKEN_REQUIRED` and changes nothing, including the other fields it carries. The same address written differently (letter case in the scheme or host name, a written-out default port, or one trailing slash) needs no token. This route needs a signed-in user session: an API token is refused.
+
+### A deploy policy and images built on the node
+
+This applies where a deploy policy has **Block on deploy** on. 0.100.0 can refuse a deploy that 0.99.0 allows: a multi-platform image that was built on the node with `docker buildx build --push` and not pulled since, in a stack whose `DOCKER_DEFAULT_PLATFORM` names another platform than the node's own, such as `linux/386` on an `amd64` node or `linux/amd64` on an `arm64` node. The deploy counts as a failed scan, and the reason says that the image has no registry digest. Pull the image once on that node, then deploy again:
+
+```bash
+docker pull registry.example.com/team/app:1.4
+```
+
+A stack that runs the node's own platform needs no pull. Neither does a service that names its `platform:` itself, unless it sets `pull_policy: never`.
 
 ### Rolling back
 
