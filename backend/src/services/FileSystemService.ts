@@ -543,6 +543,8 @@ interface StackEntryBefore {
   left?: StackEntryLeft;
   /** The file itself, when it was kept because a service may have it mounted. */
   kept?: { root: string; file: KeptFile };
+  /** The restore left the content alone, so what changed in it is not the restore's work. */
+  contentUntouched?: boolean;
 }
 
 /** Why the undo keeps a file that is not as the restore left it. */
@@ -561,7 +563,10 @@ type LeftContent = { bytes: Buffer | null; mode?: number } | undefined;
 
 /** The way back from a restore: `recordRestored` once it has written, `revert` when it must be undone. */
 export interface StackFilesUndo {
-  /** Hand over the files `keepReplacedMounts` kept, so the undo puts those back and not a copy. */
+  /**
+   * Hand over what `keepReplacedMounts` did, so the undo puts the kept files back
+   * and not a copy, and leaves the content of the unchanged ones alone.
+   */
   adoptKept(kept: ReplacedMounts): void;
   recordRestored(): Promise<void>;
   revert(): Promise<void>;
@@ -3132,6 +3137,10 @@ export class FileSystemService {
    * folder is refused, and one can fail, but every other file is put back.
    * It then throws RestoreUndoIncompleteError naming the files that are not back.
    *
+   * A file that `keepReplacedMounts` found to hold the restored content already
+   * only gets its permissions back: the restore never wrote to it, so anything
+   * else in it now came from a service or an operator.
+   *
    * The caller holds the stack's compose lock from the capture to the record,
    * and again around `revert`, so a save made in Sencho lands before or after
    * either one, never between a look at a file and the write that follows.
@@ -3162,11 +3171,15 @@ export class FileSystemService {
 
     let dropKeptFolder = async (): Promise<void> => undefined;
     return {
-      adoptKept: ({ root, files: keptFiles, folder }) => {
+      adoptKept: ({ root, files: keptFiles, unchanged, folder }) => {
         if (folder) dropKeptFolder = () => dropEmptyKeptFolder(root, folder);
         for (const [file, keptFile] of keptFiles) {
           const was = before.get(file);
           if (was) was.kept = { root, file: keptFile };
+        }
+        for (const file of unchanged) {
+          const was = before.get(file);
+          if (was) was.contentUntouched = true;
         }
       },
       recordRestored: async () => {
@@ -3198,7 +3211,7 @@ export class FileSystemService {
     // What the restore added goes next: a compose file it created in a shared
     // folder makes that folder count as a stack until it is gone.
     for (const [file, was] of before) {
-      if (was.content === undefined) await attempt(file, () => this.removeAddedFile(stackName, file, was));
+      if (was.content === undefined && !was.contentUntouched) await attempt(file, () => this.removeAddedFile(stackName, file, was));
     }
     for (const [file, was] of before) {
       const { content } = was;
@@ -3315,6 +3328,7 @@ export class FileSystemService {
       await returnFile(was.kept.root, was.kept.file);
       return;
     }
+    if (was.contentUntouched) return this.putPermissionsBack(stackName, file, was);
     const held = await this.fileHolds(target, content);
     if (held) {
       // Only the permissions can still be the restore's.
@@ -3331,6 +3345,24 @@ export class FileSystemService {
     try {
       await opened.writeFile(content);
       if (was.mode !== undefined && await this.permissions(target) !== was.mode) await opened.chmod(was.mode);
+    } finally {
+      await opened.close();
+    }
+  }
+
+  /** Give `file` its permissions back when they are still the ones the restore set. Its content is not read or written. */
+  private async putPermissionsBack(stackName: string, file: string, was: StackEntryBefore): Promise<void> {
+    const target = this.stackEntryPath(stackName, file);
+    if (!(await this.leafExists(target))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
+    const mode = await this.permissions(target);
+    if (was.mode === undefined || mode === was.mode || mode !== was.left?.atPlace?.mode) return;
+    // A shared folder can have become a stack since the capture.
+    await this.assertRestoreLinksAllowed(stackName, [file]);
+    // A plain file is opened without following a link put there since the check.
+    const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fsConstants;
+    const opened = await fsPromises.open(target, O_RDONLY | O_NONBLOCK | (was.link === undefined ? O_NOFOLLOW ?? 0 : 0));
+    try {
+      await opened.chmod(was.mode);
     } finally {
       await opened.close();
     }

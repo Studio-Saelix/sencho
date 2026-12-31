@@ -336,6 +336,54 @@ describe('a file that already holds what is restored, written to before the rest
     await expectKept(path.join(dataDir, 'backups', '1', STACK), (unchanged) => files().restoreStackFiles(STACK, unchanged));
   });
 
+  describe('and the rollback is then refused before Compose starts', () => {
+    /**
+     * The order of calls in the rollback route. `written` runs between the restore
+     * and the record, `appeared` between the snapshot and the comparison.
+     */
+    async function refusedRollback(written: () => Promise<void>, appeared = async (): Promise<void> => undefined): Promise<void> {
+      const slot = path.join(dataDir, 'backups', '1', STACK);
+      await fsp.mkdir(slot, { recursive: true });
+      await fsp.writeFile(path.join(slot, 'compose.yaml'), 'services: { old: {} }\n');
+      await fsp.writeFile(path.join(slot, '.env'), 'A=1\n');
+      await fsp.chmod(path.join(slot, '.env'), 0o600);
+      const undo = await files().snapshotStackFiles(STACK);
+      await appeared();
+      const kept = await files().keepReplacedMounts(STACK, MountedFiles.unknown());
+      undo.adoptKept(kept);
+      expect([...kept.unchanged]).toEqual(['.env']);
+      await files().restoreStackFiles(STACK, kept.unchanged);
+      expect((await fsp.stat(inStack('.env'))).mode & 0o777).toBe(0o600);
+      await written();
+      await undo.recordRestored();
+      await undo.revert();
+      expect(await read(inStack('compose.yaml'))).toBe('services: {}\n');
+    }
+
+    it('keeps the write in the undo, which gives back the permissions only', async () => {
+      const before = await inode(inStack('.env'));
+      await refusedRollback(() => fsp.appendFile(inStack('.env'), 'WRITTEN=1\n'));
+      expect(await contents()).toEqual({ 'compose.yaml': 'services: {}\n', '.env': 'A=1\nWRITTEN=1\n' });
+      expect(await inode(inStack('.env'))).toBe(before);
+      expect((await fsp.stat(inStack('.env'))).mode & 0o777).toBe(0o640);
+    });
+
+    it('does not remove a file that a service created after the snapshot', async () => {
+      await fsp.rm(inStack('.env'));
+      await refusedRollback(async () => undefined, () => write('.env', 'A=1\n'));
+      expect(await read(inStack('.env'))).toBe('A=1\n');
+    });
+
+    it('does not open the file for writing when only the permissions differ', async () => {
+      const open = vi.spyOn(fsp, 'open');
+      const truncate = (await import('fs')).constants.O_TRUNC;
+      await refusedRollback(async () => undefined);
+      const opened = open.mock.calls.filter(([file]) => file === inStack('.env'));
+      expect(opened.filter(([, flags]) => typeof flags !== 'number' || (flags & truncate) !== 0)).toEqual([]);
+      expect((await fsp.stat(inStack('.env'))).mode & 0o777).toBe(0o640);
+    });
+  });
+
   it('keeps the write when a delivered version is restored', async () => {
     const payload = path.join(dataDir, 'payload');
     await expectKept(payload, (unchanged) => copyPreparedPayloadDirectory(payload, inStack(), unchanged), payload);
