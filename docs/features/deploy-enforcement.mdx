@@ -106,27 +106,33 @@ A platform that cannot be established counts as a failed scan, so [Evidence avai
 
 An image can hold several 32-bit ARM variants, such as `linux/arm/v6` and `linux/arm/v7`. Most images state the ARM version of each variant twice: in the index that lists the variants, and in the variant itself. When a variant does not state its version, or states another one than the index, the policy can judge a different ARM variant than the one Docker starts. A deploy can then be allowed although the variant that starts has findings the policy blocks, or be blocked for findings of a variant that does not start.
 
-To see what a variant states, pull it and read its platform:
+Sencho also cannot evaluate a tag whose index lists several 32-bit ARM variants for a service that runs on 32-bit ARM, even when each variant states its version. When an operation has to pull such a tag, the image counts as a failed scan, which blocks by default. Name the variant by its own digest, as described below.
+
+To see what each variant states, run:
 
 ```bash
-docker image inspect --format '{{.Architecture}} {{.Variant}}' registry.example.com/team/app:1.4
+docker buildx imagetools inspect registry.example.com/team/app:1.4 --format '{{range $p, $c := .Image}}{{$p}} states {{$c.Architecture}} {{$c.Variant}}{{"\n"}}{{end}}'
 ```
 
-`arm` with no version after it means that the variant does not state one. To compare with the index, list its variants with their platforms and digests:
+Each line shows a variant as the index lists it, then what the variant itself states. `linux/arm/v6 states arm v7` is a wrong version, and `linux/arm/v6 states arm` is a missing one. The command reads the registry, so you do not have to pull the image. On an image with a single variant, which has no other variant to mix up, it ends with a template error.
+
+To get the digest of each variant, run the command without `--format`:
 
 ```bash
 docker buildx imagetools inspect registry.example.com/team/app:1.4
 ```
 
-For an image like this, do one of the following:
+Then do one of the following:
 
-- **Use an image whose variants each state their own version.** If you build the image, build each variant for its own platform, so that the image and the index agree.
-- **Name the variant by its own digest.** When the variants state no version, set the `image:` of the service to the digest that `imagetools inspect` lists for the variant, not the digest of the whole index, and set `platform:` to match. The policy then judges that one variant, and Docker starts the same one. When a variant states a wrong version, such a deploy can fail, and the image has to be rebuilt.
+- **Name the variant by its own digest.** Set the `image:` of the service to the digest listed for the variant, not the digest of the whole index. Set `platform:` to the version the variant states, or to `linux/arm` when it states none, even where the index lists another version. The policy then judges that one variant, and Docker starts the same one.
+- **Use an image whose variants each state their own version.** If you build the image, build each variant for its own platform, so that the image and the index agree. When the index lists several 32-bit ARM variants, a service that runs on 32-bit ARM still has to name one by its digest.
+
+For a variant that states `arm v7`:
 
 ```yaml
 services:
   app:
-    image: registry.example.com/team/app@sha256:<digest of the linux/arm/v7 variant>
+    image: registry.example.com/team/app@sha256:<digest of the variant>
     platform: linux/arm/v7
 ```
 
