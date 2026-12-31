@@ -24,7 +24,7 @@ type Declared = Pick<RollbackGenerationManifest, 'applicationDataPaths' | 'appli
  * its path on the host, which ends as the path Sencho sees does. A folder on the
  * way can have the name of the stack too, so every place where it occurs counts.
  */
-function pathsInStack(source: string, stackName: string): string[] {
+export function pathsInStack(source: string, stackName: string): string[] {
   const folder = `/${stackName}/`;
   const paths: string[] = [];
   for (let at = source.indexOf(folder); at >= 0; at = source.indexOf(folder, at + 1)) paths.push(source.slice(at + folder.length));

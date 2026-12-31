@@ -102,6 +102,7 @@ import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
+import { releaseKeptFiles } from './keptFileUse';
 import { isGitProject, leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { isGitGeneration } from './gitops/generationSource';
 import { namesMissingImage } from './updateGuard/failureClassifier';
@@ -886,6 +887,18 @@ export class StackUpdateRecoveryService {
     });
   }
 
+  /** Nobody waits for an answer when a restore that Sencho was stopped in is undone, so an alert names the kept files. */
+  private async reportKeptBySweep(row: StackUpdateRecoveryGenerationRow, kept: readonly string[]): Promise<void> {
+    const use = await releaseKeptFiles(row.node_id, row.stack_name, kept, null);
+    const { NotificationService } = await import('./NotificationService');
+    await NotificationService.getInstance().dispatchAlert(
+      'warning',
+      'deploy_failure',
+      `Sencho was stopped during a rollback of ${row.stack_name} and undid it. ${keptFilesNote(kept, use)}`,
+      { stackName: row.stack_name, nodeId: row.node_id },
+    );
+  }
+
   private async sweepInterruptedRestores(db: DatabaseService): Promise<void> {
     const failures: string[] = [];
     for (const node of db.getNodes()) {
@@ -894,12 +907,13 @@ export class StackUpdateRecoveryService {
         // A restore this process is still driving (compose up, the probe) owns
         // its intent; reverting under it would split the files from the Git side.
         if (RollbackGenerationStore.isRestoreInFlight(row.node_id, row.stack_name, row.content_path)) continue;
+        const kept: string[] = [];
         try {
           const reverted = await RollbackGenerationStore.reconcileInterruptedRestore(
             row.node_id,
             row.stack_name,
             row.content_path,
-            { onKept: (file) => console.warn('[StackUpdateRecovery] %s: %s', sanitizeForLog(row.stack_name), sanitizeForLog(keptFilesNote([file]))) },
+            { onKept: (file) => { kept.push(file); } },
           );
           // A candidate is not the current point yet, and only a candidate can
           // become it, so it stays one for the leftovers to settle.
@@ -920,6 +934,7 @@ export class StackUpdateRecoveryService {
           if (row.status !== 'candidate') this.markGenerationRecoveryRequiredBestEffort(db, row.id);
           failures.push(row.id);
         }
+        if (kept.length > 0) await this.reportKeptBySweep(row, kept);
       }
     }
     if (failures.length > 0) {
@@ -2154,6 +2169,8 @@ export class StackUpdateRecoveryService {
     const kept: string[] = [];
     const onKept = (file: string): void => { kept.push(file); };
     const keptNow = () => FileSystemService.getInstance(row.node_id).stillKeptFiles(row.stack_name, kept);
+    // When the restored files were put in place; null when a leftover restore did that at an unknown time.
+    let restoredSince: number | null = Date.now();
     // Finish any leftover restore transaction for this generation before a new
     // restore can overwrite pre-restore/ with an already-restored tree.
     if (row.content_path) {
@@ -2164,6 +2181,7 @@ export class StackUpdateRecoveryService {
           row.content_path,
           { onKept },
         );
+        if (reverted) restoredSince = null;
         if (reverted && !isUndoOnly) db.updateStackUpdateRecoveryGeneration(generationId, { status: 'recovery_required' });
       } catch (e) {
         console.warn(
@@ -2413,13 +2431,16 @@ export class StackUpdateRecoveryService {
           );
         }
       }
+      const undoneAt = Date.now();
       // The restored version stays once the restore is committed, whatever fails
       // after that, so the version it replaced must not run beside it. Before
       // that the replaced version starts again, on the files put back above.
       const containersNote = isCommitted
         ? await currentVersion?.keep('an error came up after the previous version was restored')
         : await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED');
-      const runtimeNote = [containersNote, keptFilesNote(await keptNow())].filter(Boolean).join(' ') || null;
+      const keptFiles = await keptNow();
+      const use = await releaseKeptFiles(row.node_id, row.stack_name, keptFiles, restoredSince, undoneAt);
+      const runtimeNote = [containersNote, keptFilesNote(keptFiles, use)].filter(Boolean).join(' ') || null;
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, a data restore's fence on a compose file the recovery up names,
       // or a held tag that moved while the images were judged, refused that up
