@@ -1653,9 +1653,9 @@ describe('StackUpdateRecoveryService', () => {
     /**
      * The alerts after one sweep for each entry of `undos`, which says what is kept after
      * that try, whether it finishes, whether it is the first of a new Sencho process, and
-     * whether its alert cannot be saved.
+     * whether a rollback had finished the undo before it.
      */
-    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; isRestart?: boolean; isAlertLost?: boolean }>, canSave = true): Promise<string[]> {
+    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; isRestart?: boolean; isTooLate?: boolean }>, canSave = true): Promise<string[]> {
       const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
       const { NotificationService } = await import('../services/NotificationService');
       const alert = vi.spyOn(NotificationService.prototype, 'dispatchAlert').mockResolvedValue({ persisted: true });
@@ -1666,18 +1666,14 @@ describe('StackUpdateRecoveryService', () => {
       ] as never);
       vi.spyOn(DatabaseService.prototype, 'updateStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
       let saved: string[] = [];
-      let isOpen = true;
       vi.mocked(RollbackGenerationStore.toldKeptFiles).mockImplementation(async () => saved);
       vi.mocked(RollbackGenerationStore.recordToldKeptFiles).mockImplementation(async (_node, _stack, _path, told) => { if (canSave) saved = told; });
-      for (const { keeps, finishes, isRestart = false, isAlertLost = false } of undos) {
+      for (const { keeps, finishes, isRestart = false, isTooLate = false } of undos) {
         if (isRestart) StackUpdateRecoveryService.resetForTests();
-        if (isAlertLost) alert.mockResolvedValueOnce({ persisted: false });
         vi.mocked(RollbackGenerationStore.reconcileInterruptedRestore).mockImplementationOnce(async (_node, _stack, _path, options) => {
-          if (!isOpen) return false;
+          if (isTooLate) return false;
           for (const file of keeps) options?.onKept?.(file);
           if (!finishes) throw new Error('disk full');
-          await options?.onUndone?.();
-          isOpen = false;
           saved = [];
           return true;
         });
@@ -1700,7 +1696,7 @@ describe('StackUpdateRecoveryService', () => {
       expect(messages).toEqual([expect.stringContaining('Sencho could not undo all of a rollback of my-stack that had not finished.')]);
       expect(messages[0]).toContain(`"${KEPT}"`);
       expect(messages[0]).not.toContain('Sencho undid a rollback');
-      expect(messages[0]).toContain('Wait for the alert that says Sencho undid it before you follow the next steps.');
+      expect(messages[0]).toContain('Sencho has not finished undoing the rollback.');
     });
 
     it('tells it once also when it cannot save that', async () => {
@@ -1714,7 +1710,7 @@ describe('StackUpdateRecoveryService', () => {
 
       expect(messages).toEqual([expect.stringContaining('could not undo all'), expect.stringContaining('Sencho undid a rollback of my-stack')]);
       expect(messages[1]).toContain(`"${KEPT}"`);
-      expect(messages[1]).not.toContain('Wait for the alert');
+      expect(messages[1]).not.toContain('has not finished undoing');
     });
 
     it('does not repeat after a restart of Sencho what the try before it told, but says when the undo is done', async () => {
@@ -1734,32 +1730,16 @@ describe('StackUpdateRecoveryService', () => {
       expect(messages[1]).toContain(`"${KEPT}", "${LATER}"`);
     });
 
-    it('says once that the undo is done and the files are back when it kept none', async () => {
-      const messages = await sweeps('gen-none', [
-        { keeps: [], finishes: false }, { keeps: [], finishes: false, isRestart: true }, { keeps: [], finishes: true, isRestart: true }, { keeps: [], finishes: false },
-      ]);
+    it('says nothing more when a rollback has finished the undo, which names the files itself', async () => {
+      const messages = await sweeps('gen-button', [{ keeps: [KEPT], finishes: false }, { keeps: [], finishes: true, isTooLate: true }]);
 
-      expect(messages).toEqual([
-        'Sencho undid a rollback of my-stack that had not finished. '
-        + 'The files of the stack are back in their normal place, and nothing more has to be done for them.',
-      ]);
+      expect(messages).toEqual([expect.stringContaining('could not undo all')]);
     });
 
-    it('names a new file again that got the name of one the user had deleted', async () => {
+    it('names a new file that got the name of one the user had deleted', async () => {
       mockStillKeptFiles.mockResolvedValueOnce([]);
-      const messages = await sweeps('gen-reused', [{ keeps: [KEPT], finishes: false }, { keeps: [KEPT], finishes: false }]);
 
-      expect(messages).toHaveLength(2);
-    });
-
-    it('says that the undo is done at the next try when that alert could not be saved', async () => {
-      const messages = await sweeps('gen-lost', [
-        { keeps: [], finishes: false }, { keeps: [], finishes: true, isAlertLost: true }, { keeps: [], finishes: true }, { keeps: [], finishes: true },
-      ]);
-
-      expect(messages).toHaveLength(2);
-      expect(messages[1]).toBe(messages[0]);
-      expect(messages[1]).toContain('Sencho undid a rollback of my-stack');
+      expect(await sweeps('gen-reused', [{ keeps: [KEPT], finishes: false }, { keeps: [KEPT], finishes: false }])).toHaveLength(2);
     });
   });
 

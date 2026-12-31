@@ -139,13 +139,13 @@ describe('sanitizeNotificationMessage', () => {
       expect(out).toBe(`API_KEY=<redacted> ${keptFilesNote(['rollback-kept/API_KEY=<redacted>'])} API_KEY=<redacted>`);
     });
 
-    it('keeps the advice to wait, the steps and the limit in the longest note', () => {
+    it('keeps the advice, the steps and the limit in the longest note', () => {
       const long = 'x'.repeat(900);
       const files = [`rollback-kept/20260114T093012Z/${long}`, ...undone(1, long), `rollback-kept/20260114T093012Z-undone-2/data/0/${long}`];
       const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(files, true, true)}`);
 
       expect(out.length).toBeLessThanOrEqual(1000);
-      for (const part of ['1 file.', '2 files.', 'highest number', 'Wait for the alert', 'do not delete them', 'and start the stack.']) {
+      for (const part of ['1 file.', '2 files.', 'highest number', 'under a new name', 'do not delete them', 'and start the stack.']) {
         expect(out).toContain(part);
       }
     });

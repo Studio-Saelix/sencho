@@ -448,24 +448,6 @@ describe('keeping a file and putting it back', () => {
       expect(await read(inStack(named[1]))).toBe('latest\n');
     });
 
-    it('says that it is done while the open restore is still recorded, and with the files when Sencho was stopped right then', async () => {
-      const id = await interrupted('newer\n');
-      const isOpen = () => RollbackGenerationStore.hasPendingRestoreIntent(1, STACK, id);
-      const named: string[] = [];
-      await expect(RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, id, {
-        onKept: (file) => named.push(file), onUndone: async () => { throw new Error('stopped'); },
-      })).rejects.toThrow('stopped');
-      expect(named).toHaveLength(2);
-      expect(await RollbackGenerationStore.toldKeptFiles(1, STACK, id)).toEqual(named);
-
-      const open: boolean[] = [];
-      const onUndone = async () => { open.push(await isOpen()); };
-      expect(await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, id, { onUndone })).toBe(true);
-      expect(await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, id, { onUndone })).toBe(false);
-      expect(open).toEqual([true]);
-      expect(await isOpen()).toBe(false);
-    });
-
     it('remembers which files were told until it is done', async () => {
       const id = await interrupted('newer\n');
       await block();

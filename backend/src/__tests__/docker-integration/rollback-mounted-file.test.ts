@@ -424,37 +424,64 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     await followTheMessage(stack, await expectWritesToKept(stack, alert));
   });
 
-  it.each([['w', 'the next try'], ['x', 'the next start of Sencho'], ['y', 'the Rollback button']])(
-    'says that the undo is done when the disk was full in the rollback and in its undo (%s), and %s finishes it', async (name, finish) => {
-      const stack = await deployedTwice(name);
-      const before = inode(inStack(stack, 'state.db'));
-      const { FileSystemService } = await import('../../services/FileSystemService');
-      const write = FileSystemService.prototype.writeStackFile;
-      const full = vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockImplementation(async function (this: InstanceType<typeof FileSystemService>, ...args) {
-        if (args[1] === 'compose.yaml') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-        return write.apply(this, args);
-      });
-      const failed = await call('post', `/${stack}/rollback`);
-      full.mockRestore();
-      expect(failed.status, JSON.stringify(failed.body)).toBe(500);
-      expect(failed.body.error).toContain('Wait for the alert that says Sencho undid it');
-      expect(keptCopies(stack)).toHaveLength(1);
+  it('says nothing untrue when the disk was full in the rollback and in its undo', async () => {
+    const stack = await deployedTwice('w');
+    const before = inode(inStack(stack, 'state.db'));
+    const { FileSystemService } = await import('../../services/FileSystemService');
+    const write = FileSystemService.prototype.writeStackFile;
+    const full = vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockImplementation(async function (this: InstanceType<typeof FileSystemService>, ...args) {
+      if (args[1] === 'compose.yaml') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      return write.apply(this, args);
+    });
+    const failed = await call('post', `/${stack}/rollback`);
+    full.mockRestore();
+    expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+    expect(failed.body.error).toContain('Such a try can put a kept file back in its normal place');
+    expect(keptCopies(stack)).toHaveLength(1);
 
-      const { StackUpdateRecoveryService } = await import('../../services/StackUpdateRecoveryService');
-      if (finish === 'the next start of Sencho') StackUpdateRecoveryService.resetForTests();
-      if (finish === 'the Rollback button') expect((await call('post', `/${stack}/rollback`)).status).toBe(200);
-      else await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup();
+    await (await services()).recovery.reconcileInterruptedRestoresAtStartup();
 
-      await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
-      if (finish !== 'the Rollback button') {
-        expect(inode(inStack(stack, 'state.db'))).toBe(before);
-        expect(keptCopies(stack)).toEqual([]);
-      }
-      await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup();
-      await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
-      expectNothingLost(stack);
-    },
-  );
+    expect(inode(inStack(stack, 'state.db'))).toBe(before);
+    expect(keptCopies(stack)).toEqual([]);
+    const alerts = (await request(app).get('/api/notifications').set('Cookie', cookie)).body as Array<{ stack_name: string; category: string }>;
+    expect(alerts.filter((alert) => alert.stack_name === stack && alert.category === 'deploy_failure')).toHaveLength(1);
+    expectNothingLost(stack);
+  });
+
+  it('undoes a failed rollback that starts while the alert about the undo before it is still being delivered', async () => {
+    const stack = await deployedTwice('x');
+    const before = inode(inStack(stack, 'state.db'));
+    const startSencho = await senchoStoppedInRollback(stack);
+    const { NotificationService } = await import('../../services/NotificationService');
+    const dispatch = NotificationService.prototype.dispatchAlert;
+    let deliver = (): void => undefined;
+    let isFirst = true;
+    const delivered = new Promise<void>((resolve) => { deliver = resolve; });
+    vi.spyOn(NotificationService.prototype, 'dispatchAlert').mockImplementation(async function (this: typeof NotificationService.prototype, ...args) {
+      const isSlow = isFirst && args[2].startsWith('Sencho undid');
+      if (isSlow) isFirst = false;
+      const result = await dispatch.apply(this, args);
+      if (isSlow) await delivered;
+      return result;
+    });
+    const undid = `Sencho undid a rollback of ${stack} that had not finished.`;
+    const started = startSencho();
+    await vi.waitFor(() => alertWith(undid), { timeout: 10_000 });
+    vi.mocked((await import('../../services/RollbackGenerationStore')).RollbackGenerationStore.isRestoreInFlight).mockRestore();
+    vi.spyOn((await services()).recovery, 'probeRecoveredStack').mockImplementation(async () => {
+      deliver();
+      await started;
+      return false;
+    });
+
+    const failed = await call('post', `/${stack}/rollback`);
+
+    expect(failed.body.code, JSON.stringify(failed.body)).toBe('RECOVERY_PROBE_FAILED');
+    expect(inode(inStack(stack, 'state.db'))).toBe(before);
+    await (await services()).recovery.reconcileInterruptedRestoresAtStartup();
+    await alertWith(undid);
+    expectNothingLost(stack);
+  });
 
   it('finishes the undo when the user followed the steps before it was done, and keeps both files', async () => {
     const stack = await deployedTwice('v', WRITER, { volumes: ['./state.db:/state.db', './z.db:/z.db'] }, ['z.db']);
@@ -472,7 +499,7 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     const [first] = keptCopies(stack).filter((kept) => kept.endsWith('-undone/state.db'));
     const warning = await alertWith(`Sencho could not undo all of a rollback of ${stack}`);
     expect(warning).toContain(`"${first}"`);
-    expect(warning).toContain('Wait for the alert that says Sencho undid it');
+    expect(warning).toContain('That copy is then kept too, under a new name');
     const id = container(stack);
     docker(['stop', id]);
     fs.copyFileSync(inStack(stack, first), file);

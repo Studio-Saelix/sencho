@@ -16,9 +16,10 @@ export const KEPT_FILES_NOTE_LEAD = `(?:${REPLACED_LEAD}|${UNDONE_LEAD})`;
 /** For a file that an undo of several tries kept each time: its place can hold a new file at every try. */
 const KEPT_TWICE = 'If a file is there more than once, the name with the highest number after "-undone" is the latest version.';
 
-/** While an undo is not done: a later try moves a file that the user has put in the normal place out of it again. */
-const NOT_DONE_YET = 'Sencho will try again to undo the whole rollback, and its log says what is in the way. '
-  + 'Wait for the alert that says Sencho undid it before you follow the next steps.';
+/** While an undo is not done: a later try moves files again, also one that the user has put in the normal place. */
+const NOT_DONE_YET = 'Sencho has not finished undoing the rollback. It tries again by itself, while it runs and at each start, '
+  + 'and its log says what is in the way. Such a try can put a kept file back in its normal place, and can move a copy that you made there out of it. '
+  + 'That copy is then kept too, under a new name, and no kept content is deleted.';
 
 /**
  * For a rollback that did not go through. A container follows the file it was

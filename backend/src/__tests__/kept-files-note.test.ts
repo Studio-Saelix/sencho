@@ -58,12 +58,12 @@ describe('the note about kept files', () => {
     expect(keptFilesNote(['rollback-kept/20260114T093012Z-undone/x.before-rollback-1-undone-2'])).not.toContain('highest number');
   });
 
-  it('says to wait before the steps while the undo is not done', () => {
+  it('says before the steps, while the undo is not done, that a later try can move files', () => {
     const note = keptFilesNote([UNDONE], true, true);
 
-    expect(note).toContain('Wait for the alert that says Sencho undid it before you follow the next steps.');
-    expect(note.indexOf('Wait for the alert')).toBeLessThan(note.indexOf('first stop the stack'));
-    expect(keptFilesNote([UNDONE], true)).not.toContain('Wait for the alert');
+    expect(note).toContain('That copy is then kept too, under a new name, and no kept content is deleted.');
+    expect(note.indexOf('has not finished undoing')).toBeLessThan(note.indexOf('first stop the stack'));
+    expect(keptFilesNote([UNDONE], true)).not.toContain('has not finished undoing');
   });
 
   it('does not take a sentence that Compose printed directly before it for a part of it', () => {
