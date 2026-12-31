@@ -89,8 +89,10 @@ import {
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { HIDDEN_PLATFORM, hookImages, isKnownPlatform, type ProjectPlatforms, type ProjectPlatformSource } from './candidateImage';
+import { sameImageRef } from './registry-api';
 import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
+import { HOOK_IMAGES_UNREADABLE, hasOwnHookImage, hookImagePinLayer, type RenderedProject } from '../helpers/hookImagePins';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
@@ -3630,7 +3632,7 @@ export class ComposeService {
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
     };
     const upAction = ['up', '-d', '--remove-orphans', '--pull', 'never', '--no-build'];
-    const args = await this.buildComposeArgsWithRecoveryOverride(
+    const recoveryArgs = await this.buildComposeArgsWithRecoveryOverride(
       stackName,
       upAction,
       overridePath,
@@ -3642,7 +3644,7 @@ export class ComposeService {
     // selection, the recovery layer, and the decrypt overlay, all as assembled.
     // `buildComposeArgsWithRecoveryOverride` appends the action last, so the
     // global-flag prefix is this argv without those tokens.
-    const composeArgsPrefix = args.slice(0, args.length - upAction.length);
+    const composeArgsPrefix = recoveryArgs.slice(0, recoveryArgs.length - upAction.length);
     const render = this.sharedRender(stackName, overlay?.overlayDir, composeArgsPrefix);
     // A captured generation that reached a secret volume is refused even when
     // the current files no longer do.
@@ -3657,25 +3659,65 @@ export class ComposeService {
       // The child inherits COMPOSE_ENV_FILES from this process whether or not
       // the invocation names that file, so check it at the last moment before
       // the spawn.
-      await this.assertProcessEnvFilesRegular(stackDir, args);
+      await this.assertProcessEnvFilesRegular(stackDir, recoveryArgs);
       // The up runs with --remove-orphans on the project, so a project another
       // folder also claims would lose its containers here. Refuse before the up
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
       const project = await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir, true);
-      // Every check above can refuse, and so can the admission; the caller's
-      // step for a restore that is going ahead runs only once none did.
-      const lease = await admitComposeProcess({ cwd: stackDir, args, env });
-      try {
-        // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
-        DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
-        await beforeUp?.(project);
-        await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
-      } finally {
-        lease.release();
-      }
+      await this.withHookImagePins(stackName, { render, composeArgsPrefix, overridePath, overlayDir }, async (pins) => {
+        const args = [...composeArgsPrefix, ...pins, ...upAction];
+        // Every check above can refuse, and so can the admission; the caller's
+        // step for a restore that is going ahead runs only once none did.
+        const lease = await admitComposeProcess({ cwd: stackDir, args, env });
+        try {
+          // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
+          DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
+          await beforeUp?.(project);
+          await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
+        } finally {
+          lease.release();
+        }
+      });
     }, sendOutput);
     return { mutatedByCompose: true };
+  }
+
+  /**
+   * Run a recovery up with the extra compose arguments that keep its `pre_start`
+   * hooks on the restored version (`hookImagePinLayer`). They are read from the
+   * project the up runs, so every rollback gets them, whenever its point was
+   * captured. A project whose hooks cannot be read refuses the rollback: one of
+   * them could start an image the policy was not asked about.
+   *
+   * The layer repeats interpolated values of the hooks. For a decrypted copy it
+   * is written there, and is removed with it.
+   */
+  private async withHookImagePins(
+    stackName: string,
+    up: { render: SharedRender; composeArgsPrefix: string[]; overridePath: string; overlayDir?: string },
+    run: (pins: string[]) => Promise<void>,
+  ): Promise<void> {
+    const read = async (render: SharedRender): Promise<RenderedProject> => {
+      const result = await render();
+      if (result.rendered !== null) return JSON.parse(result.rendered) as RenderedProject;
+      console.error('[ComposeService] Could not read the pre_start hooks of %s for a rollback:', sanitizeForLog(stackName), sanitizeForLog(renderFailureReason(result)));
+      throw Object.assign(new Error(HOOK_IMAGES_UNREADABLE), { code: 'ROLLBACK_PROHIBITED' });
+    };
+    const restored = await read(up.render);
+    if (!hasOwnHookImage(restored)) return run([]);
+    const at = up.composeArgsPrefix.lastIndexOf(up.overridePath);
+    const declaredPrefix = up.composeArgsPrefix.filter((_arg, index) => index !== at && index !== at - 1);
+    const layer = hookImagePinLayer(await read(this.sharedRender(stackName, up.overlayDir, declaredPrefix)), restored);
+    if (!layer) return run([]);
+    const dir = await fs.promises.mkdtemp(path.join(up.overlayDir ?? os.tmpdir(), DIGEST_PIN_TEMP_PREFIX));
+    try {
+      const file = path.join(dir, 'hook-images.yml');
+      await fs.promises.writeFile(file, layer, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      await run(['-f', file]);
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   /**
@@ -3832,7 +3874,7 @@ export class ComposeService {
     // A rollback starts every service of a captured project, a restore from the live files only one.
     return new Map(services.map(({ name, image, platform }) => [name, {
       platform,
-      hook: services.some((other) => (source || other.name === name) && other.hooks.includes(image)),
+      hook: services.some((other) => (source || other.name === name) && other.hooks.some((hook) => sameImageRef(hook, image))),
     }]));
   }
 

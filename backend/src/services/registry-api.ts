@@ -70,6 +70,19 @@ export function parseImageRef(imageRef: string): ParsedRef | null {
     return { registry, repo: rest, tag };
 }
 
+/** Whether two references name the same image, however each is spelled. Not whether both resolve to one image now. */
+export function sameImageRef(a: string, b: string): boolean {
+    if (a === b) return true;
+    const named = (ref: string): string | null => {
+        const parsed = parseImageRef(ref);
+        const digest = ref.split('@')[1];
+        // Docker reads a reference by its digest when it has one, whatever its tag says.
+        return parsed && `${parsed.registry}/${parsed.repo}${digest ? `@${digest}` : `:${parsed.tag}`}`;
+    };
+    const name = named(a);
+    return name !== null && name === named(b);
+}
+
 export function httpRequest(
     url: string,
     method: 'GET' | 'HEAD',
