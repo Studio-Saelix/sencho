@@ -789,7 +789,8 @@ export class GitProjectManifestService {
                 const childRel = rel ? `${rel}/${entry.name}` : entry.name;
                 if (!isSafeRelPath(childRel)) continue;
                 const stackRel = context.repoPath ? `${context.repoPath}/${childRel}` : childRel;
-                const claimed = expectedByPath.has(childRel) || managedInputPaths?.has(stackRel) === true;
+                const claimed = expectedByPath.has(childRel) || managedInputPaths?.has(stackRel) === true
+                    || (entry.isDirectory() && context.files.some((f) => f.path.startsWith(`${childRel}/`)));
                 if (!claimed && await isWrittenBySencho(nodeId, stackName, stackRel, entry)) continue;
                 filesSeen += 1;
                 if (filesSeen > bounds.maxFiles) {

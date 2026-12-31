@@ -205,6 +205,15 @@ describe('the files Sencho writes into the folder of a Git stack', () => {
         expect(plan.blocked).toBe(true);
     });
 
+    it('still compares a file from the repository that is in the folder for kept files', async () => {
+        const tracked = 'rollback-kept/20260102T030405Z/app.txt';
+        const files = { 'compose.yaml': ROOT_BUILD, Dockerfile: 'FROM scratch\n', [tracked]: 'one\n' };
+        const stackName = await create(files);
+        await fsp.writeFile(inStack(stackName, tracked), 'edited here\n');
+        commit({ ...files, Dockerfile: 'FROM scratch\n# two\n' });
+        expect((await pullPlan(stackName)).blocked).toBe(true);
+    });
+
     it.each([
         ['a recovery name with an id Sencho does not know', '.sencho-recovery-0123456789ab.yml', 'services: {}\n'],
         ['a recovery name that is not an id', '.sencho-recovery-mine.yml', 'services: {}\n'],
