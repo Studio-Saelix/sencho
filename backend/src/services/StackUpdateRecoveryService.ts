@@ -2329,7 +2329,8 @@ export class StackUpdateRecoveryService {
           assertRollbackAllowed(await enforcePolicyForUncapturedServices(
             row.stack_name,
             row.node_id,
-            new Set(servicesParsed.services.map(({ serviceName }) => serviceName)),
+            // A service recorded as missing from the files has no captured image, and the decrypted copy can still define it.
+            new Set(servicesParsed.services.filter(({ notInFiles }) => !notInFiles).map(({ serviceName }) => serviceName)),
             () => readRollbackProject(row, restoredInvocation, overlayDir),
             {
               ...gateOptions,

@@ -53,6 +53,8 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
   let scansFail: boolean;
   /** The images the node does not hold, which Trivy cannot read. */
   let absent: string[];
+  /** The services that have a running container at the capture. */
+  let running: string[];
   let logged: string[];
   /** The decrypted copies the rollback ran from. */
   let ups: string[];
@@ -93,7 +95,9 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
     const service = await recovery();
     const point = await service.captureCandidate({ nodeId, stackName: stack, createdBy: null, operationKind: 'git_apply' });
     expect(point.gitops_generation_id).toBe(generation);
-    expect(JSON.parse(point.services_json).map(({ serviceName }: { serviceName: string }) => serviceName)).toEqual(['web']);
+    // Only `web` has a captured image. The stored files do not define any other service that runs.
+    expect(JSON.parse(point.services_json).map(({ serviceName, notInFiles }: { serviceName: string; notInFiles?: true }) => [serviceName, notInFiles === true]))
+      .toEqual(running.map((name) => [name, name !== 'web']));
     service.markAcquired(point.id);
     service.handoff(point.id, nodeId, stack);
     fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: web:2\n');
@@ -146,11 +150,14 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
     critical = [];
     scansFail = false;
     absent = [];
+    running = ['web'];
     scanned = [];
     const image = { Id: WEB_ID, RepoDigests: [], Os: 'linux', Architecture: 'amd64' };
     const DockerController = (await import('../../services/DockerController')).default;
     vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
-      listContainers: async () => [{ Id: 'web-1', State: 'running', Labels: { 'com.docker.compose.project': stack, 'com.docker.compose.service': 'web' } }],
+      listContainers: async () => running.map((name) => ({
+        Id: `${name}-1`, State: 'running', Labels: { 'com.docker.compose.project': stack, 'com.docker.compose.service': name },
+      })),
       getContainer: () => ({ inspect: async () => ({ State: { Status: 'running' }, Image: WEB_ID, Config: { Image: 'web:1' } }) }),
       getImage: () => ({ inspect: async () => image, tag: async () => undefined, remove: async () => undefined }),
       listVolumes: async () => ({ Volumes: [] }),
@@ -200,6 +207,22 @@ describe.skipIf(!hasComposeCli())('a rollback of a stack with encrypted files', 
     await expectNothingMoved(point);
     // The point still works once the finding is gone, and an administrator can go ahead before that.
     expect(await rollback(point, { bypass: true })).toEqual({ rolledBack: true });
+    expect(ups).toHaveLength(1);
+  });
+
+  it('is refused when the finding is on a service that ran at the capture and only the decrypted copy defines', async () => {
+    running = ['web', 'job'];
+    // Compose refuses the stored files with every profile on, so the point records the service as missing
+    // from them, and Sencho cannot tell that the image has a plain name.
+    const point = await rollbackPoint(`${WEB}${JOB}    network_mode: "service:\${PEER}"\n`, { COMPOSE_PROFILES: 'extra', PEER: 'web' });
+    critical = ['job:1'];
+    expect(await rollback(point)).toMatchObject({
+      code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation', message: expect.stringContaining('(image of service job)'),
+    });
+    await expectNothingMoved(point);
+    critical = [];
+    expect(await rollback(point)).toMatchObject({ rolledBack: true });
+    expect([...scanned].sort()).toEqual(['job:1', WEB_ID].sort());
     expect(ups).toHaveLength(1);
   });
 
