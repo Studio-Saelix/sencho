@@ -93,6 +93,12 @@ Where there are, or were, stacks from Git, check free disk space before you upgr
 - If the data folder's disk fills up while the entries are rewritten, Sencho does not start. The error says how much space it needs there, and nothing has changed. Free the space and start Sencho again.
 - If there is not enough room to compact, Sencho logs a warning that starts with `[Database] Not compacted`, starts anyway, and tries again on the next start.
 
+### Managed Trivy installs keep their version
+
+New managed Trivy installs are 0.77.0. The upgrade does not change an existing one: a managed install at 0.70.0 stays there until you update it. Trivy 0.70.0 has two security advisories rated High, [CVE-2026-54448](https://github.com/advisories/GHSA-q3fv-x8vg-qqm4), fixed in 0.71.0, and [CVE-2026-55092](https://github.com/advisories/GHSA-mcj4-mphf-j9ff), fixed in 0.71.1.
+
+On each node, open **Security → Scanner setup** and click **Update**, which installs the latest Trivy release. Where **Auto-update Trivy** is on, Sencho does this within a day. If you mount Trivy from the host or build it into a custom image, update it there. CycloneDX SBOMs change from version 1.6 to 1.7 with the update, so check that the tools that read them accept 1.7.
+
 ### Scripts that change a node's address
 
 A script that changes a node's `api_url` through `PUT /api/nodes/{id}` must send `api_token` in the same request. Without it, or with an empty value, the request answers `400` with code `NODE_TOKEN_REQUIRED` and changes nothing, including the other fields it carries. The same address written differently (letter case in the scheme or host name, a written-out default port, or one trailing slash) needs no token. This route needs a signed-in user session: an API token is refused.
