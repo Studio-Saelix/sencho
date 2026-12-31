@@ -21,9 +21,10 @@ The overview opens with a status masthead that reads your **action posture** at 
 to "what can and should I do right now?":
 
 - **Action needed**: something concrete to act on that Sencho can support right now, such as a
-  newer image available to review for Critical or High findings, a detected secret, a dangerous
-  Compose setting, a known-exploited (CISA KEV) CVE, elevated exploit risk on a network-exposed
-  workload, or exposure that conflicts with declared Networking intent.
+  newer image available to review for Critical or High findings, a detected secret, an
+  unacknowledged Critical or High finding from a stack config scan (which does not check Compose
+  files), a known-exploited (CISA KEV) CVE, elevated exploit risk on a network-exposed workload, or
+  exposure that conflicts with declared Networking intent.
 - **Monitoring**: no Action needed blocker, but material residual risk, a pending review, or
   relevant uncertainty remains. Residual Critical/High include undecided findings and accepted or
   ignored residual risk. Package fixes may exist without an applicable container-image update,
