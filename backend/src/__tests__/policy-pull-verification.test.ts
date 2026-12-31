@@ -251,7 +251,7 @@ describe('an image given by its ID, after the pull', () => {
   });
 
   it.each<[string, () => void, string]>([
-    ['another image', () => { docker.id = MOVED; }, 'docker rmi docker.io/library/sha256:<hex>'],
+    ['another image', () => { docker.id = MOVED; }, 'Give a tag or a digest instead, or remove that tag with "docker rmi docker.io/library/sha256:<hex>"'],
     ['another variant', () => { docker.architecture = 'arm64'; }, 'Try again'],
     ['nothing', () => { docker.absent = true; }, 'Try again'],
   ])('refuses, with what to do, when Docker finds %s', async (_name, change, advice) => {

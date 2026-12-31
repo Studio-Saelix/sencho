@@ -117,12 +117,12 @@ Docker can also find another image for the ID than the one it names. A pull or a
 
 Sencho compares the image Docker finds with the ID in the Compose file before the operation, and again after the pulls and builds, before any container is replaced. If they differ, a blocking policy refuses the operation whatever **Scan failed** and **Candidate not evaluated** say, and the previous containers keep running. The tag stays on the node, so every later attempt is refused too, until you do one of these:
 
-- Give the whole ID, a tag or a digest in the Compose file.
+- Give a tag or a digest in the Compose file.
 - Remove the tag with the command above. If a build in the project creates it, also remove it from the build, or the next build creates it again.
 
 Only an administrator's bypass lets the operation through. The comparison is part of the policy check, so it does not run on a node without a scanner while **Scanner unavailable** is set to **Allow** or **Warn**.
 
-Under a blocking policy, a deploy does not ask a registry for the image of a service that is given by its ID, unless the service also has a `build:` section or a hook. The other services of the stack are pulled as usual. An update does ask, unless the service sets `pull_policy: never`.
+Under a blocking policy, a deploy does not ask a registry for the image of a service that is given by its ID, unless the service also has a `build:` section or a hook. The other services of the stack are pulled as usual. A stack update pulls images and fails when no registry has the ID, so set `pull_policy: never` on a service that is given by its ID.
 
 With **Honor suppressions in deploy blocks** on, a suppression whose image pattern is a name such as `nginx*` does not cover an image given by its ID. Set the pattern to the ID as the Compose file writes it, or leave it blank. The same pattern covers a rollback to that image.
 
@@ -295,7 +295,7 @@ Neither drift mechanism blocks, stops, or quarantines a running stack automatica
     The Compose file names the image by its ID, so Sencho only looks for it on this node. Load the image on this node, for example with `docker load`, or change the `image:` line to a tag or a digest. An ID can differ between nodes, so a stack that runs on several nodes needs a tag or a digest. See [Images given by their ID](#images-given-by-their-id).
   </Accordion>
   <Accordion title="The block dialog says Docker finds another image for an ID">
-    A pull or a build left a tag with the text of the ID, and Docker reads that tag before a shortened ID. The previous containers keep running, and every later attempt is refused while the tag is on the node. Give the whole ID, a tag or a digest in the Compose file, or remove the tag with `docker rmi docker.io/library/sha256:<hex>`, where `<hex>` is written as in the Compose file. When a build in the project creates the tag, remove it from the build too. If the dialog says instead that what Docker finds changed after the check, or that Docker gave no answer, try again. See [Images given by their ID](#images-given-by-their-id).
+    A pull or a build left a tag with the text of the ID, and Docker reads that tag before a shortened ID. The previous containers keep running, and every later attempt is refused while the tag is on the node. Give a tag or a digest in the Compose file, or remove the tag with `docker rmi docker.io/library/sha256:<hex>`, where `<hex>` is written as in the Compose file. When a build in the project creates the tag, remove it from the build too. If the dialog says instead that what Docker finds changed after the check, or that Docker gave no answer, try again. See [Images given by their ID](#images-given-by-their-id).
   </Accordion>
   <Accordion title="The block dialog names a service instead of an image">
     A row such as `(image of service web)` stands for an image whose name can come from an encrypted value, or whose reference cannot be read in a stack from Git. Find the image in that service's `image:` line and the variables it uses.

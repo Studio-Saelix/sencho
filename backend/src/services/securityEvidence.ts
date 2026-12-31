@@ -92,7 +92,7 @@ export const UNREADABLE_PROJECT = 'Sencho could not read the Compose project of 
 /** The same for an image given by its ID, when Docker finds an image with another ID for that text. */
 export const IMAGE_ID_MISMATCH = 'An image is given by its ID, and Docker finds another image for it. '
     + 'A pull or a build can leave a tag with the text of the ID, and Docker reads that tag before a shortened ID. '
-    + 'Give the whole ID, a tag or a digest instead, or remove that tag with "docker rmi docker.io/library/sha256:<hex>", '
+    + 'Give a tag or a digest instead, or remove that tag with "docker rmi docker.io/library/sha256:<hex>", '
     + 'where <hex> is written as in the Compose file. Until then, every attempt is refused.';
 
 /** The same when the ID is right, but not what was checked: another variant starts, or Docker gives no answer. */
