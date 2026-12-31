@@ -2102,6 +2102,23 @@ describe('ComposeService - same-named Compose project', () => {
     });
 
     it.each([
+      ['recovery up', (svc: ComposeService, step: () => Promise<void>) => svc.composeUpWithRecoveryOverride('my-stack', '/recovery.yaml', undefined, undefined, undefined, step)],
+      ['local service up', (svc: ComposeService, step: () => Promise<void>) => svc.recreateServiceFromLocal('my-stack', 'web', undefined, step)],
+      ['service update', (svc: ComposeService, step: () => Promise<void>) => svc.updateService('my-stack', 'web', true, undefined, step)],
+    ])('leaves the leftover hooks when the last step before the up of a %s fails', async (_label, run) => {
+      vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+        rendered: JSON.stringify({ name: 'shop', services: { web: { image: 'nginx' } } }), stderr: '', code: 0, timedOut: false,
+      });
+      try {
+        await expect(run(ComposeService.getInstance(1), async () => { throw new Error('Nothing was changed'); })).rejects.toThrow('Nothing was changed');
+        expect(mockRemoveOwnHooks).not.toHaveBeenCalled();
+        expect(commands().filter((line) => / up -d /.test(line))).toEqual([]);
+      } finally {
+        vi.mocked(ComposeService.prototype.renderConfig).mockRestore();
+      }
+    });
+
+    it.each([
       ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true), / up --no-start --no-recreate$/],
       ['update', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true), /^compose pull$/],
       ['service update', (svc: ComposeService) => svc.updateService('my-stack', 'built', true), /^compose build --pull built$/],

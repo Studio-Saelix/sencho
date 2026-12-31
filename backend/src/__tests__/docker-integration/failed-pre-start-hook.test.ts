@@ -109,19 +109,19 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
     return stack;
   };
   // Compose keeps a hook that failed. One that runs outlives a Compose that is killed.
-  const leaveHook = async (stack: string, state: 'failed' | 'running', dir = path.join(composeDir, stack)) => {
+  const leaveHook = async (stack: string, state: 'failed' | 'running', dir = path.join(composeDir, stack), project = stack) => {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'compose.yaml'), compose(state === 'failed' ? '["false"]' : SLEEP));
     // The plugin itself: killed through the CLI, it would still clean up.
     const plugin = docker('info', '-f', '{{range .ClientInfo.Plugins}}{{if eq .Name "compose"}}{{.Path}}{{end}}{{end}}');
-    const up = spawn(plugin, ['--project-directory', dir, '-f', path.join(dir, 'compose.yaml'), '-p', stack, 'up', '-d', '-t', '1'], { stdio: 'ignore' });
+    const up = spawn(plugin, ['--project-directory', dir, '-f', path.join(dir, 'compose.yaml'), '-p', project, 'up', '-d', '-t', '1'], { stdio: 'ignore' });
     const ended = new Promise((resolve) => { up.once('exit', resolve); });
     if (state === 'running') {
-      await vi.waitFor(() => expect(hooks(stack).map(running)).toEqual([true]), { timeout: 60_000, interval: 250 });
+      await vi.waitFor(() => expect(hooks(project).map(running)).toEqual([true]), { timeout: 60_000, interval: 250 });
       up.kill('SIGKILL');
     }
     await ended;
-    const [hook, ...more] = hooks(stack);
+    const [hook, ...more] = hooks(project);
     expect(more).toEqual([]);
     expect(running(hook)).toBe(state === 'running');
     return hook;
@@ -326,6 +326,36 @@ describe.skipIf(!composeRunsHooks())('a stack with a leftover pre_start hook con
     expect(list(second)).toEqual([]);
     expect(list(first).sort()).toEqual(before);
     expect(before.map(running)).toEqual([true, true]);
+  });
+
+  // The last checks of a rollback come after Compose's files are ready.
+  it.each(['failed', 'running'] as const)('leaves a hook that %s as it is when a rollback is refused', async (state) => {
+    const { StackUpdateRecoveryService } = await import('../../services/StackUpdateRecoveryService');
+    const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
+    const stack = newStack('');
+    const project = `${stack}named`;
+    projects.push(project);
+    const yaml = `name: ${project}\n${compose(null)}`;
+    write(stack, yaml);
+    for (let deploys = 0; deploys < 2; deploys += 1) await expectOk('post', `${stack}/deploy`);
+    // An earlier release did not record which project its point is of.
+    const point = StackUpdateRecoveryService.getInstance().getCurrent(1, stack)!;
+    const file = path.join(RollbackGenerationStore.getGenerationDir(point.node_id, stack, point.content_path!), 'generation.json');
+    const { capturedSelectedProject, ...earlier } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(capturedSelectedProject).toBe(true);
+    fs.writeFileSync(file, JSON.stringify(earlier));
+    const hook = await leaveHook(stack, state, path.join(composeDir, stack), project);
+    write(stack, yaml);
+    const containers = () => list(project).sort().map((id) => [id, running(id)]);
+    const before = containers();
+    expect(before).toContainEqual([hook, state === 'running']);
+
+    const refused = await call('post', `${stack}/rollback`);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toContain('Nothing was changed');
+    expect(containers()).toEqual(before);
+    await expectOk('post', `${stack}/deploy`);
+    expectServing(project);
   });
 
   it.each(['failed', 'running'] as const)('asks about a hook that %s once its service container is gone', async (state) => {

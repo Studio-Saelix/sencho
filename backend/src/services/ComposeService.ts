@@ -3597,8 +3597,8 @@ export class ComposeService {
    * compensation. When `invocation` is set, Compose args come from the
    * generation capture instead of the live database-derived invocation.
    * `beforeUp` runs once every guard has passed and the up's files are
-   * admitted, just before Compose is spawned; a refused up never runs it, and a
-   * Compose failure after it does not undo it. It is told the Compose project
+   * admitted, before the stack's hooks are removed and Compose is spawned; a
+   * refused up never runs it, and a Compose failure after it does not undo it. It is told the Compose project
    * the up acts on (a secret when it comes from an overlay) and can refuse the
    * up by throwing. A project another folder claims refuses the up with
    * `ComposeProjectClaimError`.
@@ -3677,10 +3677,11 @@ export class ComposeService {
       // step for a restore that is going ahead runs only once none did.
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
-        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project });
         // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
         DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
         await beforeUp?.(project);
+        // That step can still refuse, and a refused restore leaves a hook as it is.
+        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project });
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
         lease.release();
@@ -4797,10 +4798,16 @@ export class ComposeService {
       // for `pull_policy: always`, and builds nothing: an image removed since
       // that check is an error.
       const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]);
-      await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
-      await this.runPartialCompose(stackName, () => (
-        this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs())
-      ), true);
+      // A data restore can still refuse the up here, and then no hook is removed.
+      const lease = await admitComposeProcess({ cwd: stackDir, args: upArgs, env });
+      try {
+        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
+        await this.runPartialCompose(stackName, () => (
+          this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease)
+        ), true);
+      } finally {
+        lease.release();
+      }
     }, sendOutput);
   }
 
@@ -4816,8 +4823,8 @@ export class ComposeService {
     serviceName: string,
     ws?: WebSocket,
     // Runs once the up's argv is built and its files are admitted against a
-    // data restore's directory fences, immediately before Compose is started.
-    // The restore retags the recovery image here, so a refusal that comes first
+    // data restore's directory fences, before the service's hooks are removed
+    // and Compose is started. The restore retags the recovery image here, so a refusal that comes first
     // leaves the declared tag where it was.
     beforeUp?: () => Promise<void>,
   ): Promise<void> {
@@ -4842,8 +4849,8 @@ export class ComposeService {
       const args = await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]);
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
-        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
         if (beforeUp) await beforeUp();
+        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
         await this.runPartialCompose(stackName, () => (
           this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease)
         ), true);

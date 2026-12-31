@@ -558,7 +558,7 @@ export class StackUpdateOrchestrator {
 
       const previousImageId = (await this.snapshotServiceReplicas(nodeId, stackName, serviceName))[0]?.imageId ?? null;
 
-      // The retag is the recreate's last step before Compose starts, run by
+      // The retag is the recreate's last step that can refuse, run by
       // recreateServiceFromLocal once its files are admitted against a data
       // restore's directory fences. A refusal or a failed render that comes
       // first therefore leaves the declared tag untouched, and the stack's

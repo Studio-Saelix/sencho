@@ -370,7 +370,8 @@ export class ReplacedProject {
    * Leave the restored project as it was `before`: remove what it did not have
    * and stop what did not run. `toStart` ran and does not run now, `stayed`
    * could not be removed or stopped, and `unknown` says that nothing could be
-   * checked. One that ran and still runs is left alone, recreated or not.
+   * checked. One that ran and still runs is left alone, recreated or not. So is
+   * a hook from before; one that the start made is removed.
    */
   private async undoStart(before: readonly ProjectMember[]): Promise<{ toStart: ProjectMember[]; stayed: ProjectMember[]; unknown: boolean }> {
     try {
@@ -378,7 +379,7 @@ export class ReplacedProject {
         .filter((member) => member.own && member.project === this.target);
       const present = new Set(now.map((member) => member.id));
       const live = new Map(before.map((member) => [member.id, member.live]));
-      const gone = before.filter((member) => !present.has(member.id));
+      const gone = before.filter((member) => !member.hook && !present.has(member.id));
       const recreated = new Set(gone.map(slotOf));
       const ran = new Set(gone.filter((member) => member.live).map(slotOf));
       // A new container is one that Compose recreated only when the one it replaces is gone:
@@ -390,8 +391,8 @@ export class ReplacedProject {
 
       const halfMade = new Set(created.map(slotOf));
       const toStart: ProjectMember[] = [];
-      await Promise.all(now.filter((member) => !created.includes(member)).map(async (member) => {
-        const shouldRun = !member.hook && (live.get(member.id) ?? ran.has(slotOf(member)));
+      await Promise.all(now.filter((member) => !member.hook && !created.includes(member)).map(async (member) => {
+        const shouldRun = live.get(member.id) ?? ran.has(slotOf(member));
         // Compose stops a container once its copy exists. It can still be stopping, and looks as if it runs until then.
         const stopping = member.live && shouldRun && halfMade.has(slotOf(member));
         if (shouldRun && (!member.live || stopping)) toStart.push(member);
