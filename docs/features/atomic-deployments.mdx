@@ -116,6 +116,8 @@ To continue with what the service wrote after the failed rollback, stop the stac
 
 When a file backup was restored and Compose then fails to start the containers, the restored files stay. A container that was not replaced is restarted in the same way, so that it uses the restored file and no longer writes to the kept one.
 
+Sencho also puts the files back when it refuses a rollback after it had restored them, for example because of a deploy policy. If a container had restarted by itself in between, it uses the restored file, and Sencho restarts it in the same way.
+
 When Sencho itself is stopped during a rollback, it undoes the rollback at its next start in the same way, and an alert names the kept files.
 
 ### Linked files

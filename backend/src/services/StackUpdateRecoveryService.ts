@@ -109,7 +109,7 @@ import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
-import { releaseKeptFiles } from './keptFileUse';
+import { hasStartedSince, releaseKeptFiles } from './keptFileUse';
 import { isGitProject, leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { isGitGeneration } from './gitops/generationSource';
 import { namesMissingImage } from './updateGuard/failureClassifier';
@@ -2469,7 +2469,8 @@ export class StackUpdateRecoveryService {
             row.node_id,
             row.stack_name,
             generationContentPath,
-            { mayHaveRun: isUpNext, onKept },
+            // Docker can also have restarted a container by itself while the images were judged.
+            { mayHaveRun: isUpNext || await hasStartedSince(row.node_id, row.stack_name, restoredSince ?? 0), onKept },
           );
           filesRevertedClean = true;
         } catch (revertErr) {

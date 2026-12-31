@@ -107,6 +107,19 @@ async function restartAll(
   return outcomes;
 }
 
+/** Whether a running container of the stack was started at `since` or later. Also true when that cannot be told. */
+export async function hasStartedSince(nodeId: number, stackName: string, since: number): Promise<boolean> {
+  try {
+    const docker = DockerController.getInstance(nodeId);
+    const members = (await docker.listProjectMembers(stackName)).filter(({ own, live }) => own && live);
+    const runs = await Promise.all(members.map(({ id }) => docker.getContainerRun(id)));
+    return runs.some((run) => run !== null && run.startedAt >= since);
+  } catch (error) {
+    console.warn('[KeptFileUse] Could not read when the containers of "%s" were started: %s', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+    return true;
+  }
+}
+
 /**
  * Restart this stack's containers that still write to one of the `kept` files.
  * The restored files were put in place at `since`, or at an unknown time when

@@ -254,6 +254,28 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     expectNothingLost(stack);
   });
 
+  it('brings the app back when it restarted by itself on the restored file before the rollback was refused', async () => {
+    const stack = await deployedTwice('s', WAITING_WRITER);
+    fs.appendFileSync(inStack(stack, 'state.db'), 'newer\n');
+    const before = inode(inStack(stack, 'state.db'));
+    const { ComposeProjectClaimError } = await import('../../services/ComposeService');
+    const { compose } = await services();
+    vi.spyOn(compose.prototype, 'composeUpWithRecoveryOverride').mockImplementation(async () => {
+      docker(['restart', container(stack)]);
+      throw new ComposeProjectClaimError('Another folder uses this project.');
+    });
+
+    const res = await call('post', `/${stack}/rollback`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(inode(inStack(stack, 'state.db'))).toBe(before);
+    expect(res.body.error).toContain('were restarted and use the files in their normal place again');
+    fs.writeFileSync(inStack(stack, 'journal', 'go'), '');
+    await pause(400);
+    await expectUsesStackFile(stack);
+    expectNothingLost(stack);
+  });
+
   it('keeps what the restored version wrote when the check after the start fails', async () => {
     const stack = await deployedTwice('e');
     const before = inode(inStack(stack, 'state.db'));
