@@ -97,6 +97,16 @@ Where there are, or were, stacks from Git, check free disk space before you upgr
 
 A script that changes a node's `api_url` through `PUT /api/nodes/{id}` must send `api_token` in the same request. Without it, or with an empty value, the request answers `400` with code `NODE_TOKEN_REQUIRED` and changes nothing, including the other fields it carries. The same address written differently (letter case in the scheme or host name, a written-out default port, or one trailing slash) needs no token. This route needs a signed-in user session: an API token is refused.
 
+### A deploy policy and images built on the node
+
+This applies where a deploy policy has **Block on deploy** on. 0.100.0 can refuse a deploy that 0.99.0 allows: a multi-platform image that was built on the node with `docker buildx build --push` and not pulled since, in a stack that gets `linux/386` from `DOCKER_DEFAULT_PLATFORM` on an `amd64` node. The deploy counts as a failed scan, and the reason says that the image has no registry digest. Pull the image once on that node, then deploy again:
+
+```bash
+docker pull registry.example.com/team/app:1.4
+```
+
+A service that names `platform: linux/386` itself, and a stack that runs the node's own platform, need no pull.
+
 ### Rolling back
 
 A release before 0.100.0 does not read the session records. After a rollback, sessions issued by 0.100.0 keep working, signing out clears only the browser's cookie again, and a session that was signed out on 0.100.0 is accepted again by anyone who still holds a copy of its cookie. If you signed a session out because you suspected it was stolen, end it after the rollback by changing that user's password, which ends every other session of the account. Upgrading again asks everyone to sign in once more.
