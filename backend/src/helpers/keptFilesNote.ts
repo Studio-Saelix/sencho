@@ -21,8 +21,9 @@ const MAY_BE_IN_USE = 'Containers that were running may still be writing to the 
 
 const MAX_NAMES = 5;
 const QUOTED = '"(?:[^"\\\\\\n]|\\\\.)*"';
-const FILES = `${KEPT_FILES_NOTE_LEAD}${QUOTED}(?:, ${QUOTED}){0,${MAX_NAMES - 1}}(?: and \\d+ more)?\\.`;
-const NOTE = new RegExp(`${FILES}(?: ${FILES})*`);
+const FILES = `${QUOTED}(?:, ${QUOTED}){0,${MAX_NAMES - 1}}(?: and \\d+ more)?\\.`;
+/** The sentences as `keptFilesNote` puts them together: one of either kind, or both in this order. */
+const NOTE = new RegExp(`${REPLACED_LEAD}${FILES}(?: ${UNDONE_LEAD}${FILES})?|${UNDONE_LEAD}${FILES}`, 'g');
 
 /** Whether a kept file is one that a rollback had restored before it was undone. */
 function isUndoneFile(file: string): boolean {
@@ -56,11 +57,15 @@ export function keptFilesNote(files: readonly string[] | undefined, hasFailed = 
   ].filter(Boolean).join(' ');
 }
 
-/** The whole note `text` holds and nothing else, so it can be repeated from another node's answer. Empty when there is none. */
+/**
+ * The whole note `text` holds and nothing else, so it can be repeated from another
+ * node's answer. Empty when there is none. The last one counts: Sencho adds its
+ * note to the end, and what stands before it can quote a registry or a container.
+ */
 export function keptFilesNoteIn(text: string | null | undefined): string {
-  const found = text?.match(NOTE);
+  const found = [...(text ?? '').matchAll(NOTE)].at(-1);
   if (!text || !found) return '';
-  const end = (found.index ?? 0) + found[0].length;
+  const end = found.index + found[0].length;
   return text.startsWith(` ${MAY_BE_IN_USE}`, end) ? `${found[0]} ${MAY_BE_IN_USE}` : found[0];
 }
 
@@ -72,7 +77,7 @@ export function keptFilesNoteIn(text: string | null | undefined): string {
 export function keptFilesNoteWithin(text: string, max: number): string {
   const note = keptFilesNoteIn(text);
   const steps = note.endsWith(MAY_BE_IN_USE) ? MAY_BE_IN_USE : '';
-  const parts = [...note.matchAll(new RegExp(FILES, 'g'))].map(([part]) => {
+  const parts = [...note.matchAll(new RegExp(`${KEPT_FILES_NOTE_LEAD}${FILES}`, 'g'))].map(([part]) => {
     const lead = part.startsWith(UNDONE_LEAD) ? UNDONE_LEAD : REPLACED_LEAD;
     const names = part.match(new RegExp(QUOTED, 'g')) ?? [];
     return { lead, names, total: names.length + Number(/ and (\d+) more\.$/.exec(part)?.[1] ?? 0) };

@@ -35,7 +35,7 @@ export function sanitizeNotificationMessage(raw: string, opts: { composeDir?: st
         // often in no other alert, so the text before it is cut instead.
         const note = keptFilesNoteWithin(s, room - 1);
         s = note
-            ? `${s.slice(0, Math.min(s.indexOf(keptFilesNoteIn(s)), room - 1 - note.length)).trimEnd()}${TRUNCATION_SUFFIX} ${note}`
+            ? `${s.slice(0, Math.min(s.lastIndexOf(keptFilesNoteIn(s)), room - 1 - note.length)).trimEnd()}${TRUNCATION_SUFFIX} ${note}`
             : s.slice(0, room) + TRUNCATION_SUFFIX;
     }
 

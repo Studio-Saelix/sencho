@@ -108,6 +108,18 @@ describe('sanitizeNotificationMessage', () => {
       expect(out.endsWith('copy the kept file over it, and start the stack.')).toBe(true);
     });
 
+    it('keeps the note that Sencho added, and the limit, when the output before it holds the same sentences', () => {
+      const quoted = `${keptFilesNote(['rollback-kept/20250101T000000Z/quoted'])} `;
+      const note = keptFilesNote([...undone(1), 'rollback-kept/20260114T093012Z/app.conf'], true);
+
+      for (const output of [quoted + compose, compose + quoted, quoted.repeat(20)]) {
+        const out = sanitizeNotificationMessage(`${output}${note}`);
+        expect(out.length).toBeLessThanOrEqual(1000);
+        expect(out.endsWith(`… [truncated] ${note}`)).toBe(true);
+      }
+      expect(sanitizeNotificationMessage(quoted.repeat(20)).length).toBeLessThanOrEqual(1000);
+    });
+
     it('counts a file whose name alone is too long', () => {
       const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(undone(1, 'x'.repeat(900)), true)}`);
 
