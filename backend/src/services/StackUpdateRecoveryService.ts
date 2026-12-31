@@ -1398,7 +1398,7 @@ export class StackUpdateRecoveryService {
   }
 
   /** Whether a running container of the stack was started at `since` or later. Also true when that cannot be told. */
-  private async hasStartedSince(nodeId: number, stackName: string, since: number): Promise<boolean> {
+  public async hasStartedSince(nodeId: number, stackName: string, since: number): Promise<boolean> {
     try {
       const live = (await this.listOwnContainers(nodeId, stackName)).filter((member) => member.live);
       const runs = await Promise.all(live.map(({ id }) => DockerController.getInstance(nodeId).getContainerRun(id)));

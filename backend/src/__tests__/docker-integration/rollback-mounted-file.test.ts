@@ -35,7 +35,8 @@ const RUN = `rmf${process.pid.toString(36)}`;
 const IMAGE = 'mirror.gcr.io/library/busybox:1.36.1';
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const APPEND = 'i=0; while :; do i=$$((i+1)); echo "$$HOSTNAME-$$i" >> /state.db; echo "$$HOSTNAME-$$i" >> /journal/all; usleep 50000; done';
+/** Each line names the start it was written in, so a lost one cannot hide behind the same number of an earlier start. */
+const APPEND = 'r=$$(cut -d" " -f1 /proc/uptime); i=0; while :; do i=$$((i+1)); echo "$$HOSTNAME-$$r-$$i" >> /state.db; echo "$$HOSTNAME-$$r-$$i" >> /journal/all; usleep 50000; done';
 const WRITER = `trap 'exit 0' TERM; ${APPEND}`;
 /** Writes nothing until the journal folder holds a file named go. */
 const WAITING_WRITER = `trap 'exit 0' TERM; while [ ! -e /journal/go ]; do usleep 20000; done; ${APPEND}`;
@@ -555,7 +556,8 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     }
     const linesLost = (stack: string) => {
       docker(['stop', container(stack)]);
-      const held = new Set([inStack(stack, '.env'), ...keptCopies(stack).map((rel) => inStack(stack, rel))].flatMap(linesOf));
+      const files = [inStack(stack, '.env'), ...keptCopies(stack).map((rel) => inStack(stack, rel))];
+      const held = new Set(files.filter((file) => fs.existsSync(file)).flatMap(linesOf));
       const journal = linesOf(inStack(stack, 'journal', 'all'));
       expect(journal.length).toBeGreaterThan(5);
       return journal.filter((line) => !held.has(line));
@@ -612,6 +614,35 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
       expect(res.body.failureClass).toBe('pre_mutation');
       expect(inode(inStack(stack, '.env'))).toBe(before);
       expect(keptCopies(stack)).toEqual([]);
+      expect(linesLost(stack)).toEqual([]);
+    });
+
+    it.each([
+      { name: 't', was: 'replaced', change: (env: string) => fs.appendFileSync(env, 'NEWER=1\n') },
+      { name: 'u', was: 'added', change: (env: string) => fs.rmSync(env) },
+    ])('keeps the file it $was when the app restarted by itself before the refusal', async ({ name, change }) => {
+      const stack = await withFileBackup(name);
+      const env = inStack(stack, '.env');
+      change(env);
+      const before = fs.existsSync(env) ? inode(env) : null;
+      const { compose } = await services();
+      vi.spyOn(compose.prototype, 'deployStack').mockImplementation(async () => {
+        docker(['restart', container(stack)]);
+        throw new Error(`a required variable is not set for ${stack}`);
+      });
+
+      const res = await call('post', `/${stack}/rollback`);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.failureClass).toBe('pre_mutation');
+      expect(fs.existsSync(env) ? inode(env) : null).toBe(before);
+      const run = runOf(stack);
+      fs.writeFileSync(inStack(stack, 'journal', 'go'), '');
+      await pause(400);
+      const kept = await expectWritesToKept(stack, res.body.error);
+      expect(kept).toMatch(/^rollback-kept\/[^/]+-undone\/\.env$/);
+      expect(await alertWith(`not set for ${stack}`)).toContain(`"${kept}"`);
+      expect(runOf(stack)).toBe(run);
       expect(linesLost(stack)).toEqual([]);
     });
   });

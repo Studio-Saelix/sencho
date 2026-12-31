@@ -170,6 +170,8 @@ beforeAll(async () => {
   vi.spyOn(RegistryDeliveryService.getInstance(), 'parseAttestation').mockReturnValue({} as never);
   const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
   vi.spyOn(StackUpdateRecoveryService.prototype, 'probeRecoveredStack').mockResolvedValue(true);
+  // These stacks have no containers; without a Docker daemon that cannot be told, and the undo then keeps files.
+  vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValue(false);
   const heldImages = await import('../services/capturedImageTarget');
   vi.spyOn(heldImages, 'resolveHeldImageTargets').mockResolvedValue({ ok: true, images: [], state: new Map() });
 });

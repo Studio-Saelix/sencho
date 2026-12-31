@@ -121,8 +121,8 @@ To go on with the file from before the rollback instead, click **Restart**, and 
 The same steps apply in these cases:
 
 - A file backup was restored and Compose then fails to start the containers. The restored files stay in the normal place, and a container that was not replaced goes on writing to the kept file, `rollback-kept/<time>/<path>`. The message says that this can be so.
-- A rollback to a recovery generation is refused after its files were restored, for example because of a deploy policy, and a container had restarted by itself in between. Sencho puts the files back and keeps the restored file, because that container can be using it.
-- Sencho itself is stopped during a rollback. It undoes the rollback at its next start, and an alert names the kept files. If it kept a file but could not undo the whole rollback, the alert says that instead.
+- A rollback is refused after its files were restored, for example because of a deploy policy, and a container of the stack had restarted by itself in between. Sencho puts the files back and keeps the restored file, because that container can be using it. This holds for a recovery generation and for a file backup. After a file backup, a restored file that has already changed stays in its normal place instead, and the message says that it could not be put back.
+- Sencho itself is stopped during a rollback. It undoes the rollback at its next start, and an alert names the kept files. If it kept a file but could not undo the whole rollback, the alert says that instead. Sencho then tries again by itself, so wait for the alert that says the rollback was undone before you follow the steps. Otherwise that later attempt moves the file you copied to the normal place out of it again.
 
 ### Linked files
 

@@ -4017,14 +4017,21 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     // deploy between them.
     await withStackComposeLock(req.nodeId, stackName, async () => {
       const undo = await fsSvc.snapshotStackFiles(stackName);
-      revertRestore = () => withStackComposeLock(req.nodeId, stackName, () => undo.revert());
+      let restoredSince = Date.now();
+      revertRestore = () => withStackComposeLock(req.nodeId, stackName, async () => undo.revert({
+        // Docker can have restarted a container by itself, which then has the restored file open.
+        mayHaveRun: await recoverySvc.hasStartedSince(req.nodeId, stackName, restoredSince),
+        onKept: (file) => { keptFiles = [...keptFiles, file]; },
+      }));
       try {
         const deliveryPrepId = getRegistryDeliveryContext()?.envelope.prepId;
         const { mountedFilesForBackup } = await import('../services/composeProjectContext');
         const { PreparedSourceStore } = await import('../services/preparedSourceStore');
+        const mounted = await mountedFilesForBackup(req.nodeId, stackName);
+        restoredSince = Date.now();
         const kept = await fsSvc.keepReplacedMounts(
           stackName,
-          await mountedFilesForBackup(req.nodeId, stackName),
+          mounted,
           deliveryPrepId ? PreparedSourceStore.getInstance().peekPayloadPath(deliveryPrepId) : undefined,
         );
         undo.adoptKept(kept);
