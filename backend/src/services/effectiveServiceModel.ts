@@ -19,6 +19,7 @@
  * which stays the only reader of `labels`.
  */
 import { ComposeService } from './ComposeService';
+import { hookImages } from './candidateImage';
 import { DeploySpecRefusedError } from '../utils/authoredComposeArgs';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import { isComposeHealthcheckActive } from '../helpers/healthcheckPresence';
@@ -46,6 +47,8 @@ export interface EffectiveServiceSpec {
    * from the node's own, so the gate must resolve the same variant Compose will.
    */
   platform?: string | null;
+  /** The images of its `pre_start` hooks, other than its own. Set only when it has one. */
+  hookImages?: string[];
   /** May be 0 (explicit `scale: 0` or `deploy.replicas: 0`); defaults to 1 when neither is set, matching Compose's own default. */
   expectedReplicas: number;
   dependsOn: string[];
@@ -104,12 +107,14 @@ function parseServiceSpec(name: string, raw: unknown): EffectiveServiceSpec {
   const deploy = (svc.deploy && typeof svc.deploy === 'object') ? svc.deploy as Record<string, unknown> : undefined;
   const healthcheck = svc.healthcheck;
   const hasHealthcheck = isComposeHealthcheckActive(healthcheck);
+  const hooks = hookImages(svc.pre_start, '').filter((image) => image !== '' && image !== svc.image);
   return {
     name,
     declaredImage: asString(svc.image) ?? null,
     hasBuild: !!svc.build && typeof svc.build === 'object',
     pullPolicy: asString(svc.pull_policy) ?? null,
     platform: asString(svc.platform) ?? null,
+    ...(hooks.length > 0 ? { hookImages: hooks } : {}),
     expectedReplicas: expectedReplicasOf(svc, deploy),
     dependsOn: dependsOnNames(svc.depends_on),
     hasHealthcheck,

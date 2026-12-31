@@ -1633,6 +1633,8 @@ export class BlueprintService {
             // blueprint's authored content for the same operation, so a row from
             // each would count one apply twice.
             recordAllowedEvidence: false,
+            projectPlatforms: () => ComposeService.getInstance(node.id)
+                .projectPlatformsForContent(blueprint.name, blueprint.compose_content),
         }, undefined, true);
         if (!gate.ok) {
             throw new Error(describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence));

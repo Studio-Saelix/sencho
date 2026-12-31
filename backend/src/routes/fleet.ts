@@ -43,7 +43,7 @@ import {
   respondClaimRefused,
 } from '../helpers/endpointProviderRequest';
 import { parseRemotePolicyEvidence } from '../services/allowedPolicyEvidence';
-import { runPolicyGate, assertPolicyGateAllows, buildPolicyGateOptions, evaluatedDeployCandidateVerification, policyEvidenceFor, pulledDeployCandidateVerification, type AllowedPolicyEvidence, type DeployCandidateVerification } from '../helpers/policyGate';
+import { runPolicyGate, assertPolicyGateAllows, buildPolicyGateOptions, evaluatedDeployCandidateVerification, policyBlockPayload, policyEvidenceFor, PulledCandidateBlockedError, pulledDeployCandidateVerification, type AllowedPolicyEvidence, type DeployCandidateVerification } from '../helpers/policyGate';
 import { remoteSupportsCrossNodeRbac } from '../helpers/remoteCapabilities';
 import { captureLocalNodeFiles, captureRemoteNodeFiles, buildSnapshotDocumentation, pickDossierFields, dossierHasContent, FLEET_SNAPSHOT_APPLY_TIMEOUT_MS, type SnapshotNodeData, type SnapshotDocumentation } from '../utils/snapshot-capture';
 import { getLatestVersion, getLatestRelease, getReleaseByVersion } from '../utils/version-check';
@@ -3509,28 +3509,32 @@ async function applySnapshotStackFiles(
 // gate decision rides back on its deploy response; it is returned so the hub's
 // own response can report it, as the local arm does from its central gate.
 /**
- * A redeploy refused because the stack's Compose project is not its own, here
- * or on a remote node, or refused by a data restore's fence on a remote node:
- * the files were already restored, so the answer says so, with the reason and
- * its code. Null for any other error.
+ * A redeploy refused because the stack's Compose project is not its own, or
+ * because the deploy policy refused the images it fetched, here or on a remote
+ * node, or refused by a data restore's fence on a remote node: the files were
+ * already restored, so the answer says so, with the reason and its code. Null
+ * for any other error.
  */
 function refusedRedeploy(error: unknown): Error | null {
   const refusal = error as { code?: unknown; httpStatus?: unknown; remoteError?: unknown } | null;
-  const reason = error instanceof ComposeProjectClaimError ? error.message
+  const policyRefusal = error instanceof PulledCandidateBlockedError;
+  const reason = error instanceof ComposeProjectClaimError || policyRefusal ? error.message
     : refusal?.httpStatus === 409 && typeof refusal.remoteError === 'string'
-      && (refusal.code === DATA_RESTORE_FENCE_CODE || refusal.code === PROJECT_CLAIM_CONFLICT_CODE)
+      && refusedRedeployCode(refusal) !== undefined
       ? refusal.remoteError : null;
   if (reason === null) return null;
   return Object.assign(
     new Error(`The snapshot files were restored, but the stack was not redeployed. ${reason}`),
-    { code: refusal?.code, httpStatus: 409, cause: error },
+    { code: policyRefusal ? POLICY_BLOCKED_CODE : refusal?.code, httpStatus: 409, cause: error },
   );
 }
+
+const POLICY_BLOCKED_CODE = 'policy_blocked';
 
 /** The code of a redeploy that was refused with the files already restored. */
 function refusedRedeployCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown } | null)?.code;
-  return code === DATA_RESTORE_FENCE_CODE || code === PROJECT_CLAIM_CONFLICT_CODE ? code : undefined;
+  return code === DATA_RESTORE_FENCE_CODE || code === PROJECT_CLAIM_CONFLICT_CODE || code === POLICY_BLOCKED_CODE ? code : undefined;
 }
 
 async function redeploySnapshotStack(
@@ -3854,7 +3858,13 @@ fleetRouter.post('/snapshots/:id/restore', authMiddleware, async (req: Request, 
     }
     const conflict = fleetSnapshotApplyConflictCode(error) ?? refusedRedeployCode(error);
     if (conflict) {
-      res.status(409).json({ error: getErrorMessage(error, 'Restore conflict'), code: conflict });
+      const cause = error instanceof Error ? error.cause : undefined;
+      res.status(409).json({
+        error: getErrorMessage(error, 'Restore conflict'),
+        code: conflict,
+        ...(cause instanceof PulledCandidateBlockedError
+          ? policyBlockPayload(cause.gate.policy, cause.gate.violations, cause.gate.evidence) : {}),
+      });
       return;
     }
     // A registry delivery refusal answers with its own status and code so
