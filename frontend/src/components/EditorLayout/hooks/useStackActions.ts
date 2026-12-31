@@ -2479,7 +2479,7 @@ export function useStackActions(options: UseStackActionsOptions) {
         throw new Error(data.error || 'Scan failed');
       }
       toast.success(
-        `Config scan complete: ${data.misconfig_count ?? 0} misconfigurations found`,
+        `Config scan complete: ${data.misconfig_count ?? 0} misconfigurations found. Compose files are not checked.`,
       );
       overlayState.setStackMisconfigScanId(data.id as number);
     } catch (error) {
