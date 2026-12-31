@@ -926,6 +926,12 @@ export class StackUpdateRecoveryService {
 
   /** Nobody waits for an answer when a leftover restore is undone, for example after Sencho was stopped in it, so an alert names the kept files. */
   private async reportKeptBySweep(row: StackUpdateRecoveryGenerationRow, kept: readonly string[], isUndone: boolean): Promise<void> {
+    // The alert is lost when the database cannot be written, for example on a full disk.
+    console.warn(
+      '[StackUpdateRecovery] Files kept in the folder of stack %s by the undo of a rollback: %s',
+      sanitizeForLog(row.stack_name),
+      sanitizeForLog(JSON.stringify(kept)),
+    );
     const { NotificationService } = await import('./NotificationService');
     await NotificationService.getInstance().dispatchAlert(
       'warning',
@@ -969,9 +975,7 @@ export class StackUpdateRecoveryService {
           )) {
             failures.push(row.id);
           } else {
-            // Not when a rollback has finished the undo since: its own message named the files.
-            isUndone = reverted;
-            this.toldUnfinishedUndos.delete(row.id);
+            isUndone = true;
           }
         } catch (e) {
           console.warn(
@@ -986,7 +990,8 @@ export class StackUpdateRecoveryService {
         // has kept a file that no alert has named, and once more when it is done.
         const all = new Set([...told, ...kept]);
         if (all.size > told.size || (isUndone && all.size > 0)) await this.reportKeptBySweep(row, [...all], isUndone);
-        if (!isUndone && all.size > told.size) {
+        if (isUndone) this.toldUnfinishedUndos.delete(row.id);
+        else if (all.size > told.size) {
           // In memory too, as a full disk can be what stops the undo.
           this.toldUnfinishedUndos.set(row.id, all);
           await RollbackGenerationStore.recordToldKeptFiles(row.node_id, row.stack_name, row.content_path, [...all]);
@@ -2251,6 +2256,8 @@ export class StackUpdateRecoveryService {
           row.content_path,
           { onKept },
         );
+        // The message of this rollback names the files, so the next sweep has nothing to add.
+        if (reverted) this.toldUnfinishedUndos.delete(generationId);
         if (reverted && !isUndoOnly) db.updateStackUpdateRecoveryGeneration(generationId, { status: 'recovery_required' });
       } catch (e) {
         console.warn(

@@ -30,6 +30,9 @@ function redact(text: string, composeDir?: string): string {
     return s;
 }
 
+/** A text up to this long before the note on kept files is Sencho's own, and can be the only place that names the stack. */
+const MAX_OPENING_CHARS = 160;
+
 export function sanitizeNotificationMessage(raw: string, opts: { composeDir?: string } = {}): string {
     if (!raw) return raw;
     // Where a rollback kept content is taken off first: a value with an open
@@ -43,7 +46,11 @@ export function sanitizeNotificationMessage(raw: string, opts: { composeDir?: st
     if (s.length > MAX_MESSAGE_CHARS) {
         const room = MAX_MESSAGE_CHARS - TRUNCATION_SUFFIX.length;
         // That note stands after all that Compose printed, and often in no other
-        // alert, so the text before it is cut instead.
+        // alert, so the text before it is cut instead, or fewer files are named after a short one.
+        if (kept && before.length <= MAX_OPENING_CHARS) {
+            const note = keptFilesNoteWithin(kept, MAX_MESSAGE_CHARS - before.length);
+            if (before.length + note.length <= MAX_MESSAGE_CHARS) return before + note;
+        }
         const note = keptFilesNoteWithin(kept, room - 1);
         return note
             ? `${before.slice(0, room - 1 - note.length).trimEnd()}${TRUNCATION_SUFFIX} ${note}`

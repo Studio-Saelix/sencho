@@ -61,7 +61,7 @@ describe('the note about kept files', () => {
   it('says before the steps, while the undo is not done, that a later try can move files', () => {
     const note = keptFilesNote([UNDONE], true, true);
 
-    expect(note).toContain('That copy is then kept too, under a new name, and no kept content is deleted.');
+    expect(note).toContain('can move a copy that you made in the normal place to a new kept name.');
     expect(note.indexOf('has not finished undoing')).toBeLessThan(note.indexOf('first stop the stack'));
     expect(keptFilesNote([UNDONE], true)).not.toContain('has not finished undoing');
   });

@@ -436,7 +436,7 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     const failed = await call('post', `/${stack}/rollback`);
     full.mockRestore();
     expect(failed.status, JSON.stringify(failed.body)).toBe(500);
-    expect(failed.body.error).toContain('Such a try can put a kept file back in its normal place');
+    expect(failed.body.error).toContain('A later try can put a kept file back');
     expect(keptCopies(stack)).toHaveLength(1);
 
     await (await services()).recovery.reconcileInterruptedRestoresAtStartup();
@@ -499,7 +499,7 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     const [first] = keptCopies(stack).filter((kept) => kept.endsWith('-undone/state.db'));
     const warning = await alertWith(`Sencho could not undo all of a rollback of ${stack}`);
     expect(warning).toContain(`"${first}"`);
-    expect(warning).toContain('That copy is then kept too, under a new name');
+    expect(warning).toContain('can move a copy that you made in the normal place to a new kept name');
     const id = container(stack);
     docker(['stop', id]);
     fs.copyFileSync(inStack(stack, first), file);

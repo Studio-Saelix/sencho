@@ -145,9 +145,22 @@ describe('sanitizeNotificationMessage', () => {
       const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(files, true, true)}`);
 
       expect(out.length).toBeLessThanOrEqual(1000);
-      for (const part of ['1 file.', '2 files.', 'highest number', 'under a new name', 'do not delete them', 'and start the stack.']) {
+      for (const part of ['1 file.', '2 files.', 'highest number', 'to a new kept name', 'do not delete them', 'and start the stack.']) {
         expect(out).toContain(part);
       }
+    });
+
+    it.each(['web', 'n'.repeat(63)])('names the stack, the latest version and the steps with three versions of one file, for the stack %s', (stack) => {
+      const file = (version: string) => `rollback-kept/20260114T093012Z-undone${version}/data/config/app/database/main.sqlite3`;
+      const opening = `Sencho could not undo all of a rollback of ${stack} that had not finished. `;
+      const message = `${opening}${keptFilesNote([file(''), file('-2'), file('-3')], true, true)}`;
+      const out = sanitizeNotificationMessage(message);
+
+      expect(message.length).toBeGreaterThan(1000);
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out.startsWith(opening)).toBe(true);
+      expect(out).toContain(`"${file('-3')}"`);
+      expect(out.endsWith('and start the stack.')).toBe(true);
     });
 
     it('counts a file whose name alone is too long', () => {

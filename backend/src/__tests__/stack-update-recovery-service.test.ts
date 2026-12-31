@@ -1652,10 +1652,10 @@ describe('StackUpdateRecoveryService', () => {
 
     /**
      * The alerts after one sweep for each entry of `undos`, which says what is kept after
-     * that try, whether it finishes, whether it is the first of a new Sencho process, and
-     * whether a rollback had finished the undo before it.
+     * that try, whether it finishes, whether it is the first of a new Sencho process,
+     * whether the Rollback button makes that try, and whether the database cannot be written.
      */
-    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; isRestart?: boolean; isTooLate?: boolean }>, canSave = true): Promise<string[]> {
+    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; isRestart?: boolean; isRollback?: boolean; isDatabaseFull?: boolean }>, canSave = true): Promise<string[]> {
       const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
       const { NotificationService } = await import('../services/NotificationService');
       const alert = vi.spyOn(NotificationService.prototype, 'dispatchAlert').mockResolvedValue({ persisted: true });
@@ -1664,20 +1664,25 @@ describe('StackUpdateRecoveryService', () => {
       vi.spyOn(DatabaseService.prototype, 'listStackUpdateRecoveryGenerationsForNode').mockReturnValue([
         { id, node_id: 1, stack_name: 'my-stack', content_path: id, status: 'active' },
       ] as never);
-      vi.spyOn(DatabaseService.prototype, 'updateStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
+      const update = vi.spyOn(DatabaseService.prototype, 'updateStackUpdateRecoveryGeneration');
       let saved: string[] = [];
-      vi.mocked(RollbackGenerationStore.toldKeptFiles).mockImplementation(async () => saved);
+      let isOpen = true;
+      vi.mocked(RollbackGenerationStore.toldKeptFiles).mockImplementation(async () => (isOpen ? saved : []));
       vi.mocked(RollbackGenerationStore.recordToldKeptFiles).mockImplementation(async (_node, _stack, _path, told) => { if (canSave) saved = told; });
-      for (const { keeps, finishes, isRestart = false, isTooLate = false } of undos) {
+      for (const { keeps, finishes, isRestart = false, isRollback = false, isDatabaseFull = false } of undos) {
         if (isRestart) StackUpdateRecoveryService.resetForTests();
         vi.mocked(RollbackGenerationStore.reconcileInterruptedRestore).mockImplementationOnce(async (_node, _stack, _path, options) => {
-          if (isTooLate) return false;
+          if (!isOpen) return false;
           for (const file of keeps) options?.onKept?.(file);
           if (!finishes) throw new Error('disk full');
           saved = [];
+          isOpen = false;
           return true;
         });
-        await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup().catch(() => undefined);
+        update.mockImplementation(() => { if (isDatabaseFull) throw new Error('database or disk is full'); });
+        if (isDatabaseFull) alert.mockResolvedValueOnce({ persisted: false });
+        const service = StackUpdateRecoveryService.getInstance();
+        await (isRollback ? service.compensateWithCandidate(id, async () => undefined) : service.reconcileInterruptedRestoresAtStartup()).catch(() => undefined);
       }
       return alert.mock.calls.map(([, , message]) => message);
     }
@@ -1731,9 +1736,27 @@ describe('StackUpdateRecoveryService', () => {
     });
 
     it('says nothing more when a rollback has finished the undo, which names the files itself', async () => {
-      const messages = await sweeps('gen-button', [{ keeps: [KEPT], finishes: false }, { keeps: [], finishes: true, isTooLate: true }]);
+      vi.spyOn(DatabaseService.prototype, 'getStackUpdateRecoveryGeneration').mockReturnValue(
+        { id: 'gen-button', node_id: 1, stack_name: 'my-stack', content_path: 'gen-button', status: 'active', services_json: '[]' } as never,
+      );
+      const messages = await sweeps('gen-button', [
+        { keeps: [KEPT], finishes: false }, { keeps: [KEPT], finishes: true, isRollback: true }, { keeps: [], finishes: true },
+      ]);
 
       expect(messages).toEqual([expect.stringContaining('could not undo all')]);
+    });
+
+    it('says at the next sweep that the undo is done, with every file, when neither that nor the status could be saved', async () => {
+      const log = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const messages = await sweeps('gen-db-full', [
+        { keeps: [KEPT, LATER], finishes: true, isDatabaseFull: true }, { keeps: [], finishes: true }, { keeps: [], finishes: true },
+      ]);
+
+      // The first one was lost.
+      expect(messages).toHaveLength(2);
+      expect(messages[1]).toContain('Sencho undid a rollback of my-stack');
+      expect(messages[1]).toContain(`"${KEPT}", "${LATER}"`);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('Files kept'), 'my-stack', JSON.stringify([KEPT, LATER]));
     });
 
     it('names a new file that got the name of one the user had deleted', async () => {
