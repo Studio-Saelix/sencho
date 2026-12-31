@@ -69,6 +69,18 @@ describe('buildEffectiveServiceModel', () => {
     expect(result.services[1].platform).toBeNull();
   });
 
+  it('names the images its hooks run besides its own', async () => {
+    stubRender(JSON.stringify({
+      services: {
+        web: { image: 'app:latest', pre_start: [{ image: 'hook:1' }, { command: ['true'] }, { image: 'app:latest' }] },
+        db: { image: 'postgres:16', pre_start: [{ command: ['true'] }] },
+      },
+    }));
+    const result = await buildEffectiveServiceModel(1, 'mystack');
+    if (!result.renderable) throw new Error('expected renderable');
+    expect(result.services.map(({ hookImages }) => hookImages)).toEqual([['hook:1'], undefined]);
+  });
+
   it('reads expectedReplicas from the top-level scale field, deploy.replicas, or defaults to 1', async () => {
     stubRender(JSON.stringify({
       services: {

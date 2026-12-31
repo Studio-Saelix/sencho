@@ -10,6 +10,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   effectiveServicePlatform,
+  HIDDEN_PLATFORM,
+  hookImages,
+  isKnownPlatform,
   isLatestImageTag,
   pullPolicyPullsOnUp,
   pullPolicyRefreshAfterMs,
@@ -177,6 +180,12 @@ describe('effectiveServicePlatform', () => {
       .toEqual({ ok: true, platform: { os: 'linux', architecture: 'arm', variant: 'v7' } });
     expect(effectiveServicePlatform('linux/arm/v6', PLATFORM))
       .not.toEqual(effectiveServicePlatform('linux/arm/v7', PLATFORM));
+    expect(effectiveServicePlatform('linux/arm/7', PLATFORM)).toEqual(effectiveServicePlatform('linux/arm/v7', PLATFORM));
+  });
+
+  it('fails for a platform that must not be shown, and does not show it', () => {
+    expect(effectiveServicePlatform(HIDDEN_PLATFORM, PLATFORM))
+      .toEqual({ ok: false, reason: 'the project names a platform Sencho does not know' });
   });
 
   it('falls back to the node platform when the service declares none', () => {
@@ -187,6 +196,23 @@ describe('effectiveServicePlatform', () => {
   it('rejects an override it cannot read instead of falling back to the node', () => {
     expect(effectiveServicePlatform('linux/amd64/arm/v7/extra', PLATFORM).ok).toBe(false);
     expect(effectiveServicePlatform('/', PLATFORM).ok).toBe(false);
+  });
+});
+
+describe('isKnownPlatform', () => {
+  it.each(['linux', 'arm64', 'linux/arm/7', 'linux/arm/v7', 'wasi/wasm', 'windows/amd64'])('knows %s', (value) => {
+    expect(isKnownPlatform(value)).toBe(true);
+  });
+
+  it.each(['text', 'linux/text', 'linux/arm/text', 'linux/arm/77', 'windows(10.0.17763)/amd64', HIDDEN_PLATFORM])('does not know %s', (value) => {
+    expect(isKnownPlatform(value)).toBe(false);
+  });
+});
+
+describe('hookImages', () => {
+  it('names each image once, the one of the service for a hook without its own', () => {
+    expect(hookImages([{ image: 'hook:1', platform: 'linux/386' }, { command: ['true'] }, { image: 'hook:1' }], 'web:1')).toEqual(['hook:1', 'web:1']);
+    expect(hookImages(undefined, 'web:1')).toEqual([]);
   });
 });
 

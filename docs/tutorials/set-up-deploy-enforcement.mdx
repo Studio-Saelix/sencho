@@ -44,7 +44,7 @@ This tutorial covers one block-on-deploy policy scoped to a single stack pattern
     </Frame>
   </Step>
   <Step title="Deploy the stack and watch the gate fire">
-    Open the `prod-web` stack and select **Start**. The image is not on the node yet, so Sencho resolves what `nginx:1.14` points at on the registry for this node's platform, runs a pre-flight Trivy scan against that exact image digest, and evaluates the result against the policy before any container starts. Nothing is pulled to do this: the tag on the node is untouched until the deploy itself. This is the first scan of this image digest, so budget up to a couple of minutes rather than the sub-second result a cached rescan gets.
+    Open the `prod-web` stack and select **Start**. The image is not on the node yet, so Sencho resolves what `nginx:1.14` points at on the registry for the platform the service runs, runs a pre-flight Trivy scan against that exact image digest, and evaluates the result against the policy before any container starts. Nothing is pulled to do this: the tag on the node is untouched until the deploy itself. This is the first scan of this image digest, so budget up to a couple of minutes rather than the sub-second result a cached rescan gets.
 
     Instead of a running container, a **Deploy blocked by security policy** dialog appears, naming the policy and every condition it blocks on. The violation row shows `nginx:1.14` with its finding counts and a **Severity**, **KEV**, and **Fixable** badge, each matching a condition the image tripped.
 

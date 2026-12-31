@@ -125,7 +125,7 @@ Every Sencho release ships with a static list of capabilities. The current list 
 | `blueprint-digest-pins-v1` | Digest-pinned Blueprint rollouts |
 | `fleet-readiness-v1` | Per-node readiness evidence and the per-stack readiness rollup behind the Readiness tab |
 | `health-gate-observation-v1` | Health observation of a stack on a remote node, for health-gated rollouts and updates |
-| `candidate-image-gate-v1` | Evaluating the image an update would pull, resolved by digest for the node's platform, rather than the image the node already holds |
+| `candidate-image-gate-v1` | Evaluating the image an update would pull, resolved by digest for the platform each service runs, rather than the image the node already holds |
 | `volume-protection-v1` | A recovery engine that can create and restore volume points |
 | `host-usage-unknown-v1` | Nullable host CPU and memory usage (unknown when a nested container cannot read the Docker host's cgroup) |
 | `agent-observation-v1` | Read-only observation projections for MCP clients and other AI observers |

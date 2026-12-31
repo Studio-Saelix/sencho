@@ -11,6 +11,7 @@ import { isValidStackName } from '../utils/validation';
 import { FleetSyncService } from '../services/FleetSyncService';
 import { LicenseService } from '../services/LicenseService';
 import { validateImageRef } from '../utils/image-ref';
+import { isServiceNamedScan } from '../utils/serviceNamedScan';
 import { isSenchoRollbackHoldRef } from '../utils/senchoRollbackHold';
 import {
   applySuppressions,
@@ -534,6 +535,13 @@ securityRouter.get('/stacks/:stackName/pre-deploy-summary', authMiddleware, asyn
   }
 });
 
+/** Why a value is not an image to scan: a stored scan can carry the name of a service in place of one. */
+function imageRefError(imageRef: string): string {
+  return isServiceNamedScan(imageRef)
+    ? 'This scan names a service, not an image. Open the image under Resources and scan it there.'
+    : 'Invalid imageRef format';
+}
+
 securityRouter.post('/scan', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (!requirePermission(req, res, 'stack:deploy')) return;
   const svc = TrivyService.getInstance();
@@ -547,7 +555,7 @@ securityRouter.post('/scan', authMiddleware, async (req: Request, res: Response)
     return;
   }
   if (!validateImageRef(rawImageRef)) {
-    res.status(400).json({ error: 'Invalid imageRef format' });
+    res.status(400).json({ error: imageRefError(rawImageRef) });
     return;
   }
   if (isSenchoRollbackHoldRef(rawImageRef)) {
@@ -1023,7 +1031,7 @@ securityRouter.post('/sbom', authMiddleware, async (req: Request, res: Response)
     res.status(400).json({ error: 'imageRef is required' }); return;
   }
   if (!validateImageRef(imageRef)) {
-    res.status(400).json({ error: 'Invalid imageRef format' }); return;
+    res.status(400).json({ error: imageRefError(imageRef) }); return;
   }
   if (formatRaw !== 'spdx-json' && formatRaw !== 'cyclonedx') {
     res.status(400).json({ error: 'format must be spdx-json or cyclonedx' }); return;
