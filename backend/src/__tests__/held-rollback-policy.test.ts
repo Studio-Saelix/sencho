@@ -525,6 +525,26 @@ describe('an accepted finding scoped to an image name', () => {
     expect(await rollback()).toMatchObject(blocked);
   });
 
+  it.each([
+    ['whole', BLOCKED],
+    ['shortened', BLOCKED.slice(0, 'sha256:'.length + 12)],
+  ])('still allows an image the Compose file gives by its ID, %s, for that ID', async (_name, id) => {
+    for (const ranAs of [id, undefined]) {
+      point(ranAs, id);
+      expect(await rollback()).toMatchObject(blocked);
+      accept(id);
+      expect(await rollback()).toEqual({ rolledBack: true });
+      for (const table of ['stack_update_recovery_generations', 'cve_suppressions']) m.db.getDb().prepare(`DELETE FROM ${table}`).run();
+    }
+  });
+
+  it('does not take an ID that names another image', async () => {
+    const other = `sha256:${'0'.repeat(12)}`;
+    point(other, other);
+    accept(other);
+    expect(await rollback()).toMatchObject(blocked);
+  });
+
   it('is not honored while accepted findings do not count for the policy', async () => {
     point('web:1');
     accept('web:1');

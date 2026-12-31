@@ -1369,7 +1369,7 @@ describe('single cases', () => {
     ['deploy', '', 'refused before the pull'],
     ['deploy', 'never', 'refused before the pull'],
     ['stack update', 'never', 'refused before the pull'],
-    ['update of web', 'never', 'refused after the pull'],
+    ['update of web', 'never', 'refused before the pull'],
   ] as const)('judges a local ID that a hook and another service run (%s, web "%s")', async (operation, policy, outcome) => {
     services = [{ name: 'web', image: WEB, policy, hook: OLD }, { name: 'api', image: OLD, policy: 'never' }];
     node.set(OLD, { index: OLD, variants: [NODE] });
@@ -1378,6 +1378,31 @@ describe('single cases', () => {
     node = before;
     refused.add(`${OLD} ${NODE}`);
     expect((await run(operation)).outcome).toBe(outcome);
+  });
+
+  // A mirror can answer for the ID as a tag, and Docker reads that tag before a shortened ID.
+  describe.each(['a service', 'a hook'])('a shortened ID that a registry mirror answers for, run by %s', (runBy) => {
+    const short = 'sha256:' + '5'.repeat(12);
+    const arrange = (policy: string) => {
+      services = [runBy === 'a hook' ? { name: 'web', image: WEB, policy, hook: short } : { name: 'web', image: short, policy }];
+      node.set(short, { index: OLD, variants: [NODE] });
+      registry.set(short, { index: NEW, variants: [NODE] });
+      // The evidence settings do not decide this: the image is not the one the project names.
+      state.settings = { security_scan_failure: 'allow', security_candidate_unproven: 'allow' };
+    };
+
+    it.each([
+      ['deploy', ''], ['deploy', 'missing'], ['deploy', 'never'], ['deploy', 'always'], ['deploy', 'daily'],
+      ['stack update', ''], ['stack update', 'always'], ['stack update', 'never'],
+    ] as const)('never starts the image of the mirror (%s, "%s")', async (operation, policy) => {
+      arrange(policy);
+      intervalDue = true;
+      const { outcome, gate } = await run(operation);
+      expect(gate.ok).toBe(true);
+      expect(started).not.toContain(`${NEW} ${NODE}`);
+      expect(outcome).toBe(node.get(short)?.index === OLD ? 'started' : 'refused after the pull');
+      if (operation === 'stack update') expect(outcome).toBe(policy === 'never' ? 'started' : 'refused after the pull');
+    });
   });
 
   // The platform of a job is only the one its pull asks for: its container runs what Docker picks.

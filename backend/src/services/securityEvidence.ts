@@ -89,6 +89,11 @@ export const UNREADABLE_IMAGE_REFERENCE = 'Sencho could not read the image refer
 /** The same for a version from Git whose project does not render, so no image of it is known. */
 export const UNREADABLE_PROJECT = 'Sencho could not read the Compose project of this version, so its images were not scanned. Try again, or apply another version from Git Source.';
 
+/** The same for an image given by its ID, when a pull changed what Docker finds for that ID. */
+export const IMAGE_ID_CHANGED = 'An image is given by its ID, and after the pull Docker finds another image for that ID than the one Sencho checked. '
+    + 'A registry mirror can answer for a shortened ID. Remove the tag it left with "docker rmi docker.io/library/sha256:<hex>", '
+    + 'where <hex> is written as in the Compose file, and give the whole ID, a tag or a digest instead.';
+
 /** What an operator-configured rule decided to do about one evidence state. */
 export type EvidenceAvailabilityOutcome = 'allow' | 'warn' | 'block';
 

@@ -4,6 +4,7 @@ import {
   enforcePolicyPreDeploy,
   evaluateRemoteCandidateSupport,
   jobImages,
+  refuseChangedImageIds,
   type EvaluatedCandidate,
   type PolicyEnforcementOptions,
   type PolicyViolation,
@@ -16,6 +17,7 @@ import { NotificationService } from '../services/NotificationService';
 import TrivyService, { DIGEST_CACHE_TTL_MS } from '../services/TrivyService';
 import { daemonTagDigest, heldImage, startedVariant } from '../services/candidateImage';
 import { platformCacheKey } from '../services/gitops/platformNames';
+import { isImageId } from '../services/imageReferenceKind';
 import { parseImageRef } from '../services/registry-api';
 import { probeRemoteCapability } from './remoteCapabilities';
 import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '../services/CapabilityRegistry';
@@ -23,7 +25,7 @@ import { deployPulls } from '../utils/deployPulls';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { describeReason, summarizeBlockReasons } from '../utils/policy-risk';
-import { NODE_WIDE_EVIDENCE_TARGET, UNREADABLE_IMAGE_REFERENCE, UNREADABLE_PROJECT, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
+import { IMAGE_ID_CHANGED, NODE_WIDE_EVIDENCE_TARGET, UNREADABLE_IMAGE_REFERENCE, UNREADABLE_PROJECT, evidenceSummaryPattern, type EvidenceGateDecision } from '../services/securityEvidence';
 
 export { allowedPolicyEvidence, type AllowedPolicyEvidence };
 
@@ -119,7 +121,7 @@ export function describePolicyBlock(
   // Unlike a failed scan, which is tried again, this stays until the operator
   // acts, so the message says on what.
   const causes = new Set(violations.flatMap(({ error }) =>
-    (error === UNREADABLE_PROJECT || error?.startsWith(UNREADABLE_IMAGE_REFERENCE) ? [error] : [])));
+    (error === UNREADABLE_PROJECT || error === IMAGE_ID_CHANGED || error?.startsWith(UNREADABLE_IMAGE_REFERENCE) ? [error] : [])));
   return causes.size > 0 ? `${block}. ${[...causes].join(' ')}` : block;
 }
 
@@ -345,6 +347,10 @@ export class PulledCandidateBlockedError extends Error {
  * A job is another one: `up` pulls for it after this check. The image it then
  * starts, held or still in the registry, is evaluated here too. A pull neither
  * Sencho nor the daemon gets an answer for counts as a failed scan.
+ *
+ * An image given by its ID must still be the one that was evaluated. A pull can
+ * leave a tag with the text of a shortened ID, which Docker reads first, so any
+ * change is refused and not evaluated again.
  */
 export async function verifyPulledCandidates(
   stackName: string,
@@ -354,12 +360,23 @@ export async function verifyPulledCandidates(
   action: BlockableAction = 'update',
 ): Promise<void> {
   if (!candidates || candidates.length === 0) return;
+  const changedIds: string[] = [];
+  for (const candidate of candidates) {
+    if (!('heldAs' in candidate)) continue;
+    const held = await heldImage(nodeId, candidate.ref);
+    const { id, platform } = candidate.heldAs;
+    if ((held?.id ?? null) !== id || (held?.platform ?? null) !== platform) changedIds.push(candidate.shownAs ?? candidate.ref);
+  }
+  if (changedIds.length > 0) {
+    const gate = refuseChangedImageIds(stackName, nodeId, changedIds, options);
+    if (!gate.ok) throw new PulledCandidateBlockedError(gate, action);
+  }
   const checks: Array<{ ref: string; platform: string | null }> = [];
   const pulledForJobs: Array<{ ref: string; platform: string | null }> = [];
   for (const ref of new Set(candidates.map((candidate) => candidate.ref))) {
     const ofRef = candidates.filter((candidate) => candidate.ref === ref);
     const hook = ofRef.find((candidate) => 'variants' in candidate);
-    // A hook can name an image by its local ID, which is no reference of a registry.
+    // An image given by its ID is confirmed above. One only the hook of an update names is evaluated here.
     if (!hook && !parseImageRef(ref)) continue;
     // An image that is not on the node after a pull that was supposed to fetch
     // it certainly is not provably the one that was scanned.
@@ -457,10 +474,11 @@ export interface DeployCandidateVerification {
    */
   pullRefs: Array<{ ref: string; platform?: string }>;
   /**
-   * Set when a hook or a job runs an image: the verifier waits until Compose has fetched
-   * and built what is left for `up`. `build` only builds, because the pulls above
-   * fetch the evaluated images. `pull` also fetches by the pull policies: the gate
-   * evaluated no registry image, or a service cannot be pulled above.
+   * Set when a hook or a job runs an image, or one is given by its ID: the verifier
+   * waits until Compose has fetched and built what is left for `up`. `build` only
+   * builds, because the pulls above fetch the evaluated images. `pull` also fetches
+   * by the pull policies: the gate evaluated no registry image, or a service cannot
+   * be pulled above.
    */
   imagesFirst?: 'pull' | 'build';
   /** Absent when the boundary exists only to keep `up` from fetching. */
@@ -490,7 +508,7 @@ export function evaluatedDeployCandidateVerification(
   // The plan orders the pulls of one image, so they go before the candidates that name no service.
   const pullRefs = [...new Map([...byReference, ...registryCandidates.filter((candidate) => !candidate.services?.length)]
     .map(({ ref, platform }) => [`${ref} ${platform ?? ''}`, { ref, ...(platform ? { platform } : {}) }] as const)).values()];
-  const imagesFirst = hookImages.length > 0 ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
+  const imagesFirst = hookImages.length > 0 || candidates?.some((candidate) => 'heldAs' in candidate) ? { imagesFirst: upPulls ? 'pull' as const : 'build' as const } : {};
   return { pullServices: plainUp ? [] : pullServices, pullRefs, ...imagesFirst, ...(verifyPulled ? { verifyPulled } : {}) };
 }
 
@@ -628,7 +646,7 @@ async function runPostDeployScan(
     });
     const imageRefs = new Set<string>();
     for (const c of containers as Array<{ Image?: string }>) {
-      if (c.Image && !c.Image.startsWith('sha256:')) imageRefs.add(c.Image);
+      if (c.Image) imageRefs.add(c.Image);
     }
     if (imageRefs.size === 0) {
       db.recordStackScanAttempt(nodeId, stackName, 'skipped', 'No images to scan');
@@ -637,7 +655,12 @@ async function runPostDeployScan(
 
     for (const imageRef of imageRefs) {
       try {
-        const digest = await svc.getImageDigest(imageRef, nodeId);
+        // For an ID, a stored scan counts only when it read the image Docker runs.
+        if (isImageId(imageRef) && await svc.findReusableScan(imageRef, nodeId)) {
+          imageSuccesses += 1;
+          continue;
+        }
+        const digest = isImageId(imageRef) ? null : await svc.getImageDigest(imageRef, nodeId);
         if (digest) {
           // Keyed by the image the row read too: a multi-arch ref's children
           // share the index digest, and the post-deploy scan is of the local

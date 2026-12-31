@@ -9,6 +9,19 @@
  */
 export type ImageReferenceKind = 'moving_tag' | 'digest_pinned' | 'none';
 
+/**
+ * Whether a reference is written as an image ID, whole or shortened. It then
+ * names an image the node holds. On the containerd image store a build, a commit,
+ * an import or a load can also create a tag with this text, and so can a pull:
+ * Compose asks the registry for `library/sha256:<hex>`, which a mirror can answer.
+ * Docker reads a whole ID as the ID first but a shortened one as the tag first, so
+ * the deploy gate confirms the image again after a pull. Trivy always reads the
+ * tag first, so `TrivyService` checks which image a scan of an ID read.
+ */
+export function isImageId(ref: string): boolean {
+  return ref.startsWith('sha256:');
+}
+
 const DIGEST_PIN_PATTERN = /@sha256:[a-f0-9]{64}$/i;
 
 export function classifyReferenceKind(declaredImageRef: string | null): ImageReferenceKind {

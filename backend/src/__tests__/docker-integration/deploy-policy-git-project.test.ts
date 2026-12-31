@@ -187,7 +187,6 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
   });
 
   it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`)).each([
-    ['a local ID', service('web', 'image: web:1', 'pre_start:', '  - image: "${SECRET}"', '    command: ["true"]'), HELD_ID, HELD_ID],
     ['a tag another service builds', `${HOOK}${service('tools', 'image: hook:${SECRET}', 'build: .')}`, VALUE, `hook:${VALUE}`],
     ['a tag another service runs and never pulls', `${HOOK}${service('tools', 'image: hook:${SECRET}', 'pull_policy: never')}`, VALUE, `hook:${VALUE}`],
   ])('judges the image of a hook as the node holds it after the image step, with %s from an encrypted value', async (_name, services, value, ref) => {
@@ -214,6 +213,26 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
 
     scanResult = 'clean';
     await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
+  });
+
+  it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`)).each([
+    ['a service', service('web', 'image: "${SECRET}"')],
+    ['a hook', service('web', 'image: web:1', 'pre_start:', '  - image: "${SECRET}"', '    command: ["true"]')],
+  ])('refuses an image %s gives by its ID in an encrypted value once Docker finds another one for it', async (_name, services) => {
+    const { evaluatedDeployCandidateVerification } = await import('../../helpers/policyGate');
+    project(services, HELD_ID);
+    const first = await gate();
+    expect(first.ok).toBe(true);
+    const boundary = evaluatedDeployCandidateVerification(stack, nodeId, first.evaluatedCandidates, { bypass: false, actor: 'u' }, first.pullServices, first.noPullOnUp);
+    await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
+
+    outside.heldId = `sha256:${'b'.repeat(64)}`;
+    scanned = [];
+    const blocked = await boundary?.verifyPulled?.().then(() => null, (error: Error & { gate?: unknown }) => error);
+    expect(scanned).toEqual([]);
+    expect(blocked?.message).toMatch(/\((hook )?image of service web\)/);
+    expect(JSON.stringify([blocked?.message, blocked?.gate])).not.toContain(HELD_ID);
+    expect(logged.join('\n')).not.toContain(HELD_ID);
   });
 
   it.each([['nothing', false], ['the image for one platform', true]])('pulls an encrypted tag for each platform that runs it when the node holds %s', async (_held, present) => {

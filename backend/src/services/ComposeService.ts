@@ -5117,8 +5117,10 @@ export class ComposeService {
    * `docker compose up` runs. Path traversal is guarded against the node's
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
-   * block the deploy rather than silently allow it. An image named by a local
-   * ID is left out unless `keepIds` asks for it.
+   * block the deploy rather than silently allow it.
+   *
+   * Compose prints only images the project names, so a `sha256:` line is an
+   * image given by its ID. It is listed like any other: it runs too.
    *
    * `overlayDir` is the decrypted copy a deploy from Git runs. The images are
    * then those of that copy, listed with the arguments the deploy uses, and an
@@ -5127,7 +5129,6 @@ export class ComposeService {
   public async listStackImages(
     stackName: string,
     invocation?: RollbackInvocationRecord | null,
-    keepIds = false,
     overlayDir?: string,
   ): Promise<string[]> {
     if (!isValidStackName(stackName)) {
@@ -5166,7 +5167,6 @@ export class ComposeService {
     for (const raw of stdout.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
-      if (!keepIds && line.startsWith('sha256:')) continue;
       if (seen.has(line)) continue;
       seen.add(line);
       images.push(line);
