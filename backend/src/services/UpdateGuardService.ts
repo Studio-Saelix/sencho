@@ -480,6 +480,8 @@ export class UpdateGuardService {
         noContainers: recordedNoContainers(currentGen.services_json),
         allStopped,
         wouldStop: wouldStop === 'error' ? null : wouldStop,
+        holdsMountedFile: storedManifest !== null && storedManifest !== 'error'
+          && storedManifest.entries.some((e) => e.state === 'present' && e.dependencyKind === 'bind-mount'),
         stoppedServices: stoppedServicesOf(currentGen.services_json),
         servicesNotInFiles: notInFiles.noneLeft || notInFiles.looksRenamed
           ? 'refused' as const

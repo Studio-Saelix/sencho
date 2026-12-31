@@ -361,6 +361,14 @@ describe('buildRollbackItems', () => {
     ]);
   });
 
+  it('says that a mounted file the generation holds is put back and its content kept', () => {
+    const detail = (holdsMountedFile: boolean) => itemById(baseInputs({
+      recoveryGeneration: { exists: true, shortId: 'abc123', restoreCoverage: 'complete', holdsMountedFile },
+    }), 'volume_data').detail;
+    expect(detail(true)).toContain('kept in the folder rollback-kept');
+    expect(detail(false)).not.toContain('rollback-kept');
+  });
+
   it('marks the volume row not_covered unconditionally and names the mounts', () => {
     const item = itemById(baseInputs(), 'volume_data');
     expect(item.state).toBe('not_covered');
