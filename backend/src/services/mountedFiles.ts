@@ -119,10 +119,14 @@ export class MountedFiles {
       for (const source of await DockerController.getInstance(nodeId).listBindSources()) {
         const there: string[] = [];
         for (const rel of pathsInStack(source, stackName)) {
+          if (rel === '') {
+            there.push(rel);
+            continue;
+          }
           const target = path.resolve(root, rel);
-          if (rel !== '' && !target.startsWith(root + path.sep)) continue;
+          if (!target.startsWith(root + path.sep)) continue;
           // Another folder on the host can end the same way.
-          if (rel === '' || await fsPromises.lstat(target).then(() => true, () => false)) there.push(rel);
+          if (await fsPromises.lstat(target).then(() => true, () => false)) there.push(rel);
         }
         if (there.length > 0 && !there.some((rel) => entries.has(rel) || declared.has(rel))) return undefined;
         for (const rel of there) mounted.addSource(rel);
