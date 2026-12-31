@@ -40,12 +40,14 @@ Behind the scenes:
 - The Trivy binary is downloaded into Sencho's existing data volume at `/app/data/bin/trivy`. No host filesystem changes.
 - The vulnerability database cache defaults to `/app/data/trivy-cache` so it persists across container restarts.
 - Downloads are verified against the official Trivy checksum file before the binary is put in place.
-- By default the managed install pins to a known-good Trivy version, so a fresh install is reproducible rather than tracking whatever "latest" happens to be. Turn on **Auto-update Trivy** to track the newest release instead; an explicit **Update** always pulls the latest regardless of the toggle.
+- By default the managed install pins to a known-good Trivy version, 0.77.0 in this release, so a fresh install is reproducible rather than tracking whatever "latest" happens to be. Turn on **Auto-update Trivy** to track the newest release instead; an explicit **Update** always pulls the latest regardless of the toggle.
 - The installed version survives Sencho image upgrades because it lives on the mounted data volume.
 
 ### Updating the managed install
 
 When a newer Trivy release is available, the Security page Scanner setup tab shows an **Update available** badge next to the version. Click **Update** to pull the latest release.
+
+Updating Sencho does not change the Trivy version of an existing managed install. An install at 0.70.0 stays on 0.70.0 until you click **Update** or turn on **Auto-update Trivy**. Each node has its own install, so check the version on every node.
 
 To update automatically instead, toggle **Auto-update Trivy** on. Sencho checks for new releases once a day and installs them in the background. You'll get an in-app notification each time a new version is installed, or when an update is available and auto-update is off.
 
