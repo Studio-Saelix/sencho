@@ -28,7 +28,7 @@ import {
 } from '../types/rollbackGeneration';
 import { GitProjectManifestService } from './GitProjectManifestService';
 import {
-  dropEmptyKeptFolder, holds, isKeptFilePath, isKeptInPlace, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, returnFile, setAsideWritten,
+  dropEmptyKeptFolder, holds, isKeptFilePath, isKeptInPlace, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, returnFile, setAsideBefore, setAsideWritten,
   type KeptFile,
 } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
@@ -126,8 +126,11 @@ export interface RestoreGenerationOptions {
 export interface UndoRestoreOptions {
   /** Whether containers of the restored version can have run. A crash leaves that open. */
   mayHaveRun?: boolean;
-  /** Told the path of each file kept because the restored version may have written to it. */
-  onKept?: (file: string) => void;
+  /**
+   * Told the path of each file kept because the restored version may have written
+   * to it. `isEarlier` is for one that an earlier try of this undo had kept.
+   */
+  onKept?: (file: string, isEarlier?: boolean) => void;
 }
 
 /**
@@ -1534,6 +1537,8 @@ export class RollbackGenerationStore {
       const file = await setAsideWritten(realStackRoot, folder, rel, place, restoredSha256, mayHaveRun);
       if (file) onKept?.(file);
     };
+    // An earlier try that stopped part way, perhaps before a restart of Sencho, has kept these.
+    if (index.keptFolder) for (const file of await setAsideBefore(realStackRoot, index.keptFolder)) onKept?.(file, true);
 
     for (const entry of index.entries) {
       const rel = posixRel(entry.relativePath);

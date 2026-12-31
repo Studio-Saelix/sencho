@@ -1,3 +1,5 @@
+import { keptFilesNoteIn, keptFilesNoteWithin } from '../helpers/keptFilesNote';
+
 const MAX_MESSAGE_CHARS = 1000;
 // U+2026 ellipsis (one codepoint), not three ASCII dots; tests assert this exact suffix.
 const TRUNCATION_SUFFIX = '… [truncated]';
@@ -28,7 +30,13 @@ export function sanitizeNotificationMessage(raw: string, opts: { composeDir?: st
     }
 
     if (s.length > MAX_MESSAGE_CHARS) {
-        s = s.slice(0, MAX_MESSAGE_CHARS - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
+        const room = MAX_MESSAGE_CHARS - TRUNCATION_SUFFIX.length;
+        // Where a rollback kept content stands after all that Compose printed, and
+        // often in no other alert, so the text before it is cut instead.
+        const note = keptFilesNoteWithin(s, room - 1);
+        s = note
+            ? `${s.slice(0, Math.min(s.indexOf(keptFilesNoteIn(s)), room - 1 - note.length)).trimEnd()}${TRUNCATION_SUFFIX} ${note}`
+            : s.slice(0, room) + TRUNCATION_SUFFIX;
     }
 
     return s;

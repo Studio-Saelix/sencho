@@ -212,6 +212,16 @@ export async function setAsideWritten(
   return keepFile(root, keptFileAt(`${await folder()}-undone`, rel, place));
 }
 
+/** What an earlier try of the same undo has set aside from `folder`, as paths relative to `root`. */
+export async function setAsideBefore(root: string, folder: string): Promise<string[]> {
+  const undone = inside(root, `${folder}-undone`);
+  // A link there leads to files that no undo has set aside.
+  if (!(await statOf(undone))?.isDirectory()) return [];
+  const entries = await fsPromises.readdir(undone, { recursive: true, withFileTypes: true });
+  return entries.filter((entry) => entry.isFile())
+    .map((entry) => path.relative(path.resolve(root), path.join(entry.parentPath, entry.name)).split(path.sep).join('/'));
+}
+
 /** Whether the file has this checksum, read in pieces as a mounted file can be large. False when it cannot be read. */
 export async function holds(target: string, sha256: string): Promise<boolean> {
   let fh: import('fs/promises').FileHandle;

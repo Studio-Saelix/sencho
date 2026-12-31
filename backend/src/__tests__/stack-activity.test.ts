@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { keptFilesNote } from '../helpers/keptFilesNote';
 import { sanitizeNotificationMessage } from '../utils/notificationMessage';
 
 let tmpDir: string;
@@ -80,6 +81,40 @@ describe('sanitizeNotificationMessage', () => {
     const out = sanitizeNotificationMessage(raw);
     expect(out.length).toBeLessThanOrEqual(1000);
     expect(out.endsWith('… [truncated]')).toBe(true);
+  });
+
+  describe('a long message that names the files a rollback kept', () => {
+    const undone = (n: number, name = 'state.db') => Array.from({ length: n }, (_, i) => `rollback-kept/20260114T093012Z-undone/data/${i}/${name}`);
+    const compose = ' Container app-web-1 Recreated \n'.repeat(40);
+
+    it.each([1, 5, 7])('keeps the whole note after a Compose output of over 1000 characters, with %i files', (n) => {
+      const note = keptFilesNote(undone(n), true);
+      const out = sanitizeNotificationMessage(`${compose}The rollback did not bring the previous version back. ${note}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out.startsWith(compose.slice(0, 100))).toBe(true);
+      expect(out.endsWith(`… [truncated] ${note}`)).toBe(true);
+    });
+
+    it('names fewer files when the note alone is too long, and keeps the count and the steps', () => {
+      const files = [...undone(7, `${'deep/'.repeat(20)}state.db`), 'rollback-kept/20260114T093012Z/app.conf'];
+      const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(files, true)}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out).toContain(`"${files[0]}"`);
+      expect(out).toMatch(/" and \d more\. Containers/);
+      expect(out).toContain('"rollback-kept/20260114T093012Z/app.conf".');
+      expect(out).toContain('do not delete them');
+      expect(out.endsWith('copy the kept file over it, and start the stack.')).toBe(true);
+    });
+
+    it('counts a file whose name alone is too long', () => {
+      const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(undone(1, 'x'.repeat(900)), true)}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out).toContain('in the stack folder: 1 file. Containers');
+      expect(out.endsWith('and start the stack.')).toBe(true);
+    });
   });
 
   it('collapses COMPOSE_DIR path prefixes', () => {

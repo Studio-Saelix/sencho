@@ -1645,8 +1645,10 @@ describe('StackUpdateRecoveryService', () => {
 
   describe('the alert about a leftover restore that kept a file', () => {
     const KEPT = 'rollback-kept/20260114T093012Z-undone/data/app.db';
+    const LATER = 'rollback-kept/20260114T093012Z-undone/data/later.db';
 
-    async function sweeps(id: string, undo: 'whole' | 'fails', times: number): Promise<string[]> {
+    /** The alerts after one sweep for each entry of `undos`, which says what that try keeps and whether it finishes. */
+    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; earlier?: string[] }>): Promise<string[]> {
       const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
       const { NotificationService } = await import('../services/NotificationService');
       const alert = vi.spyOn(NotificationService.prototype, 'dispatchAlert').mockResolvedValue({ persisted: true });
@@ -1656,10 +1658,11 @@ describe('StackUpdateRecoveryService', () => {
         { id, node_id: 1, stack_name: 'my-stack', content_path: id, status: 'active' },
       ] as never);
       vi.spyOn(DatabaseService.prototype, 'updateStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
-      for (let i = 0; i < times; i += 1) {
+      for (const { keeps, finishes, earlier = [] } of undos) {
         vi.mocked(RollbackGenerationStore.reconcileInterruptedRestore).mockImplementationOnce(async (_node, _stack, _path, options) => {
-          options?.onKept?.(KEPT);
-          if (undo === 'fails') throw new Error('disk full');
+          for (const file of earlier) options?.onKept?.(file, true);
+          for (const file of keeps) options?.onKept?.(file);
+          if (!finishes) throw new Error('disk full');
           return true;
         });
         await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup().catch(() => undefined);
@@ -1668,7 +1671,7 @@ describe('StackUpdateRecoveryService', () => {
     }
 
     it('says that the rollback was undone, and that containers may still write to the file', async () => {
-      const messages = await sweeps('gen-whole', 'whole', 1);
+      const messages = await sweeps('gen-whole', [{ keeps: [KEPT], finishes: true }]);
 
       expect(messages).toEqual([expect.stringContaining('Sencho undid a rollback of my-stack that had not finished.')]);
       expect(messages[0]).toContain(`"${KEPT}"`);
@@ -1676,11 +1679,37 @@ describe('StackUpdateRecoveryService', () => {
     });
 
     it('does not say so when the undo stopped part way, and tells it once', async () => {
-      const messages = await sweeps('gen-part', 'fails', 2);
+      const messages = await sweeps('gen-part', [{ keeps: [KEPT], finishes: false }, { keeps: [KEPT], finishes: false }]);
 
       expect(messages).toEqual([expect.stringContaining('Sencho could not undo all of a rollback of my-stack that had not finished.')]);
       expect(messages[0]).toContain(`"${KEPT}"`);
       expect(messages[0]).not.toContain('undid');
+    });
+
+    it('says that the undo is done when a later try finishes it and keeps nothing new, and then no more', async () => {
+      const messages = await sweeps('gen-later', [
+        { keeps: [KEPT], finishes: false }, { keeps: [], finishes: false }, { keeps: [], finishes: true }, { keeps: [], finishes: true },
+      ]);
+
+      expect(messages).toEqual([expect.stringContaining('could not undo all'), expect.stringContaining('Sencho undid a rollback of my-stack')]);
+      expect(messages[1]).toContain(`"${KEPT}"`);
+    });
+
+    it('does not repeat after a restart of Sencho what the try before it told, but says when the undo is done', async () => {
+      const messages = await sweeps('gen-restarted', [
+        { earlier: [KEPT], keeps: [], finishes: false }, { earlier: [KEPT], keeps: [], finishes: true },
+      ]);
+
+      expect(messages).toEqual([expect.stringContaining('Sencho undid a rollback of my-stack')]);
+      expect(messages[0]).toContain(`"${KEPT}"`);
+    });
+
+    it('names a file that only a later failing try kept', async () => {
+      const messages = await sweeps('gen-more', [{ keeps: [KEPT], finishes: false }, { keeps: [LATER], finishes: false }]);
+
+      expect(messages).toHaveLength(2);
+      expect(messages[1]).toContain('could not undo all');
+      expect(messages[1]).toContain(`"${KEPT}", "${LATER}"`);
     });
   });
 

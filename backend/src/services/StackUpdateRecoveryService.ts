@@ -529,8 +529,8 @@ export type RecoveryBeforeUp = (project: string) => Promise<{ keptFiles: string[
 
 export class StackUpdateRecoveryService {
   private static instance: StackUpdateRecoveryService;
-  /** Leftover restores that could not be undone, by id, whose alert was raised. */
-  private readonly toldUnfinishedUndos = new Set<string>();
+  /** The files an alert has named for each leftover restore that could not be undone, by its id. */
+  private readonly toldUnfinishedUndos = new Map<string, ReadonlySet<string>>();
   private started = false;
   private intervalId: NodeJS.Timeout | null = null;
   private initialTimer: NodeJS.Timeout | null = null;
@@ -943,6 +943,7 @@ export class StackUpdateRecoveryService {
         // A restore this process is still driving (compose up, the probe) owns
         // its intent; reverting under it would split the files from the Git side.
         if (RollbackGenerationStore.isRestoreInFlight(row.node_id, row.stack_name, row.content_path)) continue;
+        const told = new Set(this.toldUnfinishedUndos.get(row.id));
         const kept: string[] = [];
         let isUndone = false;
         try {
@@ -950,7 +951,9 @@ export class StackUpdateRecoveryService {
             row.node_id,
             row.stack_name,
             row.content_path,
-            { onKept: (file) => { kept.push(file); } },
+            // What an earlier try kept was told then. A start that cannot undo everything
+            // ends Sencho, so that can have been in another process.
+            { onKept: (file, isEarlier) => { if (isEarlier) told.add(file); else kept.push(file); } },
           );
           // A candidate is not the current point yet, and only a candidate can
           // become it, so it stays one for the leftovers to settle.
@@ -973,10 +976,12 @@ export class StackUpdateRecoveryService {
           if (row.status !== 'candidate') this.markGenerationRecoveryRequiredBestEffort(db, row.id);
           failures.push(row.id);
         }
-        // An undo that cannot finish is tried again at every sweep, and told once.
-        if (kept.length > 0 && (isUndone || !this.toldUnfinishedUndos.has(row.id))) await this.reportKeptBySweep(row, kept, isUndone);
+        // An undo that cannot finish is tried again at every sweep. It is told when it
+        // has kept another file, and once more when it is done.
+        const all = new Set([...told, ...kept]);
+        if (all.size > told.size || (isUndone && all.size > 0)) await this.reportKeptBySweep(row, [...all], isUndone);
         if (isUndone) this.toldUnfinishedUndos.delete(row.id);
-        else if (kept.length > 0) this.toldUnfinishedUndos.add(row.id);
+        else if (all.size > 0) this.toldUnfinishedUndos.set(row.id, all);
       }
     }
     if (failures.length > 0) {

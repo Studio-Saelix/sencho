@@ -80,7 +80,7 @@ A service can mount a single file from the stack folder, for example `./data/app
 
 - The replaced file goes to `rollback-kept/<time>/<path>` in the stack folder, for example `rollback-kept/20260114T093012Z/data/app.db`. The time is in UTC. It is the file the container was writing to, so it also holds what the service wrote up to the moment it stopped. A container of another stack that mounts the same file is not replaced, and goes on writing to the kept file until its next restart.
 - A file whose content is the same as in the generation or the file backup is left in place, and nothing is kept for it. If the rollback is undone, the file keeps what was written to it meanwhile.
-- The message after the rollback names the kept files, and so do the deploy progress output, the alert, the error of a failed deploy or update that was rolled back, and the result of a Git-managed Blueprint rollout for that node.
+- The message after the rollback names the kept files, and so do the deploy progress output, the alert, the error of a failed deploy or update that was rolled back, and the result of a Git-managed Blueprint rollout for that node. When there are too many to name, it says how many more there are.
 - When the file is on another filesystem than the stack folder, it is kept beside the original as `<file>.before-rollback-<time>`. For a stack from Git that builds an image from its own folder, move that file out of the folder before the next apply, which otherwise reports it as a file that is not in the repository.
 - On a filesystem without hard links, a mounted file that sits behind a link in the stack folder cannot be kept. The rollback then fails, and every file goes back to its place.
 
@@ -122,7 +122,7 @@ The same steps apply in these cases:
 
 - A file backup was restored and Compose then fails to start the containers. The restored files stay in the normal place, and a container that was not replaced goes on writing to the kept file, `rollback-kept/<time>/<path>`. The message says that this can be so.
 - A rollback is refused after its files were restored, for example because of a deploy policy, and a container of the stack had restarted by itself in between. Sencho puts the files back and keeps the restored file, because that container can be using it. This holds for a recovery generation and for a file backup. After a file backup, a restored file that has already changed stays in its normal place instead, and the message says that it could not be put back.
-- Sencho itself is stopped during a rollback. It undoes the rollback at its next start, and an alert names the kept files. If it kept a file but could not undo the whole rollback, the alert says that instead. Sencho then tries again by itself, so wait for the alert that says the rollback was undone before you follow the steps. Otherwise that later attempt moves the file you copied to the normal place out of it again.
+- Sencho itself is stopped during a rollback. It undoes the rollback at its next start, and an alert names the kept files. If it kept a file but could not undo the whole rollback, the alert says that instead. Sencho then tries again, so wait for the alert that says the rollback was undone before you follow the steps. If the undo fails while Sencho starts, Sencho stops, and tries again each time its container restarts. Its log says what stands in the way. Otherwise that later attempt moves the file you copied to the normal place out of it again.
 
 ### Linked files
 

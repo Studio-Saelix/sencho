@@ -29,11 +29,16 @@ function isUndoneFile(file: string): boolean {
   return /^rollback-kept\/[^/]+-undone\//.test(file) || /\.before-rollback-[^/]+-undone$/.test(file);
 }
 
+/** One sentence of the note. `names` are quoted, and `total` can be higher than their number. */
+function filesSentence(lead: string, names: readonly string[], total: number, shown = MAX_NAMES): string {
+  const named = names.slice(0, shown);
+  if (named.length === 0) return `${lead}${total} file${total === 1 ? '' : 's'}.`;
+  const rest = total - named.length;
+  return `${lead}${named.join(', ')}${rest > 0 ? ` and ${rest} more` : ''}.`;
+}
+
 function filesNote(lead: string, files: readonly string[]): string {
-  if (files.length === 0) return '';
-  const names = files.slice(0, MAX_NAMES).map((file) => JSON.stringify(file)).join(', ');
-  const rest = files.length - MAX_NAMES;
-  return `${lead}${names}${rest > 0 ? ` and ${rest} more` : ''}.`;
+  return files.length === 0 ? '' : filesSentence(lead, files.map((file) => JSON.stringify(file)), files.length);
 }
 
 /**
@@ -57,6 +62,26 @@ export function keptFilesNoteIn(text: string | null | undefined): string {
   if (!text || !found) return '';
   const end = (found.index ?? 0) + found[0].length;
   return text.startsWith(` ${MAY_BE_IN_USE}`, end) ? `${found[0]} ${MAY_BE_IN_USE}` : found[0];
+}
+
+/**
+ * The note `text` holds, in at most `max` characters: when it is longer it names
+ * fewer files and counts the others, and what to do with them stays. Empty when
+ * there is none.
+ */
+export function keptFilesNoteWithin(text: string, max: number): string {
+  const note = keptFilesNoteIn(text);
+  const steps = note.endsWith(MAY_BE_IN_USE) ? MAY_BE_IN_USE : '';
+  const parts = [...note.matchAll(new RegExp(FILES, 'g'))].map(([part]) => {
+    const lead = part.startsWith(UNDONE_LEAD) ? UNDONE_LEAD : REPLACED_LEAD;
+    const names = part.match(new RegExp(QUOTED, 'g')) ?? [];
+    return { lead, names, total: names.length + Number(/ and (\d+) more\.$/.exec(part)?.[1] ?? 0) };
+  });
+  let fitting = note;
+  for (let shown = MAX_NAMES - 1; fitting.length > max && shown >= 0; shown -= 1) {
+    fitting = [...parts.map(({ lead, names, total }) => filesSentence(lead, names, total, shown)), steps].filter(Boolean).join(' ');
+  }
+  return fitting;
 }
 
 /** `value` as a list of kept paths when it is one; an answer can come from another node. */

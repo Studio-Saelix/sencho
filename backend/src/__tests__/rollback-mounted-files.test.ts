@@ -98,7 +98,9 @@ async function restore(generationId: string, inv: ResolvedRollbackInventory): Pr
   return kept;
 }
 
-const undo = (generationId: string) => RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+const undo = (generationId: string, onKept?: (file: string, isEarlier?: boolean) => void) => (
+  RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId, { onKept })
+);
 const refusal = (code: string) => Object.assign(new Error(`refused: ${code}`), { code });
 
 let dataDir = '';
@@ -309,6 +311,27 @@ describe('keeping a file and putting it back', () => {
     expect(await fsp.readdir(outside)).toEqual([]);
     expect(await read(inStack('data/x.db'))).toBe('newer\n');
     expect(Object.values(await contents())).toContain('old\nrestored\n');
+  });
+
+  it('names what an undo that stopped part way had kept again when a later one finishes', async () => {
+    const both = inventory({ 'data/x.db': 'bind-mount', 'data/y.db': 'bind-mount' });
+    const id = await capture({ 'data/x.db': 'old\n', 'data/y.db': 'old\n' }, both);
+    await write('data/x.db', 'newer\n');
+    await write('data/y.db', 'newer\n');
+    await restore(id, both);
+    await fsp.rm(inStack('data/y.db'));
+    await fsp.mkdir(inStack('data/y.db'));
+    const first: string[] = [];
+    await expect(undo(id, (file) => first.push(file))).rejects.toThrow();
+    expect(first).toEqual([expect.stringMatching(/^rollback-kept\/[^/]+-undone\/data\/x\.db$/)]);
+
+    await fsp.rmdir(inStack('data/y.db'));
+    const second: Array<[string, boolean | undefined]> = [];
+    await undo(id, (file, isEarlier) => second.push([file, isEarlier]));
+
+    expect(second).toEqual([[first[0], true]]);
+    expect(await read(inStack('data/x.db'))).toBe('newer\n');
+    expect(await read(inStack('data/y.db'))).toBe('newer\n');
   });
 });
 
