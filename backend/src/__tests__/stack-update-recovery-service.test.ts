@@ -1643,6 +1643,47 @@ describe('StackUpdateRecoveryService', () => {
     ).rejects.toThrow(/Unresolved interrupted restore intent/);
   });
 
+  describe('the alert about a leftover restore that kept a file', () => {
+    const KEPT = 'rollback-kept/20260114T093012Z-undone/data/app.db';
+
+    async function sweeps(id: string, undo: 'whole' | 'fails', times: number): Promise<string[]> {
+      const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+      const { NotificationService } = await import('../services/NotificationService');
+      const alert = vi.spyOn(NotificationService.prototype, 'dispatchAlert').mockResolvedValue({ persisted: true });
+      vi.spyOn(DatabaseService.prototype, 'getNodes').mockReturnValue([{ id: 1, name: 'local', type: 'local' } as never]);
+      vi.spyOn(DatabaseService.prototype, 'listStaleStackUpdateRecoveryCandidates').mockReturnValue([]);
+      vi.spyOn(DatabaseService.prototype, 'listStackUpdateRecoveryGenerationsForNode').mockReturnValue([
+        { id, node_id: 1, stack_name: 'my-stack', content_path: id, status: 'active' },
+      ] as never);
+      vi.spyOn(DatabaseService.prototype, 'updateStackUpdateRecoveryGeneration').mockImplementation(() => undefined);
+      for (let i = 0; i < times; i += 1) {
+        vi.mocked(RollbackGenerationStore.reconcileInterruptedRestore).mockImplementationOnce(async (_node, _stack, _path, options) => {
+          options?.onKept?.(KEPT);
+          if (undo === 'fails') throw new Error('disk full');
+          return true;
+        });
+        await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup().catch(() => undefined);
+      }
+      return alert.mock.calls.map(([, , message]) => message);
+    }
+
+    it('says that the rollback was undone, and that containers may still write to the file', async () => {
+      const messages = await sweeps('gen-whole', 'whole', 1);
+
+      expect(messages).toEqual([expect.stringContaining('Sencho undid a rollback of my-stack that had not finished.')]);
+      expect(messages[0]).toContain(`"${KEPT}"`);
+      expect(messages[0]).toContain('may still be writing to the kept files, so do not delete them');
+    });
+
+    it('does not say so when the undo stopped part way, and tells it once', async () => {
+      const messages = await sweeps('gen-part', 'fails', 2);
+
+      expect(messages).toEqual([expect.stringContaining('Sencho could not undo all of a rollback of my-stack that had not finished.')]);
+      expect(messages[0]).toContain(`"${KEPT}"`);
+      expect(messages[0]).not.toContain('undid');
+    });
+  });
+
   it('leaves a restore this process is still driving to its own transaction', async () => {
     const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
     vi.mocked(RollbackGenerationStore.reconcileInterruptedRestore).mockClear();

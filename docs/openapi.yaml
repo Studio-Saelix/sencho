@@ -4636,7 +4636,7 @@ paths:
                 code: restore_link_refused
                 failureClass: pre_mutation
         "500":
-          description: The rollback failed. When a file backup was restored and the rollback failed before Compose started the containers, the previous files are put back and `failureClass` is `pre_mutation`, or `post_mutation` when a file was changed meanwhile and is kept as it is, or could not be put back. When content of a mounted file was kept, `error` names the file, says whether the containers that wrote to it were restarted, and lists the ids of those that are stopped or still write to it.
+          description: The rollback failed. When a file backup was restored and the rollback failed before Compose started the containers, the previous files are put back and `failureClass` is `pre_mutation`, or `post_mutation` when a file was changed meanwhile and is kept as it is, or could not be put back. When content of a mounted file was kept, `error` names the file, says that running containers may still be writing to it, and gives the steps to go on with what it holds. No container is restarted.
           content:
             application/json:
               schema:

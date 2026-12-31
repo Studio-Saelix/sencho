@@ -141,11 +141,11 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
       .sort();
   }
 
-  /** Stop the app, then look for every line it wrote. */
-  function expectNothingLost(stack: string, journalFolder = inStack(stack, 'journal')): void {
+  /** Stop the app, then look for every line it wrote. `alsoIn` is a file the user saved. */
+  function expectNothingLost(stack: string, journalFolder = inStack(stack, 'journal'), alsoIn: string[] = []): void {
     const id = container(stack);
     if (id) docker(['stop', id]);
-    const held = new Set([inStack(stack, 'state.db'), ...keptCopies(stack).map((rel) => inStack(stack, rel))].flatMap(linesOf));
+    const held = new Set([inStack(stack, 'state.db'), ...alsoIn, ...keptCopies(stack).map((rel) => inStack(stack, rel))].flatMap(linesOf));
     const journal = linesOf(path.join(journalFolder, 'all'));
     expect(journal.length).toBeGreaterThan(5);
     expect(journal.filter((line) => !held.has(line))).toEqual([]);
@@ -161,6 +161,49 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     await pause(400);
     expect(linesOf(file).length).toBeGreaterThan(before);
   }
+
+  /** What Docker says of the app's container; any start, stop or pause changes it. */
+  const runOf = (stack: string) => docker(['inspect', '-f', '{{.Id}} {{.State.StartedAt}} {{.State.Status}} {{.RestartCount}}', container(stack)]);
+
+  /** The message of the one alert that holds `text`. */
+  async function alertWith(text: string): Promise<string> {
+    const res = await request(app).get('/api/notifications').set('Cookie', cookie);
+    const found = (res.body as Array<{ message: string }>).filter(({ message }) => message.includes(text));
+    expect(found, JSON.stringify(res.body)).toHaveLength(1);
+    return found[0].message;
+  }
+
+  const MAY_STILL_WRITE = 'Containers that were running may still be writing to the kept files, so do not delete them.';
+
+  /** After a failed rollback: the app still writes to the one kept file, and `text` names it and says so. */
+  async function expectWritesToKept(stack: string, text: string): Promise<string> {
+    const copies = keptCopies(stack);
+    expect(copies).toHaveLength(1);
+    const [kept] = copies;
+    expect(text).toContain(`"${kept}"`);
+    expect(text).toContain(MAY_STILL_WRITE);
+    if (kept.includes('-undone/')) expect(text).not.toContain('content that the rollback replaced');
+    const before = linesOf(inStack(stack, kept)).length;
+    await pause(400);
+    expect(linesOf(inStack(stack, kept)).length).toBeGreaterThan(before);
+    return kept;
+  }
+
+  /** Do what the message says: stop, save a copy of the file in its place, copy the kept file over it, start. */
+  async function followTheMessage(stack: string, kept: string): Promise<void> {
+    const [file, saved] = [inStack(stack, 'state.db'), inStack(stack, 'journal', 'saved.db')];
+    const stop = await call('post', `/${stack}/stop`);
+    expect(stop.status, JSON.stringify(stop.body)).toBe(200);
+    const written = linesOf(inStack(stack, kept));
+    if (fs.existsSync(file)) fs.copyFileSync(file, saved);
+    fs.copyFileSync(inStack(stack, kept), file);
+    const start = await call('post', `/${stack}/start`);
+    expect(start.status, JSON.stringify(start.body)).toBe(200);
+    await expectUsesStackFile(stack);
+    expect(linesOf(file).slice(0, written.length)).toEqual(written);
+    expectNothingLost(stack, undefined, fs.existsSync(saved) ? [saved] : []);
+  }
+
   const services = async () => ({
     compose: (await import('../../services/ComposeService')).ComposeService,
     recovery: (await import('../../services/StackUpdateRecoveryService')).StackUpdateRecoveryService.getInstance(),
@@ -254,14 +297,16 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     expectNothingLost(stack);
   });
 
-  it('brings the app back when it restarted by itself on the restored file before the rollback was refused', async () => {
+  it('keeps the restored file when the app restarted by itself on it before the rollback was refused', async () => {
     const stack = await deployedTwice('s', WAITING_WRITER);
     fs.appendFileSync(inStack(stack, 'state.db'), 'newer\n');
     const before = inode(inStack(stack, 'state.db'));
     const { ComposeProjectClaimError } = await import('../../services/ComposeService');
     const { compose } = await services();
+    let run = '';
     vi.spyOn(compose.prototype, 'composeUpWithRecoveryOverride').mockImplementation(async () => {
       docker(['restart', container(stack)]);
+      run = runOf(stack);
       throw new ComposeProjectClaimError('Another folder uses this project.');
     });
 
@@ -269,19 +314,20 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
 
     expect(res.status, JSON.stringify(res.body)).toBe(409);
     expect(inode(inStack(stack, 'state.db'))).toBe(before);
-    expect(res.body.error).toContain('were restarted and use the files in their normal place again');
+    expect(runOf(stack)).toBe(run);
     fs.writeFileSync(inStack(stack, 'journal', 'go'), '');
     await pause(400);
-    await expectUsesStackFile(stack);
-    expectNothingLost(stack);
+    await followTheMessage(stack, await expectWritesToKept(stack, res.body.error));
   });
 
   it('keeps what the restored version wrote when the check after the start fails', async () => {
     const stack = await deployedTwice('e');
     const before = inode(inStack(stack, 'state.db'));
     const { recovery } = await services();
+    let run = '';
     vi.spyOn(recovery, 'probeRecoveredStack').mockImplementation(async () => {
       await pause(600);
+      run = runOf(stack);
       return false;
     });
 
@@ -290,14 +336,10 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     expect(res.status, JSON.stringify(res.body)).toBe(500);
     expect(res.body.code).toBe('RECOVERY_PROBE_FAILED');
     expect(inode(inStack(stack, 'state.db'))).toBe(before);
-    const kept = keptCopies(stack);
-    expect(kept).toHaveLength(1);
-    expect(res.body.error).toContain(`"${kept[0]}"`);
-    expect(res.body.error).toContain('were restarted and use the files in their normal place again');
-    const size = linesOf(inStack(stack, kept[0])).length;
-    await expectUsesStackFile(stack);
-    expect(linesOf(inStack(stack, kept[0]))).toHaveLength(size);
-    expectNothingLost(stack);
+    expect(runOf(stack)).toBe(run);
+    const kept = await expectWritesToKept(stack, res.body.error);
+    expect(await alertWith(`"${kept}"`)).toContain(MAY_STILL_WRITE);
+    await followTheMessage(stack, kept);
   });
 
   /** Deployed twice with a second service, whose port something else has taken since. */
@@ -312,7 +354,7 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     return stack;
   }
 
-  it('brings the app back to the file in the stack folder when the start fails after the app was started', async () => {
+  it('names the file the app writes to when the start fails after the app was started', async () => {
     const stack = await withPortTaken('p');
     const [before, writer] = [inode(inStack(stack, 'state.db')), container(stack)];
 
@@ -321,15 +363,11 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     expect(res.status, JSON.stringify(res.body)).toBe(500);
     expect(container(stack)).not.toBe(writer);
     expect(inode(inStack(stack, 'state.db'))).toBe(before);
-    const kept = keptCopies(stack);
-    expect(kept).toHaveLength(1);
-    expect(res.body.error).toContain(`"${kept[0]}"`);
-    expect(res.body.error).toContain('were restarted and use the files in their normal place again');
-    await expectUsesStackFile(stack);
+    await expectWritesToKept(stack, res.body.error);
     expectNothingLost(stack);
   });
 
-  it('leaves the app running and says that it still writes to the kept file when the update had deleted the original', async () => {
+  it('leaves the app running when the update had deleted the original, and the steps in the message bring the file back', async () => {
     const stack = await deployedTwice('q');
     fs.rmSync(inStack(stack, 'state.db'));
     const { recovery } = await services();
@@ -339,12 +377,13 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
 
     expect(res.status, JSON.stringify(res.body)).toBe(500);
     expect(fs.existsSync(inStack(stack, 'state.db'))).toBe(false);
-    const [kept] = keptCopies(stack);
-    expect(res.body.error).toContain(`"${kept}"`);
-    expect(res.body.error).toContain(`still write to the kept files (container ids: ${container(stack).slice(0, 12)}), so do not delete these files`);
-    const size = linesOf(inStack(stack, kept)).length;
-    await pause(400);
-    expect(linesOf(inStack(stack, kept)).length).toBeGreaterThan(size);
+    const kept = await expectWritesToKept(stack, res.body.error);
+    const journal = linesOf(inStack(stack, 'journal', 'all')).length;
+    await call('post', `/${stack}/stop`);
+    fs.copyFileSync(inStack(stack, kept), inStack(stack, 'state.db'));
+    expect((await call('post', `/${stack}/start`)).status).toBe(200);
+    await expectUsesStackFile(stack);
+    expect(linesOf(inStack(stack, 'journal', 'all')).length).toBeGreaterThan(journal);
   });
 
   it('loses nothing when Sencho stops after the files moved and starts again', async () => {
@@ -359,18 +398,19 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     await pause(300);
     execFileSync('docker', ['compose', '-p', stack, 'up', '-d', '--force-recreate'], { cwd: inStack(stack), stdio: 'pipe' });
     await pause(400);
+    docker(['pause', container(stack)]);
+    const run = runOf(stack);
 
     // A new process does not know this restore as one of its own.
     const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
     vi.spyOn(RollbackGenerationStore, 'isRestoreInFlight').mockReturnValue(false);
     await recovery.reconcileInterruptedRestoresAtStartup();
 
-    const alerts = await request(app).get('/api/notifications').set('Cookie', cookie);
-    expect(JSON.stringify(alerts.body)).toContain(`Sencho was stopped during a rollback of ${stack} and undid it.`);
-    expect(JSON.stringify(alerts.body)).toContain(keptCopies(stack)[0]);
+    expect(runOf(stack)).toBe(run);
+    docker(['unpause', container(stack)]);
+    const alert = await alertWith(`Sencho undid a rollback of ${stack} that had not finished.`);
     expect(inode(inStack(stack, 'state.db'))).toBe(before);
-    await expectUsesStackFile(stack);
-    expectNothingLost(stack);
+    await followTheMessage(stack, await expectWritesToKept(stack, alert));
   });
 
   it('keeps the file when a failed deploy is rolled back, and says so in its error', async () => {
@@ -536,11 +576,11 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
       expect(linesLost(stack)).toEqual([]);
     });
 
-    it('brings the app to the restored file when Compose fails before it replaces the container', async () => {
+    it('says that the app may still write to the kept file when Compose fails before it replaces the container', async () => {
       const stack = await withFileBackup('r');
       fs.writeFileSync(inStack(stack, 'journal', 'go'), '');
       await pause(400);
-      const writer = container(stack);
+      const run = runOf(stack);
       const { compose } = await services();
       vi.spyOn(compose.prototype, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, context) => {
         await context?.beforeUp?.();
@@ -550,12 +590,8 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
       const res = await call('post', `/${stack}/rollback`);
 
       expect(res.status, JSON.stringify(res.body)).toBe(500);
-      const kept = keptCopies(stack);
-      expect(kept).toHaveLength(1);
-      expect(res.body.error).toContain(`"${kept[0]}"`);
-      expect(res.body.error).toContain('were restarted and use the files in their normal place again');
-      expect(container(stack)).toBe(writer);
-      expect(docker(['exec', writer, 'stat', '-c', '%i', '/state.db'])).toBe(String(inode(inStack(stack, '.env'))));
+      expect(runOf(stack)).toBe(run);
+      await expectWritesToKept(stack, res.body.error);
       expect(linesLost(stack)).toEqual([]);
     });
 

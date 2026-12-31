@@ -35,7 +35,7 @@ import { sanitizeForLog } from '../utils/safeLog';
  * Docker quotes container names in its rename, stop and start errors, and a
  * name can hold a decrypted project name, so only the id and status are kept.
  */
-export function withoutNames(action: string, member: Pick<ProjectMember, 'id'>, error: unknown): Error {
+function withoutNames(action: string, member: ProjectMember, error: unknown): Error {
   const status = (error as { statusCode?: unknown }).statusCode;
   return new Error(
     `Docker could not ${action} container ${member.id.slice(0, 12)}`

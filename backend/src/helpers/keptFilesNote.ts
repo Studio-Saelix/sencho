@@ -4,46 +4,28 @@
  * routes can all use it without importing each other.
  */
 const REPLACED_LEAD = 'Sencho kept content that the rollback replaced, in the stack folder: ';
-/** For a rollback that was undone: these are the files it had restored, and not the ones from before it. */
-const UNDONE_LEAD = 'Sencho put the files from before the rollback back in their place. '
-  + 'It kept the restored ones, with everything written to them since, in the stack folder: ';
-/** How a note starts, as a pattern. */
-export const KEPT_FILES_NOTE_LEAD = `(?:${REPLACED_LEAD}|${UNDONE_LEAD.replaceAll('.', '\\.')})`;
+/** For a rollback that was undone: these are the files it had put in place, and not the ones from before it. */
+const UNDONE_LEAD = 'Sencho took the files that the rollback had restored out of their normal place, '
+  + 'and kept them, with everything written to them since, in the stack folder: ';
+/** How a note starts, as a pattern. The leads hold no character that a pattern gives a meaning. */
+export const KEPT_FILES_NOTE_LEAD = `(?:${REPLACED_LEAD}|${UNDONE_LEAD})`;
 
-/** What became of the containers that wrote to kept files after a rollback that did not go through. Holds container ids. */
-export interface KeptFileUse {
-  restarted: boolean;
-  /** Stopped for the restart and not started again. */
-  stopped: string[];
-  /** Still running on a kept file. */
-  writing: string[];
-  /** It could not be told whether one still writes. */
-  unchecked: boolean;
-}
-
-const RESTARTED = 'The containers that wrote to the kept files were restarted and use the files in their normal place again.';
-const stoppedNote = (ids: string): string =>
-  `Containers that wrote to the kept files did not start again and are stopped (container ids: ${ids}).`;
-const writingNote = (ids: string): string =>
-  `Running containers still write to the kept files (container ids: ${ids}), so do not delete these files. `
-  + 'Restart those containers to bring them back to the files in their normal place. '
-  + 'If a file is missing there, stop them first and copy the kept one there.';
-const UNCHECKED = 'Sencho could not check whether running containers still write to the kept files, so do not delete these files. '
-  + 'Restart the stack to bring its containers back to the files in their normal place. '
-  + 'If a file is missing there, stop the stack first and copy the kept one there.';
+/**
+ * For a rollback that did not go through. A container follows the file it was
+ * started with until its next start, so the order of the steps matters: what it
+ * writes before it is stopped is in the kept file, and nowhere else.
+ */
+const MAY_BE_IN_USE = 'Containers that were running may still be writing to the kept files, so do not delete them. '
+  + 'To go on with what they hold, first stop the stack (do not restart it), then save a copy of the file in its normal place, '
+  + 'copy the kept file over it, and start the stack.';
 
 const MAX_NAMES = 5;
 const QUOTED = '"(?:[^"\\\\\\n]|\\\\.)*"';
-const IDS = '[0-9a-f]{1,12}(?:, [0-9a-f]{1,12})*';
-/** A fixed sentence as a pattern; `ids` stands where it lists container ids. */
-const pattern = (sentence: string): string => sentence.replace(/[.()]/g, '\\$&').replace('<ids>', IDS);
-const USE = [RESTARTED, stoppedNote('<ids>'), writingNote('<ids>'), UNCHECKED].map(pattern).join('|');
 const FILES = `${KEPT_FILES_NOTE_LEAD}${QUOTED}(?:, ${QUOTED}){0,${MAX_NAMES - 1}}(?: and \\d+ more)?\\.`;
-/** The whole note and nothing else, so a caller can repeat it from another node's answer. */
-const NOTE = new RegExp(`${FILES}(?: (?:${FILES}|${USE}))*`);
+const NOTE = new RegExp(`${FILES}(?: ${FILES})*`);
 
 /** Whether a kept file is one that a rollback had restored before it was undone. */
-export function isUndoneFile(file: string): boolean {
+function isUndoneFile(file: string): boolean {
   return /^rollback-kept\/[^/]+-undone\//.test(file) || /\.before-rollback-[^/]+-undone$/.test(file);
 }
 
@@ -54,29 +36,27 @@ function filesNote(lead: string, files: readonly string[]): string {
   return `${lead}${names}${rest > 0 ? ` and ${rest} more` : ''}.`;
 }
 
-function useNote({ restarted, stopped, writing, unchecked }: KeptFileUse): string {
-  const ids = (list: readonly string[]): string => list.map((id) => id.slice(0, 12)).join(', ');
-  return [
-    restarted ? RESTARTED : '',
-    stopped.length > 0 ? stoppedNote(ids(stopped)) : '',
-    writing.length > 0 ? writingNote(ids(writing)) : '',
-    unchecked ? UNCHECKED : '',
-  ].filter(Boolean).join(' ');
-}
-
-/** The text that names the kept files, by path relative to the stack folder, and what still uses them. Empty when there are none. */
-export function keptFilesNote(files: readonly string[] | undefined, use?: KeptFileUse): string {
+/**
+ * The text that names the kept files, by path relative to the stack folder.
+ * Empty when there are none. `hasFailed` is for a rollback that did not go
+ * through, which can leave containers running on the kept files.
+ */
+export function keptFilesNote(files: readonly string[] | undefined, hasFailed = false): string {
   if (!files || files.length === 0) return '';
+  const undone = files.filter(isUndoneFile);
   return [
     filesNote(REPLACED_LEAD, files.filter((file) => !isUndoneFile(file))),
-    filesNote(UNDONE_LEAD, files.filter(isUndoneFile)),
-    use ? useNote(use) : '',
+    filesNote(UNDONE_LEAD, undone),
+    hasFailed || undone.length > 0 ? MAY_BE_IN_USE : '',
   ].filter(Boolean).join(' ');
 }
 
-/** The note `text` holds, or an empty string. */
+/** The whole note `text` holds and nothing else, so it can be repeated from another node's answer. Empty when there is none. */
 export function keptFilesNoteIn(text: string | null | undefined): string {
-  return text?.match(NOTE)?.[0] ?? '';
+  const found = text?.match(NOTE);
+  if (!text || !found) return '';
+  const end = (found.index ?? 0) + found[0].length;
+  return text.startsWith(` ${MAY_BE_IN_USE}`, end) ? `${found[0]} ${MAY_BE_IN_USE}` : found[0];
 }
 
 /** `value` as a list of kept paths when it is one; an answer can come from another node. */

@@ -254,12 +254,6 @@ export interface ProjectMember {
   own: boolean;
 }
 
-/** A running container and what it mounts from the host. */
-export interface RunningMounts {
-  id: string;
-  binds: Array<{ source: string; writable: boolean }>;
-}
-
 /** The fields of the typed `docker df` sections that the Resources figures read. */interface DfVolumeEntry {
   Name?: string;
   Labels?: Record<string, string> | null;
@@ -5451,14 +5445,6 @@ class DockerController {
     return all.flatMap((c) => (c.Mounts ?? []).filter((mount) => mount.Type === 'bind').map((mount) => mount.Source));
   }
 
-  /** The containers that run on this node, one-off runs included, with what they mount from the host. */
-  public async listRunningMounts(): Promise<RunningMounts[]> {
-    return (await this.docker.listContainers()).map((c) => ({
-      id: c.Id,
-      binds: (c.Mounts ?? []).filter((mount) => mount.Type === 'bind').map((mount) => ({ source: mount.Source, writable: mount.RW })),
-    }));
-  }
-
   /** Docker then leaves a stopped container stopped when it or the host restarts. */
   public async disableContainerRestart(containerId: string): Promise<void> {
     await this.docker.getContainer(containerId).update({ RestartPolicy: { Name: 'no' } });
@@ -6189,23 +6175,15 @@ class DockerController {
     return typeof stats === 'string' ? stats : JSON.stringify(stats);
   }
 
-  /**
-   * How a container runs now, or null when it is gone. `endedWell` is for one that
-   * exited without an error, and `joins` names the containers whose network,
-   * process or IPC namespace it shares.
-   */
-  public async getContainerRun(containerId: string): Promise<{
-    restarts: number; running: boolean; endedWell: boolean; startedAt: number; joins: string[];
-  } | null> {
+  /** How a container runs now, or null when it is gone. `endedWell` is for one that exited without an error. */
+  public async getContainerRun(containerId: string): Promise<{ restarts: number; running: boolean; endedWell: boolean; startedAt: number } | null> {
     try {
-      const { RestartCount, State, HostConfig } = await this.docker.getContainer(containerId).inspect();
+      const { RestartCount, State } = await this.docker.getContainer(containerId).inspect();
       return {
         restarts: RestartCount ?? 0,
         running: State.Running && !State.Restarting,
         endedWell: State.Status === 'exited' && State.ExitCode === 0,
         startedAt: Date.parse(State.StartedAt),
-        joins: [HostConfig.NetworkMode, HostConfig.PidMode, HostConfig.IpcMode]
-          .flatMap((mode) => (mode?.startsWith('container:') ? [mode.slice('container:'.length)] : [])),
       };
     } catch (error) {
       if ((error as { statusCode?: number }).statusCode === 404) return null;

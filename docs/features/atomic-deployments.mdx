@@ -103,22 +103,26 @@ If a rollback fails and Sencho undoes it, there are two versions of a mounted fi
 | The normal place, for example `data/app.db` | The file from before the rollback, with everything written to it up to then. |
 | `rollback-kept/<time>-undone/data/app.db` | The file that the rollback had restored, with everything the service wrote after the rollback started it. This content is nowhere else. On another filesystem than the stack folder, it is `app.db.before-rollback-<time>-undone` beside the original. |
 
-The containers that the rollback started can still be running then, and they go on writing to the second file. Sencho restarts the ones that can write to it, so that they use the file in the normal place again. The restart does not change their image, so the earlier version of the service can then run with the newer file. Deploy the stack to run the version that its files describe. A container that mounts the file read-only is not restarted and reads the restored content until its next start.
+The containers that the rollback started can still be running then, and they go on writing to the second file. A container uses the file it was started with until its next start. Sencho does not stop or restart them to change that. **Do not delete the kept file.** The error message and the alert name it.
 
-The error message and the alert name the kept file and say what happened to the containers:
+After the next start of a container, for example through **Restart**, a deploy or a reboot of the host, it uses the file in the normal place. What it wrote after the rollback is then only in the kept file.
 
-- **`were restarted and use the files in their normal place again`**: the kept file no longer changes.
-- **`did not start again and are stopped`**: nothing writes to either file. Check the container logs, then start or deploy the stack.
-- **`still write to the kept files`**: do not delete the kept file, because the service is using it. Sencho leaves a container running when it runs a job or belongs to another stack, when Docker refuses the restart, or when the file is missing in its normal place because the newer version had removed it. To bring the container back, restart it, or let the job end. If the file is missing in its normal place, stop the container first, copy the kept file there, and start the container.
-- **`could not check whether running containers still write to the kept files`**: Docker did not answer. Do not delete the kept file before you have restarted the stack as described above.
+To go on with what the kept file holds:
 
-To continue with what the service wrote after the failed rollback, stop the stack, copy the file in the normal place somewhere safe, copy the kept file over it, and start the stack. Sencho does not merge the two.
+1. **Stop** the stack. Do not use **Restart**: the service would start on the file in the normal place and write new content there. The kept file is complete once the containers are stopped.
+2. Save a copy of the file in the normal place outside the stack folder. The next step overwrites it, and it holds what the service wrote before the rollback. If the newer version had deleted the file, there is nothing to save.
+3. Copy the kept file to the normal place, for example with `sudo cp -p rollback-kept/<time>-undone/data/app.db data/app.db` in the stack folder.
+4. **Start** the stack. Check that the service has its data before you delete the kept file or the saved copy.
 
-When a file backup was restored and Compose then fails to start the containers, the restored files stay. A container that was not replaced is restarted in the same way, so that it uses the restored file and no longer writes to the kept one.
+To go on with the file from before the rollback instead, click **Restart**, and keep the kept file for as long as you may need what is in it. Sencho does not merge the two. If the file is missing in its normal place, use the steps above: Docker would create a folder with its name at the next start, and the container would not start.
 
-Sencho also puts the files back when it refuses a rollback after it had restored them, for example because of a deploy policy. If a container had restarted by itself in between, it uses the restored file, and Sencho restarts it in the same way.
+**Stop** and **Start** keep the version that runs now, which can be the earlier one. Deploy the stack to run the version that its files describe. **Stop** does not reach a container of another stack that mounts the same file, or a container that runs under another project name. Stop those on the host before you copy the file.
 
-When Sencho itself is stopped during a rollback, it undoes the rollback at its next start in the same way, and an alert names the kept files.
+The same steps apply in these cases:
+
+- A file backup was restored and Compose then fails to start the containers. The restored files stay in the normal place, and a container that was not replaced goes on writing to the kept file, `rollback-kept/<time>/<path>`. The message says that this can be so.
+- A rollback to a recovery generation is refused after its files were restored, for example because of a deploy policy, and a container had restarted by itself in between. Sencho puts the files back and keeps the restored file, because that container can be using it.
+- Sencho itself is stopped during a rollback. It undoes the rollback at its next start, and an alert names the kept files. If it kept a file but could not undo the whole rollback, the alert says that instead.
 
 ### Linked files
 

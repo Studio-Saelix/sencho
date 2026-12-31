@@ -29,11 +29,6 @@ export function isKeptFolderName(name: string): boolean {
   return /^\d{8}T\d{6}Z(?:-\d+)?(?:-undone)?$/.test(name);
 }
 
-/** The path a kept file had in the stack folder. Both are relative to that folder. */
-export function originalPathOf(kept: string): string {
-  return isKeptFilePath(kept) ? kept.split('/').slice(2).join('/') : kept.replace(/\.before-rollback-[^/]+$/, '');
-}
-
 /** Where one file is and may have been kept. Paths are relative to the real stack folder. */
 export interface KeptFile {
   /** Where the file really is, every link followed. */

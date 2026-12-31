@@ -1,0 +1,57 @@
+/** What a rollback says about the files it kept, and that another node's answer is repeated whole. */
+import { describe, expect, it } from 'vitest';
+import { keptFilesNote, keptFilesNoteIn } from '../helpers/keptFilesNote';
+import { rollbackErrorNote, rollbackNoteIn } from '../helpers/rollbackNote';
+
+const REPLACED = 'rollback-kept/20260114T093012Z/data/app.db';
+const UNDONE = 'rollback-kept/20260114T093012Z-undone/data/app.db';
+const BESIDE = 'data/app.db.before-rollback-20260114T093012Z-undone';
+const IN_USE = 'may still be writing to the kept files, so do not delete them';
+
+describe('the note about kept files', () => {
+  it('names what a rollback replaced, and warns of nothing when the rollback went through', () => {
+    expect(keptFilesNote([REPLACED])).toBe(`Sencho kept content that the rollback replaced, in the stack folder: "${REPLACED}".`);
+  });
+
+  it.each([UNDONE, BESIDE])('does not call %s replaced content, and says that it may be in use', (file) => {
+    const note = keptFilesNote([file]);
+
+    expect(note).toContain(`"${file}"`);
+    expect(note).not.toContain('content that the rollback replaced');
+    expect(note).toContain(IN_USE);
+  });
+
+  it('gives the steps in the order that loses nothing', () => {
+    const steps = ['first stop the stack (do not restart it)', 'save a copy of the file in its normal place', 'copy the kept file over it', 'start the stack'];
+    const at = steps.map((step) => keptFilesNote([UNDONE]).indexOf(step));
+
+    expect(at).not.toContain(-1);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+  });
+
+  it('says that a replaced file may be in use when the rollback failed and was not undone', () => {
+    expect(keptFilesNote([REPLACED], true)).toContain(IN_USE);
+  });
+
+  it.each([
+    ['a rollback that went through', keptFilesNote([REPLACED])],
+    ['a failed one', keptFilesNote([REPLACED], true)],
+    ['an undone one', keptFilesNote([REPLACED, UNDONE])],
+    ['a name with quotes and a backslash', keptFilesNote(['rollback-kept/20260114T093012Z-undone/a "b" \\ c.db'])],
+    ['more files than it names', keptFilesNote(Array.from({ length: 7 }, (_, i) => `${UNDONE}${i}`))],
+  ])('is repeated whole from the answer of another node after %s, and nothing around it', (_what, note) => {
+    expect(keptFilesNoteIn(`Rollback failed: password=1. ${note} secret=1`)).toBe(note);
+  });
+
+  it('is empty for a text without one', () => {
+    expect(keptFilesNoteIn(`Rollback failed. Containers that were running ${IN_USE}.`)).toBe('');
+  });
+
+  it('stays in the reason of an automatic rollback that failed', () => {
+    const note = keptFilesNote([UNDONE]);
+    const error = Object.assign(new Error(`Recovery health probe failed. ${note}`), { code: 'RECOVERY_PROBE_FAILED' });
+
+    expect(rollbackErrorNote(error)).toContain(note);
+    expect(rollbackNoteIn(`The deploy failed.\n${rollbackErrorNote(error)}`)).toContain(note);
+  });
+});
