@@ -3014,7 +3014,11 @@ export class FileSystemService {
 
     for (const item of items) {
       if (BACKUP_MARKER_FILES.has(item)) continue;
-      await copyFileIfDifferent(path.join(backupDir, item), path.join(stackDir, item));
+      const target = path.resolve(baseResolved, path.join(stackDir, item));
+      if (!target.startsWith(baseResolved + path.sep)) {
+        throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
+      }
+      await copyFileIfDifferent(path.join(backupDir, item), target);
     }
     if (debug) console.debug(`[FileSystemService:debug] Restore completed in ${Date.now() - t0}ms`, { stackName, restored: items.filter(i => !BACKUP_MARKER_FILES.has(i)).length, removedOrphans });
   }
@@ -3034,7 +3038,13 @@ export class FileSystemService {
     payloadDir?: string,
   ): Promise<ReplacedMounts> {
     const root = await fsPromises.realpath(path.resolve(this.baseDir));
-    const sourceDir = payloadDir ?? this.getBackupDir(stackName);
+    // Canonical js/path-injection barrier, as in restoreStackFiles.
+    const backupRoot = path.resolve(getBackupBaseDir());
+    const slot = path.resolve(backupRoot, String(this.nodeId), stackName);
+    if (!slot.startsWith(backupRoot + path.sep)) {
+      throw Object.assign(new Error('Path escapes backup directory'), { code: 'INVALID_PATH' });
+    }
+    const sourceDir = payloadDir ?? slot;
     const restored = payloadDir ? await listFiles(payloadDir) : await this.backupSlotFiles(stackName);
     // Every folder of a payload path is checked before the path itself, so the refusal names the link.
     await this.assertRestoreLinksAllowed(stackName, payloadDir
