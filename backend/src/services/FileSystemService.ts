@@ -53,6 +53,8 @@ import { isDebugEnabled } from '../utils/debug';
 import { isDataRestoreFenceError, DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { linkSpellings, UNPLACEABLE_LINK_CHAIN } from '../helpers/linkSpellings';
 import { RestoreEntryChangedError, RestoreLinkRefusedError, RestoreUndoIncompleteError, type RestoreLinkDestination } from '../helpers/restoreLinkRefusal';
+import { RollbackCopyError } from '../helpers/keptFilesNote';
+import { dropEmptyKeptFolder, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, reserveUndoFolder, returnFile, setAsideWritten, stillKept, type KeptFile } from './keptFiles';
 
 /**
  * Identity of a file as it was published: the inode and mtime a staged file
@@ -228,6 +230,27 @@ function modeApplicationError(err: unknown): Error {
 
 export function isModeApplicationError(err: unknown): boolean {
   return err instanceof Error && (err as { modeApplication?: unknown }).modeApplication === true;
+}
+
+/** Every file below `dir`, by its path relative to it. */
+async function listFiles(dir: string, rel = ''): Promise<string[]> {
+  const entries = await fsPromises.readdir(path.join(dir, rel), { withFileTypes: true });
+  const lists = await Promise.all(entries.map((entry) => {
+    const at = path.posix.join(rel, entry.name);
+    return entry.isDirectory() ? listFiles(dir, at) : entry.isFile() ? [at] : [];
+  }));
+  return lists.flat();
+}
+
+/**
+ * Copy over a file, or only its permissions when its content is to stay. That is
+ * for a file that may be mounted and already held what is restored: a service
+ * can have written to it since.
+ */
+export async function restoreFile(source: string, target: string, keepContent: boolean): Promise<void> {
+  if (!keepContent) return fsPromises.copyFile(source, target);
+  const [from, to] = await Promise.all([fsPromises.stat(source), fsPromises.stat(target)]);
+  if (((from.mode ^ to.mode) & 0o777) !== 0) await fsPromises.chmod(target, from.mode & 0o777);
 }
 
 /** Mode and owner of a regular file at `filePath`, or undefined for anything else. */
@@ -518,6 +541,10 @@ interface StackEntryBefore {
   mode?: number;
   /** What the restore left there. Undefined until that is recorded. */
   left?: StackEntryLeft;
+  /** The file itself, when it was kept because a service may have it mounted. */
+  kept?: { root: string; file: KeptFile };
+  /** The restore left the content alone, so what changed in it is not the restore's work. */
+  contentUntouched?: boolean;
 }
 
 /** Why the undo keeps a file that is not as the restore left it. */
@@ -536,8 +563,32 @@ type LeftContent = { bytes: Buffer | null; mode?: number } | undefined;
 
 /** The way back from a restore: `recordRestored` once it has written, `revert` when it must be undone. */
 export interface StackFilesUndo {
+  /**
+   * Hand over what `keepReplacedMounts` did, so the undo puts the kept files back
+   * and not a copy, and leaves the content of the unchanged ones alone.
+   */
+  adoptKept(kept: ReplacedMounts): void;
   recordRestored(): Promise<void>;
-  revert(): Promise<void>;
+  /**
+   * `mayHaveRun` is for a container that may have started since the restore: it
+   * has the restored files open, so those are kept, and `onKept` is told each
+   * path in the stack folder.
+   */
+  revert(options?: { mayHaveRun?: boolean; onKept?: (file: string) => void }): Promise<void>;
+}
+
+/** Keeps the restored file at `place` before an undo replaces or removes it, when a container may have it open. */
+type SetAside = (file: string, place: string) => Promise<void>;
+
+/** The files a backup restore is about to replace that were kept first. */
+export interface ReplacedMounts {
+  /** The real compose folder, which the other paths are relative to. */
+  root: string;
+  files: Map<string, KeptFile>;
+  /** Files that hold what is restored already, by their path in the stack folder. The restore leaves their content alone. */
+  unchanged: Set<string>;
+  /** The folder that was made for them. Undefined when nothing was kept. */
+  folder?: string;
 }
 
 export class FileSystemService {
@@ -2851,7 +2902,8 @@ export class FileSystemService {
     return (await prepareFileWorkAdmission([...new Set(paths)], stackDir)).admit();
   }
 
-  async restoreStackFiles(stackName: string): Promise<void> {
+  /** `unchanged` is what `keepReplacedMounts` found to hold the restored content already. */
+  async restoreStackFiles(stackName: string, unchanged: ReadonlySet<string> = new Set()): Promise<void> {
     const debug = isDebugEnabled();
     const t0 = Date.now();
     const stackDir = this.resolveStackDir(stackName);
@@ -2974,9 +3026,105 @@ export class FileSystemService {
 
     for (const item of items) {
       if (BACKUP_MARKER_FILES.has(item)) continue;
-      await fsPromises.copyFile(path.join(backupDir, item), path.join(stackDir, item));
+      const target = path.resolve(baseResolved, path.join(stackDir, item));
+      if (!target.startsWith(baseResolved + path.sep)) {
+        throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
+      }
+      await restoreFile(path.join(backupDir, item), target, unchanged.has(item));
     }
     if (debug) console.debug(`[FileSystemService:debug] Restore completed in ${Date.now() - t0}ms`, { stackName, restored: items.filter(i => !BACKUP_MARKER_FILES.has(i)).length, removedOrphans });
+  }
+
+  /**
+   * Keep the files a backup restore is about to replace or remove, when a service
+   * may have them mounted and their content differs (see `keptFiles.ts`). The
+   * restore writes into the file it finds, so each one is first replaced by a
+   * copy, which the restore may then overwrite. `payloadDir` holds what is
+   * restored, when that is not the backup slot. Refuses with `RollbackCopyError`,
+   * and every file as it was, when one cannot be kept, and where the restore
+   * would refuse a link.
+   */
+  async keepReplacedMounts(
+    stackName: string,
+    mounted: Pick<import('./mountedFiles').MountedFiles, 'has'>,
+    payloadDir?: string,
+  ): Promise<ReplacedMounts> {
+    const root = await fsPromises.realpath(path.resolve(this.baseDir));
+    // Canonical js/path-injection barrier, as in restoreStackFiles.
+    const backupRoot = path.resolve(getBackupBaseDir());
+    const slot = path.resolve(backupRoot, String(this.nodeId), stackName);
+    if (!slot.startsWith(backupRoot + path.sep)) {
+      throw Object.assign(new Error('Path escapes backup directory'), { code: 'INVALID_PATH' });
+    }
+    const sourceDir = payloadDir ?? slot;
+    const restored = payloadDir ? await listFiles(payloadDir) : await this.backupSlotFiles(stackName);
+    // Every folder of a payload path is checked before the path itself, so the refusal names the link.
+    await this.assertRestoreLinksAllowed(stackName, payloadDir
+      ? restored.flatMap((rel) => rel.split('/').map((_, i, parts) => parts.slice(0, i + 1).join('/')))
+      : restored);
+    const removed = payloadDir ? [] : [...PROTECTED_STACK_FILES].filter((file) => !restored.includes(file));
+    const places = new Map<string, string>();
+    const unchanged = new Set<string>();
+    for (const rel of [...restored, ...removed]) {
+      if (!mounted.has(rel)) continue;
+      const live = this.stackEntryPath(stackName, rel);
+      // Removing a link leaves the file it leads to.
+      if (removed.includes(rel) && await this.linkText(live) !== undefined) continue;
+      const real = await this.realPlace(live);
+      const isFile = await fsPromises.lstat(real).then((stat) => stat.isFile(), () => false);
+      if (!isFile || !real.startsWith(root + path.sep)) continue;
+      if (restored.includes(rel) && await this.fileHolds(real, await fsPromises.readFile(path.join(sourceDir, rel)))) unchanged.add(rel);
+      else places.set(rel, path.relative(root, real));
+    }
+    const files = new Map<string, KeptFile>();
+    if (places.size === 0) return { root, files, unchanged };
+    const [first] = places.keys();
+    let folder: string;
+    try {
+      folder = await reserveKeptFolder(root, stackName);
+    } catch (e) {
+      throw new RollbackCopyError(first, e);
+    }
+    for (const [rel, place] of places) files.set(rel, keptFileAt(folder, rel, place));
+    try {
+      const access = new Map<string, Awaited<ReturnType<typeof existingFileIdentity>>>();
+      for (const [rel, { place }] of files) access.set(rel, await existingFileIdentity(path.join(root, place)));
+      const kept = await keepFiles(root, files);
+      for (const [i, [rel, { place }]] of [...files].entries()) await this.standInFor(rel, path.join(root, kept[i]), path.join(root, place), access.get(rel));
+    } catch (e) {
+      for (const file of files.values()) await returnFile(root, file);
+      await dropEmptyKeptFolder(root, folder);
+      throw e;
+    }
+    return { root, files, unchanged, folder };
+  }
+
+  /** Put a copy of the kept file at its old place, with the same mode and owner. */
+  private async standInFor(
+    rel: string,
+    kept: string,
+    place: string,
+    access: { mode: number; uid: number; gid: number } | undefined,
+  ): Promise<void> {
+    try {
+      await this.writeStackFileAtomic(place, createReadStream(kept), {
+        createParent: false,
+        ...(access ? { mode: access.mode, owner: { uid: access.uid, gid: access.gid } } : {}),
+      });
+    } catch (e) {
+      throw new RollbackCopyError(rel, e);
+    }
+  }
+
+  /** The kept files that are still there, relative to the stack folder: an undo puts some of them back. */
+  async stillKeptFiles(stackName: string, files: readonly string[]): Promise<string[]> {
+    return files.length === 0 ? [] : stillKept(await this.realStackRoot(stackName), files);
+  }
+
+  /** Where the files `keepReplacedMounts` kept are now, relative to the stack folder. */
+  async keptPathsOf(stackName: string, { root, files }: ReplacedMounts): Promise<string[]> {
+    const kept = await Promise.all([...files.values()].map((file) => keptPathOf(root, file)));
+    return kept.flatMap((file) => (file === null ? [] : [path.posix.relative(stackName, file)]));
   }
 
   /**
@@ -2996,6 +3144,10 @@ export class FileSystemService {
    * back as a link. A write that would change another stack or leave the compose
    * folder is refused, and one can fail, but every other file is put back.
    * It then throws RestoreUndoIncompleteError naming the files that are not back.
+   *
+   * A file that `keepReplacedMounts` found to hold the restored content already
+   * only gets its permissions back: the restore never wrote to it, so anything
+   * else in it now came from a service or an operator.
    *
    * The caller holds the stack's compose lock from the capture to the record,
    * and again around `revert`, so a save made in Sencho lands before or after
@@ -3025,7 +3177,19 @@ export class FileSystemService {
 
     for (const file of files) before.set(file, await this.stackEntryBefore(stackName, file));
 
+    let keptFolder: string | undefined;
     return {
+      adoptKept: ({ root, files: keptFiles, unchanged, folder }) => {
+        keptFolder = folder;
+        for (const [file, keptFile] of keptFiles) {
+          const was = before.get(file);
+          if (was) was.kept = { root, file: keptFile };
+        }
+        for (const file of unchanged) {
+          const was = before.get(file);
+          if (was) was.contentUntouched = true;
+        }
+      },
       recordRestored: async () => {
         for (const [file, was] of before) {
           const target = this.stackEntryPath(stackName, file);
@@ -3035,12 +3199,26 @@ export class FileSystemService {
           };
         }
       },
-      revert: () => this.putStackFilesBack(stackName, before),
+      revert: async ({ mayHaveRun = false, onKept } = {}) => {
+        const root = await fsPromises.realpath(path.resolve(this.baseDir));
+        // A restore that kept nothing has made no folder.
+        const folder = async () => (keptFolder ??= await reserveUndoFolder(root, stackName));
+        const setAside: SetAside = async (file, place) => {
+          if (!mayHaveRun) return;
+          const kept = await setAsideWritten(root, folder, file, path.relative(root, place), null, true);
+          if (kept) onKept?.(path.posix.relative(stackName, kept));
+        };
+        try {
+          await this.putStackFilesBack(stackName, before, setAside);
+        } finally {
+          if (keptFolder) await dropEmptyKeptFolder(root, keptFolder);
+        }
+      },
     };
   }
 
   /** The `revert` of snapshotStackFiles. */
-  private async putStackFilesBack(stackName: string, before: ReadonlyMap<string, StackEntryBefore>): Promise<void> {
+  private async putStackFilesBack(stackName: string, before: ReadonlyMap<string, StackEntryBefore>, setAside: SetAside): Promise<void> {
     const failures = new Map<string, unknown>();
     const attempt = async (file: string, step: () => Promise<void>) => {
       if (failures.has(file)) return;
@@ -3055,11 +3233,11 @@ export class FileSystemService {
     // What the restore added goes next: a compose file it created in a shared
     // folder makes that folder count as a stack until it is gone.
     for (const [file, was] of before) {
-      if (was.content === undefined) await attempt(file, () => this.removeAddedFile(stackName, file, was));
+      if (was.content === undefined && !was.contentUntouched) await attempt(file, () => this.removeAddedFile(stackName, file, was, setAside));
     }
     for (const [file, was] of before) {
       const { content } = was;
-      if (content !== undefined) await attempt(file, () => this.putContentBack(stackName, file, was, content));
+      if (content !== undefined) await attempt(file, () => this.putContentBack(stackName, file, was, content, setAside));
     }
     if (failures.size > 0) throw new RestoreUndoIncompleteError(failures);
   }
@@ -3135,7 +3313,7 @@ export class FileSystemService {
    * restore left it, and that holds what the backup holds, so one that appeared
    * while the restore ran is not taken for its work.
    */
-  private async removeAddedFile(stackName: string, file: string, was: StackEntryBefore): Promise<void> {
+  private async removeAddedFile(stackName: string, file: string, was: StackEntryBefore, setAside: SetAside): Promise<void> {
     const target = this.stackEntryPath(stackName, file);
     if (!(await this.leafExists(target))) return;
     const added = async (at: string, left: LeftContent) => await this.stillAsLeft(at, left)
@@ -3145,7 +3323,8 @@ export class FileSystemService {
       if (await this.linkText(target) !== undefined || !(await added(target, was.left?.entry))) {
         throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
       }
-      await fsPromises.unlink(target);
+      await setAside(file, was.place);
+      await fsPromises.rm(target, { force: true });
       return;
     }
     // A link to nothing when captured. The link stays; a file it leads to now
@@ -3158,14 +3337,23 @@ export class FileSystemService {
       || !(await added(created, was.left?.atPlace))) {
       throw new RestoreEntryChangedError('linked to a missing file before, and that file exists now');
     }
-    await fsPromises.unlink(created);
+    await setAside(file, created);
+    await fsPromises.rm(created, { force: true });
   }
 
   /** Give `file` its content and permissions back, unless it still has them. */
-  private async putContentBack(stackName: string, file: string, was: StackEntryBefore, content: Buffer): Promise<void> {
+  private async putContentBack(stackName: string, file: string, was: StackEntryBefore, content: Buffer, setAside: SetAside): Promise<void> {
     const target = this.stackEntryPath(stackName, file);
     await this.assertSamePlace(stackName, file, was.place);
     const left = was.left?.atPlace;
+    if (was.kept) {
+      // The file itself comes back: a container still has that one, and may have written to it since.
+      if (!(await this.stillAsLeft(was.place, left))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
+      await setAside(file, was.place);
+      await returnFile(was.kept.root, was.kept.file);
+      return;
+    }
+    if (was.contentUntouched) return this.putPermissionsBack(stackName, file, was);
     const held = await this.fileHolds(target, content);
     if (held) {
       // Only the permissions can still be the restore's.
@@ -3182,6 +3370,24 @@ export class FileSystemService {
     try {
       await opened.writeFile(content);
       if (was.mode !== undefined && await this.permissions(target) !== was.mode) await opened.chmod(was.mode);
+    } finally {
+      await opened.close();
+    }
+  }
+
+  /** Give `file` its permissions back when they are still the ones the restore set. Its content is not read or written. */
+  private async putPermissionsBack(stackName: string, file: string, was: StackEntryBefore): Promise<void> {
+    const target = this.stackEntryPath(stackName, file);
+    if (!(await this.leafExists(target))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
+    const mode = await this.permissions(target);
+    if (was.mode === undefined || mode === was.mode || mode !== was.left?.atPlace?.mode) return;
+    // A shared folder can have become a stack since the capture.
+    await this.assertRestoreLinksAllowed(stackName, [file]);
+    // A plain file is opened without following a link put there since the check.
+    const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fsConstants;
+    const opened = await fsPromises.open(target, O_RDONLY | O_NONBLOCK | (was.link === undefined ? O_NOFOLLOW ?? 0 : 0));
+    try {
+      await opened.chmod(was.mode);
     } finally {
       await opened.close();
     }
@@ -3808,6 +4014,36 @@ export class FileSystemService {
   ): Promise<void> {
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
     await this.writeStackFileAtomic(safePath, content, opts);
+  }
+
+  /**
+   * Give a file that keeps its content this mode and owner, without replacing it:
+   * a container that has it mounted goes on using the same file. The rules are
+   * those of `writeStackFileAtomic`, and a change the system refuses is skipped.
+   */
+  async setStackFileAccess(
+    stackName: string,
+    relPath: string,
+    mode: number,
+    owner?: { uid: number; gid: number },
+  ): Promise<void> {
+    if (process.platform === 'win32') return;
+    const safePath = await this.resolveSafeStackPath(stackName, relPath);
+    const was = await existingFileIdentity(safePath);
+    if (!was || (was.mode === mode && (!owner || (was.uid === owner.uid && was.gid === owner.gid)))) return;
+    try {
+      const { fh } = await openRegularFile(safePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW, nonRegularEnvFileError);
+      try {
+        await chownStaged(fh, owner);
+        const held = await fh.stat();
+        await fh.chmod(!owner || held.gid === owner.gid ? mode : mode & 0o707);
+      } finally {
+        await fh.close();
+      }
+    } catch (err: unknown) {
+      if (!isChangeRefused(err) && (err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
+      console.warn('[FileSystemService] Could not restore the permissions of %s:', sanitizeForLog(relPath), sanitizeForLog((err as Error).message));
+    }
   }
 
   /**

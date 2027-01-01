@@ -82,4 +82,9 @@ export interface DeployInvocationContext {
    * so a refused deploy leaves that one current.
    */
   beforeUp?: () => void;
+  /**
+   * Files a rollback kept before it replaced them. The containers still have
+   * those mounted, so every one is made again, also when nothing else changed.
+   */
+  keptFiles?: readonly string[];
 }

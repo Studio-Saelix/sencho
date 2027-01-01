@@ -75,6 +75,18 @@ function listing(dir = path.dirname(root)): Record<string, string> {
   return seen;
 }
 
+/** A listing without the files a rollback kept, and those by the path each one had in the stack. */
+function splitKept(all: Record<string, string>): [rest: Record<string, string>, kept: Record<string, string>] {
+  const folder = at('a/rollback-kept');
+  const isKept = (abs: string) => abs === folder || abs.startsWith(folder + path.sep);
+  const entries = Object.entries(all);
+  return [
+    Object.fromEntries(entries.filter(([abs]) => !isKept(abs))),
+    Object.fromEntries(entries.filter(([abs, held]) => isKept(abs) && held !== 'dir')
+      .map(([abs, held]) => [path.relative(folder, abs).split(path.sep).slice(1).join('/'), held])),
+  ];
+}
+
 /** Save a file of stack a the way the editor does. */
 async function save(file: 'compose.yaml' | '.env', content: string): Promise<void> {
   const create = file === '.env' && !fs.existsSync(at('a/.env')) ? '?create=1' : '';
@@ -158,6 +170,8 @@ beforeAll(async () => {
   vi.spyOn(RegistryDeliveryService.getInstance(), 'parseAttestation').mockReturnValue({} as never);
   const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
   vi.spyOn(StackUpdateRecoveryService.prototype, 'probeRecoveredStack').mockResolvedValue(true);
+  // These stacks have no containers; without a Docker daemon that cannot be told, and the undo then keeps files.
+  vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValue(false);
   const heldImages = await import('../services/capturedImageTarget');
   vi.spyOn(heldImages, 'resolveHeldImageTargets').mockResolvedValue({ ok: true, images: [], state: new Map() });
 });
@@ -747,6 +761,10 @@ describe('putting the files back after a refused rollback', () => {
       edit: async () => put('shared/app.env', 'TAG=mine\n'), changed: { 'shared/app.env': 'TAG=mine\n' },
     },
   };
+  /** The edits to a file that held something else before the rollback replaced or removed it. */
+  const REPLACED: Partial<Record<keyof typeof edits, true>> = {
+    'a saved .env': true, 'an .env saved again after the restore removed it': true, 'an edited file that .env links to': true,
+  };
   const failures = ['failed image step', ...REFUSALS] as const;
   const editCases = (Object.keys(edits) as Array<keyof typeof edits>).flatMap((edit) => [
     ...failures.map((failure) => [edit, failure, 'the backup slot'] as const),
@@ -764,7 +782,11 @@ describe('putting the files back after a refused rollback', () => {
     if (failure === 'failed image step') failImageStep(edit);
     else await refuseWith(failure, edit);
     const res = await sources[source]();
-    expect(listing()).toEqual({ ...before, ...Object.fromEntries(Object.entries(changed).map(([rel, now]) => [at(rel), now])) });
+    const [rest, kept] = splitKept(listing());
+    expect(rest).toEqual({ ...before, ...Object.fromEntries(Object.entries(changed).map(([rel, now]) => [at(rel), now])) });
+    // The undo leaves the edit in place, so what the rollback replaced stays kept, and the answer names it.
+    expect(kept).toEqual(REPLACED[name] && source === 'the backup slot' ? { '.env': 'TAG=live\n' } : {});
+    expect(res.body.error.includes('Sencho kept content that the rollback replaced')).toBe(Object.keys(kept).length > 0);
     expect(res.body.failureClass).toBe('post_mutation');
     expect(res.body.error).toContain('could not be put back');
     const named = alerts.mock.calls.map((call) => String(call[2])).filter((message) => message.includes('could not be put back'));
@@ -869,6 +891,7 @@ describe('putting the files back after a refused rollback', () => {
   });
 
   it('keeps a file that appeared while the restore ran and is not in the backup', async () => {
+    put('a/compose.yaml', LIVE);
     const copy = fs.promises.copyFile;
     const writing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to) => {
       await copy(from, to);
@@ -905,6 +928,7 @@ describe('putting the files back after a refused rollback', () => {
     put('a/.env', 'TAG=old\n');
     await captureSlot();
     link('a/.env', '../b/new.env');
+    put('a/compose.yaml', LIVE);
     await deliver({ 'compose.yaml': OLD });
     const copy = fs.promises.copyFile;
     const writing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to) => {

@@ -156,6 +156,21 @@ export interface RollbackGenerationManifest {
    * generations captured before this was recorded.
    */
   dynamicApplicationDataSources?: string[];
+  /**
+   * What the captured version mounted from the stack folder, as in the inventory.
+   * A path can also have another role, which its entry then shows instead. A
+   * restore keeps what it replaces in these. Omitted on generations captured
+   * before this was recorded, and when there is nothing to record.
+   */
+  applicationDataPaths?: string[];
+  applicationDataPathPrefixes?: string[];
+  /**
+   * The captured files that a container had mounted at capture, whatever the
+   * captured version declares. A restore keeps what it replaces in these.
+   * Omitted when that could not be told, and on generations captured before
+   * this was recorded: every file then counts as mounted.
+   */
+  mountedAtCapture?: string[];
   invocation: RollbackInvocationRecord;
   git: RollbackGitIdentity | null;
   /** Prior applied/deployed/LKG refs when known (opaque strings). */

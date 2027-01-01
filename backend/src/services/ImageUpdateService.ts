@@ -9,7 +9,9 @@ import { RegistryService } from './RegistryService';
 import { NodeRegistry } from './NodeRegistry';
 import { NotificationService } from './NotificationService';
 import { sanitizeNotificationMessage } from '../utils/notificationMessage';
+import { hookImages } from './candidateImage';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
+import { isImageId } from './imageReferenceKind';
 import { detectImageUpdate, type ImageUpdateDetectResult, type PreviewImageCheckStatus } from './imageUpdateDetect';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
@@ -198,10 +200,14 @@ export interface ComposeImageParseResult {
  * than swallowing it. `extractServiceImagesFromCompose` keeps the historical
  * empty-list behavior for callers that only need best-effort references; image
  * update checks use this result so an unparseable file cannot look empty-clean.
+ * The images of `pre_start` hooks are read with `hooks`. An image given by its
+ * ID has no tag that can move, so it is left out unless the caller asks for
+ * `imageIds`.
  */
 export function parseComposeServiceImages(
     yamlContent: string,
     envVars: Record<string, string>,
+    { hooks = false, imageIds = false }: { hooks?: boolean; imageIds?: boolean } = {},
 ): ComposeImageParseResult {
     let parsed: unknown;
     try {
@@ -220,23 +226,25 @@ export function parseComposeServiceImages(
     const out: ComposeServiceImage[] = [];
     for (const [service, svc] of Object.entries(services as Record<string, unknown>)) {
         if (!svc || typeof svc !== 'object') continue;
-        const raw = (svc as Record<string, unknown>).image;
-        if (!raw || typeof raw !== 'string') continue;
+        const { image, pre_start } = svc as Record<string, unknown>;
+        for (const raw of hooks ? [image, ...hookImages(pre_start, '')] : [image]) {
+            if (!raw || typeof raw !== 'string') continue;
 
-        let ref = raw.replace(
-            /\$\{([^}]+)\}/g,
-            (_: string, expr: string) => {
-                const defaultMatch = expr.match(/^([^:-]+)(?::?-)(.+)$/);
-                if (defaultMatch) {
-                    return envVars[defaultMatch[1]] ?? defaultMatch[2];
+            let ref = raw.replace(
+                /\$\{([^}]+)\}/g,
+                (_: string, expr: string) => {
+                    const defaultMatch = expr.match(/^([^:-]+)(?::?-)(.+)$/);
+                    if (defaultMatch) {
+                        return envVars[defaultMatch[1]] ?? defaultMatch[2];
+                    }
+                    return envVars[expr] ?? '';
                 }
-                return envVars[expr] ?? '';
-            }
-        );
+            );
 
-        ref = ref.trim();
-        if (!ref || ref.includes('${') || ref.startsWith('sha256:')) continue;
-        out.push({ service, image: ref });
+            ref = ref.trim();
+            if (!ref || ref.includes('${') || (!imageIds && isImageId(ref))) continue;
+            out.push({ service, image: ref });
+        }
     }
     return { images: out, error: null };
 }

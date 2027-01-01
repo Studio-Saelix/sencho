@@ -24,7 +24,7 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, asks every user to sign in once, needs one deploy of each stack from Git that used files outside its repository, needs free disk space on the first start where there are stacks from Git, can need a `docker pull` of an image built on a node before a deploy policy lets it deploy, and needs one Apply for each deployed Blueprint when you upgrade directly from a release before 0.98.0, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, asks every user to sign in once, needs one deploy of each stack from Git that used files outside its repository, needs free disk space on the first start where there are stacks from Git, can need a `docker pull` of an image built on a node before a deploy policy lets it deploy, needs a click on **Update** on each node with a managed Trivy unless **Auto-update Trivy** is on there, and needs one Apply for each deployed Blueprint when you upgrade directly from a release before 0.98.0, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
@@ -112,6 +112,22 @@ docker pull registry.example.com/team/app:1.4
 ```
 
 A stack that runs the node's own platform needs no pull. Neither does a service that names its `platform:` itself, unless it sets `pull_policy: never`.
+
+### Rollback keeps the content of mounted files
+
+When a service mounts a single file from its stack folder and writes to it, a rollback now [keeps the newer content](/features/atomic-deployments#mounted-files) of that file. The node that runs the stack does this. A node still on 0.99.0 or earlier replaces the file and loses the newer content, whatever version the control instance runs, so update every node.
+
+### Known issue: rollback of a stack with a Compose job
+
+This applies to a stack whose Compose file has `jobs:`.
+
+With a scheduled job (`triggers.schedule`), **Rollback** can answer with an error that starts `Rollback restore did not complete` after the containers are already back on the previous version, and trying again gives the same error. An automatic rollback after a failed deploy or update can likewise report that it did not roll back although it did.
+
+While any job is running, including one with only a manual trigger, **Rollback** can answer with an error that starts `Rollback restore completed but recovery probe failed` although the containers are back on the previous version. Wait for the job to finish before you click **Rollback**.
+
+Check which image the containers run before you act on any of these messages. An image name that starts with `sencho-rb/` is the previous version, which Sencho keeps under its own tag. Sencho puts the stack's files back as they were before the rollback, so they can differ from what runs. When a service writes to a single file from the stack folder, its container can go on writing to a file in `rollback-kept`, which the message names. Do not delete that file, and follow the steps in [When the rollback fails](/features/atomic-deployments#when-the-rollback-fails) before you restart the stack.
+
+To roll back a stack with a scheduled job without the first error, **Take down** the stack without removing its volumes, then click **Rollback**. If the job starts within about 3 seconds after the containers do, you can get the second error instead. After this workaround, **Take down** the stack again before the next **Deploy** or **Update**. Without that step it fails with `job "<name>" has changed` and Sencho puts the previous version back. Take down loses data held only inside the containers or in anonymous volumes, and the stack is down until the next step.
 
 ### Rolling back
 

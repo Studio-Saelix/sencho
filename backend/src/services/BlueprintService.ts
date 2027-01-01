@@ -29,7 +29,7 @@ import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { runAsGitProject } from '../helpers/gitComposeOutput';
-import { INCOMPLETE_ROLLBACK_CODES, rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
+import { INCOMPLETE_ROLLBACK_CODES, completedRollbackNote, rollbackErrorNote, rollbackNote, withRollbackNote } from '../helpers/rollbackNote';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -1909,7 +1909,11 @@ export class BlueprintService {
                         noteNothingPutBack(err, 'An earlier operation that did not finish had left containers of two images');
                     }
                     if (recoveryId !== null && !handedOff) {
-                        if (composeWritten) filesBack = await this.revertToCapturedFiles(recoveryId, stackName);
+                        if (composeWritten) {
+                            const keptFiles: string[] = [];
+                            filesBack = await this.revertToCapturedFiles(recoveryId, stackName, (file) => keptFiles.push(file));
+                            notRestored = completedRollbackNote({ keptFiles: await fs.stillKeptFiles(stackName, keptFiles) });
+                        }
                     } else if (recoveryId !== null && !leftAsFound) {
                         try {
                             // A data restore overwriting a compose file the
@@ -1924,6 +1928,8 @@ export class BlueprintService {
                                             stackName, overridePath, undefined, invocation, overlay, beforeUp,
                                         );
                                 },
+                                undefined,
+                                (keptFiles) => { notRestored = completedRollbackNote({ keptFiles }); },
                             );
                             if (recovered && err instanceof Error) Object.assign(err, { previousVersionRestored: true });
                             // The compose file this apply found is not the
@@ -2011,10 +2017,10 @@ export class BlueprintService {
      * for an apply that stopped before Compose was handed the up. False when
      * they could not all be put back.
      */
-    private async revertToCapturedFiles(recoveryId: string, stackName: string): Promise<boolean> {
+    private async revertToCapturedFiles(recoveryId: string, stackName: string, onKept: (file: string) => void): Promise<boolean> {
         try {
             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-            if (await StackUpdateRecoveryService.getInstance().revertToGenerationContent(recoveryId)) return true;
+            if (await StackUpdateRecoveryService.getInstance().revertToGenerationContent(recoveryId, onKept)) return true;
         } catch (error) {
             console.warn(
                 '[BlueprintService] Could not read back the captured files of "%s": %s',

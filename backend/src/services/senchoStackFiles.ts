@@ -1,9 +1,11 @@
-import type { Dirent } from 'fs';
+import { promises as fsPromises, type Dirent } from 'fs';
+import path from 'path';
 import { BLUEPRINT_MARKER_FILENAME, buildBlueprintMarker, parseBlueprintMarker } from '../helpers/blueprintMarker';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
+import { KEPT_FILES_DIR, isKeptFolderName } from './keptFiles';
 import { recoveryDb } from './recovery/recoveryDb';
 import { RECOVERY_WORK_DIR_PREFIX, isRecoveryWorkDirName } from './recovery/restoreIntents';
 
@@ -11,12 +13,15 @@ const RECOVERY_FILE_NAME = /^\.sencho-recovery-([0-9a-f]{12})\.yml$/;
 
 /**
  * Whether Sencho put this entry of a stack folder there, as opposed to the
- * operator or the repository. The name alone never decides:
+ * operator or the repository. The name of the entry alone never decides:
  *
  * - a recovery file (`.sencho-recovery-<id>.yml`, top of the folder) counts when
  *   its id is that of a recovery point recorded for this stack;
  * - the work directory of an overwrite restore counts when its id is that of a
  *   recorded restore;
+ * - the folder with the files that rollbacks kept (top of the folder) counts when
+ *   it holds nothing but folders named the way a rollback names them. There is no
+ *   record of them, and an apply neither reads nor removes what is in there;
  * - the Blueprint marker (top of the folder) has no record on a node that
  *   receives the Blueprint, so it counts when it is byte for byte what Sencho
  *   writes for the values it holds.
@@ -31,6 +36,13 @@ export async function isWrittenBySencho(
     entry: Pick<Dirent, 'name' | 'isFile' | 'isDirectory'>,
 ): Promise<boolean> {
     try {
+        if (entry.isDirectory() && stackRelPath === KEPT_FILES_DIR) {
+            const base = path.resolve(FileSystemService.getInstance(nodeId).getBaseDir());
+            const folder = path.resolve(base, stackName, KEPT_FILES_DIR);
+            if (!folder.startsWith(base + path.sep)) return false;
+            const held = await fsPromises.readdir(folder, { withFileTypes: true });
+            return held.every((item) => item.isDirectory() && isKeptFolderName(item.name));
+        }
         if (entry.isDirectory()) {
             return isRecoveryWorkDirName(entry.name)
                 && recoveryDb().prepare("SELECT 1 FROM recovery_restore_intents WHERE id = ? AND target_mode = 'staged_overwrite'")

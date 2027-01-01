@@ -63,6 +63,9 @@ vi.mock('../services/FileSystemService', () => ({
       getBackupInfo: mockGetBackupInfo,
       restoreStackFiles: mockRestoreStackFiles,
       snapshotStackFiles: mockSnapshotStackFiles,
+      keepReplacedMounts: async () => ({ root: '/tmp/compose', files: new Map(), unchanged: new Set() }),
+      keptPathsOf: async () => [],
+      stillKeptFiles: async (_stack: string, files: string[]) => files,
       admitStackFileWork: mockAdmitStackFileWork,
     }),
   },
@@ -125,7 +128,7 @@ beforeEach(async () => {
   mockComposeUpWithRecoveryOverride.mockReset().mockResolvedValue(undefined);
   mockGetBackupInfo.mockReset().mockResolvedValue({ exists: true, timestamp: Date.now() });
   mockRestoreStackFiles.mockReset().mockResolvedValue(undefined);
-  mockSnapshotStackFiles.mockReset().mockResolvedValue({ recordRestored: async () => {}, revert: async () => {} });
+  mockSnapshotStackFiles.mockReset().mockResolvedValue({ adoptKept: () => undefined, recordRestored: async () => {}, revert: async () => {} });
   const { StackOpLockService } = await import('../services/StackOpLockService');
   StackOpLockService.resetForTests();
 });
@@ -328,7 +331,7 @@ describe('A data restore fence recorded after the rollback pre-check', () => {
 
     // Admitted: held through the snapshot, the restore and the deploy, then released.
     leaseReleased.mockClear();
-    mockSnapshotStackFiles.mockResolvedValue({ recordRestored: async () => {}, revert: vi.fn().mockResolvedValue(undefined) });
+    mockSnapshotStackFiles.mockResolvedValue({ adoptKept: () => undefined, recordRestored: async () => {}, revert: vi.fn().mockResolvedValue(undefined) });
     let releasedDuringDeploy: boolean | null = null;
     mockDeployStack.mockImplementationOnce(async () => {
       releasedDuringDeploy = leaseReleased.mock.calls.length > 0;
@@ -344,7 +347,7 @@ describe('A data restore fence recorded after the rollback pre-check', () => {
     mockTier('paid');
     const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
     const revert = vi.fn().mockResolvedValue(undefined);
-    mockSnapshotStackFiles.mockResolvedValue({ recordRestored: async () => {}, revert });
+    mockSnapshotStackFiles.mockResolvedValue({ adoptKept: () => undefined, recordRestored: async () => {}, revert });
     mockDeployStack.mockRejectedValueOnce(new DataRestoreFenceError('/srv/data', 'browse', 'directory'));
     const errors = vi.spyOn(console, 'error');
     const res = await request(app).post('/api/stacks/web/rollback').set('Cookie', authCookie);

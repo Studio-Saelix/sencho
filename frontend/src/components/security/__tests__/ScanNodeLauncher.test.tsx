@@ -49,7 +49,7 @@ it('opens a three-type selector and scans the captured node with the chosen type
   await userEvent.click(screen.getByRole('button', { name: /Scan this node/i }));
   expect(screen.getByLabelText('Image vulnerabilities')).toBeInTheDocument();
   expect(screen.getByLabelText('Image secrets')).toBeInTheDocument();
-  expect(screen.getByLabelText('Compose misconfigurations')).toBeInTheDocument();
+  expect(screen.getByLabelText('Stack config files (not Compose)')).toBeInTheDocument();
 
   // Drop secrets, keep vulns + misconfig.
   await userEvent.click(screen.getByLabelText('Image secrets'));
@@ -80,7 +80,7 @@ it('toasts the server error when the scan request fails and still refreshes', as
 it('makes the whole checkbox row the 44px phone target, not just the box', async () => {
   render(<ScanNodeLauncher canScan />);
   await userEvent.click(screen.getByRole('button', { name: /Scan this node/i }));
-  for (const name of ['Image vulnerabilities', 'Image secrets', 'Compose misconfigurations']) {
+  for (const name of ['Image vulnerabilities', 'Image secrets', 'Stack config files (not Compose)']) {
     const row = screen.getByLabelText(name).closest('label');
     expect(row?.className).toContain('max-md:min-h-[44px]');
     // The row text is inside the label, so a tap on the words toggles the box.

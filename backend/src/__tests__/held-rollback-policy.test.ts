@@ -27,7 +27,7 @@ import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJs
 const { restoreFromContext, project } = vi.hoisted(() => ({
   restoreFromContext: vi.fn(),
   /** What Compose answers for the project files: each service's platform, and the project's default one. */
-  project: { services: {} as Record<string, { platform?: string; pre_start?: unknown[] }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null, images: null as string | null },
+  project: { services: {} as Record<string, { platform?: string; image?: string; pre_start?: unknown[] }>, defaultPlatform: '' as unknown, fails: false, stderr: '', output: null as string | null, images: null as string | null },
 }));
 
 vi.mock('../services/composeProjectContext', async () => {
@@ -41,13 +41,15 @@ vi.mock('../services/composeProjectContext', async () => {
 
 vi.mock('child_process', async () => {
   const actual = await vi.importActual<typeof import('child_process')>('child_process');
+  /** `config --images`: one reference per line, and the name Compose gives the image of a service that names none. */
+  const imageList = () => Object.entries(project.services).map(([name, { image }]) => `${image ?? `app-${name}`}\n`).join('');
   return {
     ...actual,
     spawn: vi.fn((_command: string, args: string[] = []) => {
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
       setImmediate(() => {
         child.stdout.emit('data', Buffer.from(
-          (args.includes('--images') ? project.images : null) ?? project.output ?? JSON.stringify({ services: project.services, 'x-sencho-platform': project.defaultPlatform }),
+          (args.includes('--images') ? project.images ?? imageList() : null) ?? project.output ?? JSON.stringify({ services: project.services, 'x-sencho-platform': project.defaultPlatform }),
         ));
         if (project.fails) child.stderr.emit('data', Buffer.from(project.stderr));
         child.emit('close', project.fails && args.includes('config') ? 1 : 0);
@@ -523,6 +525,26 @@ describe('an accepted finding scoped to an image name', () => {
     expect(await rollback()).toMatchObject(blocked);
   });
 
+  it.each([
+    ['whole', BLOCKED],
+    ['shortened', BLOCKED.slice(0, 'sha256:'.length + 12)],
+  ])('still allows an image the Compose file gives by its ID, %s, for that ID', async (_name, id) => {
+    for (const ranAs of [id, undefined]) {
+      point(ranAs, id);
+      expect(await rollback()).toMatchObject(blocked);
+      accept(id);
+      expect(await rollback()).toEqual({ rolledBack: true });
+      for (const table of ['stack_update_recovery_generations', 'cve_suppressions']) m.db.getDb().prepare(`DELETE FROM ${table}`).run();
+    }
+  });
+
+  it('does not take an ID that names another image', async () => {
+    const other = `sha256:${'0'.repeat(12)}`;
+    point(other, other);
+    accept(other);
+    expect(await rollback()).toMatchObject(blocked);
+  });
+
   it('is not honored while accepted findings do not count for the policy', async () => {
     point('web:1');
     accept('web:1');
@@ -564,12 +586,13 @@ describe('a held image that changes while the policy is being checked', () => {
   it('refuses before anything starts, puts the files back and keeps the rollback point', async () => {
     local.set(HOLD_WEB, PASSING);
     insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
     const { error, started, revert } = await rollbackWhile(() => { local.set(HOLD_WEB, BLOCKED); });
     expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
     expect(error?.message).toMatch(/service "web".*Deploy the version you want again\./);
     expect(started).not.toHaveBeenCalled();
     expect(restoreFromContext).toHaveBeenCalled();
-    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT);
+    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT, expect.objectContaining({ mayHaveRun: false }));
     expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'active', is_current: 1 });
   });
 

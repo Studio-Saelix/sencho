@@ -79,6 +79,26 @@ export type SecurityEvidenceSource = (typeof SECURITY_EVIDENCE_SOURCES)[number];
  */
 export const NODE_WIDE_EVIDENCE_TARGET = '(node)';
 
+/**
+ * Starts the reason of an image whose reference is not one Sencho can scan. The
+ * operator's next step follows it. A block message repeats the reason, because
+ * on an unattended path that message is all the operator gets.
+ */
+export const UNREADABLE_IMAGE_REFERENCE = 'Sencho could not read the image reference, so the image was not scanned.';
+
+/** The same for a version from Git whose project does not render, so no image of it is known. */
+export const UNREADABLE_PROJECT = 'Sencho could not read the Compose project of this version, so its images were not scanned. Try again, or apply another version from Git Source.';
+
+/** The same for an image given by its ID, when Docker finds an image with another ID for that text. */
+export const IMAGE_ID_MISMATCH = 'An image is given by its ID, and Docker finds another image for it. '
+    + 'A pull or a build can leave a tag with the text of the ID, and Docker reads that tag before a shortened ID. '
+    + 'Give a tag or a digest instead, or remove that tag with "docker rmi docker.io/library/sha256:<hex>", '
+    + 'where <hex> is written as in the Compose file. Until then, every attempt is refused.';
+
+/** The same when the ID is right, but not what was checked: another variant starts, or Docker gives no answer. */
+export const IMAGE_ID_CHANGED = 'An image is given by its ID, and what Docker finds for it changed after Sencho checked it, '
+    + 'or Docker gave no answer. Try again, or give the image by a tag or a digest instead.';
+
 /** What an operator-configured rule decided to do about one evidence state. */
 export type EvidenceAvailabilityOutcome = 'allow' | 'warn' | 'block';
 

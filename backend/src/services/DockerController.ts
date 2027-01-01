@@ -5439,6 +5439,12 @@ class DockerController {
     }));
   }
 
+  /** The host paths that the containers on this node mount, stopped containers included. */
+  public async listBindSources(): Promise<string[]> {
+    const all = await this.docker.listContainers({ all: true });
+    return all.flatMap((c) => (c.Mounts ?? []).filter((mount) => mount.Type === 'bind').map((mount) => mount.Source));
+  }
+
   /** Docker then leaves a stopped container stopped when it or the host restarts. */
   public async disableContainerRestart(containerId: string): Promise<void> {
     await this.docker.getContainer(containerId).update({ RestartPolicy: { Name: 'no' } });
@@ -6170,13 +6176,14 @@ class DockerController {
   }
 
   /** How a container runs now, or null when it is gone. `endedWell` is for one that exited without an error. */
-  public async getContainerRun(containerId: string): Promise<{ restarts: number; running: boolean; endedWell: boolean } | null> {
+  public async getContainerRun(containerId: string): Promise<{ restarts: number; running: boolean; endedWell: boolean; startedAt: number } | null> {
     try {
       const { RestartCount, State } = await this.docker.getContainer(containerId).inspect();
       return {
         restarts: RestartCount ?? 0,
         running: State.Running && !State.Restarting,
         endedWell: State.Status === 'exited' && State.ExitCode === 0,
+        startedAt: Date.parse(State.StartedAt),
       };
     } catch (error) {
       if ((error as { statusCode?: number }).statusCode === 404) return null;

@@ -2467,6 +2467,28 @@ describe('ComposeService - deployStack', () => {
     expect(ups[1]).toEqual(expect.arrayContaining(['--pull', 'never', '--no-build']));
   });
 
+  it('pulls nothing in the image step for the services whose image is given by its ID', async () => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([]);
+    const steps: unknown[] = [];
+    const base = mockSpawn.getMockImplementation()!;
+    mockSpawn.mockImplementation((command: string, args: string[], opts: { cwd?: string }) => {
+      if (args.includes('--no-start')) steps.push(JSON.parse(String(mockPromisesWriteFile.mock.calls.at(-1)?.[1])).services);
+      return base(command, args, opts);
+    });
+    for (const keepImages of [['web', 'api'], undefined]) {
+      const promise = ComposeService.getInstance(1).deployStack('my-stack', undefined, false, undefined, {
+        pullServices: [], pullRefs: [], imagesFirst: 'pull', keepImages, verifyPulled: async () => undefined,
+      });
+      await vi.advanceTimersByTimeAsync(3100);
+      await promise;
+    }
+    const marker = [expect.stringMatching(/^sencho-image-step-/), expect.objectContaining({ pull_policy: 'never' })];
+    expect(steps.map((services) => Object.entries(services as object))).toEqual([
+      [['web', { pull_policy: 'never' }], ['api', { pull_policy: 'never' }], marker], [marker],
+    ]);
+  });
+
   it.each([
     ['the image step fails', 'image step', []],
     ['the fetched image is refused', 'verify', []],
@@ -2901,7 +2923,7 @@ describe('ComposeService - deployStack', () => {
     expect(error).not.toBeNull();
     expect(error!.message).toContain('CONTAINER_CRASHED');
     expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: true });
-    expect(mockCompensateWithCandidate).toHaveBeenCalledWith('recovery-1', expect.any(Function));
+    expect(mockCompensateWithCandidate).toHaveBeenCalledWith('recovery-1', expect.any(Function), undefined, expect.any(Function));
   });
 
   it('reports rollback failure when atomic restore fails', async () => {
@@ -3247,6 +3269,27 @@ describe('ComposeService - deployStack', () => {
     const { error, streamed } = await runFailingDeploy();
     expect(error?.message).toContain(leakingDiagnostic);
     expect(streamed).toContain(leakingDiagnostic);
+  });
+
+  it.each([
+    ['names an image it pulls by reference', false, '=== Pulling web:decrypted-tag ==='],
+    ['does not name it when the deploy runs against a decrypt overlay', true, '=== Pulling an image ==='],
+  ])('%s', async (_name, withOverlay, heading) => {
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(READABLE_RENDER);
+    setupAutoCloseSpawn(0);
+    mockListContainers.mockResolvedValue([]);
+    const ws = createMockWs();
+    const ctx = withOverlay
+      ? { source: 'git_apply' as const, overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1') }
+      : undefined;
+
+    await ComposeService.getInstance(1)
+      .deployStack('my-stack', ws, false, ctx, { pullServices: [], pullRefs: [{ ref: 'web:decrypted-tag' }] });
+
+    const streamed = ws.send.mock.calls.map((call) => String(call[0])).join('');
+    render.mockRestore();
+    expect(streamed).toContain(heading);
+    expect(streamed.includes('decrypted-tag')).toBe(!withOverlay);
   });
 
   // The external-network gate renders the Compose model before `up`. On a Git

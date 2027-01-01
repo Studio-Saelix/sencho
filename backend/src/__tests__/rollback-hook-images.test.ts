@@ -8,6 +8,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
+import WebSocket from 'ws';
+import { keptFilesNote } from '../helpers/keptFilesNote';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { makeRenderProc } from './helpers/mockComposeRender';
 
@@ -113,6 +115,20 @@ describe('a pre_start hook of a recovery up', () => {
     expect(ups[0].hooks).toEqual({ web: [{ ...hook, image: HELD('web') }] });
     const layer = ups[0].args.find((arg) => arg.endsWith('hook-images.yml'))!;
     expect(fs.existsSync(path.dirname(layer))).toBe(false);
+  });
+
+  it('runs the held image in an up that makes every container again because a file was kept', async () => {
+    services = { web: { image: 'repo:v', pre_start: [{ image: 'repo:v', command: ['true'] }] } };
+    const sent: string[] = [];
+    const ws = { readyState: WebSocket.OPEN, send: (data: string) => { sent.push(data); } } as unknown as WebSocket;
+    const keptFiles = ['rollback-kept/20260114T093012Z/data/app.db'];
+    await compose.composeUpWithRecoveryOverride(STACK, override, ws, undefined, undefined, async () => ({ keptFiles }));
+    expect(ups).toHaveLength(1);
+    expect(ups[0].hooks).toEqual({ web: [{ image: HELD('web'), command: ['true'] }] });
+    expect(ups[0].args.slice(ups[0].args.indexOf('up'))).toEqual([
+      'up', '-d', '--remove-orphans', '--pull', 'never', '--no-build', '--force-recreate',
+    ]);
+    expect(sent.join('')).toContain(`=== ${keptFilesNote(keptFiles)} ===`);
   });
 
   it('runs the held image when it names the one Compose builds for its service', async () => {

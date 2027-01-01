@@ -448,6 +448,29 @@ describe('GitOpsRolloutControls', () => {
     ));
   });
 
+  it('names what a rollback kept on a node, and leaves the message up longer', async () => {
+    const user = userEvent.setup();
+    vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
+      ok: true,
+      results: [{ nodeId: 1, status: 'restored', keptFiles: ['rollback-kept/20260102T030405Z/state.db'] }],
+      skipped: [],
+    });
+    renderControls(
+      blueprintRevision({ status: 'rollout_queued', rolloutGenerationId: 'rgen-1' }),
+      () => true,
+      true,
+      () => {},
+      [{ generationId: 'gen-lkg' }],
+    );
+
+    await user.click(screen.getByTestId('gitops-action-rollback'));
+    await user.click(screen.getByTestId('gitops-confirm-rollback'));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(
+      'Rolled back 1 target. Content that the rollback replaced on node 1 is kept in the stack folder: rollback-kept/20260102T030405Z/state.db.',
+      { duration: 30_000 },
+    ));
+  });
+
   it('scopes a rollback to the failed targets', async () => {
     const user = userEvent.setup();
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({

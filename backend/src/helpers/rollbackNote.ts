@@ -16,6 +16,7 @@
  */
 import { DATA_RESTORE_FENCE_CODE } from './dataRestoreFenceError';
 import { DOCKER_ENDPOINT_PROTECTED_CODE } from './dockerEndpointError';
+import { KEPT_FILES_NOTE_LEAD, ROLLBACK_COPY_FAILED_CODE, keptFilesNote, keptFilesNoteIn } from './keptFilesNote';
 import { isRollbackPolicyBlock } from './policyGate';
 import { RESTORE_LINK_REFUSED_CODE } from './restoreLinkRefusal';
 import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
@@ -29,7 +30,7 @@ const LEFT_STOPPED_START = 'The automatic rollback left stopped what was not run
 export const UNCONFIRMED_ROLLBACK_NOTE = 'Sencho could not confirm the automatic rollback.';
 /** Stands before a note that is older than the text above it. */
 const EARLIER = 'Earlier: ';
-const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:(?:${NOTE_START}|${INCOMPLETE_START}|${LEFT_STOPPED_START})[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
+const NOTE_LINE = new RegExp(`(?:^|\\n)(?:${EARLIER})?(?:(?:${NOTE_START}|${INCOMPLETE_START}|${LEFT_STOPPED_START}|${KEPT_FILES_NOTE_LEAD})[^\\n]*|${UNCONFIRMED_ROLLBACK_NOTE.replace('.', '\\.')})$`);
 
 /** The code of a rollback that left the previous version running under its earlier project name. */
 export const PREVIOUS_VERSION_RUNS = 'PREVIOUS_VERSION_RUNS';
@@ -47,6 +48,7 @@ const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
   ['project_claim_conflict', 'the check that no other folder uses this Compose project refused it'],
   [DATA_RESTORE_FENCE_CODE, 'a data restore stood in its way'],
   [RESTORE_LINK_REFUSED_CODE, 'a link in the stack leads somewhere a rollback must not write'],
+  [ROLLBACK_COPY_FAILED_CODE, 'Sencho could not keep a copy of a file that a service mounts and the rollback would replace'],
   ['self_stack_protected', 'the stack is the running Sencho instance'],
   ['GENERATION_CONTENT_MISSING', 'the files of the rollback point are missing or incomplete'],
   ['HELD_IMAGE_MISSING', 'an image held for the rollback is missing'],
@@ -130,24 +132,31 @@ export function rollbackNote(failure: { code?: unknown; error?: string } | null,
   const reason = reasonFor(failure?.code, failure?.error ?? '');
   // This one leaves the previous version where it is, whatever else it removed.
   const notStarted = changedNothing || failure?.code === PREVIOUS_VERSION_RUNS;
+  const kept = keptFilesNoteIn(failure?.error);
   return `${NOTE_START}${reason ? `: ${reason}` : ''}. ${notStarted
     ? 'It did not restore the previous version.'
-    : 'It may not have started the previous version.'}`;
+    : 'It may not have started the previous version.'}${kept && ` ${kept}`}`;
 }
 
-/** The note for a restore that left services or volumes out, or other containers in place; `message` says which. */
+/**
+ * The note for a restore that left services or volumes out, or other containers in
+ * place; `message` says which, and can name kept files.
+ */
 export function incompleteRollbackNote(message: string): string {
+  const kept = keptFilesNoteIn(message);
   const leftOut = message.length > MAX_REASON ? undefined : message.match(LEFT_OUT)?.[0];
   const missing = [leftOut, ...[OTHER_VOLUMES, KEPT_REPLACED, KEPT_UNCHECKED, LEFT_RUNNING].filter((known) => message.includes(known))].filter(Boolean);
-  return `${INCOMPLETE_START}. ${missing.join('. ') || 'The previous version is back without one or more services that ran before'}.`;
+  return `${INCOMPLETE_START}. ${missing.join('. ') || 'The previous version is back without one or more services that ran before'}.${kept && ` ${kept}`}`;
 }
 
 /**
  * The note for an automatic restore that went through, or null when it brought
- * everything back. The names can come from another node, so only service names
- * are repeated.
+ * everything back and kept no replaced file. The names can come from another
+ * node, so only service names are repeated, and the quoted paths of kept files.
  */
-export function completedRollbackNote(restore: { notRestored?: string; stoppedServices?: readonly string[] }): string | null {
+export function completedRollbackNote(
+  restore: { notRestored?: string; stoppedServices?: readonly string[]; keptFiles?: readonly string[] },
+): string | null {
   const stopped = (restore.stoppedServices ?? []).filter((name) => name.length <= 255 && /^[\w.-]+$/.test(name));
   const rest = stopped.length - MAX_SERVICES;
   return [
@@ -155,6 +164,7 @@ export function completedRollbackNote(restore: { notRestored?: string; stoppedSe
     stopped.length > 0
       ? `${LEFT_STOPPED_START}: ${stopped.slice(0, MAX_SERVICES).join(', ')}${rest > 0 ? ` and ${rest} more` : ''}.`
       : '',
+    keptFilesNote(restore.keptFiles),
   ].filter(Boolean).join(' ') || null;
 }
 

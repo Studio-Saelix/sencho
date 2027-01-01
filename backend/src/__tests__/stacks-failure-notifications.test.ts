@@ -128,6 +128,9 @@ vi.mock('../services/FileSystemService', () => ({
       getBackupInfo: mockGetBackupInfo,
       restoreStackFiles: mockRestoreStackFiles,
       snapshotStackFiles: mockSnapshotStackFiles,
+      keepReplacedMounts: async () => ({ root: '/tmp/compose', files: new Map(), unchanged: new Set() }),
+      keptPathsOf: async () => [],
+      stillKeptFiles: async (_stack: string, files: string[]) => files,
     }),
   },
 }));
@@ -179,7 +182,7 @@ beforeEach(() => {
   mockSnapshotStackFiles.mockReset();
   mockGetBackupInfo.mockResolvedValue({ exists: true, timestamp: 1 });
   mockRestoreStackFiles.mockResolvedValue(undefined);
-  mockSnapshotStackFiles.mockResolvedValue({ recordRestored: async () => {}, revert: async () => {} });
+  mockSnapshotStackFiles.mockResolvedValue({ adoptKept: () => undefined, recordRestored: async () => {}, revert: async () => {} });
   dispatchAlertSpy.mockClear();
 });
 
@@ -758,6 +761,7 @@ describe('rollback file-revert safety on a policy-blocked rollback', () => {
     // The revert that should undo the restore itself fails (e.g. EACCES on a
     // chowned bind mount), leaving disk inconsistent with the deployed stack.
     mockSnapshotStackFiles.mockResolvedValue({
+      adoptKept: () => undefined,
       recordRestored: async () => {},
       revert: async () => {
         throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
@@ -797,7 +801,7 @@ describe('rollback file-revert safety on a policy-blocked rollback', () => {
         res.status(409).json(await describeRefusal?.('Rollback blocked by policy'));
         return false;
       });
-    mockSnapshotStackFiles.mockResolvedValue({ recordRestored: async () => {}, revert });
+    mockSnapshotStackFiles.mockResolvedValue({ adoptKept: () => undefined, recordRestored: async () => {}, revert });
     try {
       const res = await request(app)
         .post('/api/stacks/myapp/rollback')
