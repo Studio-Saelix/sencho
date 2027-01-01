@@ -231,7 +231,7 @@ These rules cover the files and views listed here, in what Sencho itself shows, 
 
 If apply is interrupted, Sencho completes the accepted generation or restores the previous one. If files were edited during the interruption and match neither, Sencho preserves them and requires manual recovery.
 
-Git apply captures a recovery generation before it promotes files. If promotion fails mid-flight, Sencho restores the prior files. If apply-with-deploy fails after promotion, the applied files stay on disk and the generation remains available for manual rollback; Sencho does not compensate the failed deploy automatically. Rollback restores the managed authored inventory, not named volumes or bind-mounted application data.
+Git apply captures a recovery generation before it promotes files. If promotion fails mid-flight, Sencho restores the prior files. If apply-with-deploy fails after promotion, the applied files stay on disk and the generation remains available for manual rollback; Sencho does not compensate the failed deploy automatically. Rollback restores the managed authored inventory, not named volumes or bind-mounted application data. When it replaces a file that a service mounts from the stack folder, it [keeps the newer content](/features/atomic-deployments#mounted-files).
 
 **Detach** renders the effective compose model into a single `compose.yaml`, keeps the remaining materialized files, removes auto-discovered override files so the exported model is final, and removes Git tracking. Resolved environment values are baked into the exported file. From then on the stack counts as local, and the rules for files outside the repository no longer apply to it. If removal is interrupted, Sencho restores the original files.
 
@@ -250,7 +250,7 @@ Some read-only views, such as the dependency graph, drift snapshot, and networki
 
 - **They only read.** Sencho never commits or pushes. A file you edit in the editor stays local and shows as a local conflict on the next pull.
 - **One source links one stack on one node.** To run one repository on several nodes, use a [Git-managed Blueprint](/features/git-managed-blueprints).
-- **They do not delete what they do not manage.** Applying leaves unmanaged files on disk, and a rollback never touches named volumes or bind-mounted data.
+- **They do not delete what they do not manage.** Applying leaves unmanaged files on disk, and a rollback never touches named volumes or bind-mounted folders. It can replace a single mounted file, whose newer content is then [kept](/features/atomic-deployments#mounted-files).
 - **A commit SHA never moves.** A source whose ref is a full SHA changes only when you edit the ref.
 - **Not every Git feature is reproduced.** LFS pointers, submodule contents, URL includes, and declared paths that are symbolic links or go through a link that leads outside the repository are refused; see [What a pull materializes](#what-a-pull-materializes).
 

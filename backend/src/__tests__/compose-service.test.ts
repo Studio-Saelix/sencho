@@ -2898,7 +2898,7 @@ describe('ComposeService - deployStack', () => {
     expect(error).not.toBeNull();
     expect(error!.message).toContain('CONTAINER_CRASHED');
     expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: true });
-    expect(mockCompensateWithCandidate).toHaveBeenCalledWith('recovery-1', expect.any(Function));
+    expect(mockCompensateWithCandidate).toHaveBeenCalledWith('recovery-1', expect.any(Function), undefined, expect.any(Function));
   });
 
   it('reports rollback failure when atomic restore fails', async () => {

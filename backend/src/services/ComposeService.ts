@@ -90,6 +90,7 @@ import {
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { HIDDEN_PLATFORM, hookImages, isKnownPlatform, type ProjectPlatforms, type ProjectPlatformSource } from './candidateImage';
 import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
+import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -288,6 +289,10 @@ async function compensateOrSwallow(
       || isRollbackProhibitedError(compError)
     ) {
       onNotRestored?.(`The rollback did not run: ${compError.message}`);
+      return false;
+    }
+    if (compError instanceof RollbackCopyError) {
+      onNotRestored?.(`The rollback did not run, so the version that failed is still in place. ${compError.message}`);
       return false;
     }
     if (isIncompleteRollbackError(compError)) {
@@ -3118,6 +3123,11 @@ export class ComposeService {
         let overlayDir: string | null = null;
         try {
           const upAction = ['up', '-d', '--remove-orphans'];
+          const keptNote = keptFilesNote(ctx?.keptFiles);
+          if (keptNote) {
+            sendOutput(`=== ${keptNote} ===\n`);
+            upAction.push('--force-recreate');
+          }
           // The verified candidates were just pulled by the boundary below;
           // letting `up` fetch again would reopen the window the verification
           // closed. Only services the gate evaluated as candidates are pulled,
@@ -3355,6 +3365,9 @@ export class ComposeService {
               overlay,
               beforeUp,
             ),
+            undefined,
+            // The live output has named these already.
+            (keptFiles) => { rollbackNote = keptFilesNote(keptFiles); },
           ),
           (note) => {
             rollbackNote = note;
@@ -3605,7 +3618,9 @@ export class ComposeService {
    * Compose failure after it does not undo it. It is told the Compose project
    * the up acts on (a secret when it comes from an overlay) and can refuse the
    * up by throwing. A project another folder claims refuses the up with
-   * `ComposeProjectClaimError`.
+   * `ComposeProjectClaimError`. When it answers with files that the restore
+   * kept, every container is made again: one that Compose sees no reason to
+   * replace would go on using the replaced file.
    */
   async composeUpWithRecoveryOverride(
     stackName: string,
@@ -3613,7 +3628,7 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
-    beforeUp?: (project: string) => void | Promise<void>,
+    beforeUp?: (project: string) => void | { keptFiles: string[] } | Promise<void | { keptFiles: string[] }>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
@@ -3683,8 +3698,10 @@ export class ComposeService {
       try {
         // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
         DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
-        await beforeUp?.(project);
-        await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
+        const keptNote = keptFilesNote((await beforeUp?.(project))?.keptFiles);
+        if (keptNote) sendOutput(`\n=== ${keptNote} ===\n`);
+        const upArgs = keptNote ? [...args, '--force-recreate'] : args;
+        await this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
         lease.release();
       }
@@ -4645,6 +4662,9 @@ export class ComposeService {
               overlay,
               beforeUp,
             ),
+            undefined,
+            // The live output has named these already.
+            (keptFiles) => { rollbackNote = keptFilesNote(keptFiles); },
           ),
           (note) => {
             rollbackNote = note;

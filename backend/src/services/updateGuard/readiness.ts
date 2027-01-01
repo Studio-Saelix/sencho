@@ -7,6 +7,7 @@ import { describeComposeVersionSkew, type ComposeVersionSkew } from '../../helpe
 import type { ServiceUpdatePolicy } from '../updatePolicy';
 import { stopThenRollBack } from '../recoveryServicesJson';
 import { SENCHO_UPDATE_LABEL } from '../../helpers/senchoLabels';
+import { KEPT_FILES_DIR } from '../keptFiles';
 import type {
   ContainerProbe,
   ReadinessSignal,
@@ -485,6 +486,8 @@ export type RecoveryGenerationInfo =
     allStopped?: boolean;
     /** The stack runs, so a rollback to a stopped stack is refused; with the ids of the containers Stop does not find. */
     wouldStop?: { outOfReach: readonly string[] } | null;
+    /** It holds a single file that a service mounts, so a rollback puts that file back too. */
+    holdsMountedFile?: boolean;
     /** The services a rollback leaves stopped. */
     stoppedServices?: readonly string[];
     /** A service that ran at capture is not in the captured files: what a rollback does about it. */
@@ -795,11 +798,15 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
     ? []
     : [...new Set(inputs.containers.flatMap(c => c.mounts))];
   const mountDetail = mounts.length > 0 ? ` This stack mounts: ${mounts.join(', ')}.` : '';
+  const generation = inputs.recoveryGeneration;
+  const fileDetail = generation !== null && generation !== 'error' && generation.exists && generation.holdsMountedFile
+    ? ` The exception is a single file that a service mounts from the stack folder: it goes back to the captured content, and what it holds now is kept in the folder ${KEPT_FILES_DIR}.`
+    : '';
   items.push({
     id: 'volume_data',
     state: 'not_covered',
     label: 'Application data',
-    detail: `Named volumes and bind-mounted data are not included in recovery generations. Rolling back restores the managed authored project (compose files, overrides, includes/extends, env and related inputs), Git identity when captured, and prior image holds; application data keeps its current state.${mountDetail}`,
+    detail: `Named volumes and bind-mounted data are not included in recovery generations. Rolling back restores the managed authored project (compose files, overrides, includes/extends, env and related inputs), Git identity when captured, and prior image holds; application data keeps its current state.${fileDetail}${mountDetail}`,
   });
 
   return items;

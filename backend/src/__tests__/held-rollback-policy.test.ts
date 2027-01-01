@@ -566,12 +566,13 @@ describe('a held image that changes while the policy is being checked', () => {
   it('refuses before anything starts, puts the files back and keeps the rollback point', async () => {
     local.set(HOLD_WEB, PASSING);
     insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
     const { error, started, revert } = await rollbackWhile(() => { local.set(HOLD_WEB, BLOCKED); });
     expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
     expect(error?.message).toMatch(/service "web".*Deploy the version you want again\./);
     expect(started).not.toHaveBeenCalled();
     expect(restoreFromContext).toHaveBeenCalled();
-    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT);
+    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT, expect.objectContaining({ mayHaveRun: false }));
     expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'active', is_current: 1 });
   });
 

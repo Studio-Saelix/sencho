@@ -657,7 +657,7 @@ describe('BlueprintService per-stack lock', () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
         failUp(deploySpy, new Error('compose up failed'));
         await expect(apply()).rejects.toThrow(/compose up failed/);
-        expect(compensateSpy).toHaveBeenCalledWith('rec-1', expect.any(Function));
+        expect(compensateSpy).toHaveBeenCalledWith('rec-1', expect.any(Function), undefined, expect.any(Function));
         // The restore's own last check travels to the up, which runs it just before Compose starts.
         const { ComposeService } = await import('../services/ComposeService');
         const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride').mockResolvedValue({ mutatedByCompose: true });
@@ -671,7 +671,7 @@ describe('BlueprintService per-stack lock', () => {
         const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
         vi.spyOn(StackUpdateRecoveryService.getInstance(), 'markReconciling').mockReturnValue(false);
         await expect(apply()).rejects.toThrow(/reconciling/);
-        expect(compensateSpy).toHaveBeenCalledWith('rec-1', expect.any(Function));
+        expect(compensateSpy).toHaveBeenCalledWith('rec-1', expect.any(Function), undefined, expect.any(Function));
     });
 
     it('still surfaces the original failure when compensation cannot complete', async () => {
