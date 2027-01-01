@@ -17,6 +17,7 @@ import { isDockerHealthcheckActive } from '../helpers/healthcheckPresence';
 import { withTimeout } from '../utils/withTimeout';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
+import { MountedFiles } from './mountedFiles';
 import {
   aggregateRollbackOverall,
   aggregateVerdict,
@@ -480,6 +481,8 @@ export class UpdateGuardService {
         noContainers: recordedNoContainers(currentGen.services_json),
         allStopped,
         wouldStop: wouldStop === 'error' ? null : wouldStop,
+        holdsMountedFile: storedManifest !== null && storedManifest !== 'error'
+          && MountedFiles.holdsMountedFile(storedManifest),
         stoppedServices: stoppedServicesOf(currentGen.services_json),
         servicesNotInFiles: notInFiles.noneLeft || notInFiles.looksRenamed
           ? 'refused' as const

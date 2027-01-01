@@ -10,7 +10,7 @@ import os from 'os';
 import { promises as fsPromises } from 'fs';
 import { randomUUID } from 'crypto';
 
-const mockState = { composeDir: '' };
+const mockState = { composeDir: '', sources: [] as string[] };
 
 const { mockGetCurrent } = vi.hoisted(() => ({ mockGetCurrent: vi.fn() }));
 
@@ -26,7 +26,7 @@ vi.mock('../services/NodeRegistry', () => ({
 vi.mock('../utils/debug', () => ({ isDebugEnabled: () => false }));
 
 vi.mock('../services/DockerController', () => ({
-  default: { getInstance: () => ({ getDocker: () => ({ listContainers: async () => [], getContainer: vi.fn() }) }) },
+  default: { getInstance: () => ({ getDocker: () => ({ listContainers: async () => [], getContainer: vi.fn() }), listBindSources: async () => mockState.sources }) },
 }));
 
 vi.mock('../services/ComposeDoctorService', () => ({
@@ -120,6 +120,7 @@ describe('rollback readiness coverage comes from the stored generation', () => {
       managed: item('managed_inputs'),
       recovery: item('recovery_generation'),
       compose: item('compose_source'),
+      volumes: item('volume_data'),
     };
   }
 
@@ -133,6 +134,7 @@ describe('rollback readiness coverage comes from the stored generation', () => {
     await fsPromises.mkdir(stackDir, { recursive: true });
     await fsPromises.mkdir(path.join(composeDir, 'shared-common'), { recursive: true });
     mockGetCurrent.mockReturnValue(undefined);
+    mockState.sources = [];
   });
 
   afterEach(async () => {
@@ -140,6 +142,31 @@ describe('rollback readiness coverage comes from the stored generation', () => {
     else process.env.DATA_DIR = originalDataDir;
     await fsPromises.rm(composeDir, { recursive: true, force: true });
     await fsPromises.rm(dataDir, { recursive: true, force: true });
+  });
+
+  const NAMES_FOLDER = 'kept in the folder rollback-kept';
+
+  it.each(['configs', 'secrets'])('says where a rollback keeps a file that a service mounts from %s', async (section) => {
+    await fsPromises.writeFile(path.join(stackDir, 'site.conf'), 'a=1\n', 'utf8');
+    await fsPromises.writeFile(
+      path.join(stackDir, 'compose.yaml'),
+      `services:\n  web:\n    image: nginx\n    ${section}: [site]\n${section}:\n  site:\n    file: ./site.conf\n`,
+      'utf8',
+    );
+    await captureCurrent();
+
+    expect((await report()).volumes.detail).toContain(NAMES_FOLDER);
+  });
+
+  it('says so for a file that only a container had mounted when the generation was captured', async () => {
+    await fsPromises.writeFile(path.join(stackDir, 'app.env'), 'A=1\n', 'utf8');
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n    env_file: ./app.env\n', 'utf8');
+    await captureCurrent();
+    expect((await report()).volumes.detail).not.toContain(NAMES_FOLDER);
+
+    mockState.sources = ['/srv/compose/app/app.env'];
+    await captureCurrent();
+    expect((await report()).volumes.detail).toContain(NAMES_FOLDER);
   });
 
   it('keeps the partial warning when the live file no longer has the external include', async () => {

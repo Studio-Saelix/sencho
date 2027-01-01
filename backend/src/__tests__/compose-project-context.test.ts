@@ -22,6 +22,10 @@ vi.mock('../utils/debug', () => ({
   isDebugEnabled: () => false,
 }));
 
+vi.mock('../services/DockerController', () => ({
+  default: { getInstance: () => ({ listBindSources: async () => [] }) },
+}));
+
 vi.mock('../services/rollbackInventory', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/rollbackInventory')>()),
   resolveRollbackInventory: vi.fn(),

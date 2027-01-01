@@ -19,7 +19,9 @@ import {
   recoveryInvocationEnvFiles,
   resolveRollbackInventory,
 } from './rollbackInventory';
+import { MountedFiles } from './mountedFiles';
 import { RollbackGenerationStore } from './RollbackGenerationStore';
+import { COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
 import type {
   RollbackGenerationManifest,
   RollbackInvocationRecord,
@@ -42,6 +44,21 @@ async function requireRenderableModel(nodeId: number, stackName: string) {
   return model;
 }
 
+export interface RestoreFilesOptions {
+  /**
+   * No container is started again after this restore. The running ones go on
+   * using the files they have, so of the files they mount only those an apply
+   * writes itself go back. A stack from Git gets all of them back, as an apply
+   * writes those too.
+   */
+  filesOnly?: boolean;
+  /** Told the path of each file kept before it was replaced, relative to the stack folder. */
+  onKept?: (file: string) => void;
+}
+
+/** What an apply that is not from Git writes in a stack folder. */
+const APPLY_WRITES: ReadonlySet<string> = new Set([...COMPOSE_ROOT_FILENAMES, '.blueprint.json']);
+
 export interface ComposeProjectContext {
   readonly nodeId: number;
   readonly stackName: string;
@@ -60,6 +77,7 @@ export interface ComposeProjectContext {
   backupFromContext(operation: BackupOperation): Promise<string>;
   restoreFromContext(
     transactionMeta?: RollbackRestoreTransactionMeta,
+    options?: RestoreFilesOptions,
   ): Promise<RollbackGenerationManifest | void>;
   resolveServiceImageMap(): Promise<Map<string, string | null>>;
 }
@@ -112,11 +130,15 @@ class AuthoredComposeProjectContext implements ComposeProjectContext {
 
   async restoreFromContext(
     transactionMeta?: RollbackRestoreTransactionMeta,
+    { filesOnly = false, onKept }: RestoreFilesOptions = {},
   ): Promise<RollbackGenerationManifest | void> {
     const generationId = this.backupSlotId;
     if (!generationId) {
       // Legacy pre-migration restore: only when no generation id is bound.
-      await FileSystemService.getInstance(this.nodeId).restoreStackFiles(this.stackName);
+      const fsSvc = FileSystemService.getInstance(this.nodeId);
+      const kept = await fsSvc.keepReplacedMounts(this.stackName, await mountedFilesForBackup(this.nodeId, this.stackName));
+      for (const file of await fsSvc.keptPathsOf(this.stackName, kept)) onKept?.(file);
+      await fsSvc.restoreStackFiles(this.stackName, kept.unchanged);
       return;
     }
 
@@ -173,6 +195,11 @@ class AuthoredComposeProjectContext implements ComposeProjectContext {
       // that rule to everything beneath it.
       inventory.applicationDataPaths,
       inventory.applicationDataPathPrefixes,
+      {
+        mounted: await MountedFiles.current(this.nodeId, this.stackName, inventory),
+        ...(filesOnly && generation.git === null ? { replaceMountedOnly: APPLY_WRITES } : {}),
+        onKept,
+      },
     );
   }
 
@@ -253,6 +280,12 @@ class AuthoredComposeProjectContext implements ComposeProjectContext {
     }
     return map;
   }
+}
+
+/** The mounts for a restore of the file backup, which does not say what its version mounted. */
+export async function mountedFilesForBackup(nodeId: number, stackName: string): Promise<MountedFiles> {
+  const inventory = await resolveRollbackInventory(nodeId, stackName);
+  return (await MountedFiles.current(nodeId, stackName, inventory)).assumeAll();
 }
 
 export async function resolveComposeProjectContext(

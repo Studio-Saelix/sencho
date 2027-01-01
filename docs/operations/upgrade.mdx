@@ -113,6 +113,10 @@ docker pull registry.example.com/team/app:1.4
 
 A stack that runs the node's own platform needs no pull. Neither does a service that names its `platform:` itself, unless it sets `pull_policy: never`.
 
+### Rollback keeps the content of mounted files
+
+When a service mounts a single file from its stack folder and writes to it, a rollback now [keeps the newer content](/features/atomic-deployments#mounted-files) of that file. The node that runs the stack does this. A node still on 0.99.0 or earlier replaces the file and loses the newer content, whatever version the control instance runs, so update every node.
+
 ### Known issue: rollback of a stack with a Compose job
 
 This applies to a stack whose Compose file has `jobs:`.
@@ -121,7 +125,7 @@ With a scheduled job (`triggers.schedule`), **Rollback** can answer with an erro
 
 While any job is running, including one with only a manual trigger, **Rollback** can answer with an error that starts `Rollback restore completed but recovery probe failed` although the containers are back on the previous version. Wait for the job to finish before you click **Rollback**.
 
-Check which image the containers run before you act on any of these messages. An image name that starts with `sencho-rb/` is the previous version, which Sencho keeps under its own tag. Sencho puts the stack's files back as they were before the rollback, so they can differ from what runs.
+Check which image the containers run before you act on any of these messages. An image name that starts with `sencho-rb/` is the previous version, which Sencho keeps under its own tag. Sencho puts the stack's files back as they were before the rollback, so they can differ from what runs. When a service writes to a single file from the stack folder, its container can go on writing to a file in `rollback-kept`, which the message names. Do not delete that file, and follow the steps in [When the rollback fails](/features/atomic-deployments#when-the-rollback-fails) before you restart the stack.
 
 To roll back a stack with a scheduled job without the first error, **Take down** the stack without removing its volumes, then click **Rollback**. If the job starts within about 3 seconds after the containers do, you can get the second error instead. After this workaround, **Take down** the stack again before the next **Deploy** or **Update**. Without that step it fails with `job "<name>" has changed` and Sencho puts the previous version back. Take down loses data held only inside the containers or in anonymous volumes, and the stack is down until the next step.
 

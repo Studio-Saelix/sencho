@@ -24,7 +24,12 @@ vi.mock('../utils/debug', () => ({
   isDebugEnabled: () => false,
 }));
 
+vi.mock('../services/DockerController', () => ({
+  default: { getInstance: () => ({ listBindSources: async () => [] }) },
+}));
+
 import { RollbackGenerationStore } from '../services/RollbackGenerationStore';
+import { MountedFiles } from '../services/mountedFiles';
 import type { ResolvedRollbackInventory } from '../types/rollbackGeneration';
 
 const NODE = 1;
@@ -902,7 +907,7 @@ describe('RollbackGenerationStore', () => {
     const previousUmask = process.umask(0o022);
     let failure: unknown = null;
     try {
-      await RollbackGenerationStore.restoreGeneration(NODE, stackName, generationId, ['compose.yaml', 'app.env']);
+      await RollbackGenerationStore.restoreGeneration(NODE, stackName, generationId, ['compose.yaml', 'app.env'], undefined, false, false, [], [], { mounted: new MountedFiles() });
     } catch (e) {
       failure = e;
     } finally {
@@ -2059,6 +2064,7 @@ it('restores a snapshotted Git manifesto on compensate path helper', async () =>
       stackName,
       generationId,
       ['compose.yaml', '.env'],
+      undefined, false, false, [], [], { mounted: new MountedFiles() },
     );
 
     const genDir = RollbackGenerationStore.getGenerationDir(NODE, stackName, generationId);

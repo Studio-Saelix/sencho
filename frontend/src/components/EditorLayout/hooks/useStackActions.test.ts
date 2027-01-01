@@ -2291,6 +2291,7 @@ describe('Rollback from the stack menu', () => {
 
   it.each([
     ['a warning that stays 30 seconds when it names containers or what is not back', { notRestored: 'Sencho kept 1 container.' }, 'warning', [{ duration: 30_000 }]],
+    ['a success that stays 30 seconds when it says where content was kept', { keptFiles: ['rollback-kept/20260102T030405Z/state.db'] }, 'success', [{ duration: 30_000 }]],
     ['a success otherwise', { note: 'Images were pinned.' }, 'success', []],
   ] as const)('shows the answer of a rollback as %s', async (_what, fields, kind, options) => {
     vi.mocked(toast.success).mockClear();
