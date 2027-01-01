@@ -229,17 +229,17 @@ function recoveryOverrideBody(services: StackRecoveryServiceCapture[]): string {
  * does. A missing file is left for Compose to report.
  */
 async function renewRecoveryOverride(overridePath: string, services: StackRecoveryServiceCapture[]): Promise<void> {
-  const body = recoveryOverrideBody(services);
+  // A container can write to the stack folder: never open what is there, which
+  // can be a pipe, and never write through a link.
   try {
-    if (await fs.readFile(overridePath, 'utf8') === body) return;
+    await fs.lstat(overridePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  // A container can write to the stack folder, so never write through a link it put there.
   const next = `${overridePath}.${randomUUID()}.new`;
   try {
-    await fs.writeFile(next, body, { encoding: 'utf8', flag: 'wx' });
+    await fs.writeFile(next, recoveryOverrideBody(services), { encoding: 'utf8', flag: 'wx' });
     await fs.rename(next, overridePath);
   } catch (error) {
     await fs.rm(next, { force: true });

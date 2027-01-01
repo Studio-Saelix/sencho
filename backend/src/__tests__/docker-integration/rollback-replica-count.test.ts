@@ -168,6 +168,18 @@ describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
     expect(fs.lstatSync(override).isFile()).toBe(true);
   });
 
+  it.each(['a pipe', 'a link to a pipe'])('does not wait for %s in the place of its layer', async (kind) => {
+    const point = await capture(SET_BY['deploy.replicas'](3), ['exited']);
+    const override = point.override_path!;
+    const pipe = kind === 'a pipe' ? override : path.join(tmpDir, 'pipe');
+    fs.rmSync(override);
+    execFileSync('mkfifo', [pipe]);
+    if (pipe !== override) fs.symlinkSync(pipe, override);
+    expect(await recovery.compensateWithCandidateOutcome(point.id, up)).toMatchObject({ rolledBack: true });
+    expect(replicasOf('web')).toBe(0);
+    expect(fs.lstatSync(override).isFile()).toBe(true);
+  }, 15_000);
+
   it('a restore of one service starts the number its files set, with no count of its own', async () => {
     const { ComposeService } = await import('../../services/ComposeService');
     await capture(SET_BY['deploy.replicas'](3), ['running', 'exited', 'running']);
