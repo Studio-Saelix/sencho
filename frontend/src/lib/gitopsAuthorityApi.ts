@@ -210,6 +210,8 @@ export type RolloutRollbackTargetResult = {
   notRestored?: string;
   /** Services left stopped because they were not running when the node captured them. */
   stoppedServices?: string[];
+  /** Where the node kept what the restore replaced in files a service mounts, relative to the stack folder. */
+  keptFiles?: string[];
 };
 
 export type RolloutRollbackResult = {
@@ -335,7 +337,7 @@ export async function rollbackGitOpsRollout(
   const results: RolloutRollbackTargetResult[] = [];
   for (const entry of rawResults) {
     if (typeof entry !== 'object' || entry === null) continue;
-    const { nodeId, status, error, stoppedServices, notRestored } = entry as Record<string, unknown>;
+    const { nodeId, status, error, stoppedServices, notRestored, keptFiles } = entry as Record<string, unknown>;
     if (typeof nodeId !== 'number' || (status !== 'restored' && status !== 'failed')) continue;
     results.push({
       nodeId,
@@ -343,6 +345,7 @@ export async function rollbackGitOpsRollout(
       ...(typeof error === 'string' ? { error } : {}),
       ...(typeof notRestored === 'string' && notRestored ? { notRestored } : {}),
       ...(Array.isArray(stoppedServices) ? { stoppedServices: stoppedServices.map(String) } : {}),
+      ...(Array.isArray(keptFiles) && keptFiles.length > 0 ? { keptFiles: keptFiles.map(String) } : {}),
     });
   }
   const skipped = (Array.isArray(payload.skipped) ? payload.skipped : [])

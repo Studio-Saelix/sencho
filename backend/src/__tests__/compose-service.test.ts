@@ -2119,6 +2119,32 @@ describe('ComposeService - same-named Compose project', () => {
     });
 
     it.each([
+      ['makes every container again once the leftover hooks are gone', null],
+      ['has named the kept files when a leftover hook cannot be removed', new Error('hook not removed')],
+    ])('a recovery up that kept files %s', async (_label, failure) => {
+      vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+        rendered: JSON.stringify({ name: 'shop', services: { web: { image: 'nginx' } } }), stderr: '', code: 0, timedOut: false,
+      });
+      const ws = createMockWs();
+      const told = () => vi.mocked(ws.send).mock.calls.some(([line]) => String(line).includes('"rollback-kept/1/app.conf"'));
+      const ups = () => commands().filter((line) => / up -d /.test(line));
+      const step = vi.fn(async () => { expect(mockRemoveOwnHooks).not.toHaveBeenCalled(); return { keptFiles: ['rollback-kept/1/app.conf'] }; });
+      mockRemoveOwnHooks.mockImplementation(async () => {
+        expect([step.mock.calls.length, told(), ups().length]).toEqual([1, true, 0]);
+        if (failure) throw failure;
+      });
+      try {
+        const up = ComposeService.getInstance(1).composeUpWithRecoveryOverride('my-stack', '/recovery.yaml', ws, undefined, undefined, step);
+        if (failure) await expect(up).rejects.toThrow(failure.message);
+        else await up;
+        expect(mockRemoveOwnHooks).toHaveBeenCalledTimes(1);
+        expect(ups()).toEqual(failure ? [] : [expect.stringMatching(/ --force-recreate$/)]);
+      } finally {
+        vi.mocked(ComposeService.prototype.renderConfig).mockRestore();
+      }
+    });
+
+    it.each([
       ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true), / up --no-start --no-recreate$/],
       ['update', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true), /^compose pull$/],
       ['service update', (svc: ComposeService) => svc.updateService('my-stack', 'built', true), /^compose build --pull built$/],
@@ -2971,7 +2997,7 @@ describe('ComposeService - deployStack', () => {
     expect(error).not.toBeNull();
     expect(error!.message).toContain('CONTAINER_CRASHED');
     expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: true });
-    expect(mockCompensateWithCandidate).toHaveBeenCalledWith('recovery-1', expect.any(Function));
+    expect(mockCompensateWithCandidate).toHaveBeenCalledWith('recovery-1', expect.any(Function), undefined, expect.any(Function));
   });
 
   it('reports rollback failure when atomic restore fails', async () => {

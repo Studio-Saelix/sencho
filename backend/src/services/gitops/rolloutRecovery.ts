@@ -24,6 +24,7 @@ import { StackUpdateRecoveryService } from '../StackUpdateRecoveryService';
 import { StackOpLockService } from '../StackOpLockService';
 import { ComposeService } from '../ComposeService';
 import { FileSystemService } from '../FileSystemService';
+import { ROLLBACK_COPY_FAILED_CODE, keptFilesOf } from '../../helpers/keptFilesNote';
 import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../../helpers/dataRestoreFenceError';
 import { runAsGitProject } from '../../helpers/gitComposeOutput';
 import { sanitizeForLog } from '../../utils/safeLog';
@@ -65,6 +66,8 @@ export type RolloutRollbackTargetResult = {
   policyEvidence?: AllowedPolicyEvidence;
   /** Set on a restore that left out services which ran before: a sentence on them. */
   notRestored?: string;
+  /** Copies of what the restore replaced in files a service mounts, relative to the stack folder. */
+  keptFiles?: string[];
 };
 
 /** A target of the requested scope the rollback leaves alone, and why. */
@@ -81,9 +84,10 @@ export type RestoreTargetOutcome =
    *
    * `notRestored` says what the restored version lacks or what was left beside
    * it. The restore is complete without them: a repeat brings back no more.
-   * `stoppedServices` names what the restore left stopped.
+   * `stoppedServices` names what the restore left stopped, and `keptFiles` the
+   * copies of what it replaced in files a service mounts.
    */
-  | { ok: true; policyEvidence?: AllowedPolicyEvidence; notRestored?: string; stoppedServices?: string[] }
+  | { ok: true; policyEvidence?: AllowedPolicyEvidence; notRestored?: string; stoppedServices?: string[]; keptFiles?: string[] }
   | {
       ok: false;
       code: string;
@@ -112,6 +116,7 @@ const PRE_MUTATION_REFUSAL_CODES: ReadonlySet<string> = new Set([
   'STACK_NOT_FOUND',
   'self_stack_protected',
   DOCKER_ENDPOINT_PROTECTED_CODE,
+  ROLLBACK_COPY_FAILED_CODE,
   'PERMISSION_DENIED',
 ]);
 
@@ -471,6 +476,7 @@ function restoreLocal(args: {
           ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
           ...(policyEvidence ? { policyEvidence } : {}),
           ...(compensation.notRestored ? { notRestored: compensation.notRestored } : {}),
+          ...(compensation.keptFiles ? { keptFiles: compensation.keptFiles } : {}),
         };
       } catch (error) {
         // A data restore's fence refusing the restore's up is a refusal with
@@ -566,6 +572,7 @@ async function restoreRemote(args: {
       failureClass?: unknown;
       notRestored?: unknown;
       stoppedServices?: unknown;
+      keptFiles?: unknown;
     } | null;
     if (res.status >= 200 && res.status < 300) {
       // The node must confirm the restored generation. A node that does not
@@ -586,11 +593,13 @@ async function restoreRemote(args: {
       const stoppedServices = Array.isArray(body.stoppedServices)
         ? body.stoppedServices.filter((name): name is string => typeof name === 'string')
         : [];
+      const keptFiles = keptFilesOf(body.keptFiles);
       return {
         ok: true,
         ...(stoppedServices.length > 0 ? { stoppedServices } : {}),
         ...(policyEvidence ? { policyEvidence } : {}),
         ...(typeof body.notRestored === 'string' && body.notRestored ? { notRestored: body.notRestored } : {}),
+        ...(keptFiles.length > 0 ? { keptFiles } : {}),
       };
     }
     const code = typeof body?.code === 'string' && body.code.length > 0

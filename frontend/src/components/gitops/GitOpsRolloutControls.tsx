@@ -116,8 +116,8 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.length > 0 ? error.message : fallback;
 }
 
-/** It names containers to act on, so it stays longer than an ordinary message. */
-const INCOMPLETE_ROLLBACK_TOAST = { duration: 30_000 };
+/** It names containers to act on or where content was kept, so it stays longer than an ordinary message. */
+const LONG_TOAST = { duration: 30_000 };
 
 /** What the restored targets lack, each sentence once with the nodes it is about. Empty when they lack nothing. */
 function notRestoredSummary(results: RolloutRollbackTargetResult[], label: (nodeId: number) => string): string {
@@ -637,24 +637,28 @@ function RollbackRolloutDialog({
       const restored = result.results.filter(entry => entry.status === 'restored').length;
       const failed = result.results.filter(entry => entry.status === 'failed');
       const missing = notRestoredSummary(result.results, label);
+      const staysLong = Boolean(missing) || result.results.some(entry => entry.keptFiles?.length);
+      const options: [] | [typeof LONG_TOAST] = staysLong ? [LONG_TOAST] : [];
       // What the count alone would hide: services left stopped, targets left alone.
       const notes = [
         missing,
         ...result.results.filter(entry => entry.stoppedServices?.length).map(entry => (
           `Left stopped on ${label(entry.nodeId)}, as captured: ${entry.stoppedServices?.join(', ')}.`
         )),
+        ...result.results.filter(entry => entry.keptFiles?.length).map(entry => (
+          `Content that the rollback replaced on ${label(entry.nodeId)} is kept in the stack folder: ${entry.keptFiles?.join(', ')}.`
+        )),
         ...result.skipped.map(entry => `Skipped ${label(entry.nodeId)}: ${entry.reason}`),
       ].filter(Boolean).join(' ');
       if (result.ok) {
         const done = `Rolled back ${restored} target${restored === 1 ? '' : 's'}`;
-        if (missing) toast.warning(`${done}, but not completely. ${notes}`, INCOMPLETE_ROLLBACK_TOAST);
-        else toast.success(notes ? `${done}. ${notes}` : done);
+        if (missing) toast.warning(`${done}, but not completely. ${notes}`, ...options);
+        else toast.success(notes ? `${done}. ${notes}` : done, ...options);
       } else {
         const firstError = failed[0]?.error;
         const summary = `Rollback failed on ${failed.length} of ${result.results.length} targets${firstError ? `: ${firstError}` : ''}`;
         const text = notes ? `${summary.replace(/\.$/, '')}. ${notes}` : summary;
-        if (missing) toast.warning(text, INCOMPLETE_ROLLBACK_TOAST);
-        else toast.warning(text);
+        toast.warning(text, ...options);
       }
       onOpenChange(false);
       onChanged();

@@ -685,7 +685,7 @@ describe('a Blueprint apply that took a recovery point and stops before Compose 
     vi.spyOn(run.svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
       .mockImplementation(async (_c, args) => { if (isRealUp(args)) throw new Error('up failed'); });
     expect(String(await refusal(run.apply()))).toContain('up failed');
-    expect(run.compensate).toHaveBeenCalledWith(point, expect.any(Function));
+    expect(run.compensate).toHaveBeenCalledWith(point, expect.any(Function), undefined, expect.any(Function));
     expect(takenPoints()).toHaveLength(1);
     expect(rowOf(point)).toMatchObject({ status: 'active', phase: 'reconciling' });
     expect(await read('compose.yaml')).toBe(LIVE);

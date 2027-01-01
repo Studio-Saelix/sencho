@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { keptFilesNote } from '../helpers/keptFilesNote';
 import { sanitizeNotificationMessage } from '../utils/notificationMessage';
 
 let tmpDir: string;
@@ -80,6 +81,95 @@ describe('sanitizeNotificationMessage', () => {
     const out = sanitizeNotificationMessage(raw);
     expect(out.length).toBeLessThanOrEqual(1000);
     expect(out.endsWith('… [truncated]')).toBe(true);
+  });
+
+  describe('a long message that names the files a rollback kept', () => {
+    const undone = (n: number, name = 'state.db') => Array.from({ length: n }, (_, i) => `rollback-kept/20260114T093012Z-undone/data/${i}/${name}`);
+    const compose = ' Container app-web-1 Recreated \n'.repeat(40);
+
+    it.each([1, 5, 7])('keeps the whole note after a Compose output of over 1000 characters, with %i files', (n) => {
+      const note = keptFilesNote(undone(n), true);
+      const out = sanitizeNotificationMessage(`${compose}The rollback did not bring the previous version back. ${note}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out.startsWith(compose.slice(0, 100))).toBe(true);
+      expect(out.endsWith(`… [truncated] ${note}`)).toBe(true);
+    });
+
+    it('names fewer files when the note alone is too long, and keeps the count and the steps', () => {
+      const files = [...undone(7, `${'deep/'.repeat(20)}state.db`), 'rollback-kept/20260114T093012Z/app.conf'];
+      const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(files, true)}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out).toContain(`"${files[0]}"`);
+      expect(out).toMatch(/" and \d more\. Containers/);
+      expect(out).toContain('"rollback-kept/20260114T093012Z/app.conf".');
+      expect(out).toContain('do not delete them');
+      expect(out.endsWith('copy the kept file over it, and start the stack.')).toBe(true);
+    });
+
+    it('keeps the note that Sencho added, and the limit, when the output before it holds the same sentences', () => {
+      const quoted = `${keptFilesNote(['rollback-kept/20250101T000000Z/quoted'])} `;
+      const note = keptFilesNote([...undone(1), 'rollback-kept/20260114T093012Z/app.conf'], true);
+
+      for (const output of [quoted + compose, compose + quoted, quoted.repeat(20)]) {
+        const out = sanitizeNotificationMessage(`${output}${note}`);
+        expect(out.length).toBeLessThanOrEqual(1000);
+        expect(out.endsWith(`… [truncated] ${note}`)).toBe(true);
+      }
+      expect(sanitizeNotificationMessage(quoted.repeat(20)).length).toBeLessThanOrEqual(1000);
+    });
+
+    it.each([
+      ['a sentence about other files, directly before it', `${keptFilesNote([`rollback-kept/20250101T000000Z/${'q'.repeat(900)}`])} `],
+      ['a value with an open quote', 'service "web" refused DB_PASSWORD="abc. '],
+    ])('names the real file after %s', (_what, quoted) => {
+      const [file] = undone(1);
+      const note = keptFilesNote([file], true);
+      const out = sanitizeNotificationMessage(`${compose}${quoted}${note}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out.endsWith(`… [truncated] ${note}`)).toBe(true);
+      expect(sanitizeNotificationMessage(`Failed. ${quoted}${note}`)).toContain(`"${file}"`);
+    });
+
+    it('redacts a secret in the text around it and in a sentence that looks like it', () => {
+      const out = sanitizeNotificationMessage(`API_KEY=one ${keptFilesNote(['rollback-kept/API_KEY=two'])} API_KEY=three`);
+
+      expect(out).toBe(`API_KEY=<redacted> ${keptFilesNote(['rollback-kept/API_KEY=<redacted>'])} API_KEY=<redacted>`);
+    });
+
+    it('keeps the advice, the steps and the limit in the longest note', () => {
+      const long = 'x'.repeat(900);
+      const files = [`rollback-kept/20260114T093012Z/${long}`, ...undone(1, long), `rollback-kept/20260114T093012Z-undone-2/data/0/${long}`];
+      const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(files, true, true)}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      for (const part of ['1 file.', '2 files.', 'highest number', 'to a new kept name', 'do not delete them', 'and start the stack.']) {
+        expect(out).toContain(part);
+      }
+    });
+
+    it.each(['web', 'n'.repeat(63)])('names the stack, the latest version and the steps with three versions of one file, for the stack %s', (stack) => {
+      const file = (version: string) => `rollback-kept/20260114T093012Z-undone${version}/data/config/app/database/main.sqlite3`;
+      const opening = `Sencho could not undo all of a rollback of ${stack} that had not finished. `;
+      const message = `${opening}${keptFilesNote([file(''), file('-2'), file('-3')], true, true)}`;
+      const out = sanitizeNotificationMessage(message);
+
+      expect(message.length).toBeGreaterThan(1000);
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out.startsWith(opening)).toBe(true);
+      expect(out).toContain(`"${file('-3')}"`);
+      expect(out.endsWith('and start the stack.')).toBe(true);
+    });
+
+    it('counts a file whose name alone is too long', () => {
+      const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(undone(1, 'x'.repeat(900)), true)}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out).toContain('in the stack folder: 1 file. Containers');
+      expect(out.endsWith('and start the stack.')).toBe(true);
+    });
   });
 
   it('collapses COMPOSE_DIR path prefixes', () => {

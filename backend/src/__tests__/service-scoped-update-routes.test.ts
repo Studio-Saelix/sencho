@@ -132,6 +132,23 @@ describe('OrchestratorResult to HTTP mapping', () => {
     expect(res.body.code).toBe('policy_blocked');
   });
 
+  it.each([
+    ['tells open browsers', 'inspect', 1],
+    ['does not tell open browsers', 'compose', 0],
+  ])('%s to read the update status again when a service update fails in the %s stage', async (_name, mutationStage, times) => {
+    const { NotificationService } = await import('../services/NotificationService');
+    const broadcast = vi.spyOn(NotificationService.getInstance(), 'broadcastEvent');
+    mockExecute.mockResolvedValue({ kind: 'service_failed', code: 'service_update_replica_divergence', error: 'another image', mutationStage });
+
+    const res = await request(app).post('/api/stacks/web/services/app/update').set('Cookie', adminCookie);
+
+    const told = broadcast.mock.calls.filter(([event]) => 'scope' in event && event.scope === 'image-updates');
+    broadcast.mockRestore();
+    expect(res.status).toBe(500);
+    expect(told).toHaveLength(times);
+    if (times) expect(told[0][0]).toMatchObject({ type: 'state-invalidate', stackName: 'web', action: 'stack-updated' });
+  });
+
   it.each(['update', 'restore'] as const)('maps a project another stack holds to 409 for a service %s, outside the failure feed', async (action) => {
     const { NotificationService } = await import('../services/NotificationService');
     const alerts = vi.mocked(NotificationService.getInstance().dispatchAlert);

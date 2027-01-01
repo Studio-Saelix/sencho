@@ -566,13 +566,31 @@ describe('a held image that changes while the policy is being checked', () => {
   it('refuses before anything starts, puts the files back and keeps the rollback point', async () => {
     local.set(HOLD_WEB, PASSING);
     insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
     const { error, started, revert } = await rollbackWhile(() => { local.set(HOLD_WEB, BLOCKED); });
     expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
     expect(error?.message).toMatch(/service "web".*Deploy the version you want again\./);
     expect(started).not.toHaveBeenCalled();
     expect(restoreFromContext).toHaveBeenCalled();
-    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT);
+    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT, expect.objectContaining({ mayHaveRun: false }));
     expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'active', is_current: 1 });
+  });
+
+  it('names the kept files when the up fails after that check', async () => {
+    const FILE = 'rollback-kept/1/app.conf';
+    local.set(HOLD_WEB, PASSING);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    restoreFromContext.mockImplementationOnce(async (_meta: unknown, options: { onKept: (file: string) => void }) => { options.onKept(FILE); return null; });
+    const { FileSystemService } = await import('../services/FileSystemService');
+    vi.spyOn(FileSystemService.prototype, 'stillKeptFiles').mockImplementation(async (_stack, files) => [...files]);
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
+    const answer = vi.fn();
+    const outcome = await m.recovery.compensateWithCandidateOutcome(GEN, async (_path, _invocation, _overlay, confirm) => {
+      answer(await confirm(STACK));
+      throw new Error('up failed');
+    });
+    expect(answer).toHaveBeenCalledWith({ keptFiles: [FILE] });
+    expect(outcome).toMatchObject({ rolledBack: false, runtimeNote: expect.stringContaining(`"${FILE}"`) });
   });
 
   it('refuses when the same ID now starts another variant', async () => {
