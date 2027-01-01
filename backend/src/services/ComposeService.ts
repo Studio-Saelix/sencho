@@ -5120,7 +5120,8 @@ export class ComposeService {
    * `docker compose up` runs. Path traversal is guarded against the node's
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
-   * block the deploy rather than silently allow it.
+   * block the deploy rather than silently allow it. With `service`, only the
+   * images of that service and of the ones it depends on.
    *
    * Compose prints only images the project names, so a `sha256:` line is an
    * image given by its ID. It is listed like any other: it runs too.
@@ -5133,6 +5134,7 @@ export class ComposeService {
     stackName: string,
     invocation?: RollbackInvocationRecord | null,
     overlayDir?: string,
+    service?: string,
   ): Promise<string[]> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
@@ -5164,7 +5166,7 @@ export class ComposeService {
       cwd: stackDir,
       invocation: fileAndEnvPrefix,
     });
-    const stdout = await this.captureCompose([...fileAndEnvPrefix, 'config', '--images'], stackDir);
+    const stdout = await this.captureCompose([...fileAndEnvPrefix, 'config', '--images', ...(service ? [service] : [])], stackDir);
     const seen = new Set<string>();
     const images: string[] = [];
     for (const raw of stdout.split(/\r?\n/)) {
