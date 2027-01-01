@@ -9,23 +9,23 @@ import { chownStaged } from '../services/FileSystemService';
 import type { FileAccess } from './restoredFileAccess';
 import { sanitizeForLog } from '../utils/safeLog';
 
-/** Permissions and owner of a folder in the stack. The stack folder itself is `.`. */
+/** Permissions and owner of a folder in the stack. */
 export interface FolderAccess extends FileAccess {
   /** Stack-relative POSIX path. */
   relativePath: string;
 }
 
-/** The folders above `rel`, from the stack folder down. */
+/** The folders between the stack folder and `rel`, the highest first. */
 function foldersAbove(rel: string): string[] {
   const folders: string[] = [];
   for (let dir = path.posix.dirname(rel); dir !== '.'; dir = path.posix.dirname(dir)) folders.unshift(dir);
-  return ['.', ...folders];
+  return folders;
 }
 
 function inside(root: string, rel: string): string {
   const base = path.resolve(root);
   const target = path.resolve(base, rel);
-  if (target !== base && !target.startsWith(base + path.sep)) {
+  if (!target.startsWith(base + path.sep)) {
     throw Object.assign(new Error('Path escapes stack root'), { code: 'INVALID_PATH' });
   }
   return target;
@@ -40,21 +40,20 @@ export async function lookAtFolders(root: string, files: Iterable<string>): Prom
   const found: FolderAccess[] = [];
   const missing: string[] = [];
   if (process.platform === 'win32') return { found, missing };
+  const base = path.resolve(root);
   for (const relativePath of new Set([...files].flatMap(foldersAbove))) {
+    // Canonical js/path-injection barrier inline with the lstat sink.
+    const target = path.resolve(base, relativePath);
+    if (!target.startsWith(base + path.sep)) continue;
     try {
-      const { mode, uid, gid, isFolder } = await statFolder(inside(root, relativePath));
-      if (isFolder) found.push({ relativePath, mode, uid, gid });
+      const stat = await fsPromises.lstat(target);
+      if (stat.isDirectory()) found.push({ relativePath, mode: stat.mode & 0o7777, uid: stat.uid, gid: stat.gid });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') missing.push(relativePath);
       else if ((e as NodeJS.ErrnoException).code !== 'ENOTDIR') throw e;
     }
   }
   return { found, missing };
-}
-
-async function statFolder(target: string): Promise<FileAccess & { isFolder: boolean }> {
-  const stat = await fsPromises.lstat(target);
-  return { mode: stat.mode & 0o7777, uid: stat.uid, gid: stat.gid, isFolder: stat.isDirectory() };
 }
 
 /** Makes the missing folders above the files that a restore, or the undo of one, puts back. */
@@ -128,7 +127,6 @@ async function applyAccess(target: string, recorded: FolderAccess, made: Stats):
 /** Remove the folders that were missing before a restore, as far as nothing is in them. */
 export async function dropMadeFolders(root: string, missing: readonly string[]): Promise<void> {
   for (const rel of [...missing].sort((a, b) => b.length - a.length)) {
-    if (rel === '.') continue;
     // Not empty, or gone already.
     await fsPromises.rmdir(inside(root, rel)).catch(() => undefined);
   }

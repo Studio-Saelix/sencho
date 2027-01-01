@@ -428,10 +428,15 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
     const stack = await deployedTwice('w');
     const before = inode(inStack(stack, 'state.db'));
     const { FileSystemService } = await import('../../services/FileSystemService');
+    // The undo writes only what the rollback changed, so the Compose file has to differ, and its restore has to land first.
+    fs.appendFileSync(inStack(stack, 'compose.yaml'), '# edited\n');
     const write = FileSystemService.prototype.writeStackFile;
+    let isFull = false;
     const full = vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockImplementation(async function (this: InstanceType<typeof FileSystemService>, ...args) {
-      if (args[1] === 'compose.yaml') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-      return write.apply(this, args);
+      if (args[1] !== 'compose.yaml') return write.apply(this, args);
+      if (!isFull) await write.apply(this, args);
+      isFull = true;
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
     });
     const failed = await call('post', `/${stack}/rollback`);
     full.mockRestore();
@@ -443,6 +448,7 @@ describe.skipIf(!hasDocker)('rollback of a stack that mounts a file from its own
 
     expect(inode(inStack(stack, 'state.db'))).toBe(before);
     expect(keptCopies(stack)).toEqual([]);
+    expect(fs.readFileSync(inStack(stack, 'compose.yaml'), 'utf8')).toContain('# edited');
     const alerts = (await request(app).get('/api/notifications').set('Cookie', cookie)).body as Array<{ stack_name: string; category: string }>;
     expect(alerts.filter((alert) => alert.stack_name === stack && alert.category === 'deploy_failure')).toHaveLength(1);
     expectNothingLost(stack);

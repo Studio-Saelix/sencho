@@ -658,7 +658,7 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
     await put('real/s.txt', 'x', 0o644);
     await fsp.symlink('real', inStack('linked'));
     const { found, missing } = await lookAtFolders(inStack(), ['linked/s.txt', 'gone/s.txt']);
-    expect([found.map((folder) => folder.relativePath), missing]).toEqual([['.'], ['gone']]);
+    expect([found.map((folder) => folder.relativePath), missing]).toEqual([[], ['gone']]);
   });
 });
 
