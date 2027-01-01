@@ -127,12 +127,13 @@ export class RestoredFolders {
 
 /**
  * The permission bits that `was` left of a file in `group`: all of them when the
- * folder is the same now. Undefined stands for a link to a folder (`lookAtFolders`).
+ * folder is the same now. Undefined stands for a link to a folder
+ * (`lookAtFolders`), and nothing says what the folder behind it let through.
  */
 function letThrough(was: FolderAccess | undefined, now: FolderAccess | undefined, group: number | undefined): number {
-  if (was?.mode === now?.mode && was?.uid === now?.uid && was?.gid === now?.gid) return 0o7777;
   if (!was) return 0o700;
-  if (was.mode & 0o001) return 0o7777;
+  const isSame = was.mode === now?.mode && was.uid === now.uid && was.gid === now.gid;
+  if (isSame || was.mode & 0o001) return 0o7777;
   return was.mode & 0o010 && was.gid === group ? 0o770 : 0o700;
 }
 

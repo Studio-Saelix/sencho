@@ -695,20 +695,21 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
       expect(await secretNow()).toEqual(['captured\n', '600']);
     });
 
-    it.each([
-      { now: 'a folder', restored: '600' },
-      { now: 'the same link', restored: '644' },
-    ])('gives it $restored when the folder was a link and is $now now', async ({ now, restored }) => {
+    it.each(['a folder', 'the same link', 'the same link to a folder that was made again'])('closes it when the folder was a link and is %s now', async (now) => {
       await put('real/sub/s.txt', '', 0o644);
       await fsp.symlink('real', inStack('d1'));
-      const { restore } = await capture({ d1: 0o755 });
+      const { restore } = await capture({ d1: 0o700 });
       await fsp.rm(inStack(SECRET));
       if (now === 'a folder') {
         await fsp.rm(inStack('d1'));
         await makeOpenFolders();
       }
+      if (now.endsWith('made again')) {
+        await fsp.rm(inStack('real'), { recursive: true });
+        await fsp.mkdir(inStack('real', 'sub'), { recursive: true });
+      }
       await restore();
-      expect(await secretNow()).toEqual(['captured\n', restored]);
+      expect(await secretNow()).toEqual(['captured\n', '600']);
     });
   });
 
