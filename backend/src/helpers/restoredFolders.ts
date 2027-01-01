@@ -3,7 +3,7 @@
  * other users from a file, so one that was deleted must not come back more open
  * than it was.
  */
-import { constants as fsConstants, promises as fsPromises } from 'fs';
+import { constants as fsConstants, promises as fsPromises, type Stats } from 'fs';
 import path from 'path';
 import { chownStaged } from '../services/FileSystemService';
 import type { FileAccess } from './restoredFileAccess';
@@ -61,7 +61,7 @@ async function statFolder(target: string): Promise<FileAccess & { isFolder: bool
 export class RestoredFolders {
   private readonly recorded: Map<string, FolderAccess>;
   private readonly aboveSecrets: Set<string>;
-  private readonly made: string[] = [];
+  private made: Array<{ folder: string; stat: Stats }> = [];
 
   /** `recorded` is undefined for a recovery point that holds no folders. `secrets` are the files that can hold secrets. */
   constructor(private readonly root: string, recorded: readonly FolderAccess[] | undefined, secrets: Iterable<string>) {
@@ -81,7 +81,7 @@ export class RestoredFolders {
       const isPrivate = this.recorded.has(folder) || this.aboveSecrets.has(folder);
       try {
         await fsPromises.mkdir(target, isPrivate ? { mode: 0o700 } : {});
-        this.made.push(folder);
+        this.made.unshift({ folder, stat: await fsPromises.lstat(target) });
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       }
@@ -94,18 +94,21 @@ export class RestoredFolders {
    * a file that can hold secrets: nothing says who was kept out.
    */
   async finish(): Promise<void> {
-    for (const folder of this.made.splice(0).reverse()) {
+    for (const { folder, stat } of this.made) {
       const recorded = this.recorded.get(folder);
-      if (recorded) await applyAccess(inside(this.root, folder), recorded);
+      if (recorded) await applyAccess(inside(this.root, folder), recorded, stat);
     }
+    this.made = [];
   }
 }
 
-async function applyAccess(target: string, recorded: FolderAccess): Promise<void> {
+async function applyAccess(target: string, recorded: FolderAccess, made: Stats): Promise<void> {
   try {
-    // Through the open folder: a link that a container puts in its place is not followed.
+    // Only the folder that was made, and through its descriptor: a container can put a link in the place of it or of one above it.
     const handle = await fsPromises.open(target, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
     try {
+      const opened = await handle.stat();
+      if (opened.ino !== made.ino || opened.dev !== made.dev) throw new Error('another folder is in its place');
       await chownStaged(handle, recorded);
       const held = await handle.stat();
       let { mode } = recorded;

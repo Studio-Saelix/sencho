@@ -359,6 +359,19 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
         expect(await accessNow()).toEqual({ mode: '644', uid: SERVICE, gid: SERVICE });
       });
 
+      it('does not put a special bit on a file that the undo cannot give back', async () => {
+        const { generationId, restore } = await prepare({ kind: 'env_file', captured: 0o644, live: 0o4644 });
+        const allowed = { all: true };
+        const giveTo = await simulateOwners((uid, gid) => allowed.all || (uid === user && gid === group));
+        await giveTo(SERVICE, group);
+        await restore();
+        allowed.all = false;
+        await put(FILE, 'changed\n', 0o644);
+        await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('newer\n');
+        expect(octal((await fsp.stat(inStack(FILE))).mode & 0o7777)).toBe('644');
+      });
+
       it('goes on for a file that is not sensitive', async () => {
         const { restore } = await prepare({ kind: 'other', sensitivity: 'low', captured: 0o644, live: 0o644 });
         const giveTo = await simulateOwners(isOwn);
@@ -518,6 +531,22 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
     await undo();
     expect([await folderMode('d1'), await folderMode('d1/sub')]).toEqual(['710', '755']);
     expect(await fsp.readFile(inStack(SECRET), 'utf8')).toBe('newer\n');
+  });
+
+  it('changes nothing about another folder that is in its place', async () => {
+    const { restore } = await capture({ d1: 0o755 });
+    await dropFolder();
+    await fsp.mkdir(inStack('other', 'sub'), { recursive: true });
+    await fsp.chmod(inStack('other', 'sub'), 0o700);
+    const { rename } = fsp;
+    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (!String(to).endsWith(SECRET)) return;
+      await rename(inStack('d1'), inStack('moved'));
+      await fsp.symlink('other', inStack('d1'));
+    });
+    await restore();
+    expect(await folderMode('other/sub')).toBe('700');
   });
 
   it('leaves a folder that is there as it is', async () => {

@@ -228,6 +228,15 @@ function modeApplicationError(err: unknown): Error {
   return Object.assign(error, { modeApplication: true as const });
 }
 
+/**
+ * What of `mode` a file gets that may not have got `owner`. The group bits are
+ * for that group, and the special bits would run the file as someone else.
+ */
+function modeFor(mode: number, owner: { uid: number; gid: number }, held: { uid: number; gid: number }): number {
+  if (held.gid !== owner.gid) return mode & 0o707;
+  return held.uid === owner.uid ? mode : mode & 0o777;
+}
+
 /** For a caller that needs the permissions, owner and group as a whole: fail when the file did not get them. */
 function assertAccess(
   held: { mode: number; uid: number; gid: number },
@@ -3944,7 +3953,7 @@ export class FileSystemService {
           // the file over still holds it in the right group when the directory
           // or its own membership put it there.
           const handedOver = owner !== undefined && held.gid === owner.gid;
-          const finalMode = handedOver ? handoverMode : handoverMode & 0o707;
+          const finalMode = owner ? modeFor(handoverMode, owner, held) : handoverMode;
           if (!handedOver && !opts.exact) {
             console.warn(
               `[FileSystemService] Could not keep ${sanitizeForLog(path.basename(safePath))} in its owner's group; its group permissions are dropped`,
@@ -4052,7 +4061,7 @@ export class FileSystemService {
         if (shared !== was.mode) await fh.chmod(shared);
         await chownStaged(fh, owner);
         const held = await fh.stat();
-        const finalMode = !owner || held.gid === owner.gid ? mode : mode & 0o707;
+        const finalMode = owner ? modeFor(mode, owner, held) : mode;
         // A change of owner also clears the special bits.
         if (finalMode !== (held.mode & 0o7777)) await fh.chmod(finalMode);
         if (exact) assertAccess(await fh.stat(), mode, owner);
