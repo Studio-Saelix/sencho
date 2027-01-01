@@ -146,6 +146,7 @@ const mockUnlink = vi.fn().mockResolvedValue(undefined);
 const mockWriteFile = vi.fn().mockResolvedValue(undefined);
 const mockRealpath = vi.fn(async (p: string) => p);
 const mockAccess = vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+const mockReadFile = vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 const mockReaddir = vi.fn().mockResolvedValue([]);
 const mockStat = vi.fn();
 const mockRm = vi.fn().mockResolvedValue(undefined);
@@ -158,6 +159,7 @@ vi.mock('fs/promises', () => ({
     readdir: (p: string) => mockReaddir(p),
     stat: (p: string) => mockStat(p),
     rm: (p: string, opts?: unknown) => mockRm(p, opts),
+    readFile: (p: string) => mockReadFile(p),
   },
   unlink: (p: string) => mockUnlink(p),
   writeFile: (p: string, data: string, enc?: string) => mockWriteFile(p, data, enc),
@@ -166,6 +168,7 @@ vi.mock('fs/promises', () => ({
   readdir: (p: string) => mockReaddir(p),
   stat: (p: string) => mockStat(p),
   rm: (p: string, opts?: unknown) => mockRm(p, opts),
+  readFile: (p: string) => mockReadFile(p),
 }));
 
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from '../services/DatabaseService';

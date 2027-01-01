@@ -1,0 +1,172 @@
+/**
+ * A rollback brings back as many replicas of a service as ran at the capture,
+ * whatever number its files set. Compose refuses a service whose `scale` and
+ * `deploy.replicas` differ, so the layer that the rollback adds has to agree
+ * with both.
+ *
+ * Every case captures a real rollback point, rolls back to it, and renders the
+ * project that the rollback would start with the real Compose CLI. Only the CLI
+ * is needed: `compose config` never asks the daemon, and what the daemon would
+ * say about containers and images is given.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import type { CompensationComposeUp, StackUpdateRecoveryService } from '../../services/StackUpdateRecoveryService';
+import { cleanupTestDb, setupTestDb } from '../helpers/setupTestDb';
+
+function composeAvailable(): boolean {
+  try {
+    execFileSync('docker', ['compose', 'version'], { stdio: 'ignore', timeout: 8_000, windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const IMAGE = `sha256:${'e'.repeat(64)}`;
+
+/** How the files set the number of replicas of `web`. */
+const SET_BY: Record<string, (count: number) => string[]> = {
+  'deploy.replicas': (count) => ['deploy:', `  replicas: ${count}`, '  resources: { limits: { memory: 50M } }'],
+  scale: (count) => [`scale: ${count}`],
+  both: (count) => [`scale: ${count}`, 'deploy:', `  replicas: ${count}`],
+  neither: () => [],
+};
+
+/** What the files set, the states of the containers of `web` at the capture, and how many of them ran. */
+const CAPTURED: Array<[string, number, string[], number]> = [
+  ['stopped', 3, ['exited', 'exited', 'exited'], 0],
+  ['partly running', 3, ['running', 'exited', 'running'], 2],
+  ['fully running', 3, ['running', 'running', 'running'], 3],
+  ['set to zero', 0, [], 0],
+  ['set to zero, and started by hand', 0, ['running'], 1],
+];
+
+describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
+  let tmpDir: string;
+  let stackDir: string;
+  let nodeId: number;
+  let count = 0;
+  let stack: string;
+  let recovery: StackUpdateRecoveryService;
+  let containers: Array<{ Id: string; State: string; Names: string[]; Labels: Record<string, string> }>;
+
+  beforeAll(async () => {
+    tmpDir = await setupTestDb();
+    const { NodeRegistry } = await import('../../services/NodeRegistry');
+    nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+    recovery = (await import('../../services/StackUpdateRecoveryService')).StackUpdateRecoveryService.getInstance();
+  });
+  afterAll(() => cleanupTestDb(tmpDir));
+
+  beforeEach(async () => {
+    const { NodeRegistry } = await import('../../services/NodeRegistry');
+    stack = `replicas${count += 1}`;
+    stackDir = path.join(NodeRegistry.getInstance().getComposeDir(nodeId), stack);
+    fs.mkdirSync(stackDir, { recursive: true });
+    const DockerController = (await import('../../services/DockerController')).default;
+    vi.spyOn(DockerController.prototype, 'listProjectMembers').mockResolvedValue([]);
+    vi.spyOn(DockerController.prototype, 'removeOwnHooks').mockResolvedValue(undefined as never);
+    vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
+      listContainers: async () => containers,
+      listVolumes: async () => ({ Volumes: [], Warnings: null }),
+      getContainer: (id: string) => ({
+        inspect: async () => ({
+          Id: id, Image: IMAGE, Config: { Image: 'web:1' }, Mounts: [],
+          State: { Status: containers.find((container) => container.Id === id)?.State },
+        }),
+      }),
+      getImage: () => ({
+        inspect: async () => ({ Id: IMAGE, Os: 'linux', Architecture: 'amd64', RepoDigests: [] }),
+        tag: async () => undefined,
+      }),
+    } as never);
+    // It counts the containers that the up started, and none is started here.
+    vi.spyOn(recovery, 'probeRecoveredStack').mockResolvedValue(true);
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const container = (service: string, number: number, State: string) => ({
+    Id: `${service}-${number}`, State, Names: [`/${stack}-${service}-${number}`],
+    Labels: {
+      'com.docker.compose.project': stack,
+      'com.docker.compose.service': service,
+      'com.docker.compose.container-number': String(number),
+    },
+  });
+
+  /** A point of the stack as it is now. `side` runs, so that there is something to go back to. */
+  async function capture(web: string[], states: string[]) {
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), [
+      'services:', '  web:', '    image: web:1', ...web.map((line) => `    ${line}`), '  side:', '    image: web:1', '',
+    ].join('\n'));
+    containers = [container('side', 1, 'running'), ...states.map((state, index) => container('web', index + 1, state))];
+    return recovery.captureCandidate({ nodeId, stackName: stack, createdBy: 'tester' });
+  }
+
+  /** What the up of a rollback starts, as Compose reads it. */
+  let started: Record<string, { image: string; scale?: number; deploy?: { replicas?: number; resources?: unknown } }>;
+  const replicasOf = (service: string) => started[service].scale ?? started[service].deploy?.replicas ?? 1;
+  const render = (args: string[]) => {
+    started = JSON.parse(execFileSync('docker', args, { cwd: stackDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 })).services;
+  };
+  const up: CompensationComposeUp = async (override, invocation) => {
+    const { ComposeService } = await import('../../services/ComposeService');
+    render(await ComposeService.getInstance(nodeId)
+      .buildComposeArgsWithRecoveryOverride(stack, ['config', '--format', 'json'], override, invocation));
+  };
+
+  /** The file of a point as 0.99.0 wrote it. */
+  function asEarlierRelease(override: string) {
+    const text = fs.readFileSync(override, 'utf8').replace(/ {4}deploy:\n {6}replicas: \d+\n/g, '');
+    expect(text).toMatch(/^ {4}scale: \d+$/m);
+    expect(text).not.toContain('replicas');
+    fs.writeFileSync(override, text);
+  }
+
+  describe.each(Object.keys(SET_BY))('with the number set by %s', (setBy) => {
+    it.each(CAPTURED.filter(([, files]) => setBy !== 'neither' || files > 0))('%s', async (_name, files, states, ran) => {
+      const point = await capture(SET_BY[setBy](files), states);
+      for (const madeBy of ['this release', '0.99.0']) {
+        if (madeBy === '0.99.0') asEarlierRelease(point.override_path!);
+        expect(await recovery.compensateWithCandidateOutcome(point.id, up), madeBy).toMatchObject({ rolledBack: true });
+        expect(replicasOf('web'), madeBy).toBe(ran);
+        expect(replicasOf('side'), madeBy).toBe(1);
+        expect(started.side.image, madeBy).toMatch(/^sencho-rb\//);
+        if (states.length > 0) expect(started.web.image, madeBy).toMatch(/^sencho-rb\//);
+        if (setBy === 'deploy.replicas') expect(started.web.deploy?.resources, madeBy).toMatchObject({ limits: { memory: '52428800' } });
+      }
+    });
+  });
+
+  it.each(['rollback button', 'rollout rollback', 'rollback of a failed run'])('the same for a %s', async (cause) => {
+    const point = await capture(SET_BY['deploy.replicas'](3), ['running', 'exited', 'running']);
+    asEarlierRelease(point.override_path!);
+    if (cause === 'rollback of a failed run') expect(await recovery.compensateWithCandidate(point.id, up)).toBe(true);
+    else {
+      expect(await recovery.compensateWithCandidateOutcome(point.id, up, undefined, cause === 'rollout rollback' ? 'rollout' : 'manual'))
+        .toMatchObject({ rolledBack: true });
+    }
+    expect(replicasOf('web')).toBe(2);
+    expect(fs.readdirSync(stackDir).filter((name) => name.endsWith('.new'))).toEqual([]);
+  });
+
+  it('a restore of one service starts the number its files set, with no count of its own', async () => {
+    const { ComposeService } = await import('../../services/ComposeService');
+    await capture(SET_BY['deploy.replicas'](3), ['running', 'exited', 'running']);
+    const compose = ComposeService.getInstance(nodeId);
+    const inner = compose as unknown as {
+      execute: (command: string, args: string[]) => Promise<void>;
+      assertUpProjectClaimSafe: () => Promise<string>;
+    };
+    vi.spyOn(inner, 'assertUpProjectClaimSafe').mockResolvedValue(stack);
+    const run = vi.spyOn(inner, 'execute').mockResolvedValue(undefined);
+    await compose.recreateServiceFromLocal(stack, 'web');
+    const args = run.mock.calls.map(([, given]) => given).find((given) => given.includes('up'))!;
+    expect(args).not.toContain('--scale');
+    render([...args.slice(0, args.indexOf('up')), 'config', '--format', 'json']);
+    expect(replicasOf('web')).toBe(3);
+  });
+});
