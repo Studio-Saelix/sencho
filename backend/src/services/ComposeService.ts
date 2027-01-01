@@ -7,6 +7,7 @@ import { parse as parseYaml } from 'yaml';
 import WebSocket from 'ws';
 import DockerController, { type TakeDownConfirmation } from './DockerController';
 import { withoutSetAside } from '../helpers/setAsideContainer';
+import { isPreStartHookContainer, PRE_START_HOOK_FILTER } from '../helpers/preStartHook';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
 import { MeshService } from './MeshService';
@@ -490,8 +491,6 @@ const DOCKER_ANONYMOUS_VOLUME_NAME = /^[0-9a-f]{64}$/;
 const COMPOSE_SERVICE_LABEL = 'com.docker.compose.service';
 const COMPOSE_CONFIG_HASH_LABEL = 'com.docker.compose.config-hash';
 const COMPOSE_ONEOFF_LABEL = 'com.docker.compose.oneoff';
-const COMPOSE_HOOK_LABEL = 'com.docker.compose.hook';
-const COMPOSE_PRE_START_HOOK = 'pre_start';
 
 /**
  * True when a secret volume could be one Docker created anonymously, the only
@@ -512,11 +511,6 @@ function couldBeAnonymousVolume(
   const labels = labelsByName.get(name);
   if (labels && Object.prototype.hasOwnProperty.call(labels, DOCKER_ANONYMOUS_VOLUME_LABEL)) return true;
   return DOCKER_ANONYMOUS_VOLUME_NAME.test(name);
-}
-
-/** True for a retained `pre_start` hook runner, which Compose removes apart from the service containers. */
-function isPreStartHookContainer(labels: Record<string, string> | undefined): boolean {
-  return labels?.[COMPOSE_HOOK_LABEL] === COMPOSE_PRE_START_HOOK;
 }
 
 /**
@@ -775,7 +769,7 @@ export class ComposeService {
         try {
           hooks = await DockerController.getInstance(this.nodeId).getDocker().listContainers({
             all: true,
-            filters: { label: [`${COMPOSE_HOOK_LABEL}=${COMPOSE_PRE_START_HOOK}`] },
+            filters: { label: [PRE_START_HOOK_FILTER] },
           });
         } catch (listError) {
           return this.hookCleanupUnreadable(stackName, listError);
@@ -2419,7 +2413,7 @@ export class ComposeService {
 
   /**
    * Interactive compose down (Take down UI / POST /down). Plain `down` by default.
-   * `confirmContainers` names, by full id, the stopped containers the operator
+   * `confirmContainers` names, by full id, the containers the operator
    * confirmed as this stack's own although nothing ties them to it.
    */
   async runDown(
@@ -3226,6 +3220,8 @@ export class ComposeService {
           // pulled or built, so the claim is checked again before the first
           // step that changes anything.
           await this.assertDeployProjectClaimSafe(stackName, ctx);
+          await DockerController.getInstance(this.nodeId)
+            .removeOwnHooks(stackName, { project, madeFor: legacyOrphans.map(({ Id }) => Id) });
           // Nothing has been refused past this point: the previous rollback point
           // is superseded here and not earlier, once the deploy is committed to
           // running.
@@ -3281,7 +3277,7 @@ export class ComposeService {
       });
 
       for (const containerInfo of containers) {
-        if (containerInfo.State === 'exited') {
+        if (containerInfo.State === 'exited' && !isPreStartHookContainer(containerInfo.Labels)) {
           const container = dockerController.getDocker().getContainer(containerInfo.Id);
           const inspectData = await container.inspect();
           const exitCode = inspectData.State.ExitCode;
@@ -3619,10 +3615,10 @@ export class ComposeService {
    * compensation. When `invocation` is set, Compose args come from the
    * generation capture instead of the live database-derived invocation.
    * `beforeUp` runs once every guard has passed and the up's files are
-   * admitted, just before Compose is spawned; a refused up never runs it, and a
-   * Compose failure after it does not undo it. It is told the Compose project
-   * the up acts on (a secret when it comes from an overlay) and can refuse the
-   * up by throwing. A project another folder claims refuses the up with
+   * admitted, before the stack's hooks are removed and Compose is spawned; a
+   * refused up never runs it, and a Compose failure after it does not undo it. It
+   * is told the Compose project the up acts on (a secret when it comes from an
+   * overlay) and can refuse the up by throwing. A project another folder claims refuses the up with
    * `ComposeProjectClaimError`. When it answers with files that the restore
    * kept, every container is made again: one that Compose sees no reason to
    * replace would go on using the replaced file.
@@ -3707,6 +3703,8 @@ export class ComposeService {
           DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
           const keptNote = keptFilesNote((await beforeUp?.(project))?.keptFiles);
           if (keptNote) sendOutput(`\n=== ${keptNote} ===\n`);
+          // That step can still refuse, and a refused restore leaves a hook as it is.
+          await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project });
           const upArgs = keptNote ? [...args, '--force-recreate'] : args;
           await this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
         } finally {
@@ -4553,6 +4551,7 @@ export class ComposeService {
       // and pulled, so the claim is checked again before the handoff. A refusal
       // abandons the candidate and keeps the previous rollback point.
       await this.assertUpProjectClaimSafe(stackName);
+      await dockerController.removeOwnHooks(stackName, { project, madeFor: classified.status === 'orphans' ? classified.ids : [] });
 
       if (!recoverySvc.handoff(candidate.id, this.nodeId, stackName)) {
         await recoverySvc.abandon(candidate.id);
@@ -4612,7 +4611,7 @@ export class ComposeService {
       });
 
       for (const containerInfo of containers) {
-        if (containerInfo.State === 'exited') {
+        if (containerInfo.State === 'exited' && !isPreStartHookContainer(containerInfo.Labels)) {
           const container = dockerController.getDocker().getContainer(containerInfo.Id);
           const inspectData = await container.inspect();
           const exitCode = inspectData.State.ExitCode;
@@ -4858,15 +4857,22 @@ export class ComposeService {
       // against a fresh render immediately before the container is recreated.
       if (beforeUp) await beforeUp();
       // A project can also have started under this name in the meantime.
-      await this.assertUpProjectClaimSafe(stackName);
+      const project = await this.assertUpProjectClaimSafe(stackName);
       // The pull or build this update needs already ran above, and the gate
       // checked the image it produced. This `up` therefore fetches nothing, also
       // for `pull_policy: always`, and builds nothing: an image removed since
       // that check is an error.
       const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]);
-      await this.runPartialCompose(stackName, () => (
-        this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs())
-      ), true);
+      // A data restore can still refuse the up here, and then no hook is removed.
+      const lease = await admitComposeProcess({ cwd: stackDir, args: upArgs, env });
+      try {
+        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
+        await this.runPartialCompose(stackName, () => (
+          this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease)
+        ), true);
+      } finally {
+        lease.release();
+      }
     }, sendOutput);
   }
 
@@ -4882,8 +4888,8 @@ export class ComposeService {
     serviceName: string,
     ws?: WebSocket,
     // Runs once the up's argv is built and its files are admitted against a
-    // data restore's directory fences, immediately before Compose is started.
-    // The restore retags the recovery image here, so a refusal that comes first
+    // data restore's directory fences, before the service's hooks are removed
+    // and Compose is started. The restore retags the recovery image here, so a refusal that comes first
     // leaves the declared tag where it was.
     beforeUp?: () => Promise<void>,
   ): Promise<void> {
@@ -4897,7 +4903,7 @@ export class ComposeService {
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
     // The up replaces the containers of this service under the project name,
     // whichever folder started them.
-    await this.assertUpProjectClaimSafe(stackName, render);
+    const project = await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -4909,6 +4915,7 @@ export class ComposeService {
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
         if (beforeUp) await beforeUp();
+        await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project, service: serviceName });
         await this.runPartialCompose(stackName, () => (
           this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease)
         ), true);

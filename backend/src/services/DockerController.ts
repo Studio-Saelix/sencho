@@ -54,6 +54,7 @@ import { enabledProxyApiFlags } from '../helpers/socketProxyIdentity';
 import { isValidDockerNetworkName } from './network/dockerNetworkName';
 import { RECOVERY_HELPER_IMAGE_LABEL } from '../helpers/recoveryHelperImage';
 import { isSetAside } from '../helpers/setAsideContainer';
+import { isPreStartHookContainer } from '../helpers/preStartHook';
 
 export type {
   PruneItemOutcome,
@@ -184,6 +185,8 @@ export interface TakeDownConfirmation {
   /** The folder that started it, or the operation id of a decrypt folder. Empty when none is recorded. */
   folder: string;
   oneOff: boolean;
+  /** Set for a hook that still runs: the take down ends it. */
+  running?: true;
 }
 
 /** Why a container is not this stack's to act on. */
@@ -252,6 +255,8 @@ export interface ProjectMember {
   number: string;
   /** Proven to have been started by the asked stack. */
   own: boolean;
+  /** The container of a `pre_start` hook: no part of the version that runs, and never to be started again. */
+  hook?: true;
 }
 
 /** The fields of the typed `docker df` sections that the Resources figures read. */interface DfVolumeEntry {
@@ -1701,7 +1706,7 @@ class DockerController {
     for (const container of containers) {
       const claimed = container.Labels?.['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
-      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
+      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack, containers);
       if (foreign) return { safe: false, reason: 'container-outside-stack', container: foreign.refusal };
     }
     const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
@@ -1841,18 +1846,21 @@ class DockerController {
    * The container with the reason it is not this stack's to act on, or null
    * when it is this stack's. Its state does not matter: a stopped container is
    * as much its owner's as a running one, and an `up` or a `down` replaces or
-   * removes both.
+   * removes both. `containers` is the listing it comes from.
    */
   private async foreignContainer(
     container: ClaimContainer,
     stackName: string,
     project: string,
     absDirToStack: Map<string, string>,
+    containers: readonly ClaimContainer[],
     clearOwn = DockerController.TAKE_DOWN_ONCE,
   ): Promise<ForeignContainer | null> {
     const labels = container.Labels ?? {};
     const folder = await this.foreignWorkingDir(labels, stackName, absDirToStack);
     if (folder === null) return null;
+    const hook = await this.hookOwner(container, stackName, absDirToStack, containers);
+    if (hook?.owner === 'stack') return null;
     const stopped = DockerController.isStoppedContainer(container);
     const state = stopped ? 'stopped' : 'running';
     const subject = `the Compose project has a ${state} container (${DockerController.containerDisplayName(container)})`;
@@ -1869,7 +1877,97 @@ class DockerController {
       reason: `${subject} ${DockerController.unplacedFolderReason(folder)}`,
       remedy: DockerController.removedFolderRemedy(clearOwn),
     };
-    return { container, refusal, onDisk: folder.onDisk, stopped, confirmable: stopped && !folder.onDisk };
+    // Stop leaves alone a hook that nothing ties to the stack, so one that runs can be confirmed too.
+    return { container, refusal, onDisk: folder.onDisk, stopped, confirmable: (stopped || hook?.owner === 'gone') && !folder.onDisk };
+  }
+
+  /**
+   * Whose a `pre_start` hook container is. Compose records no folder on one, so
+   * it is judged by the service container it was made for, whatever its state:
+   * `stack` when that is this stack's own, `other` when it is not, and `gone`
+   * when it no longer exists, so that nothing shows whose the hook is. Null for
+   * any other container, one that records a folder included.
+   */
+  private async hookOwner(
+    container: ClaimContainer,
+    stackName: string,
+    absDirToStack: Map<string, string>,
+    containers: readonly ClaimContainer[],
+  ): Promise<{ owner: 'stack' | 'other' | 'gone'; serviceId?: string } | null> {
+    const labels = container.Labels ?? {};
+    if (!container.Id || !isPreStartHookContainer(labels) || labels['com.docker.compose.project.working_dir']) return null;
+    let serviceId: string | undefined;
+    try {
+      const { HostConfig } = await this.docker.getContainer(container.Id).inspect();
+      // Compose adds the service container after the ones `volumes_from` names,
+      // which can belong to any project.
+      serviceId = HostConfig?.VolumesFrom?.at(-1)?.split(':')[0];
+    } catch (error) {
+      console.warn('[DockerController] Could not inspect hook container %s:', sanitizeForLog(container.Id.slice(0, 12)), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return { owner: 'other' };
+    }
+    const service = containers.find(({ Id }) => Id !== undefined && Id === serviceId);
+    if (!service) return { owner: 'gone' };
+    const made = ['project', 'service'].every((key) => (
+      service.Labels?.[`com.docker.compose.${key}`] === labels[`com.docker.compose.${key}`]
+    ));
+    const own = made && await this.foreignWorkingDir(service.Labels ?? {}, stackName, absDirToStack) === null;
+    return { owner: own ? 'stack' : 'other', serviceId };
+  }
+
+  /** Every running `pre_start` hook on this node, by id, with whether it is this stack's own. */
+  private async runningHooks(stackName: string): Promise<Map<string, boolean>> {
+    const containers = await this.docker.listContainers({ all: true }) as ClaimContainer[];
+    const running = containers.filter((container) => (
+      isPreStartHookContainer(container.Labels) && !DockerController.isStoppedContainer(container)
+    ));
+    const hooks = new Map<string, boolean>();
+    if (running.length === 0) return hooks;
+    const absDirToStack = await this.teardownDirMap();
+    for (const container of running) {
+      const hook = await this.hookOwner(container, stackName, absDirToStack, containers);
+      if (hook) hooks.set(String(container.Id), hook.owner === 'stack');
+    }
+    return hooks;
+  }
+
+  /**
+   * Remove this stack's own `pre_start` hook containers of `project`, or of one
+   * `service` in it, just before an `up`, and those made for a container in
+   * `madeFor`, which the caller removes. Compose clears them only while a service
+   * of the file still has a hook. Otherwise it replaces the service container and
+   * leaves the hook, and nothing shows any more whose that is. Volumes are kept:
+   * a hook shares those of its service.
+   */
+  public async removeOwnHooks(
+    stackName: string,
+    { project, service, madeFor = [] }: { project: string; service?: string; madeFor?: readonly string[] },
+  ): Promise<void> {
+    const containers = await this.docker.listContainers({ all: true }) as ClaimContainer[];
+    const hooks = containers.filter((container) => isPreStartHookContainer(container.Labels));
+    if (hooks.length === 0) return;
+    const absDirToStack = await this.teardownDirMap();
+    for (const container of hooks) {
+      const labels = container.Labels ?? {};
+      const hook = await this.hookOwner(container, stackName, absDirToStack, containers);
+      if (hook?.owner !== 'stack') continue;
+      const inScope = normalizeComposeProjectName(labels['com.docker.compose.project'] ?? '') === normalizeComposeProjectName(project)
+        && (service === undefined || labels['com.docker.compose.service'] === service);
+      if (!inScope && !madeFor.includes(hook.serviceId ?? '')) continue;
+      const id = String(container.Id);
+      try {
+        await this.docker.getContainer(id).remove({ force: true, v: false });
+      } catch (error) {
+        const status = (error as { statusCode?: number }).statusCode;
+        // Gone, or already being removed.
+        if (status === 404 || status === 409) continue;
+        // Docker's text can name the container, and so a project name from a decrypted value.
+        throw new Error(
+          `Docker could not remove the container of an earlier pre_start hook (${id.slice(0, 12)}${typeof status === 'number' ? `, status ${status}` : ''}). `
+          + 'Check the Docker connection, then try again.',
+        );
+      }
+    }
   }
 
   /** What a refusal says about a container whose folder is not on disk or not known. */
@@ -1913,6 +2011,7 @@ class DockerController {
         ? decryptOverlayOperationId(workingDir, this.nodeId, stackName) || path.basename(workingDir)
         : workingDir,
       oneOff: DockerController.isComposeOneOff(labels),
+      ...(DockerController.isStoppedContainer(container) ? {} : { running: true as const }),
     };
   }
 
@@ -1997,7 +2096,7 @@ class DockerController {
     for (const container of containers) {
       const claimed = container.Labels?.['com.docker.compose.project'];
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
-      if (await this.foreignContainer(container, stackName, project, absDirToStack)) continue;
+      if (await this.foreignContainer(container, stackName, project, absDirToStack, containers)) continue;
       for (const mount of container.Mounts ?? []) {
         if (mount.Type === 'volume' && mount.Name) names.add(mount.Name);
       }
@@ -2316,7 +2415,7 @@ class DockerController {
           };
         }
       }
-      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack);
+      const foreign = await this.foreignContainer(container, stackName, project, absDirToStack, allContainers);
       if (!foreign) continue;
       const id = String(container.Id ?? '');
       if (canConfirm && foreign.confirmable && options.confirmed?.has(id)) accepted.push(id);
@@ -2445,7 +2544,7 @@ class DockerController {
         };
       }
       const foreign = await this.foreignContainer(
-        container, stackName, normalizedProject, absDirToStack,
+        container, stackName, normalizedProject, absDirToStack, containers,
         rollback ? DockerController.REMOVE_ON_HOST : DockerController.TAKE_DOWN_ONCE,
       );
       if (foreign) unplaced.push(foreign);
@@ -5290,7 +5389,11 @@ class DockerController {
     }
   }
 
-  public async getContainersByStack(stackName: string) {
+  /**
+   * `withRunningHooks` is for a stop: this stack's own running `pre_start` hooks
+   * are in the answer, and no other running hook is.
+   */
+  public async getContainersByStack(stackName: string, { withRunningHooks = false }: { withRunningHooks?: boolean } = {}) {
     // Resolve the compose dir and the authored prefix for THIS controller's node,
     // not the process default, so a non-default local node sees its own stack dir
     // and deploy spec.
@@ -5298,6 +5401,12 @@ class DockerController {
     if (await this.isStackDirectoryAbsent(stackName)) {
       return this.enrichContainers([]);
     }
+
+    const hooks = async () => (withRunningHooks ? this.runningHooks(stackName) : new Map<string, boolean>());
+    const withoutOtherHooks = async <T extends { Id?: string }>(list: T[]): Promise<T[]> => {
+      const own = await hooks();
+      return list.filter(({ Id }) => own.get(String(Id)) !== false);
+    };
 
     try {
       const containers = await this.fetchComposePsContainers(stackName, stackDir);
@@ -5340,8 +5449,12 @@ class DockerController {
               Ports
             };
           });
-        if (mapped.length > 0) return await this.enrichContainers(mapped);
-        if (owned && owned.length > 0) return await this.enrichContainers(owned);
+        if (mapped.length > 0) {
+          // Compose leaves hooks out of its listing.
+          const own = await hooks();
+          return await this.enrichContainers([...mapped, ...(owned ?? []).filter(({ Id }) => own.get(Id))]);
+        }
+        if (owned && owned.length > 0) return await this.enrichContainers(await withoutOtherHooks(owned));
         return await this.enrichContainers(mapped);
       }
     } catch (error) {
@@ -5367,8 +5480,8 @@ class DockerController {
     // missed still appears. The old soft fallback remains for an unreadable
     // ownership read.
     const owned = await this.ownedContainersForStack(stackName);
-    if (owned !== null) return this.enrichContainers(owned);
-    return this.listViaSoftSmartFallback(stackName, stackDir);
+    if (owned !== null) return this.enrichContainers(await withoutOtherHooks(owned));
+    return withoutOtherHooks(await this.listViaSoftSmartFallback(stackName, stackDir));
   }
 
   /**
@@ -5409,7 +5522,7 @@ class DockerController {
   /**
    * The deployed containers of every Compose project on this node (one-off
    * runs left out), each with whether it is proven to be this stack's own, by
-   * the rule every claim check uses (see `foreignWorkingDir`). A project name can
+   * the rule every claim check uses (see `foreignContainer`). A project name can
    * come from a decrypted value, so callers must not show, log or store it.
    */
   public async listProjectMembers(stackName: string): Promise<ProjectMember[]> {
@@ -5434,7 +5547,9 @@ class DockerController {
         project: normalizeComposeProjectName(labels['com.docker.compose.project'] ?? ''),
         service: labels['com.docker.compose.service'] ?? '',
         number: labels['com.docker.compose.container-number'] ?? '',
-        own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null,
+        own: await this.foreignWorkingDir(labels, stackName, absDirToStack) === null
+          || (await this.hookOwner(c, stackName, absDirToStack, all))?.owner === 'stack',
+        ...(isPreStartHookContainer(labels) ? { hook: true as const } : {}),
       };
     }));
   }
@@ -6097,15 +6212,18 @@ class DockerController {
   }
 
   /**
-   * Remove containers an operator confirmed for a take down. Never forced: a
-   * container that was started again after the confirmation is refused by
-   * Docker, and no volume is removed with it.
+   * Remove containers an operator confirmed for a take down. Forced only for a
+   * `pre_start` hook, which can be confirmed while it runs: any other container
+   * that was started again after the confirmation is refused by Docker. No
+   * volume is removed with it.
    */
   public async removeConfirmedContainers(containerIds: readonly string[]): Promise<void> {
     for (const id of containerIds) {
       await this.assertNotDockerEndpointContainer(id, 'stop');
       try {
-        await this.docker.getContainer(id).remove({ force: false, v: false });
+        const container = this.docker.getContainer(id);
+        const force = isPreStartHookContainer((await container.inspect()).Config?.Labels);
+        await container.remove({ force, v: false });
       } catch (error) {
         if ((error as { statusCode?: number }).statusCode === 404) continue;
         throw error;

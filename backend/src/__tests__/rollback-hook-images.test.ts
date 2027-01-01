@@ -30,11 +30,15 @@ let tmpDir: string;
 let nodeId: number;
 let override: string;
 let compose: import('../services/ComposeService').ComposeService;
+let docker: typeof import('../services/DockerController').default;
 /** The project as its files say. The recovery override puts the services in `held` on their held image. */
 let services: Services;
 let held: string[];
 let failRender: (args: string[]) => boolean;
 let ups: Array<{ args: string[]; hooks: Record<string, Hook[]> | null }>;
+/** The containers on the node, and what the rollback did in order. */
+let containers: Array<{ Id: string; State: string; Labels: Record<string, string> }>;
+let steps: string[];
 
 /** The hook lists in the layer of an up, by service. */
 function layerOf(args: string[]): Record<string, Hook[]> | null {
@@ -57,6 +61,7 @@ beforeAll(async () => {
   tmpDir = await setupTestDb();
   const { ComposeService } = await import('../services/ComposeService');
   const { NodeRegistry } = await import('../services/NodeRegistry');
+  docker = (await import('../services/DockerController')).default;
   nodeId = NodeRegistry.getInstance().getDefaultNodeId();
   compose = ComposeService.getInstance(nodeId);
   const dir = path.join(NodeRegistry.getInstance().getComposeDir(nodeId), STACK);
@@ -69,7 +74,15 @@ afterAll(() => cleanupTestDb(tmpDir));
 
 beforeEach(() => {
   ups = [];
+  steps = [];
+  containers = [];
   held = ['web'];
+  const client = docker.getInstance(nodeId).getDocker();
+  vi.spyOn(client, 'listContainers').mockImplementation((async () => containers) as never);
+  vi.spyOn(client, 'getContainer').mockImplementation(((id: string) => ({
+    inspect: async () => ({ HostConfig: { VolumesFrom: [`made-for-${id}`] } }),
+    remove: async () => { steps.push(`remove ${id}`); },
+  })) as never);
   failRender = () => false;
   for (const guard of ['evaluateDockerEndpoint', 'evaluateSecretVolumeUse', 'evaluateHookVolumeCleanup'] as const) {
     vi.spyOn(compose, guard).mockResolvedValue(null);
@@ -79,6 +92,7 @@ beforeEach(() => {
   vi.spyOn(inner, 'assertRenderedUpProjectClaimSafe').mockResolvedValue(STACK);
   fake.docker = (args) => {
     if (args.includes('up')) {
+      steps.push('up');
       ups.push({ args, hooks: layerOf(args) });
       return makeRenderProc('', 0);
     }
@@ -131,6 +145,40 @@ describe('a pre_start hook of a recovery up', () => {
     expect(sent.join('')).toContain(`=== ${keptFilesNote(keptFiles)} ===`);
   });
 
+  /** A hook that failed before, and its service container, which an earlier rollback with a layer started. */
+  const leftover = (id: string, folder: string) => {
+    const labels = { 'com.docker.compose.project': STACK, 'com.docker.compose.service': 'web' };
+    return [
+      { Id: id, State: 'exited', Labels: { ...labels, 'com.docker.compose.hook': 'pre_start' } },
+      {
+        Id: `made-for-${id}`,
+        State: 'created',
+        Labels: {
+          ...labels,
+          'com.docker.compose.version': '5.8.1',
+          'com.docker.compose.project.working_dir': folder,
+          'com.docker.compose.project.config_files': `${path.join(folder, 'compose.yaml')},/tmp/sencho-digest-pins-a/hook-images.yml`,
+        },
+      },
+    ];
+  };
+
+  it('runs the held image after the one that failed before is removed', async () => {
+    services = { web: { image: 'repo:v', pre_start: [{ image: 'repo:v', command: ['true'] }] } };
+    containers = [...leftover('failed', path.dirname(override)), ...leftover('foreign', '/srv/other')];
+    await compose.composeUpWithRecoveryOverride(STACK, override, undefined, undefined, undefined, async () => { steps.push('beforeUp'); });
+    expect(steps).toEqual(['beforeUp', 'remove failed', 'up']);
+    expect(ups[0].hooks).toEqual({ web: [{ image: HELD('web'), command: ['true'] }] });
+  });
+
+  it('leaves the one that failed before when the last check refuses the rollback', async () => {
+    services = { web: { image: 'repo:v', pre_start: [{ image: 'repo:v' }] } };
+    containers = leftover('failed', path.dirname(override));
+    await expect(compose.composeUpWithRecoveryOverride(STACK, override, undefined, undefined, undefined, async () => { throw new Error('refused'); }))
+      .rejects.toThrow('refused');
+    expect(steps).toEqual([]);
+  });
+
   it('runs the held image when it names the one Compose builds for its service', async () => {
     services = { web: { build: { context: '.' }, pre_start: [{ image: `${STACK}-web`, command: ['true'] }] } };
     await rollBack();
@@ -172,11 +220,12 @@ describe('a pre_start hook of a recovery up', () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     services = { web: { image: 'repo:v', pre_start: [{ image: 'repo:v' }] } };
     failRender = fails;
+    containers = leftover('failed', path.dirname(override));
     const beforeUp = vi.fn();
     await expect(compose.composeUpWithRecoveryOverride(STACK, override, undefined, undefined, undefined, beforeUp))
       .rejects.toMatchObject({ code: 'ROLLBACK_PROHIBITED', message: expect.stringContaining('pre_start hooks') });
     expect(beforeUp).not.toHaveBeenCalled();
-    expect(ups).toEqual([]);
+    expect(steps).toEqual([]);
   });
 
   it('is judged as the variant Docker picks, however it spells the image of its service', async () => {

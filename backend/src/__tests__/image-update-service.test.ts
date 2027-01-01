@@ -2553,6 +2553,24 @@ services:
       );
     });
 
+    it('does not report an update for the image of a hook', async () => {
+      mockBuildEffectiveServiceModel.mockResolvedValueOnce({
+        renderable: true,
+        services: [specFor('web', 'web:latest')],
+      });
+      const labels = { 'com.docker.compose.project': 'stackA', 'com.docker.compose.service': 'web' };
+      mockGetAllContainers.mockResolvedValue([
+        { Id: 'h1', Image: 'hook:latest', Labels: { ...labels, 'com.docker.compose.hook': 'pre_start' } },
+        { Id: 'c1', Image: 'web:latest', Labels: labels },
+      ]);
+      const service = ImageUpdateService.getInstance();
+      stubCheckImagePerRef(service, ['hook:latest']);
+
+      const result = await service.recheckStack(1, 'stackA');
+
+      expect(result).toEqual({ outcome: 'cleared', warning: null });
+    });
+
     it('returns the digest-unchanged warning when every still-present update is a same-tag digest rebuild', async () => {
       mockBuildEffectiveServiceModel.mockResolvedValueOnce({
         renderable: true,
@@ -3111,6 +3129,28 @@ services:
     expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
       1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('could not render'),
     ]);
+  });
+
+  it.each([
+    ['its service has checks off', true],
+    ['the model does not render', false],
+  ])('does not check the image of a hook in the scan when %s', async (_when, renders) => {
+    if (!renders) {
+      mockBuildEffectiveServiceModel.mockResolvedValue({ renderable: false, code: 'effective_model_render_failed', error: 'render failed' });
+    }
+    mockReadLabels.mockResolvedValue(labelsFor({ web: {}, worker: { updateCheck: false } }));
+    const labels = { 'com.docker.compose.project': 'stackA', 'com.docker.compose.service': 'worker' };
+    mockGetAllContainers.mockResolvedValue([
+      { Id: 'h1', Image: 'hook:latest', Labels: { ...labels, 'com.docker.compose.hook': 'pre_start' } },
+      { Id: 'c1', Image: 'worker:latest', Labels: labels },
+    ]);
+    const service = ImageUpdateService.getInstance();
+    const checkImage = vi.fn().mockResolvedValue(upToDate());
+    (service as any).checkImage = checkImage;
+
+    await (service as any).checkNode(1, fakeDb());
+
+    expect(checkImage.mock.calls.map(call => call[1]).sort()).toEqual(renders ? ['web:latest'] : ['web:latest', 'worker:latest']);
   });
 
   it('skips a checks-off service image on a stack recheck, rendering once', async () => {

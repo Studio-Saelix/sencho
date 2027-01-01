@@ -86,6 +86,20 @@ it('reads local facts without collecting registry authority', async () => {
     expect(collectTargetImageAuthority).not.toHaveBeenCalled();
 });
 
+it('does not take the image of a hook for one its service runs', async () => {
+    const service = { 'com.docker.compose.project': 'site', 'com.docker.compose.service': 'web' };
+    docker.getAllContainers.mockResolvedValue([
+        { Image: 'busybox:1.36', Labels: { ...service, 'com.docker.compose.hook': 'pre_start' } },
+        { Image: 'nginx:1.27', Labels: service },
+    ]);
+    docker.getDocker.mockReturnValue({ getImage: () => ({ inspect: vi.fn().mockResolvedValue({ RepoDigests: [] }) }) });
+
+    const facts = await ImageUpdateFactsService.getInstance().readLocal(1, 'site');
+
+    expect(facts.services[0].runtimeImages).toEqual(['nginx:1.27']);
+    expect(facts.images.map(image => image.ref)).toEqual(['nginx:1.27']);
+});
+
 it('returns render failure without Docker inspection or registry authority', async () => {
     vi.mocked(buildEffectiveServiceModel).mockResolvedValue({
         renderable: false, code: 'effective_model_render_failed', error: 'Render failed',

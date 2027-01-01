@@ -171,7 +171,7 @@ export const stackOpInProgressMessage = (stackName: string, info: StackOpInProgr
   return `${stackName} is already ${verb}${actor}.`;
 };
 
-/** A stopped container a take down removes only once the operator confirms it. */
+/** A container a take down removes only once the operator confirms it. */
 export interface TakeDownContainer {
   id: string;
   /** Null when the node keeps it hidden because it can come from a decrypted value. */
@@ -179,6 +179,8 @@ export interface TakeDownContainer {
   service: string | null;
   folder: string;
   oneOff: boolean;
+  /** Absent when it is stopped. */
+  running?: boolean;
 }
 
 const isTakeDownContainer = (entry: unknown): entry is TakeDownContainer =>

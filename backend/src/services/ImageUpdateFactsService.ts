@@ -33,6 +33,7 @@ import {
     type DetectionDirectives,
 } from './updateDetectionDirectives';
 import type { SenchoLabelResolution } from '../helpers/senchoLabels';
+import { isPreStartHookContainer } from '../helpers/preStartHook';
 import { configIdForLocalBuild, parseImageRef, selectLocalRepoDigests } from './registry-api';
 import { NodeRegistry } from './NodeRegistry';
 import { withTimeout } from '../utils/withTimeout';
@@ -279,6 +280,8 @@ export class ImageUpdateFactsService {
         const out = new Map<string, string[]>();
         for (const c of containers) {
             if (c.Labels?.[COMPOSE_PROJECT_LABEL] !== stackName) continue;
+            // A hook can run another image than its service.
+            if (isPreStartHookContainer(c.Labels)) continue;
             const service = c.Labels?.[COMPOSE_SERVICE_LABEL];
             const imageRef = c.Image ?? '';
             if (!service || !imageRef || imageRef.startsWith('sha256:')) continue;
