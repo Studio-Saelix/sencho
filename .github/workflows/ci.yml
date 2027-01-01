@@ -30,6 +30,7 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      docker_split: ${{ steps.filter.outputs.docker_split }}
     steps:
       - name: Classify changed files
         id: filter
@@ -53,8 +54,15 @@ jobs:
           else
             code=false
           fi
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "code=$code"; printf '%s\n' "$files"
+          # A PR that changes how the Docker integration tests are split also
+          # runs them unsplit, to compare the two.
+          if grep -Eq '^(\.github/actions/docker-integration/|scripts/docker-integration-report\.mjs$|backend/vitest\.docker-integration\.config\.ts$|backend/src/__tests__/helpers/dockerIntegrationSharding\.ts$)' <<<"$files"; then
+            docker_split=true
+          else
+            docker_split=false
+          fi
+          printf '%s\n' "code=$code" "docker_split=$docker_split" | tee -a "$GITHUB_OUTPUT"
+          printf '%s\n' "$files"
 
   backend:
     name: Backend unit tests (Build, Test, Lint)
@@ -101,20 +109,54 @@ jobs:
         working-directory: ./backend
         run: node ../scripts/audit-with-vex.mjs
 
-  # Real-Docker integration tests, split out of the backend job so their
-  # ~1 minute of serial container work runs alongside the unit tests instead
-  # of after them.
+  # Real-Docker integration tests, one file at a time. Sharded across runners:
+  # each shard has its own Docker daemon, so the files of two shards never
+  # share containers, images or networks. backend/src/__tests__/helpers/
+  # dockerIntegrationSharding.ts balances the shards by recorded duration.
   backend-docker-integration:
-    name: Backend Docker integration
+    name: Backend Docker integration ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
-    # Raised from 10 minutes: the suite now also builds the recovery helper and
-    # runs real restic captures and restores against it.
-    # Raised from 20: the suite for a stack's own containers adds 7 to 8 minutes of real deploys.
-    # Raised from 30: a run took 29 minutes before the sequences around a project rename were added.
-    # Raised from 45: a run took 41 minutes before the last of those sequences were added.
-    timeout-minutes: 60
+    # The longest shard is one file that takes about 14 minutes.
+    timeout-minutes: 30
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the shard
+        uses: ./.github/actions/docker-integration
+        with:
+          name: shard-${{ matrix.shard }}
+          shard: ${{ matrix.shard }}/4
+
+  # Every file on one runner, for comparison with the shards of the same run.
+  # Only on a PR that changes the split itself. Not part of a required check.
+  backend-docker-integration-unsplit:
+    name: Backend Docker integration unsplit
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docker_split == 'true' }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run every file
+        uses: ./.github/actions/docker-integration
+        with:
+          name: unsplit
+
+  backend-docker-integration-parity:
+    name: Backend Docker integration parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, backend-docker-integration, backend-docker-integration-unsplit]
+    if: ${{ !cancelled() && needs.changes.outputs.docker_split == 'true' }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,51 +165,26 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version-file: '.node-version'
-          cache: 'npm'
-          cache-dependency-path: backend/package-lock.json
 
-      - name: Install Dependencies
-        working-directory: ./backend
-        run: npm ci
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4
-
-      # The recovery integration suite starts the real helper, so it needs the
-      # image built from this commit. It is passed as an image id: that is one of
-      # the two references the runtime accepts, and it is what a `docker load`
-      # leaves on an air-gapped host.
-      - name: Build the recovery helper for the integration suite
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      - name: Download the results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          context: docker/recovery-helper
-          push: false
-          load: true
-          platforms: linux/amd64
-          tags: localhost/sencho-recovery-helper:integration
-          cache-from: type=gha,scope=recovery-helper
-          cache-to: type=gha,scope=recovery-helper,mode=max
+          pattern: docker-integration-*
+          path: docker-integration-results
+          merge-multiple: true
 
-      - name: Resolve the helper image id
+      - name: Compare the shards with the unsplit run
         run: |
           set -euo pipefail
-          digest=$(docker image inspect --format '{{.Id}}' localhost/sencho-recovery-helper:integration)
-          echo "SENCHO_RECOVERY_HELPER_IMAGE=$digest" >> "$GITHUB_ENV"
-
-      # The whole-node journey layers this checkout's compiled dist onto the
-      # published Sencho image, so the Docker integration job needs a build.
-      - name: Build backend
-        working-directory: ./backend
-        run: npm run build
-
-      - name: Docker integration tests (dedicated Vitest config)
-        working-directory: ./backend
-        run: npm run test:docker-integration
+          cd docker-integration-results
+          node ../scripts/docker-integration-report.mjs compare ../backend/src/__tests__/docker-integration \
+            docker-integration-unsplit.json docker-integration-shard-*.json | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Single status for branch protection, which requires this exact job name. It also runs the workflow
   # expression guard, so that check is required.
-  # Passes when both backend jobs passed, or both were skipped because change
-  # detection succeeded and found no code.
+  # Passes when the unit tests and every Docker integration shard passed, and the
+  # shards together ran every test file once. A skipped job passes only when
+  # change detection succeeded and found no code.
   backend-result:
     name: Backend (Build, Test, Lint)
     runs-on: ubuntu-latest
@@ -185,14 +202,38 @@ jobs:
       - name: Check backend results
         env:
           CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
           UNIT: ${{ needs.backend.result }}
           DOCKER: ${{ needs.backend-docker-integration.result }}
         run: |
-          echo "Change detection: $CHANGES, unit: $UNIT, docker integration: $DOCKER"
+          echo "Change detection: $CHANGES (code: $CODE), unit: $UNIT, docker integration: $DOCKER"
           [ "$CHANGES" = success ] || exit 1
           for r in "$UNIT" "$DOCKER"; do
-            [ "$r" = success ] || [ "$r" = skipped ] || exit 1
+            [ "$r" = success ] || { [ "$CODE" = false ] && [ "$r" = skipped ]; } || exit 1
           done
+
+      - name: Setup Node.js
+        if: ${{ needs.backend-docker-integration.result == 'success' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version-file: '.node-version'
+
+      - name: Download the Docker integration results
+        if: ${{ needs.backend-docker-integration.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-integration-shard-*
+          path: docker-integration-results
+          merge-multiple: true
+
+      # Counts the files that ran, so a shard missing from the matrix or a
+      # mistake in the split fails here instead of dropping tests.
+      - name: Check that every Docker integration test file ran once
+        if: ${{ needs.backend-docker-integration.result == 'success' }}
+        run: |
+          set -euo pipefail
+          node scripts/docker-integration-report.mjs verify backend/src/__tests__/docker-integration \
+            docker-integration-results/*.json | tee -a "$GITHUB_STEP_SUMMARY"
 
   frontend:
     name: Frontend (Build, Lint)
@@ -511,6 +552,7 @@ jobs:
           node --check scripts/perf/idle-footprint.mjs
           node --check scripts/check-version-transition.mjs
           node --check scripts/check-node-runtime.mjs
+          node --check scripts/docker-integration-report.mjs
           node --check .github/scripts/check-pr-body.mjs
 
       - name: Unit tests
@@ -526,4 +568,5 @@ jobs:
           node --test scripts/check-workflow-expressions.test.mjs
           node --test scripts/check-version-transition.test.mjs
           node --test scripts/check-node-runtime.test.mjs
+          node --test scripts/docker-integration-report.test.mjs
           node --test .github/scripts/check-pr-body.test.mjs
