@@ -337,26 +337,75 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
         { way: 'left in place', kind: 'config', content: 'captured\n' },
         { way: 'replaced', kind: 'env_file', content: 'newer\n' },
       ] as const)('fails and changes nothing when the undo of a file that is $way could not give it back', async ({ kind, content }) => {
-        const { restore } = await prepare({ kind, content, captured: 0o600, live: 0o644 });
+        const { restore } = await prepare({ kind, content, captured: 0o600, live: 0o640 });
         const giveTo = await simulateOwners(isOwn);
         await giveTo(user, SERVICE);
         const before = await inode();
 
         await expect(restore()).rejects.toMatchObject({ code: 'RESTORE_CHMOD_FAILED', message: expect.stringContaining(`"${FILE}"`) });
         expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe(content);
-        expect(await accessNow()).toEqual({ mode: '644', uid: user, gid: SERVICE });
+        expect(await accessNow()).toEqual({ mode: '640', uid: user, gid: SERVICE });
         expect(await inode()).toBe(before);
         expect((await fsp.readdir(inStack())).filter((name) => name.includes('sencho-tmp'))).toEqual([]);
       });
 
       it.each(['config', 'env_file'] as const)('fails and is undone when it cannot keep the live owner of a changed %s', async (kind) => {
-        const { restore } = await prepare({ kind, captured: 0o644, live: 0o644 });
+        const { restore } = await prepare({ kind, captured: 0o644, live: 0o640 });
         const giveTo = await simulateOwners(isOwn);
         await giveTo(SERVICE, SERVICE);
 
         await expect(restore()).rejects.toMatchObject({ code: 'RESTORE_CHMOD_FAILED', message: expect.stringContaining(`"${FILE}"`) });
         expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('newer\n');
-        expect(await accessNow()).toEqual({ mode: '644', uid: SERVICE, gid: SERVICE });
+        expect(await accessNow()).toEqual({ mode: '640', uid: SERVICE, gid: SERVICE });
+      });
+
+      it.each([
+        { kind: 'config', live: 0o644, restored: '644' },
+        { kind: 'env_file', live: 0o644, restored: '644' },
+        { kind: 'env_file', live: 0o664, restored: '644' },
+      ] as const)('goes on for a changed $kind that everyone can read, without write access for another group ($restored)', async ({ kind, live, restored }) => {
+        const { generationId, restore } = await prepare({ kind, captured: 0o644, live });
+        const giveTo = await simulateOwners(isOwn);
+        await giveTo(SERVICE, SERVICE);
+
+        await restore();
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('captured\n');
+        expect(await accessNow()).toEqual({ mode: restored, uid: user, gid: group });
+
+        await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('newer\n');
+        expect((await accessNow()).mode).toBe(kind === 'config' ? octal(live) : restored);
+      });
+
+      it.each([
+        { captured: 0o644, outcome: 'comes back' },
+        { captured: 0o640, outcome: 'fails the rollback' },
+      ])('a deleted file of another user that had mode $captured $outcome', async ({ captured, outcome }) => {
+        const { restore } = await prepare({
+          kind: 'env_file', captured, live: null, edit: (entry) => Object.assign(entry, { uid: SERVICE, gid: SERVICE }),
+        });
+        await simulateOwners(isOwn);
+        if (outcome === 'comes back') {
+          await restore();
+          expect(await accessNow()).toEqual({ mode: '644', uid: user, gid: group });
+        } else {
+          await expect(restore()).rejects.toMatchObject({ code: 'RESTORE_CHMOD_FAILED' });
+          await expect(fsp.access(inStack(FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+        }
+      });
+
+      it.each([
+        { way: 'left in place', kind: 'config', content: 'captured\n' },
+        { way: 'replaced', kind: 'env_file', content: 'newer\n' },
+      ] as const)('closes a file that is $way and that everyone can read, and the undo opens it to everyone again', async ({ kind, content }) => {
+        const { generationId, restore } = await prepare({ kind, content, captured: 0o600, live: 0o644 });
+        const giveTo = await simulateOwners(isOwn);
+        await giveTo(user, SERVICE);
+        await restore();
+        expect(await accessNow()).toEqual({ mode: '600', uid: user, gid: group });
+        await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe(content);
+        expect((await accessNow()).mode).toBe('644');
       });
 
       it('does not put a special bit on a file that the undo cannot give back', async () => {
@@ -547,6 +596,45 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
     });
     await restore();
     expect(await folderMode('other/sub')).toBe('700');
+  });
+
+  describe('above the file that a link led to', () => {
+    const LINK = 's.txt';
+    async function captureLink(sensitivity: InputSensitivity) {
+      const inv = inventory(sensitivity === 'low' ? 'other' : 'secret', sensitivity, LINK);
+      await put('private/s.txt', 'captured\n', 0o644);
+      await fsp.chmod(inStack('private'), 0o700);
+      await fsp.symlink('private/s.txt', inStack(LINK));
+      const generationId = randomUUID();
+      await RollbackGenerationStore.captureGeneration({
+        nodeId: 1, stackName: STACK, generationId, inventory: inv, operationKind: 'deployment',
+      });
+      const restore = async () => RollbackGenerationStore.restoreGeneration(1, STACK, generationId, [], undefined, false, false, [], [], {
+        mounted: await MountedFiles.current(1, STACK, inv),
+      });
+      return { restore };
+    }
+
+    it.each([
+      { sensitivity: 'high' as const, gone: [LINK, 'private'], mode: '600' },
+      { sensitivity: 'high' as const, gone: [LINK], mode: '600' },
+      { sensitivity: 'low' as const, gone: [LINK, 'private'], mode: '644' },
+    ])('gives a $sensitivity sensitivity file in the place of the link $mode when $gone are gone', async ({ sensitivity, gone, mode }) => {
+      const { restore } = await captureLink(sensitivity);
+      for (const rel of gone) await fsp.rm(inStack(rel), { recursive: true });
+      await restore();
+      expect((await fsp.lstat(inStack(LINK))).isFile()).toBe(true);
+      expect(await fsp.readFile(inStack(LINK), 'utf8')).toBe('captured\n');
+      expect(octal(await modeOf(inStack(LINK)))).toBe(mode);
+    });
+
+    it('keeps the permissions of the file when the link is still there', async () => {
+      const { restore } = await captureLink('high');
+      await put('private/s.txt', 'newer\n', 0o644);
+      await restore();
+      expect((await fsp.lstat(inStack(LINK))).isSymbolicLink()).toBe(true);
+      expect(octal(await modeOf(inStack('private/s.txt')))).toBe('644');
+    });
   });
 
   it('leaves a folder that is there as it is', async () => {

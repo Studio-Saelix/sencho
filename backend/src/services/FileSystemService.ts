@@ -10,6 +10,7 @@ import { isPathWithinBase, isValidRelativeStackPath, isValidStackName } from '..
 import { COMPOSE_OVERRIDE_FILENAMES, COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
 import { isBinaryBuffer } from '../utils/binaryDetect';
 import { sanitizeForLog } from '../utils/safeLog';
+import { everyoneReads } from '../helpers/restoredFileAccess';
 import { sha256HexBuffer } from '../utils/hashing';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
 
@@ -229,22 +230,36 @@ function modeApplicationError(err: unknown): Error {
 }
 
 /**
- * What of `mode` a file gets that may not have got `owner`. The group bits are
- * for that group, and the special bits would run the file as someone else.
+ * For a write that must not change who can read the file when it cannot get its
+ * owner and group. `keep` comes as close as it can. `require` fails when someone
+ * would lose or gain the file, which is never so when everyone can read it.
  */
-function modeFor(mode: number, owner: { uid: number; gid: number }, held: { uid: number; gid: number }): number {
-  if (held.gid !== owner.gid) return mode & 0o707;
+type ReaderRule = 'keep' | 'require';
+
+/**
+ * What of `mode` a file gets that may not have got `owner`. The group bits are
+ * for that group, and the special bits would run the file as someone else. To
+ * keep the readers, another group gets what everyone has.
+ */
+function modeFor(
+  mode: number,
+  owner: { uid: number; gid: number },
+  held: { uid: number; gid: number },
+  readers?: ReaderRule,
+): number {
+  if (held.gid !== owner.gid) return (mode & 0o707) | (readers ? (mode & 0o7) << 3 : 0);
   return held.uid === owner.uid ? mode : mode & 0o777;
 }
 
-/** For a caller that needs the permissions, owner and group as a whole: fail when the file did not get them. */
+/** Fail when the file did not get its permissions, or not its owner and group while those decide who can read it. */
 function assertAccess(
   held: { mode: number; uid: number; gid: number },
   mode: number,
   owner: { uid: number; gid: number } | undefined,
 ): void {
-  const isRight = (held.mode & 0o7777) === mode && (!owner || (held.uid === owner.uid && held.gid === owner.gid));
-  if (isRight) return;
+  const isHandedOver = !owner || (held.uid === owner.uid && held.gid === owner.gid);
+  const expected = owner ? modeFor(mode, owner, held, 'require') : mode;
+  if ((held.mode & 0o7777) === expected && (isHandedOver || everyoneReads(mode))) return;
   const wanted = `${mode.toString(8)}${owner ? ` ${owner.uid}:${owner.gid}` : ''}`;
   throw modeApplicationError(new Error(`the system does not let Sencho set ${wanted}`));
 }
@@ -3883,13 +3898,14 @@ export class FileSystemService {
    * another write has since changed passes the owner it recorded, so the group
    * bits are judged against that group.
    *
-   * `exact` publishes nothing unless the file has this mode, owner and group,
-   * and fails as for a mode that the system refuses.
+   * `readers` is for a file whose owner or group may be one that the process
+   * cannot set (`ReaderRule`). A failure publishes nothing, and is the one for a
+   * mode that the system refuses.
    */
   private async writeStackFileAtomic(
     safePath: string,
     data: string | Buffer | Readable,
-    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number }; exact?: boolean } = {},
+    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number }; readers?: ReaderRule } = {},
   ): Promise<void> {
     if (
       opts.mode !== undefined
@@ -3953,8 +3969,8 @@ export class FileSystemService {
           // the file over still holds it in the right group when the directory
           // or its own membership put it there.
           const handedOver = owner !== undefined && held.gid === owner.gid;
-          const finalMode = owner ? modeFor(handoverMode, owner, held) : handoverMode;
-          if (!handedOver && !opts.exact) {
+          const finalMode = owner ? modeFor(handoverMode, owner, held, opts.readers) : handoverMode;
+          if (!handedOver && !opts.readers) {
             console.warn(
               `[FileSystemService] Could not keep ${sanitizeForLog(path.basename(safePath))} in its owner's group; its group permissions are dropped`,
             );
@@ -3981,7 +3997,7 @@ export class FileSystemService {
         }
         await fh.sync();
         staged = await fh.stat();
-        if (opts.exact && opts.mode !== undefined) assertAccess(await fh.stat(), opts.mode, owner);
+        if (opts.readers === 'require' && opts.mode !== undefined) assertAccess(await fh.stat(), opts.mode, owner);
       } finally {
         await fh.close();
       }
@@ -4026,7 +4042,7 @@ export class FileSystemService {
     stackName: string,
     relPath: string,
     content: string | Buffer,
-    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number }; exact?: boolean },
+    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number }; readers?: ReaderRule },
   ): Promise<void> {
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
     await this.writeStackFileAtomic(safePath, content, opts);
@@ -4036,15 +4052,15 @@ export class FileSystemService {
    * Give a file that keeps its content this mode and owner, without replacing it:
    * a container that has it mounted goes on using the same file. The rules are
    * those of `writeStackFileAtomic`: a mode that the system refuses is an error
-   * (`isModeApplicationError`), and an owner that it refuses is skipped, or an
-   * error too when the access has to be `exact`.
+   * (`isModeApplicationError`), and an owner that it refuses is skipped, unless
+   * `readers` says otherwise.
    */
   async setStackFileAccess(
     stackName: string,
     relPath: string,
     mode: number,
     owner?: { uid: number; gid: number },
-    exact = false,
+    readers?: ReaderRule,
   ): Promise<void> {
     if (process.platform === 'win32') return;
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
@@ -4061,17 +4077,17 @@ export class FileSystemService {
         if (shared !== was.mode) await fh.chmod(shared);
         await chownStaged(fh, owner);
         const held = await fh.stat();
-        const finalMode = owner ? modeFor(mode, owner, held) : mode;
+        const finalMode = owner ? modeFor(mode, owner, held, readers) : mode;
         // A change of owner also clears the special bits.
         if (finalMode !== (held.mode & 0o7777)) await fh.chmod(finalMode);
-        if (exact) assertAccess(await fh.stat(), mode, owner);
+        if (readers === 'require') assertAccess(await fh.stat(), mode, owner);
       } finally {
         await fh.close();
       }
     } catch (err: unknown) {
       if (isModeApplicationError(err)) throw err;
       if (!isChangeRefused(err) && (err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
-      if (exact || was.mode !== mode) throw modeApplicationError(err);
+      if (readers === 'require' || was.mode !== mode) throw modeApplicationError(err);
       console.warn('[FileSystemService] Could not restore the permissions of %s:', sanitizeForLog(relPath), sanitizeForLog((err as Error).message));
     }
   }

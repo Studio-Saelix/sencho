@@ -34,7 +34,7 @@ import {
 } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
 import { RollbackCopyError, keptFilesOf } from '../helpers/keptFilesNote';
-import { isPrivateFile, restoredFileAccess, type FileAccess } from '../helpers/restoredFileAccess';
+import { everyoneReads, isPrivateFile, restoredFileAccess, type FileAccess } from '../helpers/restoredFileAccess';
 import { RestoredFolders, dropMadeFolders, isFolderAccessList, lookAtFolders, type FolderAccess } from '../helpers/restoredFolders';
 import type { GitProjectManifest, InputSensitivity } from '../types/gitProjectManifest';
 
@@ -488,6 +488,7 @@ export class RollbackGenerationStore {
           encrypted: encrypt,
           mode: fileMode,
           ...(fileOwner ?? {}),
+          ...((await fsPromises.lstat(srcCandidate)).isSymbolicLink() ? { wasLink: true as const } : {}),
         });
       }
 
@@ -906,6 +907,7 @@ export class RollbackGenerationStore {
       sensitivity: RollbackGenerationEntry['sensitivity'];
       mode: number | null;
       owner: { uid: number; gid: number } | undefined;
+      wasLink: boolean;
     }> = [];
     for (const entry of presentByKey.values()) {
       restores.push({
@@ -915,6 +917,7 @@ export class RollbackGenerationStore {
         mode: entry.mode ?? null,
         // Validated before the first write, like the pre-restore snapshot's.
         owner: this.recordedWriteOwner(entry.relativePath, entry, 'Generation'),
+        wasLink: entry.wasLink === true,
       });
     }
 
@@ -1049,15 +1052,17 @@ export class RollbackGenerationStore {
         // From before the restore: a file that is kept has left its place by now.
         const live = liveAccess.get(posixRel(item.relativePath));
         const liveOwner = live && { uid: live.uid, gid: live.gid };
-        const { mode: targetMode, owner } = isPrivateFile(sensitive, live)
+        const { mode, owner } = isPrivateFile(sensitive, live)
           ? restoredFileAccess(item, live)
           : { mode: item.mode ?? live?.mode ?? null, owner: item.owner ?? liveOwner };
+        // The link is gone, so a plain file takes its place, perhaps in a more open folder than the file was in.
+        const targetMode = sensitive && !live && item.wasLink && mode !== null ? mode & 0o700 : mode;
         if (plan.leftAlone.has(posixRel(item.relativePath))) continue;
         const isKept = plan.keep.has(posixRel(item.relativePath));
         // The undo has to give the file back, which a process that is not root cannot always do.
-        if (sensitive && liveOwner && !isKept && (owner?.uid !== liveOwner.uid || owner.gid !== liveOwner.gid)) {
+        if (sensitive && live && !everyoneReads(live.mode) && !isKept && (owner?.uid !== live.uid || owner.gid !== live.gid)) {
           try {
-            await fsSvc.assertCanGiveTo(stackName, item.relativePath, liveOwner);
+            await fsSvc.assertCanGiveTo(stackName, item.relativePath, live);
           } catch (e) {
             reportRefusedMode(item.relativePath, sensitive, e);
           }
@@ -1068,7 +1073,7 @@ export class RollbackGenerationStore {
         if (isUnchanged) {
           if (targetMode === null) continue;
           try {
-            await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner, sensitive);
+            await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner, sensitive ? 'require' : undefined);
           } catch (e) {
             reportRefusedMode(item.relativePath, sensitive, e);
           }
@@ -1090,12 +1095,13 @@ export class RollbackGenerationStore {
         // (restoredFileAccess), and a generation captured before the owner was
         // kept falls back to them. A mode applied by path afterwards would put
         // the captured bits back whatever the group. A file that can hold
-        // secrets gets its mode, owner and group as a whole, or the restore fails.
+        // secrets has the readers that its mode, owner and group give it, or the
+        // restore fails.
         try {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content, {
             mode: targetMode,
             ...(owner ? { owner } : {}),
-            exact: sensitive,
+            ...(sensitive ? { readers: 'require' as const } : {}),
           });
         } catch (e) {
           reportRefusedMode(item.relativePath, sensitive, e);
@@ -1705,7 +1711,7 @@ export class RollbackGenerationStore {
       if (entry.state === 'in_place') {
         const mode = this.preRestoreWriteMode(rel, entry.mode);
         if (mode !== undefined) {
-          await fsSvc.setStackFileAccess(stackName, rel, mode, this.recordedWriteOwner(rel, entry, 'Pre-restore'));
+          await fsSvc.setStackFileAccess(stackName, rel, mode, this.recordedWriteOwner(rel, entry, 'Pre-restore'), 'keep');
         }
         continue;
       }
@@ -1792,7 +1798,7 @@ export class RollbackGenerationStore {
       // after a restore that could not hand it over, so its group would pass
       // for the preimage's and put group bits back for a group that never held
       // the file. Judged against the preimage, a process that cannot put the
-      // file back in its group publishes it without the group bits.
+      // file back in its group gives its own group only what everyone had.
       const mode = this.preRestoreWriteMode(rel, entry.mode);
       const owner = this.recordedWriteOwner(rel, entry, 'Pre-restore');
       // The restore left it alone, or stopped before it. Its owner can be one Sencho cannot set.
@@ -1803,7 +1809,7 @@ export class RollbackGenerationStore {
         buf,
         mode === undefined && owner === undefined
           ? undefined
-          : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}) },
+          : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}), readers: 'keep' },
       );
     }
     await dropMadeFolders(realStackRoot, missingFolders);

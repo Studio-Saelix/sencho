@@ -53,6 +53,13 @@ export interface RollbackGenerationEntry {
    */
   uid?: number;
   gid?: number;
+  /**
+   * The path was a link at capture, and the rest describes the file it led to.
+   * That file's folder can have kept users out whom the folder of the link lets
+   * in. Omitted for a regular file, and on generations captured before it was
+   * recorded.
+   */
+  wasLink?: true;
 }
 
 export interface RollbackInvocationRecord {

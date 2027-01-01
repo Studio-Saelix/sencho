@@ -14,6 +14,11 @@ const OWNER_READ = 0o400;
 const GROUP_READ = 0o040;
 const OTHERS_READ = 0o004;
 
+/** Whether this mode lets every user read the file, whoever owns it. */
+export function everyoneReads(mode: number): boolean {
+  return (mode & ALL_READ) === ALL_READ;
+}
+
 /**
  * Whether the file was private at the capture and nobody can read it now who
  * could not then: it belongs to the captured owner or to root, and a group reads
@@ -55,6 +60,5 @@ export function restoredFileAccess(
   const liveOwner = { uid: live.uid, gid: live.gid };
   if (mode === null) return { mode: live.mode, owner: liveOwner };
   if (!owner) return { mode: mode & live.mode, owner: liveOwner };
-  const everyoneReadIt = (mode & ALL_READ) === ALL_READ;
-  return everyoneReadIt || isOnlyTightened({ ...owner, mode }, live) ? { mode: live.mode, owner: liveOwner } : { mode, owner };
+  return everyoneReads(mode) || isOnlyTightened({ ...owner, mode }, live) ? { mode: live.mode, owner: liveOwner } : { mode, owner };
 }
