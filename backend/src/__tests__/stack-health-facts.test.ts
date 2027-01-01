@@ -165,6 +165,19 @@ describe('readStackHealthFacts', () => {
     expect(mockAxiosGet).not.toHaveBeenCalled();
   });
 
+  it('leaves out the container of a hook that still runs', async () => {
+    const service = { 'com.docker.compose.service': 'app' };
+    mockListContainers.mockResolvedValue([
+      { Id: 'hook', Names: ['/web-app-pre_start-1'], State: 'running', Labels: { ...service, 'com.docker.compose.hook': 'pre_start' } },
+      { Id: 'c9', Names: ['/web-app-1'], State: 'running', Labels: service },
+    ]);
+    mockInspect.mockResolvedValue({ State: { Status: 'running' }, Image: 'sha256:abc' });
+
+    const read = await readStackHealthFacts({ nodeId: LOCAL_NODE_ID, stackName: 'web' });
+
+    expect(read.kind === 'ok' && read.containers.map((c) => c.id)).toEqual(['c9']);
+  });
+
   it('reports a local daemon that cannot answer as a docker read', async () => {
     mockListContainers.mockRejectedValue(new Error('connect ECONNREFUSED /var/run/docker.sock'));
 

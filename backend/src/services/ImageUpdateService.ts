@@ -17,6 +17,7 @@ import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { sanitizeReasonText } from '../helpers/remoteReply';
+import { isPreStartHookContainer } from '../helpers/preStartHook';
 import { readEffectiveStackFacts, type EffectiveStackFacts } from './effectiveServiceModel';
 import {
     applyIgnoreToCheck,
@@ -1905,6 +1906,8 @@ export class ImageUpdateService {
         const out = new Map<string, string[]>();
         for (const c of containers) {
             if (c.Labels?.['com.docker.compose.project'] !== stackName) continue;
+            // A hook can run another image than its service.
+            if (isPreStartHookContainer(c.Labels)) continue;
             const service = c.Labels?.['com.docker.compose.service'];
             if (!service) continue;
             const imageRef = c.Image ?? '';

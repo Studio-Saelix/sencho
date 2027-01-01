@@ -2553,6 +2553,24 @@ services:
       );
     });
 
+    it('does not report an update for the image of a hook', async () => {
+      mockBuildEffectiveServiceModel.mockResolvedValueOnce({
+        renderable: true,
+        services: [specFor('web', 'web:latest')],
+      });
+      const labels = { 'com.docker.compose.project': 'stackA', 'com.docker.compose.service': 'web' };
+      mockGetAllContainers.mockResolvedValue([
+        { Id: 'h1', Image: 'hook:latest', Labels: { ...labels, 'com.docker.compose.hook': 'pre_start' } },
+        { Id: 'c1', Image: 'web:latest', Labels: labels },
+      ]);
+      const service = ImageUpdateService.getInstance();
+      stubCheckImagePerRef(service, ['hook:latest']);
+
+      const result = await service.recheckStack(1, 'stackA');
+
+      expect(result).toEqual({ outcome: 'cleared', warning: null });
+    });
+
     it('returns the digest-unchanged warning when every still-present update is a same-tag digest rebuild', async () => {
       mockBuildEffectiveServiceModel.mockResolvedValueOnce({
         renderable: true,
