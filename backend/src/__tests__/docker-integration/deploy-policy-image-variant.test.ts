@@ -228,12 +228,11 @@ describe.skipIf(!composeAvailable())('the image variant the deploy policy checks
         seen.push(ref);
         return { id: 1, status: 'completed', highest_severity: ref === ID ? severity : 'LOW', scanned_at: Date.now(), image_digest: DIGEST } as never;
       });
-      // The image of a service that is an ID is left out of the list.
       write('compose.yaml', `${web(...hook(`image: ${ID}`))}  api:\n    image: ${DIGEST}\n`);
       for (const source of ['compose', 'installed'] as const) {
         seen.length = 0;
         expect((await gate(source)).ok).toBe(ok);
-        expect(seen.sort()).toEqual([ID, 'web:1']);
+        expect(seen.sort()).toEqual([DIGEST, ID, 'web:1']);
       }
     });
 

@@ -17,7 +17,8 @@ const enforcement = vi.hoisted(() => ({
   enforcePolicyPreDeploy: vi.fn(),
   evaluateRemoteCandidateSupport: vi.fn(),
 }));
-const docker = vi.hoisted(() => ({ id: undefined as string | undefined, repoDigests: [] as string[], architecture: 'amd64' }));
+const docker = vi.hoisted(() => ({ id: undefined as string | undefined, repoDigests: [] as string[], architecture: 'amd64', absent: false }));
+const db = vi.hoisted(() => ({ getMatchingPolicy: vi.fn(), insertAuditLog: vi.fn(), getGlobalSettings: vi.fn(), getSystemState: () => null }));
 
 vi.mock('../services/PolicyEnforcement', async () => {
   const actual = await vi.importActual<typeof import('../services/PolicyEnforcement')>('../services/PolicyEnforcement');
@@ -27,14 +28,19 @@ vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
       getDocker: () => ({
-        getImage: () => ({ inspect: async () => ({ Id: docker.id, RepoDigests: docker.repoDigests, Os: 'linux', Architecture: docker.architecture }) }),
+        getImage: () => ({
+          inspect: async () => {
+            if (docker.absent) throw Object.assign(new Error('no such image'), { statusCode: 404 });
+            return { Id: docker.id, RepoDigests: docker.repoDigests, Os: 'linux', Architecture: docker.architecture };
+          },
+        }),
       }),
     }),
   },
 }));
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: {
-    getInstance: () => ({ getMatchingPolicy: vi.fn(), insertAuditLog: vi.fn(), getGlobalSettings: vi.fn() }),
+    getInstance: () => db,
   },
 }));
 
@@ -43,6 +49,7 @@ import {
   PulledCandidateBlockedError,
   verifyPulledCandidates,
 } from '../helpers/policyGate';
+import type { EvaluatedCandidate } from '../services/PolicyEnforcement';
 
 const CANDIDATES = [{
   ref: 'registry.example.com/web:latest',
@@ -56,6 +63,7 @@ beforeEach(() => {
   docker.repoDigests = [`registry.example.com/web@${INDEX}`];
   docker.architecture = 'amd64';
   docker.id = undefined;
+  docker.absent = false;
 });
 
 describe('verifyPulledCandidates', () => {
@@ -222,6 +230,71 @@ describe('verifyPulledCandidates', () => {
   it('does nothing when the gate evaluated no candidate', async () => {
     await verifyPulledCandidates('web', 1, undefined, OPTIONS);
     expect(enforcement.enforcePolicyForImageRefs).not.toHaveBeenCalled();
+  });
+});
+
+describe('an image given by its ID, after the pull', () => {
+  const SHORT = `sha256:${'d'.repeat(12)}`;
+  const HELD = `sha256:${'d'.repeat(64)}`;
+  const judged = [{ ref: SHORT, heldAs: { id: HELD, platform: 'linux/amd64' } }];
+  const verify = (options = OPTIONS, candidates: EvaluatedCandidate[] = judged) => verifyPulledCandidates('web', 1, candidates, options, 'deploy');
+
+  beforeEach(() => {
+    db.getMatchingPolicy.mockReturnValue({ id: 1, name: 'prod-gate', enabled: 1, block_on_deploy: 1 });
+    docker.id = HELD;
+    docker.repoDigests = [];
+  });
+
+  it('passes without another scan while Docker finds the image that was evaluated', async () => {
+    await verify();
+    expect(enforcement.enforcePolicyForImageRefs).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => void, string]>([
+    ['another image', () => { docker.id = MOVED; }, 'Give a tag or a digest instead, or remove that tag with "docker rmi docker.io/library/sha256:<hex>"'],
+    ['another variant', () => { docker.architecture = 'arm64'; }, 'Try again'],
+    ['nothing', () => { docker.absent = true; }, 'Try again'],
+  ])('refuses, with what to do, when Docker finds %s', async (_name, change, advice) => {
+    change();
+    const refusal = await verify().catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(PulledCandidateBlockedError);
+    expect((refusal as PulledCandidateBlockedError).message).toContain(advice);
+    expect((refusal as PulledCandidateBlockedError).gate.violations).toEqual([expect.objectContaining({ imageRef: SHORT })]);
+    // The image that landed is not the one the project names, so a clean scan of it would not help.
+    expect(enforcement.enforcePolicyForImageRefs).not.toHaveBeenCalled();
+  });
+
+  it('refuses an image that a pull brought for an ID the node did not hold', async () => {
+    const absent = [{ ref: SHORT, heldAs: { id: null, platform: null } }];
+    await expect(verify(OPTIONS, absent)).rejects.toBeInstanceOf(PulledCandidateBlockedError);
+    docker.absent = true;
+    await verify(OPTIONS, absent);
+  });
+
+  it('names an image from an encrypted value by its service', async () => {
+    docker.id = MOVED;
+    const refusal = await verify(OPTIONS, [{ ...judged[0], shownAs: '(image of service web)' }]).catch((error: Error) => error.message);
+    expect(refusal).toContain('(image of service web)');
+    expect(refusal).not.toContain(SHORT);
+  });
+
+  it('lets an authorized bypass through and records it, and says nothing without a blocking policy', async () => {
+    docker.id = MOVED;
+    await verify({ bypass: true, actor: 'admin' });
+    expect(db.insertAuditLog).toHaveBeenCalledTimes(1);
+    db.getMatchingPolicy.mockReturnValue({ id: 1, name: 'alert-only', enabled: 1, block_on_deploy: 0 });
+    await verify();
+    expect(db.insertAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it('is confirmed after everything a deploy fetches and builds', () => {
+    expect(evaluatedDeployCandidateVerification('web', 1, judged, OPTIONS, undefined, true))
+      .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'build', verifyPulled: expect.any(Function) });
+  });
+
+  it('leaves the pulls of the other services to up', () => {
+    expect(evaluatedDeployCandidateVerification('web', 1, [{ ...judged[0], keptBy: ['web'] }], OPTIONS))
+      .toEqual({ pullServices: [], pullRefs: [], imagesFirst: 'pull', keepImages: ['web'], verifyPulled: expect.any(Function) });
   });
 });
 

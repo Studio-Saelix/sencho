@@ -282,6 +282,20 @@ describe('SourceController automatic acceptance', () => {
         );
     });
 
+    it('gives the policy every image the staged candidate names, one given by its ID included', async () => {
+        const id = `sha256:${'d'.repeat(64)}`;
+        stageCandidate('app-image-id', 'image-id-web', 'gen-image-id', 'automatic', { compose: `services:\n  web:\n    image: nginx:1.27\n  api:\n    image: ${id}\n` });
+        mockDue([armDuePoll('app-image-id')]);
+        evaluateCandidatePolicy.mockResolvedValue({ status: 'allowed' });
+        spyOnReconcile().mockResolvedValue({ outcome: 'candidate_already_fetched', reason: 'ok', nextAction: 'none' });
+        spyOnDispatch();
+
+        controller.start();
+        await advanceOneTick();
+
+        expect(evaluateCandidatePolicy.mock.calls[0][2]).toEqual(['nginx:1.27', id]);
+    });
+
     it('gives the policy the platforms of the staged candidate', async () => {
         stageCandidate('app-platforms', 'platforms-web', 'gen-platforms');
         mockDue([armDuePoll('app-platforms')]);

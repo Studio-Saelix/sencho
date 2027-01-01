@@ -20,6 +20,7 @@ import { DatabaseService, type StackUpdateRecoveryGenerationRow } from './Databa
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
 import { imagePlatformLabel, platformCacheKey } from './gitops/platformNames';
+import { isIdOfImage, isImageId } from './imageReferenceKind';
 import type { StackRecoveryServiceCapture } from './recoveryServicesJson';
 import { parseImageRef } from './registry-api';
 import { RollbackGenerationStore } from './RollbackGenerationStore';
@@ -85,8 +86,9 @@ function registryRef(image: LocalImage, captured: CapturedImageIdentity, names: 
   const { imageId, repoDigest, built } = captured;
   // The ID is the index digest, so a name only says where to look for it. The
   // one the image ran as is where it came from; the node may also hold it under
-  // a name that exists nowhere else.
-  const parsed = names.length > 0 ? parseImageRef(names[0]) : null;
+  // a name that exists nowhere else. A name that is an ID says nothing of it.
+  const name = names.find((candidate) => !isImageId(candidate));
+  const parsed = name ? parseImageRef(name) : null;
   if (parsed) return `${parsed.registry}/${parsed.repo}@${imageId}`;
   // No registry serves a name Compose made for a build, and it can hold a
   // project name that came from a decrypted value. Builds of the same content
@@ -114,19 +116,20 @@ interface CapturedImageIdentity {
  * The one its container was created from is proof. The declared one is not on
  * its own: a compose file saved with a new tag can be captured while the
  * previous image still runs. It counts when it is that same reference, or when
- * a completed scan recorded this image under it.
+ * a completed scan recorded this image under it. An image ID proves itself: it
+ * names this image when it is the start of its ID.
  */
 function provenNames(nodeId: number, image: CapturedImageIdentity): string[] {
   const names = new Set<string>();
   const usable = (ref: string | null | undefined): ref is string => validateImageRef(ref)
-    && !ref.startsWith('sha256:') && !isSenchoRollbackHoldRef(ref);
+    && (!isImageId(ref) || isIdOfImage(ref, image.imageId)) && !isSenchoRollbackHoldRef(ref);
   if (usable(image.imageRef)) names.add(image.imageRef);
   const declared = image.declaredImageRef;
   if (usable(declared) && !names.has(declared)) {
     const digests = new Set([image.imageId]);
     const repoSha = image.repoDigest?.split('@')[1];
     if (repoSha) digests.add(repoSha);
-    const scanned = [...digests].some((imageDigest) => DatabaseService.getInstance()
+    const scanned = isImageId(declared) || [...digests].some((imageDigest) => DatabaseService.getInstance()
       .getVulnerabilityScans(nodeId, { imageRef: declared, imageDigest, status: 'completed', limit: 1 }).total > 0);
     if (scanned) names.add(declared);
   }

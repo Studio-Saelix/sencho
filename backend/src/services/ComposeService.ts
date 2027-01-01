@@ -363,10 +363,12 @@ export type SharedRender = () => Promise<RenderOutcome>;
  * image is fetched or built, and before any container is touched. Older Compose
  * versions (5.1, not the 5.8 Sencho ships) prepare the networks before that. It
  * is a volume because on a Swarm node Compose goes on when a network is missing.
+ * Nothing is pulled for the services in `keepImages`.
  */
-function imageStepOverride(marker: string): string {
+function imageStepOverride(marker: string, keepImages: readonly string[]): string {
   return JSON.stringify({
     services: {
+      ...Object.fromEntries(keepImages.map((service) => [service, { pull_policy: 'never' }])),
       [marker]: { image: `sencho.invalid/${marker}`, pull_policy: 'never', network_mode: 'none', volumes: [`${marker}:/${marker}`] },
     },
     volumes: { [marker]: { name: marker, external: true } },
@@ -1075,6 +1077,7 @@ export class ComposeService {
     stackDir: string,
     ws: WebSocket | undefined,
     env: Record<string, string | undefined>,
+    keepImages: readonly string[] = [],
   ): Promise<string[]> {
     const upAt = upArgs.lastIndexOf('up');
     const prefix = upArgs.slice(0, upAt);
@@ -1083,7 +1086,7 @@ export class ComposeService {
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), DIGEST_PIN_TEMP_PREFIX));
     try {
       const file = path.join(dir, 'image-step.json');
-      await fs.promises.writeFile(file, imageStepOverride(marker), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      await fs.promises.writeFile(file, imageStepOverride(marker, keepImages), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       // A `-f` list cannot stand in for COMPOSE_FILE: Compose then leaves out the
       // `.env` of the stack when the first file is elsewhere.
       const selected = prefix.includes('-f') ? null
@@ -3191,7 +3194,7 @@ export class ComposeService {
           // here, so the claim check below runs after the slow part and not
           // before it.
           sendOutput('=== Preparing images ===\n');
-          args.push(...await this.acquireImagesForUp(stackName, args, stackDir, ws, env));
+          args.push(...await this.acquireImagesForUp(stackName, args, stackDir, ws, env, verification?.keepImages));
           // Nothing fetches or builds after this, so what the node holds now is
           // what the services and their hooks start.
           if (verification?.imagesFirst) await verification.verifyPulled?.();
@@ -5137,9 +5140,11 @@ export class ComposeService {
    * `docker compose up` runs. Path traversal is guarded against the node's
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
-   * block the deploy rather than silently allow it. An image named by a local
-   * ID is left out unless `keepIds` asks for it. With `service`, only the images
-   * of that service and of the ones it depends on.
+   * block the deploy rather than silently allow it. With `service`, only the
+   * images of that service and of the ones it depends on.
+   *
+   * Compose prints only images the project names, so a `sha256:` line is an
+   * image given by its ID. It is listed like any other: it runs too.
    *
    * `overlayDir` is the decrypted copy a deploy from Git runs. The images are
    * then those of that copy, listed with the arguments the deploy uses, and an
@@ -5148,7 +5153,6 @@ export class ComposeService {
   public async listStackImages(
     stackName: string,
     invocation?: RollbackInvocationRecord | null,
-    keepIds = false,
     overlayDir?: string,
     service?: string,
   ): Promise<string[]> {
@@ -5188,7 +5192,6 @@ export class ComposeService {
     for (const raw of stdout.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
-      if (!keepIds && line.startsWith('sha256:')) continue;
       if (seen.has(line)) continue;
       seen.add(line);
       images.push(line);

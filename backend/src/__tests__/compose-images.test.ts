@@ -3,11 +3,10 @@
  * to enumerate the images a stack will pull before `docker compose up`.
  *
  * The stdout from `docker compose config --images` can contain duplicates
- * (multiple services running the same image), trailing whitespace, blank
- * lines, and `sha256:` digest lines we must not pass to Trivy. The gate
- * feeds this list directly to `scanImagePreflight`, so dedupe + filter
- * correctness here directly affects what gets scanned and what silently
- * passes through.
+ * (multiple services running the same image), trailing whitespace and blank
+ * lines. The gate feeds this list directly to `scanImagePreflight`, so what is
+ * dropped here is not scanned. Compose prints only images the project names, so
+ * a `sha256:` line is an image a service or a hook gives by its ID.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'events';
@@ -107,12 +106,13 @@ describe('ComposeService.listStackImages', () => {
     );
   });
 
-  it('filters out sha256 digest lines', async () => {
-    mockComposeConfig('nginx:1.14\nsha256:deadbeefcafebabe\nredis:7\n');
+  it('lists an image that is given by its ID, whole or shortened', async () => {
+    const id = `sha256:${'d'.repeat(64)}`;
+    mockComposeConfig(`nginx:1.14\n${id}\nsha256:deadbeefcafe\n${id}\nredis:7\n`);
 
     const images = await ComposeService.getInstance(1).listStackImages('my-stack');
 
-    expect(images).toEqual(['nginx:1.14', 'redis:7']);
+    expect(images).toEqual(['nginx:1.14', id, 'sha256:deadbeefcafe', 'redis:7']);
   });
 
   it('handles trailing / leading whitespace and CRLF endings', async () => {

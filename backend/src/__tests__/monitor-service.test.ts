@@ -2593,6 +2593,13 @@ describe('MonitorService - reconcileOrphanedScans', () => {
     expect(await run(db, { prune_orphaned_scans: '1' })).toEqual(['registry.example.com/web@sha256:gone', 'sha256:gone']);
   });
 
+  it('keeps scans that name a held image by a shortened ID', async () => {
+    mockGetImages.mockResolvedValue([{ Id: `sha256:abcdef123456${'0'.repeat(52)}`, RepoTags: ['web:1'] }]);
+    mockGetStacks.mockResolvedValue(['web']);
+    const db = makeDb(['sha256:abcdef123456', 'sha256:abcdef654321']);
+    expect(await run(db, { prune_orphaned_scans: '1' })).toEqual(['sha256:abcdef654321']);
+  });
+
   it('keeps a scan named by its service while the image it scanned is on the node, or while it runs', async () => {
     mockGetImages.mockResolvedValue([
       { Id: 'sha256:config', RepoTags: ['app:1'], RepoDigests: ['app@sha256:index'] },
