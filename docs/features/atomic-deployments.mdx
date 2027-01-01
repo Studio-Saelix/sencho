@@ -197,7 +197,7 @@ A generation from 0.99.0 or earlier does not say which files were links. Directl
 When Sencho does not run as root, it cannot always set the owner and group of a file; see [Running as a non-root user](/getting-started/configuration#running-as-a-non-root-user). What happens for a file that can hold secrets depends on the permissions it gets:
 
 - **Everyone can read it**, as with `644`. The rollback goes on. The file belongs to the user that Sencho runs as, and everyone can still read it.
-- **Not everyone can read it**, as with `640` or `600`. Another owner or group would change who can read it, so the rollback stops, puts everything back, and names the file. Give the file to the user and group that Sencho runs as with `chown` on the node, then select **Rollback** again. If the rollback names the file again, its captured owner or group is another one: run Sencho as root for the rollback, or restore the file by hand.
+- **Not everyone can read it**, as with `640` or `600`. Another owner or group would change who can read it, so the rollback stops, puts everything back, and names the file. Give the file to the user and group that Sencho runs as with `chown` on the node, then select **Rollback** again. If everyone could read the file at the capture, everyone can read it again after this. Close it again afterwards. If the rollback names the file again, its captured owner or group is another one: run Sencho as root for the rollback, or restore the file by hand.
 
 The rollback stops in the same way when it would replace a file that not everyone can read now, that belongs to another user or group, and that no service mounts. Sencho could not give such a file back if it had to undo the rollback.
 
