@@ -12,7 +12,7 @@
  * - Services that were fully stopped at capture are kept at 0.
  * - Authored replica counts are not used when they diverge from observed state.
  */
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 import fs from 'fs/promises';
 import path from 'path';
@@ -236,9 +236,15 @@ async function renewRecoveryOverride(overridePath: string, services: StackRecove
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  const next = `${overridePath}.new`;
-  await fs.writeFile(next, body, 'utf8');
-  await fs.rename(next, overridePath);
+  // A container can write to the stack folder, so never write through a link it put there.
+  const next = `${overridePath}.${randomUUID()}.new`;
+  try {
+    await fs.writeFile(next, body, { encoding: 'utf8', flag: 'wx' });
+    await fs.rename(next, overridePath);
+  } catch (error) {
+    await fs.rm(next, { force: true });
+    throw error;
+  }
 }
 
 function isHeldRecoveryImageMissing(error: unknown): boolean {

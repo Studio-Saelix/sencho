@@ -153,6 +153,21 @@ describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
     expect(fs.readdirSync(stackDir).filter((name) => name.endsWith('.new'))).toEqual([]);
   });
 
+  it('does not write through links in the stack folder', async () => {
+    const point = await capture(SET_BY['deploy.replicas'](3), ['exited']);
+    const override = point.override_path!;
+    asEarlierRelease(override);
+    const outside = path.join(tmpDir, 'outside.yml');
+    fs.renameSync(override, outside);
+    const before = fs.readFileSync(outside, 'utf8');
+    fs.symlinkSync(outside, override);
+    fs.symlinkSync(outside, `${override}.new`);
+    expect(await recovery.compensateWithCandidateOutcome(point.id, up)).toMatchObject({ rolledBack: true });
+    expect(replicasOf('web')).toBe(0);
+    expect(fs.readFileSync(outside, 'utf8')).toBe(before);
+    expect(fs.lstatSync(override).isFile()).toBe(true);
+  });
+
   it('a restore of one service starts the number its files set, with no count of its own', async () => {
     const { ComposeService } = await import('../../services/ComposeService');
     await capture(SET_BY['deploy.replicas'](3), ['running', 'exited', 'running']);
