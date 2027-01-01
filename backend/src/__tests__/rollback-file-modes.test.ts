@@ -250,11 +250,11 @@ describe.skipIf(process.platform === 'win32')('a file backup', () => {
 
   describe.each(Object.entries(sources))('%s', (_source, restore) => {
     it.each([
-      { live: 0o600, content: 'A=2\n' },
-      { live: 0o644, content: 'A=2\n' },
-      { live: 0o600, content: 'A=1\n' },
-      { live: 0o644, content: 'A=1\n' },
-    ])('leaves the permissions of the env file as they are ($live, $content)', async ({ live, content }) => {
+      { live: 0o600, content: 'A=2\n', why: '600, with other content' },
+      { live: 0o644, content: 'A=2\n', why: '644, with other content' },
+      { live: 0o600, content: 'A=1\n', why: '600, with the same content' },
+      { live: 0o644, content: 'A=1\n', why: '644, with the same content' },
+    ])('leaves the permissions of the env file as they are ($why)', async ({ live, content }) => {
       await put('.env', content, live);
       await restore();
       expect(await fsp.readFile(inStack('.env'), 'utf8')).toBe('A=1\n');
