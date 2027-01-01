@@ -101,6 +101,7 @@ type Fixture = {
   imageId?: string;
   exitCode?: number | null;
   restartPolicy?: string | null;
+  hook?: boolean;
 };
 
 function setContainers(fixtures: Fixture[]): void {
@@ -108,7 +109,10 @@ function setContainers(fixtures: Fixture[]): void {
     Id: f.id,
     Names: [`/${f.name}`],
     State: f.state ?? 'running',
-    Labels: { 'com.docker.compose.service': f.service },
+    Labels: {
+      'com.docker.compose.service': f.service,
+      ...(f.hook ? { 'com.docker.compose.hook': 'pre_start' } : {}),
+    },
   })));
   state.inspect.mockImplementation((id: string) => {
     const f = fixtures.find(c => c.id === id);
@@ -400,6 +404,23 @@ describe('primary vs collateral attribution', () => {
     const report = svc().getReport(0, 'web', runId!);
     expect(report.status).toBe('failed');
     expect(report.failureSource).toBe('collateral');
+  });
+
+  it('does not watch the hook of a sibling that still runs when the update starts', async () => {
+    const replicas = [
+      { id: 'p1', name: 'web-app-1', service: 'app' },
+      { id: 's1', name: 'web-db-1', service: 'db' },
+    ];
+    const hook = { id: 'h1', name: 'web-db-pre_start-1', service: 'db', restartPolicy: 'no', hook: true };
+    const token = await prepareService([...replicas, hook]);
+    svc().attachExpectedImage(token, 'sha256:app');
+    const { runId } = svc().beginPrepared({ prepareToken: token, actor: 'tester' });
+    await ticks(1);
+    setContainers([...replicas, { ...hook, state: 'exited', exitCode: 1 }]);
+    await ticks(7);
+    const report = svc().getReport(0, 'web', runId!);
+    expect(report.status).toBe('passed');
+    expect(report.failureSource).toBeNull();
   });
 
   it('passes when a collateral one-shot exits 0 with restart no', async () => {

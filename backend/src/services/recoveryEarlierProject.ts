@@ -216,7 +216,7 @@ export async function earlierVersionLeft(row: StackUpdateRecoveryGenerationRow):
   const earlier = earlierProjectOf(row);
   if (!earlier?.fingerprint) return null;
   const left = (await DockerController.getInstance(row.node_id).listProjectMembers(row.stack_name))
-    .filter((member) => member.own && member.live && projectFingerprint(row.stack_name, member.project) === earlier.fingerprint);
+    .filter((member) => member.own && !member.hook && member.live && projectFingerprint(row.stack_name, member.project) === earlier.fingerprint);
   return left.length > 0 ? { left: left.length, ran: earlier.running } : null;
 }
 

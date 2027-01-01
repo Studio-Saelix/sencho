@@ -17,6 +17,7 @@ import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { sanitizeReasonText } from '../helpers/remoteReply';
+import { isPreStartHookContainer } from '../helpers/preStartHook';
 import { readEffectiveStackFacts, type EffectiveStackFacts } from './effectiveServiceModel';
 import {
     applyIgnoreToCheck,
@@ -1292,6 +1293,8 @@ export class ImageUpdateService {
         try {
             allContainers = await withTimeout(docker.getAllContainers(), ImageUpdateService.SOCKET_TIMEOUT_MS, 'getAllContainers');
             for (const c of allContainers) {
+                // The image of a hook is not one that the stack's services run.
+                if (isPreStartHookContainer(c.Labels)) continue;
                 // Prefer the pinned project label (== stackName for Sencho-deployed
                 // stacks, including multi-file / context-dir ones where
                 // --project-directory would otherwise change the working-dir
@@ -1905,6 +1908,8 @@ export class ImageUpdateService {
         const out = new Map<string, string[]>();
         for (const c of containers) {
             if (c.Labels?.['com.docker.compose.project'] !== stackName) continue;
+            // A hook can run another image than its service.
+            if (isPreStartHookContainer(c.Labels)) continue;
             const service = c.Labels?.['com.docker.compose.service'];
             if (!service) continue;
             const imageRef = c.Image ?? '';

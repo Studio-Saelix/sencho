@@ -265,6 +265,47 @@ describe('ReplacedProject', () => {
     expect(project.changedContainers).toBe(true);
   });
 
+  // A hook is a one-time job such as a migration.
+  it('stops a pre_start hook that runs in the replaced project, and never starts one again', async () => {
+    const hook = { hook: true, number: '' };
+    docker.listProjectMembers.mockResolvedValueOnce([
+      member('new-1', 'two'), member('hook-new', 'two', hook), member('hook-old', 'one', hook), member('old-1', 'one', { live: false }),
+    ]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    expect(docker.stopContainer.mock.calls.map(([id]) => id)).toEqual(['new-1', 'hook-new']);
+
+    docker.listProjectMembers.mockResolvedValue([
+      member('hook-old', 'one', { ...hook, live: false }), member('hook-copy', 'one', hook), member('old-1', 'one', { live: false }), member('new-1', 'two'),
+    ]);
+    await project.putBack();
+    expect(docker.removeContainers).toHaveBeenCalledWith(['hook-copy']);
+    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1']);
+  });
+
+  it('removes the hook a failed start made in place of an earlier one', async () => {
+    const hook = { hook: true, number: '' };
+    docker.listProjectMembers.mockResolvedValueOnce([member('hook-old', 'one', { ...hook, live: false }), member('new-1', 'two')]);
+    const project = replaced('two');
+    await project.stepAside('one');
+    docker.listProjectMembers.mockResolvedValue([member('hook-new', 'one', hook), member('new-1', 'two')]);
+    await project.putBack();
+    expect(docker.removeContainers.mock.calls).toEqual([[['hook-new']]]);
+  });
+
+  it('leaves the earlier hooks of the restored project alone when it stops before the start', async () => {
+    const hooks = [member('hook-1', 'one', { hook: true, number: '' }), member('hook-2', 'one', { hook: true, number: '', live: false })];
+    docker.listProjectMembers.mockResolvedValue([...hooks, member('new-1', 'two')]);
+    docker.stopContainer.mockRejectedValueOnce(new Error('timeout'));
+    const project = replaced('two');
+    await expect(project.stepAside('one')).rejects.toThrow();
+    docker.stopContainer.mockClear();
+    await project.putBack();
+    expect(docker.removeContainers).not.toHaveBeenCalled();
+    expect(docker.stopContainer).not.toHaveBeenCalled();
+    expect(docker.startContainer.mock.calls.map(([id]) => id)).toEqual(['new-1']);
+  });
+
   it('keeps a previous version that already ran when the rollback fails', async () => {
     docker.listProjectMembers.mockResolvedValue([member('old-1', 'one'), member('new-1', 'two')]);
     const project = replaced('two');

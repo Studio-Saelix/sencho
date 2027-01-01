@@ -7,6 +7,7 @@ import { readNodeProxyJson } from '../../helpers/nodeProxyJson';
 import { probeRemoteCapability } from '../../helpers/remoteCapabilities';
 import { HEALTH_GATE_OBSERVATION_CAPABILITY } from '../CapabilityRegistry';
 import { isRecord } from '../gitops/json';
+import { isPreStartHookContainer } from '../../helpers/preStartHook';
 import { getErrorMessage } from '../../utils/errors';
 import { withTimeout } from '../../utils/withTimeout';
 import { sanitizeForLog } from '../../utils/safeLog';
@@ -220,7 +221,10 @@ function describeReadFailure(read: Exclude<Awaited<ReturnType<typeof readNodePro
   }
 }
 
-/** List and inspect a local stack's containers into the gate's evidence shape. */
+/**
+ * List and inspect a local stack's containers into the gate's evidence shape.
+ * The container of a hook is left out: it ends on its own, and is no replica of its service.
+ */
 async function listLocalStackContainers(nodeId: number, stackName: string): Promise<StackContainerFact[]> {
   const docker = DockerController.getInstance(nodeId).getDocker();
   const listed = await docker.listContainers({
@@ -228,7 +232,7 @@ async function listLocalStackContainers(nodeId: number, stackName: string): Prom
     filters: { label: [`com.docker.compose.project=${stackName}`] },
   });
   const observed = await Promise.all(
-    listed.map(async (info): Promise<StackContainerFact | null> => {
+    listed.filter((info) => !isPreStartHookContainer(info.Labels)).map(async (info): Promise<StackContainerFact | null> => {
       try {
         const inspect = await docker.getContainer(info.Id).inspect();
         const labels = (info.Labels ?? inspect.Config?.Labels ?? {}) as Record<string, string>;
