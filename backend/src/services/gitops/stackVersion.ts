@@ -2,6 +2,7 @@ import DockerController from '../DockerController';
 import { normalizeComposeProjectName } from '../composeIdentity';
 import { projectFingerprint } from '../recoveryEarlierProject';
 import { isSetAside } from '../../helpers/setAsideContainer';
+import { isPreStartHookContainer } from '../../helpers/preStartHook';
 import { DatabaseService } from '../DatabaseService';
 import { RollbackGenerationStore } from '../RollbackGenerationStore';
 import { getErrorMessage } from '../../utils/errors';
@@ -71,10 +72,11 @@ export function isComposeOneOff(labels: Record<string, string> | undefined): boo
 }
 
 /**
- * The containers of the stack, without the one-off ones and those a rollback
- * set aside. They run under the project Sencho deployed the stack as last. The
- * ones left under a name it was deployed as before count too when they are the
- * stack's own: until an apply of a new name is through, they are what runs.
+ * The containers of the stack, without the one-off ones, those of hooks and
+ * those a rollback set aside. They run under the project Sencho deployed the
+ * stack as last. The ones left under a name it was deployed as before count too
+ * when they are the stack's own: until an apply of a new name is through, they
+ * are what runs.
  */
 export async function listStackContainers(nodeId: number, stackName: string): Promise<StackContainer[]> {
   const controller = DockerController.getInstance(nodeId);
@@ -86,7 +88,7 @@ export async function listStackContainers(nodeId: number, stackName: string): Pr
   );
   const known = (await controller.getDocker().listContainers({
     all: true, filters: { label: ['com.docker.compose.project'] },
-  })).filter((info) => !isComposeOneOff(info.Labels)
+  })).filter((info) => !isComposeOneOff(info.Labels) && !isPreStartHookContainer(info.Labels)
     && !isSetAside({ name: info.Names?.[0] ?? '', live: !['created', 'exited', 'dead'].includes(info.State) })
     && [stackProject, ...deployed].includes(projectOf(info)));
   const own = known.every((info) => projectOf(info) === latest)

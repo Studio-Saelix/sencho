@@ -31,6 +31,8 @@ const { state } = vi.hoisted(() => ({
     tags: {} as Record<string, string>,
     /** The image of each running container of the service. */
     running: [] as string[],
+    /** The image of each `pre_start` hook of the service that still runs. */
+    hooks: [] as string[],
     /** What the recovery row holds instead of its usual content. */
     recovery: {} as Record<string, unknown>,
   },
@@ -83,7 +85,7 @@ vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
       getDocker: () => ({
-        listContainers: async () => state.running.map((Id) => ({ Id })),
+        listContainers: async () => [...state.running.map((Id) => ({ Id })), ...state.hooks.map((Id) => ({ Id, Labels: { 'com.docker.compose.hook': 'pre_start' } }))],
         getContainer: (Image: string) => ({ inspect: async () => ({ State: { Status: 'running' }, Image }) }),
         getImage: (ref: string) => ({
           inspect: async () => (ref in state.tags ? { Id: state.tags[ref], RepoDigests: [] } : state.variants.length === 0 ? { Id: 'sha256:held', RepoDigests: [] } : {
@@ -168,6 +170,7 @@ beforeEach(() => {
   state.variants = [];
   state.tags = { 'proxy:1': 'sha256:updated', 'proxy:2': 'sha256:other' };
   state.running = [];
+  state.hooks = [];
   state.recovery = {};
   state.servicePlatforms.mockResolvedValue(new Map());
   state.listStackImages.mockResolvedValue([]);
@@ -217,6 +220,19 @@ describe('service-scoped update', () => {
 });
 
 describe('a service with hooks', () => {
+  it.each([
+    ['no replica runs', [], []],
+    ['a replica runs', ['sha256:held'], [expect.objectContaining({ imageId: 'sha256:held' })]],
+  ])('does not take a hook that still runs for the previous version of the service when %s', async (_name, running, replicas) => {
+    state.running = running;
+    state.hooks = ['sha256:hook'];
+    state.updateService.mockRejectedValue(new Error('pull access denied'));
+
+    await orch().execute(ctx, { policyOptions });
+
+    expect(state.createIfEligible).toHaveBeenCalledWith(expect.objectContaining({ replicas }));
+  });
+
   const refused = { ok: false, bypassed: false, violations: [], policy: { name: 'no-criticals' } };
 
   beforeEach(() => {

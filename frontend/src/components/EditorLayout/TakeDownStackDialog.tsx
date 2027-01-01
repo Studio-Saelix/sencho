@@ -8,7 +8,7 @@ export interface TakeDownStackDialogProps {
     onOpenChange: (open: boolean) => void;
     stackName: string | null;
     showVolumeOption: boolean;
-    /** Stopped containers the node asks about: the take down removes exactly these. */
+    /** Containers the node asks about: the take down removes exactly these. */
     confirmContainers?: TakeDownContainer[];
     onConfirm: (removeVolumes: boolean) => void | Promise<void>;
     /** True while the take-down request owns the flow (from stackActionMap). */
@@ -61,7 +61,7 @@ export function TakeDownStackDialog({
             {asking && (
                 <>
                     <p className="text-sm text-stat-subtitle">
-                        These stopped containers use this stack&apos;s Compose project, but nothing shows that this
+                        These containers use this stack&apos;s Compose project, but nothing shows that this
                         stack started them. Cancel if any belongs to another project.
                     </p>
                     <ul
@@ -77,6 +77,7 @@ export function TakeDownStackDialog({
                                     {[
                                         container.service && `service ${container.service}`,
                                         container.oneOff && 'one-off',
+                                        container.running && 'still running',
                                         container.folder ? `from ${container.folder}` : 'no folder recorded',
                                         container.name && container.id.slice(0, 12),
                                     ].filter(Boolean).join(' · ')}
@@ -85,6 +86,7 @@ export function TakeDownStackDialog({
                         ))}
                     </ul>
                     <p className="text-sm text-stat-subtitle">
+                        {confirmContainers.some((container) => container.running) && 'A hook that is still running is ended. '}
                         Data inside the containers and in anonymous volumes is lost.
                     </p>
                 </>

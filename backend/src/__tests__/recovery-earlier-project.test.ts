@@ -187,6 +187,16 @@ describe('what a rollback says', () => {
     expect(part).not.toContain('was not touched');
   });
 
+  it('does not take a leftover pre_start hook for a container of the earlier version', async () => {
+    const row = { node_id: 1, stack_name: 'app', earlier_project: JSON.stringify({ fingerprint: earlier.projectFingerprint('app', 'one'), running: 1 }) };
+    const left = (...members: ProjectMember[]) => {
+      docker.listProjectMembers.mockResolvedValue(members);
+      return earlier.earlierVersionLeft(row as Parameters<typeof earlier.earlierVersionLeft>[0]);
+    };
+    expect(await left(member('hook', 'one', { hook: true }))).toBeNull();
+    expect(await left(member('hook', 'one', { hook: true }), member('web', 'one'))).toEqual({ left: 1, ran: 1 });
+  });
+
   it('does not claim that the new version is gone when it is not', () => {
     const left = { left: 1, ran: 1 };
     expect(earlier.earlierVersionLeftRunning(left, [])).toContain('The containers of the new version were removed.');

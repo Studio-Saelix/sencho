@@ -596,6 +596,23 @@ describe('a held image that changes while the policy is being checked', () => {
     expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'active', is_current: 1 });
   });
 
+  it('names the kept files when the up fails after that check', async () => {
+    const FILE = 'rollback-kept/1/app.conf';
+    local.set(HOLD_WEB, PASSING);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    restoreFromContext.mockImplementationOnce(async (_meta: unknown, options: { onKept: (file: string) => void }) => { options.onKept(FILE); return null; });
+    const { FileSystemService } = await import('../services/FileSystemService');
+    vi.spyOn(FileSystemService.prototype, 'stillKeptFiles').mockImplementation(async (_stack, files) => [...files]);
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
+    const answer = vi.fn();
+    const outcome = await m.recovery.compensateWithCandidateOutcome(GEN, async (_path, _invocation, _overlay, confirm) => {
+      answer(await confirm(STACK));
+      throw new Error('up failed');
+    });
+    expect(answer).toHaveBeenCalledWith({ keptFiles: [FILE] });
+    expect(outcome).toMatchObject({ rolledBack: false, runtimeNote: expect.stringContaining(`"${FILE}"`) });
+  });
+
   it('refuses when the same ID now starts another variant', async () => {
     const SHARED = id('e');
     local.set(HOLD_WEB, SHARED);
@@ -649,6 +666,7 @@ describe('the policy and the containers an earlier rollback kept', () => {
     }
     vi.spyOn(m.compose, 'evaluateDockerEndpoint').mockResolvedValue(null);
     vi.spyOn(m.docker, 'getLegacyOrphanContainersByStack').mockResolvedValue([]);
+    vi.spyOn(m.docker, 'removeOwnHooks').mockResolvedValue(undefined);
     const removed = watchRemovals();
     const error = await m.compose.deployStack(STACK, undefined, false, undefined, {
       pullServices: [], pullRefs: [], imagesFirst: 'build',
@@ -678,6 +696,7 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     }
     vi.spyOn(m.compose, 'evaluateDockerEndpoint').mockResolvedValue(null);
     vi.spyOn(m.docker, 'removeContainers').mockResolvedValue([]);
+    vi.spyOn(m.docker, 'removeOwnHooks').mockResolvedValue(undefined);
     vi.spyOn(m.docker, 'classifyLegacyOrphansForUpdate').mockResolvedValue({ status: 'none' });
     vi.spyOn(m.compose as unknown as { assertProjectClaimForUp: () => Promise<void> }, 'assertProjectClaimForUp').mockResolvedValue(undefined);
     const upPrevious = vi.spyOn(m.compose, 'composeUpWithRecoveryOverride').mockImplementation(up);
@@ -887,10 +906,11 @@ describe('a rollback that ends before the previous version starts', () => {
     ['the project it was taken from runs', { content_path: CONTENT }, 'taken-from', true],
     ['it is from before the content store and the stack runs', {}, STACK, true],
     ['only a copy under another name runs', { content_path: CONTENT }, 'by-hand', false],
-  ])('looks before it restores a file whether %s, for a point at which nothing ran', async (_what, over, project, refused) => {
+    ['only a leftover pre_start hook runs', { content_path: CONTENT }, 'taken-from', false, { hook: true as const }],
+  ])('looks before it restores a file whether %s, for a point at which nothing ran', async (_what, over, project, refused, hook: { hook?: true } = {}) => {
     const { projectFingerprint } = await import('../services/recoveryEarlierProject');
     insertPoint([stopped()], { ...over, projects_at_capture: JSON.stringify([projectFingerprint(STACK, 'taken-from')]) });
-    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([running(project)]);
+    vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([{ ...running(project), ...hook }]);
     const { stopsForNothing } = m.recovery;
     const row = m.db.getStackUpdateRecoveryGeneration(GEN)!;
     expect((await stopsForNothing.call(m.recovery, row)).running).toHaveLength(refused ? 1 : 0);

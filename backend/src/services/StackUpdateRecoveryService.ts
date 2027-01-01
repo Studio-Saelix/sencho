@@ -98,6 +98,7 @@ import {
 } from './recoveryEarlierProject';
 import { PREVIOUS_VERSION_RUNS } from '../helpers/rollbackNote';
 import { isSetAside } from '../helpers/setAsideContainer';
+import { isPreStartHookContainer } from '../helpers/preStartHook';
 import {
   containersOrNone, hasOnlyContainers, heldBy, isComposeOneOff, listStackContainers, provenVersion, readStackVersion,
   writeStackVersion, type HeldPoint, type StackContainer, type StackVersion, type VersionFile,
@@ -1107,9 +1108,10 @@ export class StackUpdateRecoveryService {
         ? await this.ownContainers(nodeId, stackName)
         : await this.listOwnContainers(nodeId, stackName);
       const earlier = inProject.length > 0 || own === null ? null : await findEarlierVersion(nodeId, stackName, own);
-      const recorded = earlier
+      // The container of a hook is no replica of its service, and can run another image.
+      const recorded = (earlier
         ? (await docker.listContainers({ all: true })).filter((info) => earlier.ids.has(info.Id))
-        : inProject;
+        : inProject).filter((info) => !isPreStartHookContainer(info.Labels));
       const volumeNames = earlier
         ? await this.withCurrentFiles(
           nodeId, stackName, liveGenerationId ?? null,
@@ -1396,10 +1398,10 @@ export class StackUpdateRecoveryService {
     }
   }
 
-  /** The stack's own containers under every project name, without those a rollback kept. */
+  /** The stack's own containers under every project name, without hooks and those a rollback kept. */
   private async listOwnContainers(nodeId: number, stackName: string): Promise<ProjectMember[]> {
     return (await DockerController.getInstance(nodeId).listProjectMembers(stackName))
-      .filter((member) => member.own && !isSetAside(member));
+      .filter((member) => member.own && !member.hook && !isSetAside(member));
   }
 
   /** `listOwnContainers`, or null when they could not be listed. */
@@ -2791,7 +2793,7 @@ export class StackUpdateRecoveryService {
       const runningByService = new Map<string, number>();
       for (const containerInfo of containers) {
         const labels = (containerInfo.Labels ?? {}) as Record<string, string>;
-        if (isComposeOneOff(labels)) continue;
+        if (isComposeOneOff(labels) || isPreStartHookContainer(labels)) continue;
         const serviceName = labels['com.docker.compose.service'];
         const state = (containerInfo.State || '').toLowerCase();
 

@@ -124,10 +124,22 @@ describe('TakeDownStackDialog', () => {
             'oddno folder recorded · cccccccccccc',
         ]);
         expect(screen.getByText(/Cancel if any belongs to another project/)).toBeInTheDocument();
-        expect(screen.getByText(/anonymous volumes is lost/)).toBeInTheDocument();
+        expect(screen.getByText('Data inside the containers and in anonymous volumes is lost.')).toBeInTheDocument();
         expect(screen.queryByTestId('take-down-remove-volumes')).toBeNull();
 
         await user.click(screen.getByRole('button', { name: 'Remove and take down' }));
         expect(onConfirm).toHaveBeenCalledWith(false);
+    });
+
+    it('says which listed container still runs, and that it is ended', () => {
+        renderDialog(true, { confirmContainers: [
+            { id: 'a'.repeat(64), name: 'plex-web-pre_start-0', service: 'web', folder: '', oneOff: false, running: true },
+            { id: 'b'.repeat(64), name: 'plex-db-1', service: 'db', folder: '/srv/old', oneOff: false },
+        ] });
+        expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+            'plex-web-pre_start-0service web · still running · no folder recorded · aaaaaaaaaaaa',
+            'plex-db-1service db · from /srv/old · bbbbbbbbbbbb',
+        ]);
+        expect(screen.getByText(/A hook that is still running is ended\./)).toBeInTheDocument();
     });
 });

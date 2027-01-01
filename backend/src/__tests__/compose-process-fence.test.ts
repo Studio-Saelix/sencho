@@ -433,7 +433,7 @@ describe('a Compose process is admitted by the files it opens, and held until it
   });
 
   describe('a single-service restore admits its up before it retags the recovery image', () => {
-    function stubRestorePreliminaries(svc: ComposeService): { execute: ReturnType<typeof vi.spyOn>; fenceAtLastCheck: () => void } {
+    function stubRestorePreliminaries(svc: ComposeService): { execute: ReturnType<typeof vi.spyOn>; fenceAtLastCheck: () => void; removed: ReturnType<typeof vi.spyOn> } {
       const inner = svc as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
       vi.spyOn(inner, 'assertSopsOverlayOrRefuse').mockResolvedValue(undefined);
       vi.spyOn(inner, 'assertRequiredEnvPresent').mockResolvedValue(undefined);
@@ -449,21 +449,23 @@ describe('a Compose process is admitted by the files it opens, and held until it
       return {
         execute: vi.spyOn(inner, 'execute').mockResolvedValue(undefined),
         fenceAtLastCheck: () => { atLastCheck = () => holdFence(); },
+        removed: vi.spyOn(DockerController.prototype, 'removeOwnHooks').mockResolvedValue(undefined),
       };
     }
 
     it('runs the retag after the up is admitted and right before Compose is started, under the lease, and releases it after', async () => {
       const svc = ComposeService.getInstance(NODE);
-      const { execute } = stubRestorePreliminaries(svc);
+      const { execute, removed } = stubRestorePreliminaries(svc);
       const events: string[] = [];
       execute.mockImplementation(async () => { events.push('up'); });
+      removed.mockImplementation(async () => { events.push('remove hooks'); });
       await svc.recreateServiceFromLocal('app', 'web', undefined, async () => {
         events.push('retag');
         // The restore's own lease is already held: a fence recorded now waits.
         holdFence();
         await expect(waitForFsWorkOn(fences[0], 20)).resolves.toBe(false);
       });
-      expect(events).toEqual(['retag', 'up']);
+      expect(events).toEqual(['retag', 'remove hooks', 'up']);
       expect(execute.mock.calls[0][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
       expect(fsWorkInFlightCountForTests()).toBe(0);
       await expect(waitForFsWorkOn(fences[0], 20)).resolves.toBe(true);
@@ -471,22 +473,47 @@ describe('a Compose process is admitted by the files it opens, and held until it
 
     it('refuses a fence recorded after the restore\'s early asks before the retag runs, and starts no up', async () => {
       const svc = ComposeService.getInstance(NODE);
-      const { execute, fenceAtLastCheck } = stubRestorePreliminaries(svc);
+      const { execute, fenceAtLastCheck, removed } = stubRestorePreliminaries(svc);
       fenceAtLastCheck();
       const retag = vi.fn(async () => undefined);
       const error = await refusal(svc.recreateServiceFromLocal('app', 'web', undefined, retag));
       expect(isDataRestoreFenceError(error), String(error)).toBe(true);
       expect(retag).not.toHaveBeenCalled();
+      expect(removed).not.toHaveBeenCalled();
       expect(execute).not.toHaveBeenCalled();
       expect(fsWorkInFlightCountForTests()).toBe(0);
     });
 
-    it('releases the lease and starts no up when the retag itself fails', async () => {
+    it('releases the lease, leaves the hooks and starts no up when the retag itself fails', async () => {
       const svc = ComposeService.getInstance(NODE);
-      const { execute } = stubRestorePreliminaries(svc);
+      const { execute, removed } = stubRestorePreliminaries(svc);
       const error = await refusal(svc.recreateServiceFromLocal('app', 'web', undefined, async () => { throw new Error('no such image'); }));
       expect(String(error)).toContain('no such image');
+      expect(removed).not.toHaveBeenCalled();
       expect(execute).not.toHaveBeenCalled();
+      expect(fsWorkInFlightCountForTests()).toBe(0);
+    });
+
+    it('leaves the hooks when a data restore starts between the pull and the up of a service update', async () => {
+      const svc = ComposeService.getInstance(NODE);
+      const { execute, removed } = stubRestorePreliminaries(svc);
+      const error = await refusal(svc.updateService('app', 'web', false, undefined, async () => { holdFence(); }));
+      expect(isDataRestoreFenceError(error), String(error)).toBe(true);
+      expect(removed).not.toHaveBeenCalled();
+      expect(execute.mock.calls.map((call: unknown[]) => (call[1] as string[]).includes('up'))).toEqual([false]);
+      expect(fsWorkInFlightCountForTests()).toBe(0);
+    });
+
+    it('removes the hooks of a service update under the lease of its up', async () => {
+      const svc = ComposeService.getInstance(NODE);
+      const { execute, removed } = stubRestorePreliminaries(svc);
+      removed.mockImplementation(async () => {
+        holdFence();
+        await expect(waitForFsWorkOn(fences[0], 20)).resolves.toBe(false);
+      });
+      await svc.updateService('app', 'web', false);
+      expect(removed).toHaveBeenCalledTimes(1);
+      expect(execute.mock.calls[1][8]).toEqual(expect.objectContaining({ release: expect.any(Function) }));
       expect(fsWorkInFlightCountForTests()).toBe(0);
     });
   });

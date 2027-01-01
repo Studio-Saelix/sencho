@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'util';
 import WebSocket from 'ws';
 import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { isPreStartHookContainer } from '../helpers/preStartHook';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import DockerController from './DockerController';
 import { ComposeProjectClaimError, ComposeService } from './ComposeService';
@@ -671,7 +672,7 @@ export class StackUpdateOrchestrator {
 
       const previousImageId = (await this.snapshotServiceReplicas(nodeId, stackName, serviceName))[0]?.imageId ?? null;
 
-      // The retag is the recreate's last step before Compose starts, run by
+      // The retag is the recreate's last step that can refuse, run by
       // recreateServiceFromLocal once its files are admitted against a data
       // restore's directory fences. A refusal or a failed render that comes
       // first therefore leaves the declared tag untouched, and the stack's
@@ -1121,6 +1122,8 @@ export class StackUpdateOrchestrator {
     const images: Array<{ imageId: string; imageRef: string | null }> = [];
     let inspectErrors = 0;
     for (const info of listed) {
+      // The container of a hook is no replica of its service, and can run another image.
+      if (isPreStartHookContainer(info.Labels)) continue;
       try {
         const inspect = await docker.getContainer(info.Id).inspect();
         // Convergence requires running replicas; exited/created leftovers must
