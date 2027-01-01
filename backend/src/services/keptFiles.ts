@@ -213,7 +213,7 @@ export async function returnFile(root: string, file: KeptFile): Promise<void> {
   // Renaming one name of a file over another name of it does nothing.
   if (there && isSameFile(there, await fsPromises.lstat(source))) await fsPromises.unlink(source);
   else {
-    await fsPromises.mkdir(path.dirname(target), { recursive: true });
+    await makeParents(root, file.place);
     await fsPromises.rename(source, target);
   }
 }

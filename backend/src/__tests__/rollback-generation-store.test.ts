@@ -819,13 +819,14 @@ describe('RollbackGenerationStore', () => {
     ).resolves.toBe(false);
   });
 
-  it('restores a sensitive entry behind an in-stack link into the link target, owner-only', async () => {
+  it('restores a sensitive entry behind an in-stack link into the link target, no wider than it was captured', async () => {
     if (process.platform === 'win32') return;
 
     const stackName = 'linksensitive';
     const stackDir = path.join(composeDir, stackName);
     await fsPromises.mkdir(stackDir, { recursive: true });
     await fsPromises.writeFile(path.join(stackDir, 'app.env'), 'MARK=captured\n', 'utf8');
+    await fsPromises.chmod(path.join(stackDir, 'app.env'), 0o600);
 
     const generationId = randomUUID();
     await RollbackGenerationStore.captureGeneration({
@@ -853,7 +854,7 @@ describe('RollbackGenerationStore', () => {
     await RollbackGenerationStore.restoreGeneration(NODE, stackName, generationId, ['app.env']);
 
     // The mode rides with the bytes on the staged target, so the sensitive
-    // content is owner-only and the link is still the operator's.
+    // content is as private as at capture and the link is still the operator's.
     expect(await fsPromises.readFile(targetPath, 'utf8')).toBe('MARK=captured\n');
     expect((await fsPromises.stat(targetPath)).mode & 0o777).toBe(0o600);
     expect((await fsPromises.lstat(path.join(stackDir, 'app.env'))).isSymbolicLink()).toBe(true);
@@ -867,6 +868,7 @@ describe('RollbackGenerationStore', () => {
     await fsPromises.mkdir(stackDir, { recursive: true });
     await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), 'services: {}\n', 'utf8');
     await fsPromises.writeFile(path.join(stackDir, 'app.env'), 'MARK=captured\n', 'utf8');
+    await fsPromises.writeFile(path.join(stackDir, 'last.env'), 'LAST=captured\n', 'utf8');
 
     const generationId = randomUUID();
     await RollbackGenerationStore.captureGeneration({
@@ -875,14 +877,15 @@ describe('RollbackGenerationStore', () => {
       generationId,
       inventory: inventoryFor(stackName, [
         { relativePath: 'compose.yaml', absolutePath: path.join(stackDir, 'compose.yaml') },
-        {
-          relativePath: 'app.env',
-          absolutePath: path.join(stackDir, 'app.env'),
-          kind: 'env_file',
-          sensitivity: 'medium',
-        },
+        ...['app.env', 'last.env'].map((relativePath) => ({
+          relativePath,
+          absolutePath: path.join(stackDir, relativePath),
+          kind: 'env_file' as const,
+          sensitivity: 'medium' as const,
+        })),
       ]),
     });
+    await fsPromises.writeFile(path.join(stackDir, 'last.env'), 'LAST=before-restore\n', 'utf8');
 
     const targetPath = path.join(stackDir, 'target.env');
     await fsPromises.rm(path.join(stackDir, 'app.env'));
@@ -890,14 +893,15 @@ describe('RollbackGenerationStore', () => {
     await fsPromises.chmod(targetPath, 0o600);
     await fsPromises.symlink('target.env', path.join(stackDir, 'app.env'));
 
-    // Refuse the mode on every staging file of the target. The restore's own
-    // write fails with the permission error, and the revert's write for the
-    // same file fails the same way, so the revert cannot complete.
+    // The target is restored, and then the system refuses every mode. The
+    // restore fails on the last file, and the revert's write for the target
+    // fails the same way, so the revert cannot complete.
+    let writes = 0;
     const fsModule = await import('fs');
     const originalOpen = fsModule.promises.open;
     const openSpy = vi.spyOn(fsModule.promises, 'open').mockImplementation(async (...args) => {
       const fh = await originalOpen.apply(fsModule.promises, args as Parameters<typeof originalOpen>);
-      if (String(args[0]).startsWith(`${targetPath}.sencho-tmp-`)) {
+      if (/(target|last)\.env\.sencho-tmp-/.test(String(args[0])) && (writes += 1) > 1) {
         (fh as unknown as { chmod: () => Promise<void> }).chmod = () =>
           Promise.reject(Object.assign(new Error('injected permission failure'), { code: 'EPERM' }));
       }
@@ -907,7 +911,7 @@ describe('RollbackGenerationStore', () => {
     const previousUmask = process.umask(0o022);
     let failure: unknown = null;
     try {
-      await RollbackGenerationStore.restoreGeneration(NODE, stackName, generationId, ['compose.yaml', 'app.env'], undefined, false, false, [], [], { mounted: new MountedFiles() });
+      await RollbackGenerationStore.restoreGeneration(NODE, stackName, generationId, ['compose.yaml', 'app.env', 'last.env'], undefined, false, false, [], [], { mounted: new MountedFiles() });
     } catch (e) {
       failure = e;
     } finally {
@@ -1609,6 +1613,7 @@ it('restores a snapshotted Git manifesto on compensate path helper', async () =>
       const manifest = JSON.parse(await fsPromises.readFile(manifestPath, 'utf8'));
       manifest.entries[0].mode = 0o644;
       await fsPromises.writeFile(manifestPath, JSON.stringify(manifest), 'utf8');
+      await fsPromises.chmod(file, 0o664);
       refuseHandOver();
       vi.spyOn(console, 'warn').mockImplementation(() => { /* the fallback is logged */ });
 

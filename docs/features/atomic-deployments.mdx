@@ -124,6 +124,112 @@ The same steps apply in these cases:
 - A rollback is refused after its files were restored, for example because of a deploy policy, and a container of the stack had restarted by itself in between. Sencho puts the files back and keeps the restored file, because that container can be using it. This holds for a recovery generation and for a file backup. After a file backup, a restored file that has already changed stays in its normal place instead, and the message says that it could not be put back.
 - Sencho itself is stopped during a rollback. It undoes the rollback at its next start, and an alert names the kept files. If it kept a file but could not undo the whole rollback, the alert says that instead. Sencho then tries again, every few minutes while it runs and at each start. Such an attempt can put a kept file back in its normal place, and can move a file that you copied there out of it again. Your copy is not lost then: it is kept as `rollback-kept/<time>-undone-2/<path>`, or with a higher number after another attempt, and an alert names it. The highest number is the latest version. When the disk with the data directory is full, such an alert can be missing: the kept files are still in the stack folder, usually in `rollback-kept`, and the log of Sencho names them if it could still be written. If the undo fails while Sencho starts, Sencho stops, and tries again each time its container restarts. Its log says what stands in the way.
 
+### File permissions
+
+A rollback gives a file the permissions, owner and group it had when the recovery generation was captured. The version of the service that comes back could work with those. The three always go together.
+
+There is one exception, for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. If you have only closed such a file further since the capture, it keeps the permissions it has now. Only closed means: it still has the same owner and group, its owner can still read it, and since the capture you have only taken permissions away, or taken the right to read from someone without giving it to anyone else. For example, `chmod 700` closes a `644` file, although its owner can now execute it.
+
+| A file that can hold secrets | Permissions, owner and group after the rollback |
+|---|---|
+| It has only been closed further since the capture | The ones it has now |
+| It has changed in another way, for example to another owner or group | The captured ones |
+| It was deleted | The captured ones, or only a part of them: see [Deleted files and changed folders](#deleted-files-and-changed-folders) |
+
+Some examples:
+
+| At the capture | Now | After the rollback |
+|---|---|---|
+| `644`, owned by `root` | `600` or `700`, owned by `root` | As it is now. You closed the file. |
+| `644`, owned by `root` | `600`, owned by user 1000 | `644`, owned by `root`. Everyone can read the file again. |
+| `644`, owned by `root` | `640`, in a group of the service | `644`, in its old group. Everyone can read the file again. |
+| `600`, owned by user 1000 | `644`, owned by `root` | `600`, owned by user 1000. The file is private again. |
+| `600`, owned by user 1000 | `600`, owned by `root` | `600`, owned by user 1000. The service can read it again. |
+| `600`, owned by user 70 | `600`, owned by user 999 | `600`, owned by user 70. The old version of the service can read it again. |
+
+<Warning>
+  A secret that everyone could read at the recovery point, and that you closed since with a new owner or group, becomes readable by everyone again when you roll back to that point. After you close a file, deploy once, so that the newest recovery point holds the new permissions.
+</Warning>
+
+A user or group that got a file only after the capture loses it again in the rollback. Nobody gets to read the restored content of a secret who could not read it at the capture, apart from the cases that the sections below name.
+
+Every other file always gets the captured permissions, also when you have closed it since. Examples are a Compose file, and a script or settings file that a service mounts directly. This is also so inside a folder that was opened since, so everyone can read a `644` file there. If such a file holds a secret, give it to the service through `secrets` instead. A file that cannot hold secrets loses a special permission bit, such as setgid, when the rollback replaces it.
+
+#### Deleted files and changed folders
+
+A folder that was deleted comes back with the permissions, owner and group it had at the capture. Only Sencho can open it until the files in it are restored.
+
+A folder that is there at the rollback stays as it is, also when something made it again. Docker does that during a deployment when the folder is the source of a mount, and everyone can then open the folder. If the folder has other permissions, or another owner or group, than at the capture, a file in it that can hold secrets gets only the access that the folder let through at the capture:
+
+- Everyone keeps access only if everyone could open the folder. A folder that only its own group could not open, such as `701`, counts as open to everyone.
+- The group of the file keeps access only if everyone could open the folder, or if it was also the group of the folder and could open it.
+- The owner of the file always keeps access.
+
+This does not apply to the stack folder itself, which a generation does not record. A secret directly in it, such as `.env`, is not limited when you have opened the stack folder since. If it had `644` at the capture and was deleted, it comes back with `644` and everyone can read it, also when it always had the same owner. The same happens when it is still there and gets its captured permissions back. Close the stack folder again before the rollback to prevent this.
+
+A `644` file from a `700` folder in the stack folder comes back with `600`. This applies to a file that was deleted, and to one that gets its captured permissions back. A service that reads the file as another user can no longer do so. To prevent this, put the folder and the file back before the rollback, as described below for older generations.
+
+A file that keeps the permissions it has now is not closed further, also when its folder was opened since. Whoever can read the file now can also read its restored content: everyone with `644`, and the group of the file with `660` or `640`.
+
+If the content of a secret is unchanged, the rollback sets its permissions without replacing the file. A hard link to the file, which is a second name for it, then gets the same permissions. If the file gets `644` and the other name is in a folder that everyone can open, everyone can read the secret there. Remove the other name before the rollback to prevent this. If the rollback is undone, the other name can keep these permissions.
+
+A generation from 0.99.0 or earlier does not hold the permissions of folders:
+
+- A deleted folder comes back with the usual permissions, which normally let everyone open it.
+- A deleted file that can hold secrets and was in a folder comes back with `600` and its captured owner, also when the folder is there again. A service that runs as the owner can read it.
+- A file that is still there can get its captured permissions back although its folder was opened since. With `644`, everyone can then read it.
+
+If the service reads a deleted file through a group, or as another user than the owner, put both the folder and the file back before the rollback, with the permissions, owner and group they had at the capture. The folder alone is not enough. The file can be empty, because the rollback restores its content. For example, as `root` in the stack folder on the node, for a service in group 1000:
+
+```bash
+install -d -m 750 -o root -g 1000 secrets
+install -m 640 -o root -g 1000 /dev/null secrets/api-key.txt
+```
+
+#### Files that were links
+
+A file that can hold secrets and was a link at the capture can be missing at the rollback. A regular file then takes the place of the link, and only its owner can read it, because the folder of the link can be open to more users than the folder the file was in. Put the link back before the rollback to keep the permissions. If the folder of a deleted file was a link at the capture, and that link or a regular folder is there now, a file in it that can hold secrets also comes back readable only by its owner.
+
+If the link, or another file in its place, is still there, the table above applies to the file. It also applies to a file that was a regular file at the capture and is a link now. A generation does not hold the permissions of a folder behind a link. If the file gets `644` and everyone can open its folder now, everyone can read the restored content, also users who could not at the capture.
+
+A generation from 0.99.0 or earlier does not say which files were links. Directly in the stack folder, such a deleted file comes back with its captured permissions. In a folder below it, it comes back readable only by its owner, like every deleted file that can hold secrets.
+
+#### When Sencho does not run as root
+
+When Sencho does not run as root, it cannot always set the owner and group of a file; see [Running as a non-root user](/getting-started/configuration#running-as-a-non-root-user). What happens for a file that can hold secrets depends on the permissions it gets:
+
+- **Everyone can read it**, as with `644`. The rollback goes on. The file belongs to the user that Sencho runs as, and everyone can still read it.
+- **Not everyone can read it**, as with `640` or `600`. Another owner or group would change who can read it, so the rollback stops, puts everything back, and names the file. Give the file to the user and group that Sencho runs as with `chown` on the node, then select **Rollback** again. If everyone could read the file at the capture, everyone can read it again after this. Close it again afterwards. If the rollback names the file again, its captured owner or group is another one: run Sencho as root for the rollback, or restore the file by hand.
+
+The rollback stops in the same way when it would replace a file that not everyone can read now, that belongs to another user or group, and that no service mounts. Sencho could not give such a file back if it had to undo the rollback.
+
+These cases do not stop the rollback:
+
+- **The content is unchanged, and everyone could read the file at the capture.** If Sencho cannot give the file back to its captured owner, it leaves the permissions, owner and group as they are now.
+- **The file already has the right content, permissions, owner and group.** It is not touched.
+- **Everyone could read the file at the capture, and it comes back readable only by its owner**, as described above. The file then has `600` and belongs to the user that Sencho runs as.
+
+A deleted folder does not stop the rollback either. If Sencho cannot give it back to its owner, the folder belongs to the user that Sencho runs as, and if Sencho cannot set its group, the group gets only the access that everyone had. A folder that was `700` or `750` can then be closed to a service that mounts the whole folder, although the rollback reports success. Give the folder back as `root` on the node, for example with `chown 1000:1000 data` and `chmod 750 data`.
+
+#### Access control lists
+
+<Warning>
+  A rollback does not take access control lists (ACLs) into account, which you set with `setfacl`. When it replaces a file, two things can happen:
+
+  - The file has a list. That list is lost, so a user or group that only the list let in can no longer read the file. The group of the file can get access that the list withheld, because the group permissions of such a file show the most that the list allows.
+  - The folder of the file has a default list (`setfacl -d`). The restored file takes that list, also when the file had none before. A user or group in it can then read a secret that they could not read before the rollback.
+
+  Give a service access to a secret through the owner or group of the file instead of an ACL.
+</Warning>
+
+#### Older generations and undone rollbacks
+
+For a file that can hold secrets, an older generation without recorded permissions keeps the current permissions, or uses `600` when the file was deleted. Every other file also keeps its current permissions, or gets the usual ones for a new file when it was deleted. A file backup also keeps the permissions of a file that is still there. A deleted env file comes back with `600`; a deleted Compose file restored from a backup on the node is created with the permissions of the stored copy, subject to the process umask. Another older generation holds the permissions but not the owner and group. The file then keeps the owner and group it has now, without any access that only one of the two permissions gives. The group of a deleted file gets only the access that everyone had. If a rollback fails and Sencho undoes it, every file gets back the permissions, owner and group it had before the rollback, and the folders that the rollback made are removed. When Sencho does not run as root, a file that belonged to another user can come back with the user that Sencho runs as. If not everyone can read it, its previous owner can then lose it. This can happen to a file that the rollback deleted, and to a replaced file that cannot hold secrets. Give such a file back with `chown`.
+
+The copies inside a recovery generation are encrypted for files that can hold secrets, and readable only by their owner.
+
+A node on 0.99.0 or earlier makes files that can hold secrets readable only by their owner in every rollback, also when the control instance is up to date, so update every node. An update does not change files that are like that already; see [A service cannot read its config or secret file after a rollback](#troubleshooting).
+
 ### Linked files
 
 A rollback follows links when it writes. Sencho checks where every file it is about to restore would land, at the moment you roll back, and stops before the first write when a link leads somewhere it must not go, such as another stack's folder. A link that is changed while the rollback is running is not covered by this check.
@@ -209,6 +315,16 @@ Check this panel in the dossier before rolling back a stack that has been runnin
     A service mounts a file that the rollback would replace, and Sencho could not keep the current content first. The message names the file and the cause, such as a full disk or a folder that Sencho may not write to. No files were changed, and the recovery point is still there. After a failed deploy or update, the stack stays on the failed version.
 
     Fix the cause, then select **Rollback** again. When the message says that something else is in the place of the folder for the copies, rename the file called `rollback-kept` in the stack folder. See [Mounted files](#mounted-files).
+  </Accordion>
+  <Accordion title="A service cannot read its config or secret file after a rollback">
+    The service logs `permission denied` for a file that it gets through `configs`, `secrets` or a mount, and the file has permissions `600` on the node. The service runs as another user than the owner of the file. A rollback on a node with 0.99.0 or earlier leaves files like this, and the recovery generations captured afterwards hold the same permissions. A later rollback does not repair them, because they look like files that you made private.
+
+    1. Update the node, so that the next rollback keeps the permissions.
+    2. Give the file the access that the service needs. Right-click it in the stack's file explorer and choose [Permissions](/features/stack-file-explorer#permissions-chmod), or use `chmod` on the node. `644` lets every user on the host read the file. For a secret, `640` with a group that the service runs in is narrower: set the group on the node with `chgrp`.
+    3. If the service is down, click **Deploy**.
+    4. Once the stack runs, click **Deploy** again, or run a [Backup Stack Compose Files](/features/scheduled-operations) task, so that the current recovery generation holds the repaired permissions. Until then, a rollback to a generation with `600` can make the file `600` again, and one to a generation with `644` can make it readable by everyone again. Either one replaces the recovery generation, so a version that you may still want to go back to is then no longer there.
+
+    A `.env` or `env_file` that only Sencho reads for Compose can stay `600`. See [File permissions](#file-permissions).
   </Accordion>
   <Accordion title="Rollback stopped with 'is reached through a link'">
     A file or folder the rollback would restore is a link, or sits behind one, that leads into another stack, out of the compose directory, out of the stack folder, or to something that is missing. The message names the path. No files were written, no container changed, and the recovery point is still there.

@@ -5,6 +5,7 @@
  * lifecycle authority. Files under the generation content directory are the
  * referenced content store (paths, checksums, invocation, tombstones).
  */
+import type { FolderAccess } from '../helpers/restoredFolders';
 import type { GitSourceManifestState, InputDependencyKind, InputSensitivity, ManifestProvenance } from './gitProjectManifest';
 
 export const ROLLBACK_GENERATION_SCHEMA_VERSION = 1 as const;
@@ -52,6 +53,13 @@ export interface RollbackGenerationEntry {
    */
   uid?: number;
   gid?: number;
+  /**
+   * The path was a link at capture, and the rest describes the file it led to.
+   * That file's folder can have kept users out whom the folder of the link lets
+   * in. Omitted for a regular file, and on generations captured before it was
+   * recorded.
+   */
+  wasLink?: true;
 }
 
 export interface RollbackInvocationRecord {
@@ -134,6 +142,13 @@ export interface RollbackGenerationManifest {
    * also appear in the caller-supplied liveManagedPaths discovery set.
    */
   managedRelativePaths: string[];
+  /**
+   * Permissions and owner of the folders above the present entries, for a
+   * restore that has to make one again. Empty when no entry is below a folder,
+   * and on a platform without POSIX permissions. Omitted on generations captured
+   * before they were recorded.
+   */
+  folders?: FolderAccess[];
   /**
    * Stack-relative paths of managed inputs left out of the capture (links
    * pointing outside the stack, at nothing, or at a non-file). Restore neither
