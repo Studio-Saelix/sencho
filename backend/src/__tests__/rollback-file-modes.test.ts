@@ -295,7 +295,9 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
         { captured: 0o644, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: SERVICE, gid: SERVICE }, why: 'a service that was given the file keeps it' },
         { captured: 0o644, live: 0o640, uid: SERVICE, gid: SERVICE, restored: { mode: '640', uid: SERVICE, gid: SERVICE }, why: 'so does its group' },
         { captured: 0o600, live: 0o644, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: user, gid: group }, why: 'the captured owner, who can read it now, gets it back' },
-        { captured: 0o600, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: SERVICE, gid: SERVICE }, why: 'the captured owner, who cannot read it now, does not' },
+        { captured: 0o600, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: user, gid: group }, why: 'so does one whose file was handed to the service user of a newer version' },
+        { captured: 0o600, live: 0o640, uid: 0, gid: SERVICE, restored: { mode: '600', uid: user, gid: group }, why: 'and one who may read it through a group now' },
+        { captured: 0o600, live: 0o600, uid: 0, gid: 0, restored: { mode: '600', uid: 0, gid: 0 }, why: 'a file that root took back stays with root' },
       ])('$why', async ({ captured, live, uid, gid, restored }) => {
         const { generationId, restore } = await prepare({ kind, content, captured, live });
         const giveTo = await simulateOwners();

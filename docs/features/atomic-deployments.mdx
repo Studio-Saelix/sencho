@@ -133,18 +133,19 @@ These rules are for a file that can hold secrets: a `.env` file, a file named by
 | Is there | The captured ones, without any access that the current file does not give. For example, a file captured with `644` that is `600` now stays `600`. A file captured with `600` that is `644` now goes back to `600`. |
 | Was deleted | The captured ones. |
 
-The file also goes back to the owner and group it had at the capture, if everyone who can read it both times then still can, and the captured owner can read it now. Otherwise it keeps the owner and group it has now:
+The file also goes back to the owner and group it had at the capture. It keeps the owner and group it has now when someone who can read it both times would lose it otherwise, or when you took it back from the captured owner: `root` owns it now, and neither its group nor the captured owner can read it. Examples:
 
 - A file was `644` and owned by `root` at the capture. Since then you gave it to the user of the service with `chown`, and made it `600`. It stays with that user.
 - A file was `644` at the capture. Since then you gave it to a group of the service with `chgrp`, and made it `640`. It stays in that group, with `640`.
-- A file was `600` and owned by user 1000 at the capture. Since then you gave it to `root`. It stays with `root`, because user 1000 cannot read it now.
+- A file was `600` and owned by user 1000 at the capture. Since then you gave it to `root`. It stays with `root`.
+- A file was `600` and owned by user 70 at the capture. Since then you gave it to user 999 for a newer version of the service. It goes back to user 70, so that the old version can read it again.
 
 When a file was `640` both times but its group changed, neither group could read it both times, so only its owner can read it after the rollback.
 
 There are two exceptions to these rules, and a third one for access control lists in the warning below:
 
-- **The current owner keeps the file.** When the file stays with the owner it has now, that user can read the restored content, even if they could not read the file at the capture.
-- **Sencho does not know which users are in a group.** It counts the owner of a file as a member of the group of that file, and of the group with the same number, such as group 1000 for user 1000. If that is wrong on your node, the captured owner can get back a file that they cannot read now. A user who could read the file through one group at the capture, and through another group now, can lose it.
+- **The captured owner can get back a file that they cannot read now.** This happens when the file now belongs to another user than `root`, as in the last example, or when its group can read it. To keep the file from the captured owner, give it to `root` with permissions `600` before the rollback.
+- **Sencho does not know which users are in a group.** It counts the owner of a file as a member of the group of that file, and of the group with the same number, such as group 1000 for user 1000. If that is wrong on your node, a file can stay with the owner it has now although that user could not read it at the capture. They can then read the restored content. A user who could read the file through one group at the capture, and through another group now, can lose it.
 
 When Sencho does not run as root, it cannot always keep the owner and group; see [Running as a non-root user](/getting-started/configuration#running-as-a-non-root-user).
 

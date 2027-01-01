@@ -36,27 +36,34 @@ function limitedTo(file: FileAccess, other: FileAccess): FileAccess {
 }
 
 /**
- * True when everyone who can read both versions can read `restored`, and its
- * owner can read `live`. Root reads every file, so it neither loses nor gains.
+ * True when the file can go back to the captured owner and group as `restored`:
+ * everyone who can read both versions can read it, and the live file was not
+ * taken back from that owner. Root reads every file, so it neither loses nor gains.
  */
-function keepsReaders(restored: FileAccess, captured: FileAccess, live: FileAccess): boolean {
+function canHandBack(restored: FileAccess, captured: FileAccess, live: FileAccess): boolean {
   const lost = [
     captured.mode & live.mode & ~restored.mode,
     groupBits(captured, live.gid) & groupBits(live, live.gid) & ~groupBits(restored, live.gid),
     live.uid === 0 ? 0 : ownerBits(captured, live) & ownerBits(live, live) & ~ownerBits(restored, live),
   ];
-  const ownerGains = restored.uid !== 0 && !(ownerBits(live, restored) & READ);
-  return !ownerGains && !lost.some((bits) => bits & READ);
+  // Root holds the file now, and no group reads it. A file that another user or
+  // a group holds was handed on, for example to the service user of a version
+  // that is rolled back now. The captured owner needs it again, and knew the
+  // captured content already.
+  const closed = live.uid === 0 && !((live.mode >> 3) & READ);
+  const takenBack = closed && restored.uid !== 0 && !(ownerBits(live, restored) & READ);
+  return !takenBack && !lost.some((bits) => bits & READ);
 }
 
 /**
  * The permissions and owner that a restore gives a file that can hold secrets.
  * `live` is the file as the restore found it, undefined when it is gone.
  *
- * Who could read the file at the capture and can read it now still can, and
- * nobody else gets to read it. The file goes back to the captured owner and
- * group when that keeps those readers, and stays with the live ones otherwise:
- * a service whose file was handed to it since does not lose the file.
+ * Who could read the file at the capture and can read it now still can. Nobody
+ * else gets to read it, except the captured owner of a file that was handed on.
+ * The file goes back to the captured owner and group when that keeps those
+ * readers, and stays with the live ones otherwise: a service that could read the
+ * file before it was handed to it does not lose it.
  */
 export function restoredFileAccess(
   captured: { mode: number | null; owner: FileOwner | undefined },
@@ -73,6 +80,6 @@ export function restoredFileAccess(
   }
   const before = { ...owner, mode };
   const handedBack = limitedTo(before, live);
-  const { mode: restoredMode, uid, gid } = keepsReaders(handedBack, before, live) ? handedBack : limitedTo(live, before);
+  const { mode: restoredMode, uid, gid } = canHandBack(handedBack, before, live) ? handedBack : limitedTo(live, before);
   return { mode: restoredMode, owner: { uid, gid } };
 }

@@ -23,11 +23,13 @@ describe('restoredFileAccess', () => {
     { captured: file(0o600, 1000, 0), live: file(0o640, 0, 1000), result: '600 1000:0', why: 'the captured owner reads it through the group with its number' },
     { captured: file(0o640, 1000, 0), live: file(0o640, 0, 1000), result: '600 1000:0', why: 'root reads it anyway' },
     { captured: file(0o600, 1000, 1000), live: file(0o600, 0, 0), result: '600 0:0', why: 'the file was taken from the captured owner' },
+    { captured: file(0o600, 70, 70), live: file(0o600, 999, 999), result: '600 70:70', why: 'the file was handed to the service user of a newer version' },
+    { captured: file(0o600, 1000, 1000), live: file(0o640, 0, 5), result: '600 1000:1000', why: 'the captured owner may read it through any group' },
   ])('gives $result when $why', ({ captured, live, result }) => {
     expect(show(restored(captured, live))).toBe(result);
   });
 
-  it('lets nobody read a file who could not read it before the restore, and keeps those who could read it both times', () => {
+  it('keeps those who could read the file both times, and lets in nobody else but the captured owner of a file that was handed on', () => {
     const files = [0o600, 0o640, 0o644, 0o444].flatMap((mode) => (
       [0, 1, 2].flatMap((uid) => [0, 7, 8].map((gid) => file(mode, uid, gid)))
     ));
@@ -40,8 +42,8 @@ describe('restoredFileAccess', () => {
         for (const extra of [[], [7], [8]]) {
           const all = [...groups, ...extra];
           const [then, now, later] = [captured, live, after].map((of) => canRead(of, uid, all));
-          // Only the live owner can read on without having read at the capture.
-          const gains = later && (!now || (!then && uid !== live.uid));
+          const handedOn = uid === captured.uid && (live.uid !== 0 || (live.mode & 0o040) !== 0);
+          const gains = later && (!then || (!now && !handedOn));
           // A user in both files' groups cannot always be told from the other members.
           const loses = then && now && !later && !(all.includes(captured.gid) && all.includes(live.gid));
           if (gains || loses) wrong.push(`${show(captured)}, then ${show(live)}: ${show(after)} for ${uid} in ${all}`);
