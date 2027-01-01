@@ -4,11 +4,22 @@ import { FileSystemService, restoreFile } from '../services/FileSystemService';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
 import { isValidStackName } from '../utils/validation';
 
-/** `unchanged` names the files, relative to `destDir`, whose content is to stay as it is. */
+/**
+ * Copy one payload file. In a rollback, which gives `unchanged`, a file that is
+ * there keeps its permissions, and one named in `unchanged` is not touched.
+ * Every other file is owner-only.
+ */
+async function copyPayloadFile(src: string, dest: string, rel: string, unchanged?: ReadonlySet<string>): Promise<void> {
+  if (unchanged) return restoreFile(src, dest, unchanged.has(rel), 0o600);
+  await fsPromises.copyFile(src, dest);
+  await fsPromises.chmod(dest, 0o600);
+}
+
+/** `unchanged` is given by a rollback: the files, relative to `destDir`, whose content is right already. */
 export async function copyPreparedPayloadDirectory(
   srcDir: string,
   destDir: string,
-  unchanged: ReadonlySet<string> = new Set(),
+  unchanged?: ReadonlySet<string>,
 ): Promise<void> {
   const destRoot = path.resolve(destDir);
   await fsPromises.mkdir(destRoot, { recursive: true, mode: 0o700 });
@@ -23,8 +34,7 @@ export async function copyPreparedPayloadDirectory(
       continue;
     }
     if (entry.isFile()) {
-      await restoreFile(src, dest, unchanged.has(entry.name));
-      await fsPromises.chmod(dest, 0o600);
+      await copyPayloadFile(src, dest, entry.name, unchanged);
     }
   }
 }
@@ -70,7 +80,7 @@ export async function materializePreparedSourceToStack(
   await copyPreparedPayloadDirectory(payloadPath, stackDir, unchanged);
 }
 
-async function copyTree(srcDir: string, destDir: string, stackRoot: string, unchanged: ReadonlySet<string>): Promise<void> {
+async function copyTree(srcDir: string, destDir: string, stackRoot: string, unchanged?: ReadonlySet<string>): Promise<void> {
   await fsPromises.mkdir(destDir, { recursive: true, mode: 0o700 });
   const entries = await fsPromises.readdir(srcDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -83,8 +93,7 @@ async function copyTree(srcDir: string, destDir: string, stackRoot: string, unch
       continue;
     }
     if (entry.isFile()) {
-      await restoreFile(src, dest, unchanged.has(path.relative(stackRoot, dest)));
-      await fsPromises.chmod(dest, 0o600);
+      await copyPayloadFile(src, dest, path.relative(stackRoot, dest), unchanged);
     }
   }
 }

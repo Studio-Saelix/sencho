@@ -243,14 +243,17 @@ async function listFiles(dir: string, rel = ''): Promise<string[]> {
 }
 
 /**
- * Copy over a file, or only its permissions when its content is to stay. That is
- * for a file that may be mounted and already held what is restored: a service
- * can have written to it since.
+ * Write the content of `source` over `target`, or nothing when its content is to
+ * stay. That is for a file that may be mounted and already held what is restored:
+ * a service can have written to it since.
+ *
+ * A target that exists keeps its permissions. `copyFile` would give it those of
+ * `source`, a stored copy, which say nothing about the file it was made from.
+ * `newMode` is for a target that is missing.
  */
-export async function restoreFile(source: string, target: string, keepContent: boolean): Promise<void> {
-  if (!keepContent) return fsPromises.copyFile(source, target);
-  const [from, to] = await Promise.all([fsPromises.stat(source), fsPromises.stat(target)]);
-  if (((from.mode ^ to.mode) & 0o777) !== 0) await fsPromises.chmod(target, from.mode & 0o777);
+export async function restoreFile(source: string, target: string, keepContent: boolean, newMode: number): Promise<void> {
+  if (keepContent) return fsPromises.access(target);
+  await fsPromises.writeFile(target, await fsPromises.readFile(source), { mode: newMode });
 }
 
 /** Mode and owner of a regular file at `filePath`, or undefined for anything else. */
@@ -3030,7 +3033,10 @@ export class FileSystemService {
       if (!target.startsWith(baseResolved + path.sep)) {
         throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
       }
-      await restoreFile(path.join(backupDir, item), target, unchanged.has(item));
+      const source = path.join(backupDir, item);
+      // The backup does not say who could read an env file, and it can hold secrets.
+      const isCompose = (COMPOSE_ROOT_FILENAMES as readonly string[]).includes(item);
+      await restoreFile(source, target, unchanged.has(item), isCompose ? (await fsPromises.stat(source)).mode & 0o777 : 0o600);
     }
     if (debug) console.debug(`[FileSystemService:debug] Restore completed in ${Date.now() - t0}ms`, { stackName, restored: items.filter(i => !BACKUP_MARKER_FILES.has(i)).length, removedOrphans });
   }
@@ -3146,8 +3152,8 @@ export class FileSystemService {
    * It then throws RestoreUndoIncompleteError naming the files that are not back.
    *
    * A file that `keepReplacedMounts` found to hold the restored content already
-   * only gets its permissions back: the restore never wrote to it, so anything
-   * else in it now came from a service or an operator.
+   * is left alone: the restore never changed it, so what is in it now, and its
+   * permissions, came from a service or an operator.
    *
    * The caller holds the stack's compose lock from the capture to the record,
    * and again around `revert`, so a save made in Sencho lands before or after
@@ -3353,7 +3359,10 @@ export class FileSystemService {
       await returnFile(was.kept.root, was.kept.file);
       return;
     }
-    if (was.contentUntouched) return this.putPermissionsBack(stackName, file, was);
+    if (was.contentUntouched) {
+      if (!(await this.leafExists(target))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
+      return;
+    }
     const held = await this.fileHolds(target, content);
     if (held) {
       // Only the permissions can still be the restore's.
@@ -3370,24 +3379,6 @@ export class FileSystemService {
     try {
       await opened.writeFile(content);
       if (was.mode !== undefined && await this.permissions(target) !== was.mode) await opened.chmod(was.mode);
-    } finally {
-      await opened.close();
-    }
-  }
-
-  /** Give `file` its permissions back when they are still the ones the restore set. Its content is not read or written. */
-  private async putPermissionsBack(stackName: string, file: string, was: StackEntryBefore): Promise<void> {
-    const target = this.stackEntryPath(stackName, file);
-    if (!(await this.leafExists(target))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
-    const mode = await this.permissions(target);
-    if (was.mode === undefined || mode === was.mode || mode !== was.left?.atPlace?.mode) return;
-    // A shared folder can have become a stack since the capture.
-    await this.assertRestoreLinksAllowed(stackName, [file]);
-    // A plain file is opened without following a link put there since the check.
-    const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fsConstants;
-    const opened = await fsPromises.open(target, O_RDONLY | O_NONBLOCK | (was.link === undefined ? O_NOFOLLOW ?? 0 : 0));
-    try {
-      await opened.chmod(was.mode);
     } finally {
       await opened.close();
     }

@@ -819,13 +819,14 @@ describe('RollbackGenerationStore', () => {
     ).resolves.toBe(false);
   });
 
-  it('restores a sensitive entry behind an in-stack link into the link target, owner-only', async () => {
+  it('restores a sensitive entry behind an in-stack link into the link target, no wider than it was captured', async () => {
     if (process.platform === 'win32') return;
 
     const stackName = 'linksensitive';
     const stackDir = path.join(composeDir, stackName);
     await fsPromises.mkdir(stackDir, { recursive: true });
     await fsPromises.writeFile(path.join(stackDir, 'app.env'), 'MARK=captured\n', 'utf8');
+    await fsPromises.chmod(path.join(stackDir, 'app.env'), 0o600);
 
     const generationId = randomUUID();
     await RollbackGenerationStore.captureGeneration({
@@ -853,7 +854,7 @@ describe('RollbackGenerationStore', () => {
     await RollbackGenerationStore.restoreGeneration(NODE, stackName, generationId, ['app.env']);
 
     // The mode rides with the bytes on the staged target, so the sensitive
-    // content is owner-only and the link is still the operator's.
+    // content is as private as at capture and the link is still the operator's.
     expect(await fsPromises.readFile(targetPath, 'utf8')).toBe('MARK=captured\n');
     expect((await fsPromises.stat(targetPath)).mode & 0o777).toBe(0o600);
     expect((await fsPromises.lstat(path.join(stackDir, 'app.env'))).isSymbolicLink()).toBe(true);

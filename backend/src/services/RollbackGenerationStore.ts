@@ -120,6 +120,34 @@ interface MountedFilePlan {
   folder?: string;
 }
 
+/** Permission bits, owner and group of a stack file. */
+interface FileAccess {
+  mode: number;
+  uid: number;
+  gid: number;
+}
+
+/**
+ * The permission bits a restore gives a sensitive file: the captured ones,
+ * limited to those of `live`, the file as the restore found it. A service that
+ * runs as another user keeps its access, and nobody gets access that the file
+ * did not give at capture or does not give now. With only one of the two known
+ * that one decides, and with neither the file is owner-only.
+ */
+function sensitiveMode(
+  captured: { mode: number | null; owner: { uid: number; gid: number } | undefined },
+  live: FileAccess | undefined,
+): number {
+  const mode = captured.mode ?? live?.mode ?? 0o600;
+  // An unknown group: its bits would go to whichever group the new file gets.
+  if (!live) return captured.owner ? mode : mode & 0o707;
+  if (!captured.owner || captured.owner.gid === live.gid) return mode & live.mode;
+  // The file goes back to another group. To the live file that group is among
+  // the others, and the live file's group is among the others afterwards.
+  const others = live.mode & 0o007;
+  return mode & ((live.mode & 0o700) | (others << 3) | (others & (live.mode >> 3)));
+}
+
 export interface RestoreGenerationOptions {
   /** What the stack mounts now. Without it every file but a Compose file counts as mounted. */
   mounted?: MountedFiles;
@@ -944,8 +972,9 @@ export class RollbackGenerationStore {
     }
     const { real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
     const plan = await this.planMountedFiles(realStackRoot, manifest, [...deleteRelByKey.values()], options);
+    let liveAccess: Map<string, FileAccess>;
     try {
-      await this.capturePreRestoreSnapshot(
+      liveAccess = await this.capturePreRestoreSnapshot(
         nodeId,
         stackName,
         genResolved,
@@ -1013,11 +1042,13 @@ export class RollbackGenerationStore {
     try {
       for (const item of restores) {
         const sensitive = item.sensitivity === 'high' || item.sensitivity === 'medium';
-        // Sensitive content is always owner-only; other files restore captured mode.
-        const targetMode = sensitive ? 0o600 : (item.mode ?? null);
+        // From before the restore: a file that is kept has left its place by now.
+        const live = liveAccess.get(posixRel(item.relativePath));
+        const targetMode = sensitive ? sensitiveMode(item, live) : (item.mode ?? live?.mode ?? null);
+        const owner = item.owner ?? (live && { uid: live.uid, gid: live.gid });
         if (plan.leftAlone.has(posixRel(item.relativePath))) continue;
         if (plan.inPlace.has(posixRel(item.relativePath))) {
-          if (targetMode !== null) await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, item.owner);
+          if (targetMode !== null) await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner);
           continue;
         }
         if (targetMode === null || process.platform === 'win32') {
@@ -1036,7 +1067,7 @@ export class RollbackGenerationStore {
         try {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content, {
             mode: targetMode,
-            ...(item.owner ? { owner: item.owner } : {}),
+            ...(owner ? { owner } : {}),
           });
         } catch (e) {
           if (!isModeApplicationError(e)) throw e;
@@ -1399,6 +1430,7 @@ export class RollbackGenerationStore {
     }
   }
 
+  /** Answers the permissions of every file it found, by stack-relative path. */
   private static async capturePreRestoreSnapshot(
     nodeId: number,
     stackName: string,
@@ -1407,7 +1439,7 @@ export class RollbackGenerationStore {
     writtenPaths: ReadonlySet<string>,
     sensitivityByPath: Map<string, InputSensitivity>,
     plan: MountedFilePlan,
-  ): Promise<void> {
+  ): Promise<Map<string, FileAccess>> {
     const preRoot = path.resolve(genResolved, PRE_RESTORE_DIR);
     if (!preRoot.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
@@ -1423,6 +1455,7 @@ export class RollbackGenerationStore {
     const { lexical: stackRoot, real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
 
     const seen = new Set<string>();
+    const liveAccess = new Map<string, FileAccess>();
     const index: PreRestoreIndex = { version: 1, entries: [], ...(plan.folder ? { keptFolder: plan.folder } : {}) };
 
     for (const relRaw of relativePaths) {
@@ -1450,6 +1483,7 @@ export class RollbackGenerationStore {
         const keptFile = plan.keep.get(rel);
         if (keptFile || plan.inPlace.has(rel)) {
           const { mode, uid, gid } = await fsPromises.stat(realSrc);
+          liveAccess.set(rel, { mode: mode & 0o777, uid, gid });
           index.entries.push({
             relativePath: rel,
             ...(keptFile
@@ -1467,6 +1501,7 @@ export class RollbackGenerationStore {
         const fh = await fsPromises.open(realSrc, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
         try {
           const { bytes, mode, uid, gid } = await readSnapshotBytes(fh, rel);
+          liveAccess.set(rel, { mode, uid, gid });
           const blobId = randomUUID();
           const blobPath = path.resolve(blobsRoot, blobId);
           if (!blobPath.startsWith(blobsRoot + path.sep)) continue;
@@ -1512,6 +1547,7 @@ export class RollbackGenerationStore {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
     }
     await writePrivate(indexPath, JSON.stringify(index));
+    return liveAccess;
   }
 
   private static async revertFromPreRestoreSnapshot(

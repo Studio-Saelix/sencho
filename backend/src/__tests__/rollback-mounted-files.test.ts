@@ -496,21 +496,19 @@ describe('a file that already holds what is restored, written to before the rest
       await fsp.mkdir(slot, { recursive: true });
       await fsp.writeFile(path.join(slot, 'compose.yaml'), 'services: { old: {} }\n');
       await fsp.writeFile(path.join(slot, '.env'), 'A=1\n');
-      await fsp.chmod(path.join(slot, '.env'), 0o600);
       const undo = await files().snapshotStackFiles(STACK);
       await appeared();
       const kept = await files().keepReplacedMounts(STACK, MountedFiles.unknown());
       undo.adoptKept(kept);
       expect([...kept.unchanged]).toEqual(['.env']);
       await files().restoreStackFiles(STACK, kept.unchanged);
-      expect((await fsp.stat(inStack('.env'))).mode & 0o777).toBe(0o600);
       await written();
       await undo.recordRestored();
       await undo.revert();
       expect(await read(inStack('compose.yaml'))).toBe('services: {}\n');
     }
 
-    it('keeps the write in the undo, which gives back the permissions only', async () => {
+    it('keeps the write and the permissions in the undo', async () => {
       const before = await inode(inStack('.env'));
       await refusedRollback(() => fsp.appendFile(inStack('.env'), 'WRITTEN=1\n'));
       expect(await contents()).toEqual({ 'compose.yaml': 'services: {}\n', '.env': 'A=1\nWRITTEN=1\n' });
@@ -524,7 +522,7 @@ describe('a file that already holds what is restored, written to before the rest
       expect(await read(inStack('.env'))).toBe('A=1\n');
     });
 
-    it('does not open the file for writing when only the permissions differ', async () => {
+    it('does not open the file for writing', async () => {
       const open = vi.spyOn(fsp, 'open');
       const truncate = (await import('fs')).constants.O_TRUNC;
       await refusedRollback(async () => undefined);
