@@ -5118,7 +5118,8 @@ export class ComposeService {
    * compose base directory; missing / unreadable compose files or `.env`
    * interpolation failures surface as a rejected Promise so the gate can
    * block the deploy rather than silently allow it. An image named by a local
-   * ID is left out unless `keepIds` asks for it.
+   * ID is left out unless `keepIds` asks for it. With `service`, only the images
+   * of that service and of the ones it depends on.
    *
    * `overlayDir` is the decrypted copy a deploy from Git runs. The images are
    * then those of that copy, listed with the arguments the deploy uses, and an
@@ -5129,6 +5130,7 @@ export class ComposeService {
     invocation?: RollbackInvocationRecord | null,
     keepIds = false,
     overlayDir?: string,
+    service?: string,
   ): Promise<string[]> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
@@ -5160,7 +5162,7 @@ export class ComposeService {
       cwd: stackDir,
       invocation: fileAndEnvPrefix,
     });
-    const stdout = await this.captureCompose([...fileAndEnvPrefix, 'config', '--images'], stackDir);
+    const stdout = await this.captureCompose([...fileAndEnvPrefix, 'config', '--images', ...(service ? [service] : [])], stackDir);
     const seen = new Set<string>();
     const images: string[] = [];
     for (const raw of stdout.split(/\r?\n/)) {
