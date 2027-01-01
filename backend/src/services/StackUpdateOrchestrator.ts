@@ -33,7 +33,8 @@ import {
   verifyPulledCandidates,
 } from '../helpers/policyGate';
 import { parseImageRef, type ParsedRef } from './registry-api';
-import type { EvidenceGateDecision } from './securityEvidence';
+import { isIdOfImage, isImageId } from './imageReferenceKind';
+import { IMAGE_ID_MISMATCH, type EvidenceGateDecision } from './securityEvidence';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isSenchoRollbackHoldRef } from '../utils/senchoRollbackHold';
@@ -635,7 +636,12 @@ export class StackUpdateOrchestrator {
       const scanTargets = [
         ...await this.resolveRestoreScanTargets(nodeId, stackName, serviceName, recovery),
         // Its hooks run what the node holds under their own reference.
-        ...(spec.hookImages ?? []).map((ref) => ({ ref, platform: null, names: [ref] })),
+        // One given by an ID that means another image is refused whatever the settings say, as on an update.
+        ...judged.hooks.map((ref, index) => {
+          const held = judgedHookIds[index];
+          const mismatch = isImageId(ref) && held !== null && !isIdOfImage(ref, held);
+          return { ref, platform: null, names: [ref], ...(mismatch ? { unproven: IMAGE_ID_MISMATCH } : {}) };
+        }),
       ];
       const restoreGate = this.policyGateOrFail(
         await enforcePolicyForCapturedImages(stackName, nodeId, scanTargets, options.policyOptions),

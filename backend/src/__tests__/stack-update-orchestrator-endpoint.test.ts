@@ -602,6 +602,21 @@ describe('the image the Compose file names', () => {
     expect(run.started).toBe(false);
   });
 
+  it.each([
+    ['another image', `sha256:${'c'.repeat(64)}`, { unproven: expect.stringContaining('docker rmi') }],
+    ['the image it names', `sha256:${'ab12'.repeat(16)}`, {}],
+  ])('tells the policy of a restore when the ID of a hook image means %s', async (_name, held, verdict) => {
+    const ref = 'sha256:ab12ab12ab12';
+    state.tags[ref] = held;
+    state.model = files({ hookImages: [ref] });
+    composeRuns(() => undefined);
+
+    await orch().restore(ctx, restoreOptions);
+
+    const targets = state.capturedGate.mock.calls[0][2];
+    expect(targets.at(-1)).toEqual({ ref, platform: null, names: [ref], ...verdict });
+  });
+
   it('moves the tag as the file spells it for a restore', async () => {
     state.model = files({ declaredImage: 'docker.io/library/proxy:1' });
     const run = composeRuns(() => undefined);
