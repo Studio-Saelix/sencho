@@ -95,6 +95,10 @@ import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { HOOK_IMAGES_UNREADABLE, hasOwnHookImage, hookImagePinLayer, type RenderedProject } from '../helpers/hookImagePins';
+import {
+  CONTAINER_LOSS_UNREADABLE, DOCKER_ANONYMOUS_VOLUME_NAME, findSharedLoss, findShrinking, findUnnamedVolumeLoss,
+  sharedContainerRefusal, unnamedVolumeRefusal, type ReplicaProject,
+} from '../helpers/rollbackContainerLoss';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
@@ -472,6 +476,14 @@ interface DownProject {
   removesOneOffs: boolean;
 }
 
+/** The up of a rollback: its rendered project, and the arguments that select its files. */
+interface RecoveryUp {
+  render: SharedRender;
+  composeArgsPrefix: string[];
+  overridePath: string;
+  overlayDir?: string;
+}
+
 interface SecretMount {
   name: string;
   destination: string;
@@ -483,9 +495,6 @@ interface SecretMount {
  * a volume created by name is kept.
  */
 const DOCKER_ANONYMOUS_VOLUME_LABEL = 'com.docker.volume.anonymous';
-
-/** Docker names an anonymous volume with a random 64-hex id. */
-const DOCKER_ANONYMOUS_VOLUME_NAME = /^[0-9a-f]{64}$/;
 
 /** Compose's container labels the teardown and hook checks read. */
 const COMPOSE_SERVICE_LABEL = 'com.docker.compose.service';
@@ -3693,7 +3702,9 @@ export class ComposeService {
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
       const project = await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir, true);
-      await this.withHookImagePins(stackName, { render, composeArgsPrefix, overridePath, overlayDir }, async (pins) => {
+      const up = { render, composeArgsPrefix, overridePath, overlayDir };
+      await this.withHookImagePins(stackName, up, async (pins) => {
+        await this.assertNoContainerLoss(stackName, project, up);
         const args = [...composeArgsPrefix, ...pins, ...upAction];
         // Every check above can refuse, and so can the admission; the caller's
         // step for a restore that is going ahead runs only once none did.
@@ -3715,6 +3726,48 @@ export class ComposeService {
     return { mutatedByCompose: true };
   }
 
+  /** The project of a recovery up as its files say, without the layer of the recovery point. */
+  private declaredRender(stackName: string, { composeArgsPrefix, overridePath, overlayDir }: RecoveryUp): SharedRender {
+    const at = composeArgsPrefix.lastIndexOf(overridePath);
+    return this.sharedRender(stackName, overlayDir, composeArgsPrefix.filter((_arg, index) => index !== at && index !== at - 1));
+  }
+
+  /**
+   * Refuse a recovery up that would remove a container that a restored service
+   * runs on, or that holds data in a volume without a name. See
+   * `helpers/rollbackContainerLoss.ts`. What cannot be read refuses it too.
+   */
+  private async assertNoContainerLoss(stackName: string, project: string, up: RecoveryUp): Promise<void> {
+    const read = async (render: SharedRender): Promise<ReplicaProject> => {
+      const result = await render();
+      if (result.rendered === null) throw new Error(renderFailureReason(result));
+      try {
+        return JSON.parse(result.rendered) as ReplicaProject;
+      } catch {
+        // The parser quotes the output, which can hold decrypted values.
+        throw new Error('the render output is not JSON');
+      }
+    };
+    let refusal: string | null = null;
+    try {
+      const restored = await read(up.render);
+      const containers = await DockerController.getInstance(this.nodeId).getDocker().listContainers({
+        all: true, filters: { label: [`com.docker.compose.project=${project}`] },
+      });
+      const shared = findSharedLoss(restored, project, containers);
+      const shrinking = findShrinking(restored, containers);
+      const unnamed = !shared && shrinking.size > 0
+        ? findUnnamedVolumeLoss(restored, await read(this.declaredRender(stackName, up)), shrinking)
+        : null;
+      if (!shared && unnamed === null) return;
+      const fromGit = await isGitProject(stackName, this.nodeId);
+      refusal = shared ? sharedContainerRefusal(shared.user, shared.target, fromGit) : unnamedVolumeRefusal(unnamed ?? '', fromGit);
+    } catch (error) {
+      console.error('[ComposeService] Could not check what a rollback of %s would remove:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+    }
+    throw Object.assign(new Error(refusal ?? CONTAINER_LOSS_UNREADABLE), { code: 'ROLLBACK_PROHIBITED' });
+  }
+
   /**
    * Run a recovery up with the extra compose arguments that keep its `pre_start`
    * hooks on the restored version (`hookImagePinLayer`). They are read from the
@@ -3727,7 +3780,7 @@ export class ComposeService {
    */
   private async withHookImagePins(
     stackName: string,
-    up: { render: SharedRender; composeArgsPrefix: string[]; overridePath: string; overlayDir?: string },
+    up: RecoveryUp,
     run: (pins: string[]) => Promise<void>,
   ): Promise<void> {
     const read = async (render: SharedRender): Promise<RenderedProject> => {
@@ -3738,9 +3791,7 @@ export class ComposeService {
     };
     const restored = await read(up.render);
     if (!hasOwnHookImage(restored)) return run([]);
-    const at = up.composeArgsPrefix.lastIndexOf(up.overridePath);
-    const declaredPrefix = up.composeArgsPrefix.filter((_arg, index) => index !== at && index !== at - 1);
-    const layer = hookImagePinLayer(await read(this.sharedRender(stackName, up.overlayDir, declaredPrefix)), restored);
+    const layer = hookImagePinLayer(await read(this.declaredRender(stackName, up)), restored);
     if (!layer) return run([]);
     const dir = await fs.promises.mkdtemp(path.join(up.overlayDir ?? os.tmpdir(), DIGEST_PIN_TEMP_PREFIX));
     try {

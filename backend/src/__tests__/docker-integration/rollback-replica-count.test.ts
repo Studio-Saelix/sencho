@@ -14,6 +14,8 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import type { CompensationComposeUp, StackUpdateRecoveryService } from '../../services/StackUpdateRecoveryService';
+import { findSharedLoss, findShrinking } from '../../helpers/rollbackContainerLoss';
+import { rollbackErrorNote } from '../../helpers/rollbackNote';
 import { cleanupTestDb, setupTestDb } from '../helpers/setupTestDb';
 
 function composeAvailable(): boolean {
@@ -195,5 +197,64 @@ describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
     expect(args).not.toContain('--scale');
     render([...args.slice(0, args.indexOf('up')), 'config', '--format', 'json']);
     expect(replicasOf('web')).toBe(3);
+  });
+
+  describe('that would remove a container something is lost with', () => {
+    const LOSSY: Array<[string, string[], string[], string[], RegExp]> = [
+      ['a running service uses the network of the stopped one',
+        ['image: web:1'], ['exited'], ['network_mode: service:web'], /^The rollback would remove the container of service "web", .* and service "side" cannot start /],
+      ['a running service uses the volumes of the stopped one',
+        ['image: web:1', 'deploy: { replicas: 1 }'], ['exited'], ['volumes_from: [web]'], /^The rollback would remove the container of service "web", /],
+      ['a stopped service has a volume without a name',
+        ['image: web:1', 'deploy: { replicas: 1 }'], ['exited'], [], /^The rollback would remove a container of service "web", .* volume that has no name/],
+      ['a partly running service has one',
+        ['image: web:1', 'deploy: { replicas: 3 }'], ['running', 'exited', 'running'], [], /^The rollback would remove a container of service "web", .* volume that has no name/],
+    ];
+
+    it.each(LOSSY)('is refused and leaves everything as it was: %s', async (_name, web, states, side, message) => {
+      const { ComposeService } = await import('../../services/ComposeService');
+      const compose = ComposeService.getInstance(nodeId);
+      const inner = compose as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      for (const guard of ['evaluateDockerEndpoint', 'evaluateSecretVolumeUse', 'evaluateHookVolumeCleanup'] as const) {
+        vi.spyOn(compose, guard).mockResolvedValue(null);
+      }
+      vi.spyOn(inner, 'assertSafePilotBindMapping').mockResolvedValue(undefined);
+      vi.spyOn(inner, 'assertRenderedUpProjectClaimSafe').mockResolvedValue(stack);
+      const run = vi.spyOn(inner, 'execute').mockResolvedValue(undefined);
+      const recoveryUp: CompensationComposeUp = async (override, invocation, overlay, beforeUp) => {
+        await compose.composeUpWithRecoveryOverride(stack, override, undefined, invocation, overlay, beforeUp);
+      };
+
+      const file = path.join(stackDir, 'compose.yaml');
+      const earlier = ['services:', '  web:', ...web.map((line) => `    ${line}`), '  side:', '    image: web:1', ...side.map((line) => `    ${line}`), ''].join('\n');
+      fs.writeFileSync(file, earlier);
+      containers = [container('side', 1, 'running'), ...states.map((state, index) => container('web', index + 1, state))];
+      const point = await recovery.captureCandidate({ nodeId, stackName: stack, createdBy: 'tester' });
+      // The update started all of them, on its own files.
+      const updated = earlier.replaceAll('web:1', 'web:2');
+      fs.writeFileSync(file, updated);
+      const now = containers.map((one) => ({
+        ...one, State: 'running', Mounts: one.Labels['com.docker.compose.service'] === 'web' ? [{ Type: 'volume', Name: 'a'.repeat(64) }] : [],
+      }));
+      containers = now;
+
+      // Each time again: the point stays usable, and the refusal stays the same.
+      for (const cause of ['manual', 'rollout'] as const) {
+        const refusal = await recovery.compensateWithCandidateOutcome(point.id, recoveryUp, undefined, cause).then(() => null, (error: unknown) => error);
+        expect(refusal, cause).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation', message: expect.stringMatching(message) });
+        expect(rollbackErrorNote(refusal), cause).toContain((refusal as Error).message.slice(0, 80));
+        expect(fs.readFileSync(file, 'utf8'), cause).toBe(updated);
+      }
+      await expect(recovery.compensateWithCandidate(point.id, recoveryUp)).rejects.toMatchObject({ message: expect.stringMatching(message) });
+      expect(fs.readFileSync(file, 'utf8')).toBe(updated);
+      expect(run.mock.calls.filter(([, args]) => (args as string[]).includes('up'))).toEqual([]);
+
+      // The way out the message names: a deploy of the earlier files keeps every container.
+      fs.writeFileSync(file, earlier);
+      const args = await compose.buildComposeArgsWithRecoveryOverride(stack, ['config', '--format', 'json'], null, null);
+      render(args);
+      expect(findSharedLoss({ services: started }, stack, now as never)).toBeNull();
+      expect(findShrinking({ services: started }, now as never).size).toBe(0);
+    });
   });
 });
