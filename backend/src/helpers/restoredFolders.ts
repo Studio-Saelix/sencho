@@ -59,19 +59,21 @@ export async function lookAtFolders(root: string, files: Iterable<string>): Prom
 /** Makes the missing folders above the files that a restore, or the undo of one, puts back. */
 export class RestoredFolders {
   private readonly recorded: Map<string, FolderAccess>;
+  private readonly hasRecords: boolean;
   private readonly aboveSecrets: Set<string>;
   private made: Array<{ folder: string; stat: Stats }> = [];
 
-  /** `recorded` is undefined for a recovery point that holds no folders. `secrets` are the files that can hold secrets. */
+  /** `recorded` is undefined for a recovery point that holds no folders. `secrets` are the files whose folders stay private without a record. */
   constructor(private readonly root: string, recorded: readonly FolderAccess[] | undefined, secrets: Iterable<string>) {
+    this.hasRecords = recorded !== undefined;
     this.recorded = new Map((recorded ?? []).map((folder) => [folder.relativePath, folder]));
     this.aboveSecrets = new Set([...secrets].flatMap(foldersAbove));
   }
 
   /**
    * Make what is missing above `rel`, before a file is written there. A folder
-   * that has a record, or that leads to a file that can hold secrets, is private
-   * until `finish`. One that is there already stays as it is.
+   * that has a record, or that is above one of `secrets`, is private until
+   * `finish`. One that is there already stays as it is.
    */
   async makeAbove(rel: string): Promise<void> {
     if (process.platform === 'win32') return;
@@ -88,9 +90,31 @@ export class RestoredFolders {
   }
 
   /**
+   * What of `mode` a deleted file that can hold secrets gets back in `group`,
+   * once `makeAbove` has run for it. The folder that kept others from it can be
+   * there again with other permissions, as Docker makes a missing mount source
+   * open to everyone. Each such folder takes away the access that it did not let
+   * through at the capture. A folder that this object made takes nothing away.
+   *
+   * A recovery point without records does not say what the folders let through,
+   * so a file below one is for its owner only.
+   */
+  async modeOfDeleted(rel: string, mode: number, group: number | undefined): Promise<number> {
+    const above = foldersAbove(rel);
+    if (!this.hasRecords) return above.length > 0 ? 0o600 : mode;
+    const now = new Map((await lookAtFolders(this.root, [rel])).found.map((folder) => [folder.relativePath, folder]));
+    let allowed = 0o7777;
+    for (const folder of above) {
+      if (this.made.some((made) => made.folder === folder)) continue;
+      allowed &= letThrough(this.recorded.get(folder), now.get(folder), group);
+    }
+    return mode & allowed;
+  }
+
+  /**
    * Give the folders that were made their recorded permissions and owner. A
-   * restore does it when every file is in place. One without a record stays private when it leads to
-   * a file that can hold secrets: nothing says who was kept out.
+   * restore does it when every file is in place. One without a record that was
+   * made private stays so: nothing says who was kept out.
    */
   async finish(): Promise<void> {
     for (const { folder, stat } of this.made) {
@@ -99,6 +123,17 @@ export class RestoredFolders {
     }
     this.made = [];
   }
+}
+
+/**
+ * The permission bits that `was` left of a file in `group`: all of them when the
+ * folder is the same now. Undefined stands for a link to a folder (`lookAtFolders`).
+ */
+function letThrough(was: FolderAccess | undefined, now: FolderAccess | undefined, group: number | undefined): number {
+  if (was?.mode === now?.mode && was?.uid === now?.uid && was?.gid === now?.gid) return 0o7777;
+  if (!was) return 0o700;
+  if (was.mode & 0o001) return 0o7777;
+  return was.mode & 0o010 && was.gid === group ? 0o770 : 0o700;
 }
 
 async function applyAccess(target: string, recorded: FolderAccess, made: Stats): Promise<void> {

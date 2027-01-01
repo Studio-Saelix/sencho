@@ -530,12 +530,14 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
     sensitivity?: InputSensitivity;
     d1?: number;
     sub?: number;
+    /** The permissions of the file. */
+    file?: number;
     edit?: (manifest: RollbackGenerationManifest) => void;
   }
 
-  async function capture({ kind = 'secret', sensitivity = 'high', d1 = 0o700, sub = 0o755, edit }: Folders = {}) {
+  async function capture({ kind = 'secret', sensitivity = 'high', d1 = 0o700, sub = 0o755, file = 0o644, edit }: Folders = {}) {
     const inv = inventory(kind, sensitivity, SECRET);
-    await put(SECRET, 'captured\n', 0o644);
+    await put(SECRET, 'captured\n', file);
     await fsp.chmod(inStack('d1'), d1);
     await fsp.chmod(inStack('d1/sub'), sub);
     const generationId = randomUUID();
@@ -596,21 +598,157 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
     expect([await folderMode('d1'), (await fsp.stat(inStack('d1'))).gid]).toEqual(['750', otherGroup]);
   });
 
-  it.each([
-    { sensitivity: 'high' as const, mode: '700', why: 'stays private above a file that can hold secrets' },
-    { sensitivity: 'low' as const, mode: '755', why: 'gets the usual permissions above another file' },
-  ])('$why when the recovery point has no record of it', async ({ sensitivity, mode }) => {
-    const { restore, undo } = await capture({ sensitivity, kind: sensitivity === 'low' ? 'other' : 'secret', edit: unrecorded });
-    await dropFolder();
-    const umask = process.umask(0o022);
-    try {
-      await restore();
-    } finally {
-      process.umask(umask);
+  /** Makes the folders again in the way Docker makes a missing mount source. */
+  const makeOpenFolders = async () => {
+    for (const rel of ['d1', 'd1/sub']) {
+      await fsp.mkdir(inStack(rel), { recursive: true });
+      await fsp.chmod(inStack(rel), 0o755);
     }
-    expect([await folderMode('d1'), await folderMode('d1/sub')]).toEqual([mode, mode]);
-    await undo();
-    expect(await isThere('d1')).toBe(false);
+  };
+  const secretNow = async () => [await fsp.readFile(inStack(SECRET), 'utf8'), octal((await fsp.stat(inStack(SECRET))).mode & 0o7777)];
+
+  describe('when the recovery point has no record of it', () => {
+    it.each([
+      { sensitivity: 'high', kind: 'secret', file: 0o644, restored: '600' },
+      { sensitivity: 'medium', kind: 'env_file', file: 0o640, restored: '600' },
+      { sensitivity: 'high', kind: 'config', file: 0o400, restored: '600' },
+      { sensitivity: 'low', kind: 'other', file: 0o644, restored: '644' },
+    ] as const)('has the usual permissions, and a file of $sensitivity sensitivity in it has $restored', async ({ restored, ...options }) => {
+      const { restore, undo } = await capture({ ...options, edit: unrecorded });
+      await dropFolder();
+      const umask = process.umask(0o022);
+      try {
+        await restore();
+      } finally {
+        process.umask(umask);
+      }
+      expect([await folderMode('d1'), await folderMode('d1/sub')]).toEqual(['755', '755']);
+      expect(await secretNow()).toEqual(['captured\n', restored]);
+      await undo();
+      expect(await isThere('d1')).toBe(false);
+    });
+
+    it('gives a deleted secret back owner-only when the folder is there again', async () => {
+      const { restore } = await capture({ edit: unrecorded });
+      await dropFolder();
+      await makeOpenFolders();
+      await restore();
+      expect(await secretNow()).toEqual(['captured\n', '600']);
+    });
+
+    it('keeps the permissions of a secret that is still there', async () => {
+      const { restore } = await capture({ edit: unrecorded });
+      await put(SECRET, 'newer\n', 0o644);
+      await restore();
+      expect(await secretNow()).toEqual(['captured\n', '644']);
+    });
+  });
+
+  describe('when a deleted secret comes back to a folder that is there', () => {
+    it.each([
+      { why: 'the folder was private and is open now', d1: 0o700, restored: '600' },
+      { why: 'so was the folder in it', d1: 0o755, sub: 0o700, restored: '600' },
+      { why: 'its group could pass', d1: 0o750, restored: '640' },
+      { why: 'its group could pass and read it', d1: 0o750, file: 0o640, restored: '640' },
+      { why: 'the group could pass one folder only', d1: 0o750, sub: 0o700, file: 0o640, restored: '600' },
+      { why: 'everyone could pass', d1: 0o711, restored: '644' },
+      { why: 'the file is not a secret', d1: 0o700, sensitivity: 'low', kind: 'other', restored: '644' },
+    ] as const)('gives it $restored when $why', async ({ why: _why, restored, ...options }) => {
+      const { restore } = await capture(options);
+      await dropFolder();
+      await makeOpenFolders();
+      await restore();
+      expect(await secretNow()).toEqual(['captured\n', restored]);
+      expect(await folderMode('d1')).toBe('755');
+    });
+
+    it('keeps its permissions when the folder is as it was', async () => {
+      const { restore } = await capture({ d1: 0o700 });
+      await fsp.rm(inStack(SECRET));
+      await restore();
+      expect(await secretNow()).toEqual(['captured\n', '644']);
+    });
+
+    it('keeps its permissions when the rollback makes the folder that kept others out', async () => {
+      const { restore } = await capture({ d1: 0o755, sub: 0o700 });
+      await fsp.rm(inStack('d1/sub'), { recursive: true });
+      await restore();
+      expect([...await secretNow(), await folderMode('d1/sub')]).toEqual(['captured\n', '644', '700']);
+    });
+
+    it.skipIf(otherGroup === undefined)('takes it from a group that could not pass', async () => {
+      await put(SECRET, '', 0o640);
+      await fsp.chown(inStack(SECRET), process.getuid?.() ?? 0, otherGroup ?? 0);
+      const { restore } = await capture({ d1: 0o750, file: 0o640 });
+      await dropFolder();
+      await makeOpenFolders();
+      await restore();
+      expect(await secretNow()).toEqual(['captured\n', '600']);
+    });
+
+    it('closes it when a link is in the place of the folder', async () => {
+      const { restore } = await capture({ d1: 0o700 });
+      await dropFolder();
+      await fsp.mkdir(inStack('open', 'sub'), { recursive: true });
+      await fsp.symlink('open', inStack('d1'));
+      await restore();
+      expect(await secretNow()).toEqual(['captured\n', '600']);
+    });
+
+    it.each([
+      { now: 'a folder', restored: '600' },
+      { now: 'the same link', restored: '644' },
+    ])('gives it $restored when the folder was a link and is $now now', async ({ now, restored }) => {
+      await put('real/sub/s.txt', '', 0o644);
+      await fsp.symlink('real', inStack('d1'));
+      const { restore } = await capture({ d1: 0o755 });
+      await fsp.rm(inStack(SECRET));
+      if (now === 'a folder') {
+        await fsp.rm(inStack('d1'));
+        await makeOpenFolders();
+      }
+      await restore();
+      expect(await secretNow()).toEqual(['captured\n', restored]);
+    });
+  });
+
+  describe('when Sencho cannot give a deleted secret back to its owner', () => {
+    it.each([
+      { point: 'without folder records', edit: unrecorded },
+      { point: 'with folder records', edit: () => undefined },
+    ])('closes it when everyone could read it, and refuses otherwise ($point)', async ({ edit }) => {
+      const ofAnotherUser = (manifest: RollbackGenerationManifest) => {
+        edit(manifest);
+        Object.assign(manifest.entries.find((entry) => entry.relativePath === SECRET)!, { uid: 54321, gid: 54321 });
+      };
+      vi.spyOn(await fileHandlePrototype(), 'chown').mockRejectedValue(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
+      for (const file of [0o644, 0o640, 0o600]) {
+        const { restore } = await capture({ file, edit: ofAnotherUser });
+        await dropFolder();
+        await makeOpenFolders();
+        if (file === 0o644) {
+          await restore();
+          expect(await secretNow()).toEqual(['captured\n', '600']);
+        } else {
+          await expect(restore()).rejects.toMatchObject({ code: 'RESTORE_CHMOD_FAILED' });
+          expect(await isThere(SECRET)).toBe(false);
+        }
+      }
+    });
+  });
+
+  it('is not needed for a deleted secret directly in the stack folder, which keeps its permissions', async () => {
+    const { genDir, restore } = await prepare({ captured: 0o644, live: null });
+    const manifestPath = path.join(genDir, 'generation.json');
+    const { folders, ...older } = JSON.parse(await fsp.readFile(manifestPath, 'utf8'));
+    expect(folders).toEqual([]);
+    await restore();
+    expect(octal(await modeOf(inStack(FILE)))).toBe('644');
+
+    await fsp.rm(inStack(FILE));
+    await fsp.writeFile(manifestPath, JSON.stringify(older));
+    await restore();
+    expect(octal(await modeOf(inStack(FILE)))).toBe('644');
   });
 
   it('may be gone with a file that was left in place, and the undo still puts the other files back', async () => {
@@ -689,7 +827,7 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
       const restore = async () => RollbackGenerationStore.restoreGeneration(1, STACK, generationId, [], undefined, false, false, [], [], {
         mounted: await MountedFiles.current(1, STACK, inv),
       });
-      return { restore };
+      return { restore, manifestPath: path.join(RollbackGenerationStore.getGenerationDir(1, STACK, generationId), 'generation.json') };
     }
 
     it.each([
@@ -703,6 +841,17 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
       expect((await fsp.lstat(inStack(LINK))).isFile()).toBe(true);
       expect(await fsp.readFile(inStack(LINK), 'utf8')).toBe('captured\n');
       expect(octal(await modeOf(inStack(LINK)))).toBe(mode);
+    });
+
+    it('closes a secret that everyone could read when Sencho cannot give it back to its owner', async () => {
+      const { restore, manifestPath } = await captureLink('high');
+      const manifest = JSON.parse(await fsp.readFile(manifestPath, 'utf8'));
+      Object.assign(manifest.entries.find((entry: RollbackGenerationEntry) => entry.relativePath === LINK), { uid: 54321, gid: 54321 });
+      await fsp.writeFile(manifestPath, JSON.stringify(manifest));
+      vi.spyOn(await fileHandlePrototype(), 'chown').mockRejectedValue(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
+      await fsp.rm(inStack(LINK));
+      await restore();
+      expect([await fsp.readFile(inStack(LINK), 'utf8'), octal(await modeOf(inStack(LINK)))]).toEqual(['captured\n', '600']);
     });
 
     it('keeps the permissions of the file when the link is still there', async () => {

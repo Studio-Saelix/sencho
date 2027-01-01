@@ -527,7 +527,7 @@ export class RollbackGenerationStore {
         operationKind,
         entries,
         managedRelativePaths,
-        ...(folders.length > 0 ? { folders } : {}),
+        folders,
         uncapturedRelativePaths: [...inventory.uncapturedRelativePaths],
         uncapturedInputs: [...inventory.uncapturedInputs],
         ...(inventory.dynamicApplicationDataSources.length > 0
@@ -1044,7 +1044,9 @@ export class RollbackGenerationStore {
     const folders = new RestoredFolders(
       realStackRoot,
       manifest.folders,
-      restores.filter((item) => isSensitive(item.sensitivity)).map((item) => posixRel(item.relativePath)),
+      // Without records the folders get the usual permissions, and modeOfDeleted closes the files instead:
+      // a folder at 700 would stop a service that mounts it as a whole.
+      manifest.folders ? restores.filter((item) => isSensitive(item.sensitivity)).map((item) => posixRel(item.relativePath)) : [],
     );
     try {
       for (const item of restores) {
@@ -1098,13 +1100,18 @@ export class RollbackGenerationStore {
         // kept falls back to them. A mode applied by path afterwards would put
         // the captured bits back whatever the group. A file that can hold
         // secrets has the readers that its mode, owner and group give it, or the
-        // restore fails.
+        // restore fails. One that everyone could read is not worth a failure when
+        // it is closed here only to be safe.
+        const writtenMode = sensitive && !live
+          ? await folders.modeOfDeleted(posixRel(item.relativePath), targetMode, owner?.gid)
+          : targetMode;
+        const isClosedToBeSafe = mode !== null && everyoneReads(mode) && !everyoneReads(writtenMode);
         try {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content, {
             // Another file does not get special bits back, as they can run it as someone else.
-            mode: sensitive ? targetMode : targetMode & 0o777,
+            mode: sensitive ? writtenMode : writtenMode & 0o777,
             ...(owner ? { owner } : {}),
-            ...(sensitive ? { readers: 'require' as const } : {}),
+            ...(sensitive && !isClosedToBeSafe ? { readers: 'require' as const } : {}),
           });
         } catch (e) {
           reportRefusedMode(item.relativePath, sensitive, e);

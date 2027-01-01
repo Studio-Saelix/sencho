@@ -144,8 +144,9 @@ export interface RollbackGenerationManifest {
   managedRelativePaths: string[];
   /**
    * Permissions and owner of the folders above the present entries, for a
-   * restore that has to make one again. Omitted on generations captured before
-   * they were recorded, and on a platform without POSIX permissions.
+   * restore that has to make one again. Empty when no entry is below a folder,
+   * and on a platform without POSIX permissions. Omitted on generations captured
+   * before they were recorded.
    */
   folders?: FolderAccess[];
   /**
