@@ -18,13 +18,21 @@ export function everyoneReads(mode: number): boolean {
 }
 
 /**
- * Whether the file only lost permissions since the capture. The owner and group
- * are the same, as a new one may have the file while the restored version of the
- * service, which ran as another user, can no longer read it.
+ * Whether the file was only closed since the capture: nothing was added, or
+ * someone lost the right to read it and nobody got it. The second counts also
+ * with a new permission of another kind, as `chmod 700` gives. A file that is as
+ * readable as it was is not closed by such a permission.
+ *
+ * The owner and group are the same, as a new one may have the file while the
+ * restored version of the service, which ran as another user, can no longer read
+ * it.
  */
 function isOnlyTightened(captured: FileAccess, live: FileAccess): boolean {
   const ownerStillReads = (live.mode & OWNER_READ) !== 0 || !(captured.mode & OWNER_READ);
-  return live.uid === captured.uid && live.gid === captured.gid && !(live.mode & ~captured.mode) && ownerStillReads;
+  const [readThen, readNow] = [captured.mode & ALL_READ, live.mode & ALL_READ];
+  const isClosedToSome = readNow !== readThen && !(readNow & ~readThen);
+  const isClosed = !(live.mode & ~captured.mode) || isClosedToSome;
+  return live.uid === captured.uid && live.gid === captured.gid && isClosed && ownerStillReads;
 }
 
 /**
@@ -32,8 +40,8 @@ function isOnlyTightened(captured: FileAccess, live: FileAccess): boolean {
  * `live` is the file as the restore found it, undefined when it is gone.
  *
  * It is the captured state, which the restored version of the service could work
- * with, or the live one when that is the same with fewer permissions. Either way
- * nobody gets in who could not read the captured content.
+ * with, or the live one when the file was only closed since. Either way nobody
+ * gets in who could not read the captured content.
  *
  * Without a recorded owner there is no captured state: the live owner and group
  * stay, with what both modes allow.

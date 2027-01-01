@@ -128,7 +128,10 @@ The same steps apply in these cases:
 
 A rollback gives a file the permissions, owner and group it had when the recovery generation was captured. The version of the service that comes back could work with those. The three always go together.
 
-There is one exception, for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. If you have only closed such a file further since the capture, it keeps the permissions it has now. This means that it still has the same owner and group, that it has no permission that it did not have at the capture, and that its owner can still read it.
+There is one exception, for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. If you have only closed such a file further since the capture, it keeps the permissions it has now. This means that it still has the same owner and group, that its owner can still read it, and that one of these is true:
+
+- It has no permission that it did not have at the capture. A generation does not record special permission bits, such as setgid, so such a bit counts as a new permission.
+- Its group or everyone else can no longer read it, and neither of them can read it now who could not before. It can have other new permissions then. For example, `chmod 700` closes a `644` file and lets its owner execute it.
 
 | A file that can hold secrets | Permissions, owner and group after the rollback |
 |---|---|
@@ -140,7 +143,7 @@ Some examples:
 
 | At the capture | Now | After the rollback |
 |---|---|---|
-| `644`, owned by `root` | `600`, owned by `root` | As it is now. You closed the file. |
+| `644`, owned by `root` | `600` or `700`, owned by `root` | As it is now. You closed the file. |
 | `644`, owned by `root` | `600`, owned by user 1000 | `644`, owned by `root`. Everyone can read the file again. |
 | `644`, owned by `root` | `640`, in a group of the service | `644`, in its old group. Everyone can read the file again. |
 | `600`, owned by user 1000 | `644`, owned by `root` | `600`, owned by user 1000. The file is private again. |
@@ -161,11 +164,13 @@ A folder that was deleted comes back with the permissions, owner and group it ha
 
 A folder that is there at the rollback stays as it is, also when something made it again. Docker does that during a deployment when the folder is the source of a mount, and everyone can then open the folder. If the folder has other permissions, or another owner or group, than at the capture, a file in it that can hold secrets gets only the access that the folder let through at the capture:
 
-- Everyone keeps access only if everyone could open the folder.
+- Everyone keeps access only if everyone could open the folder. A folder that only its own group could not open, such as `701`, counts as open to everyone.
 - The group of the file keeps access only if everyone could open the folder, or if it was also the group of the folder and could open it.
 - The owner of the file always keeps access.
 
-A `644` file from a `700` folder then comes back with `600`. This applies to a file that was deleted, and to one that gets its captured permissions back. A service that reads the file as another user can no longer do so. To prevent this, put the folder and the file back before the rollback, as described below for older generations.
+This does not apply to the stack folder itself, which a generation does not record. A secret directly in it, such as `.env`, can come back with `644` although you opened the stack folder since, and everyone can then read it. Close the stack folder again before the rollback to prevent this.
+
+A `644` file from a `700` folder in the stack folder comes back with `600`. This applies to a file that was deleted, and to one that gets its captured permissions back. A service that reads the file as another user can no longer do so. To prevent this, put the folder and the file back before the rollback, as described below for older generations.
 
 A file that keeps the permissions it has now is not closed further. If it has `644` and everyone can open its folder now, everyone can also read its restored content.
 

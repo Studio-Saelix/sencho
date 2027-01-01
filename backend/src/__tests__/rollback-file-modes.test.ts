@@ -159,6 +159,21 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
       expect(octal(await modeOf(inStack(FILE)))).toBe(octal(live));
     });
 
+    it.each([
+      { captured: 0o644, live: 0o700 },
+      { captured: 0o644, live: 0o660 },
+      { captured: 0o640, live: 0o700 },
+      { captured: 0o644, live: 0o2600 },
+      { captured: 0o2660, live: 0o2600 },
+    ].map((modes) => ({ ...modes, name: `${octal(modes.captured)}, and is ${octal(modes.live)} now` })))('stays closed after a chmod when it was $name', async ({ captured, live }) => {
+      const { generationId, restore } = await prepare({ kind, content, captured, live });
+      const now = async () => octal((await fsp.stat(inStack(FILE))).mode & 0o7777);
+      await restore();
+      expect([await fsp.readFile(inStack(FILE), 'utf8'), await now()]).toEqual(['captured\n', octal(live)]);
+      await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+      expect([await fsp.readFile(inStack(FILE), 'utf8'), await now()]).toEqual([content, octal(live)]);
+    });
+
     it('uses the permissions of the live file when none were recorded', async () => {
       const { restore } = await prepare({ kind, content, captured: 0o600, live: 0o640, edit: noMode });
       await restore();
@@ -531,6 +546,20 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
           }) as typeof open);
           await restore();
           expect(await accessNow()).toEqual({ mode: '640', uid: SERVICE, gid: SERVICE });
+        });
+
+        it('writes it when it disappears during the restore', async () => {
+          const { restore } = await prepare({ kind, content: 'captured\n', captured: 0o644, live: 0o640, edit: ofRoot });
+          const giveTo = await simulateOwners(isOwn);
+          await giveTo(SERVICE, SERVICE);
+          const { writeFile } = fsp;
+          vi.spyOn(fsp, 'writeFile').mockImplementation(async (...args) => {
+            await writeFile(...args);
+            if (String(args[0]).endsWith('restore-intent.json')) await fsp.rm(inStack(FILE));
+          });
+          await restore();
+          expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('captured\n');
+          expect(await accessNow()).toEqual({ mode: '644', uid: user, gid: group });
         });
 
         it('fails when not everyone could read it', async () => {

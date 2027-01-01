@@ -1077,14 +1077,19 @@ export class RollbackGenerationStore {
           }
         }
         const isKept = plan.keep.has(posixRel(item.relativePath));
+        const isInPlace = plan.inPlace.has(posixRel(item.relativePath));
+        // One that disappeared since the restore looked at it is written below:
+        // without it the rollback would go through with a file missing.
+        const isGone = (isInPlace || (sensitive && live && !isKept))
+          && await this.realFilePlace(realStackRoot, posixRel(item.relativePath), false) === null;
         // A sensitive file that has the right content is not replaced: its owner can be one Sencho cannot set.
-        const isUnchanged = plan.inPlace.has(posixRel(item.relativePath))
-          || (sensitive && live && !isKept && await this.liveFileSha256(nodeId, stackName, item.relativePath) === sha256Of(item.content));
+        const isUnchanged = !isGone && (isInPlace
+          || (sensitive && live && !isKept && await this.liveFileSha256(nodeId, stackName, item.relativePath) === sha256Of(item.content)));
         // Leaving such a file as it is shows nobody anything new. When everyone
         // could read it at the capture, that is better than a failed rollback.
         const canStay = sensitive && isUnchanged && item.mode !== null && everyoneReads(item.mode);
         // The undo has to give the file back, which a process that is not root cannot always do.
-        if (sensitive && live && !everyoneReads(live.mode) && !isKept && (owner?.uid !== live.uid || owner.gid !== live.gid)) {
+        if (sensitive && live && !isGone && !everyoneReads(live.mode) && !isKept && (owner?.uid !== live.uid || owner.gid !== live.gid)) {
           try {
             await fsSvc.assertCanGiveTo(stackName, item.relativePath, live);
           } catch (e) {
@@ -1095,9 +1100,7 @@ export class RollbackGenerationStore {
             reportRefusedMode(item.relativePath, sensitive, e);
           }
         }
-        // One that disappeared since the restore looked at it is written below:
-        // without it the rollback would go through with a file missing.
-        if (isUnchanged && await this.realFilePlace(realStackRoot, posixRel(item.relativePath), false) !== null) {
+        if (isUnchanged) {
           if (targetMode === null) continue;
           try {
             // Before the change, which narrows the file first and would leave it so.
