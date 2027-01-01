@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import os from 'os';
 import path from 'path';
-import { promises as fsp } from 'fs';
+import { promises as fsp, type Stats } from 'fs';
 import { randomUUID } from 'crypto';
 
 const state = { composeDir: '' };
@@ -30,6 +30,18 @@ const FILE = 'app.conf';
 const inStack = (...rel: string[]) => path.join(state.composeDir, STACK, ...rel);
 const modeOf = async (file: string) => (await fsp.stat(file)).mode & 0o777;
 const octal = (mode: number | null) => (mode === null ? 'none' : mode.toString(8));
+
+/** A second group that this process can give a file to; root can use any. */
+const otherGroup = process.getuid?.() === 0
+  ? (process.getgid?.() ?? 0) + 1
+  : process.getgroups?.().find((gid) => gid !== process.getgid?.());
+
+/** The class of open files is not exported, and only an open file leads to it. */
+async function fileHandlePrototype(): Promise<fsp.FileHandle> {
+  const handle = await fsp.open(inStack('compose.yaml'));
+  await handle.close();
+  return Object.getPrototypeOf(handle) as fsp.FileHandle;
+}
 
 let dataDir = '';
 let previousDataDir: string | undefined;
@@ -167,7 +179,8 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
 
   it.each([
     { name: 'the captured permissions', captured: 0o644, edit: undefined, restored: 0o644 },
-    { name: 'no group access when the group was not recorded', captured: 0o644, edit: noOwner, restored: 0o604 },
+    { name: 'the access everyone had when the group was not recorded', captured: 0o644, edit: noOwner, restored: 0o644 },
+    { name: 'no access for an unknown group that not everyone had', captured: 0o640, edit: noOwner, restored: 0o600 },
     { name: 'owner-only access when nothing was recorded', captured: 0o644, edit: noMode, restored: 0o600 },
   ])('gives a deleted file $name, and the undo removes it', async ({ captured, edit, restored }) => {
     const { generationId, restore } = await prepare({ captured, live: null, edit });
@@ -178,39 +191,124 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
     await expect(fsp.access(inStack(FILE))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  describe('when the live file is in another group than the captured one', () => {
-    /** The live file as `stat` would show it in a group this process may not be in. */
-    async function liveInGroup(gid: number): Promise<void> {
-      const stat = fsp.stat.bind(fsp);
-      const real = await fsp.realpath(inStack(FILE));
-      let pending = true;
-      vi.spyOn(fsp, 'stat').mockImplementation((async (target: string) => {
-        const found = await stat(target);
-        if (!pending || String(target) !== real) return found;
-        pending = false;
-        return Object.assign(found, { gid });
-      }) as typeof fsp.stat);
-    }
-    const otherGroup = (process.getgid?.() ?? 0) + 1;
+  describe.skipIf(otherGroup === undefined)('when the group was changed after the capture', () => {
+    const [own, other] = [process.getgid?.() ?? 0, otherGroup ?? 0];
+    const groupOf = async () => (await fsp.stat(inStack(FILE))).gid;
 
-    it.each([
-      { captured: 0o640, live: 0o640, restored: 0o600, why: 'does not give the captured group what only the live group had' },
-      { captured: 0o640, live: 0o644, restored: 0o640, why: 'keeps the access everyone had' },
-      { captured: 0o644, live: 0o604, restored: 0o640, why: 'does not give the live group access through the others' },
-    ])('$why', async ({ captured, live, restored }) => {
-      const { restore } = await prepare({ captured, live });
-      await liveInGroup(otherGroup);
-      await restore();
-      expect(octal(await modeOf(inStack(FILE)))).toBe(octal(restored));
+    describe.each(Object.entries(WAYS))('with a file that is %s', (_way, { kind, content }) => {
+      it.each([
+        { captured: 0o644, live: 0o640, restored: 0o640, group: other, why: 'the live group keeps what it had both times' },
+        { captured: 0o640, live: 0o644, restored: 0o640, group: own, why: 'the captured group keeps what it had both times' },
+        { captured: 0o640, live: 0o640, restored: 0o600, group: own, why: 'neither group gets what it had only once' },
+        { captured: 0o644, live: 0o604, restored: 0o604, group: other, why: 'the group that is shut out stays shut out' },
+        { captured: 0o644, live: 0o644, restored: 0o644, group: own, why: 'the file goes back to the captured group' },
+      ])('$why', async ({ captured, live, restored, group }) => {
+        const { generationId, restore } = await prepare({ kind, content, captured, live });
+        await fsp.chown(inStack(FILE), process.getuid?.() ?? 0, other);
+        await fsp.chmod(inStack(FILE), live);
+
+        await restore();
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('captured\n');
+        expect([octal(await modeOf(inStack(FILE))), await groupOf()]).toEqual([octal(restored), group]);
+
+        await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe(content);
+        expect([octal(await modeOf(inStack(FILE))), await groupOf()]).toEqual([octal(live), other]);
+      });
+
+      it('keeps the live group when the capture recorded none', async () => {
+        const { restore } = await prepare({ kind, content, captured: 0o640, live: 0o640, edit: noOwner });
+        await fsp.chown(inStack(FILE), process.getuid?.() ?? 0, other);
+        await restore();
+        expect([octal(await modeOf(inStack(FILE))), await groupOf()]).toEqual(['640', other]);
+      });
     });
 
-    it('hands a kept file to the live owner when the capture recorded none', async () => {
-      const write = vi.spyOn(FileSystemService.prototype, 'writeStackFile');
-      const { restore } = await prepare({ captured: 0o640, live: 0o640, edit: noOwner });
-      await liveInGroup(otherGroup);
+    it('never has the old permissions on a file left in place while it changes group', async () => {
+      const { generationId, restore } = await prepare({ content: 'captured\n', captured: 0o640, live: 0o640 });
+      await fsp.chown(inStack(FILE), process.getuid?.() ?? 0, other);
+      const handle = await fileHandlePrototype();
+      const { chown } = handle;
+      const { ino } = await fsp.stat(inStack(FILE));
+      const seen: string[] = [];
+      vi.spyOn(handle, 'chown').mockImplementation(async function (this: fsp.FileHandle, uid, gid) {
+        await chown.call(this, uid, gid);
+        const now = await this.stat();
+        if (now.ino === ino) seen.push(`${octal(now.mode & 0o777)} in ${now.gid}`);
+      });
+
       await restore();
-      const options = write.mock.calls.find(([, rel]) => rel === FILE)?.[3];
-      expect(options).toEqual({ mode: 0o640, owner: { uid: process.getuid?.(), gid: otherGroup } });
+      expect(seen).toEqual([`600 in ${own}`]);
+
+      await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+      expect(seen).toEqual([`600 in ${own}`, `600 in ${other}`]);
+      expect(octal(await modeOf(inStack(FILE)))).toBe('640');
+    });
+
+    it.each([
+      { sensitivity: 'high' as const, outcome: 'fails and changes nothing' },
+      { sensitivity: 'low' as const, outcome: 'goes on' },
+    ])('$outcome when the system refuses to narrow a $sensitivity sensitivity file left in place', async ({ sensitivity }) => {
+      const { restore } = await prepare({ sensitivity, content: 'captured\n', captured: 0o600, live: 0o640 });
+      await fsp.chown(inStack(FILE), process.getuid?.() ?? 0, other);
+      vi.spyOn(await fileHandlePrototype(), 'chmod').mockRejectedValue(Object.assign(new Error('refused'), { code: 'EPERM' }));
+
+      if (sensitivity === 'high') await expect(restore()).rejects.toMatchObject({ code: 'RESTORE_CHMOD_FAILED' });
+      else await restore();
+      expect([octal(await modeOf(inStack(FILE))), await groupOf()]).toEqual(['640', other]);
+    });
+  });
+
+  // As root the captured owner would be root, who can read every file.
+  describe.skipIf(process.getuid?.() === 0)('when the owner was changed after the capture', () => {
+    const [user, group] = [process.getuid?.() ?? 0, process.getgid?.() ?? 0];
+    const SERVICE = 54321;
+
+    /**
+     * Only root can give a file away, so this keeps the owners by itself: each
+     * change goes into a list, and each look at a file answers from it.
+     */
+    async function simulateOwners() {
+      const owners = new Map<string, { uid: number; gid: number }>();
+      const key = (found: Stats) => `${found.ino}:${found.birthtimeMs}`;
+      const shown = (found: Stats) => Object.assign(found, owners.get(key(found)));
+      const handle = await fileHandlePrototype();
+      const handleStat = handle.stat as (this: fsp.FileHandle) => Promise<Stats>;
+      const { stat, lstat } = fsp;
+      vi.spyOn(handle, 'stat').mockImplementation((async function (this: fsp.FileHandle) {
+        return shown(await handleStat.call(this));
+      }) as typeof handle.stat);
+      vi.spyOn(handle, 'chown').mockImplementation(async function (this: fsp.FileHandle, uid, gid) {
+        owners.set(key(await handleStat.call(this)), { uid, gid });
+      });
+      vi.spyOn(fsp, 'stat').mockImplementation((async (file: string) => shown(await stat(file))) as typeof fsp.stat);
+      vi.spyOn(fsp, 'lstat').mockImplementation((async (file: string) => shown(await lstat(file))) as typeof fsp.lstat);
+      return async (uid: number, gid: number) => void owners.set(key(await stat(inStack(FILE))), { uid, gid });
+    }
+    const accessNow = async () => {
+      const { mode, uid, gid } = await fsp.stat(inStack(FILE));
+      return { mode: octal(mode & 0o777), uid, gid };
+    };
+
+    describe.each(Object.entries(WAYS))('with a file that is %s', (_way, { kind, content }) => {
+      it.each([
+        { captured: 0o644, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: SERVICE, gid: SERVICE }, why: 'a service that was given the file keeps it' },
+        { captured: 0o644, live: 0o640, uid: SERVICE, gid: SERVICE, restored: { mode: '640', uid: SERVICE, gid: SERVICE }, why: 'so does its group' },
+        { captured: 0o600, live: 0o644, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: user, gid: group }, why: 'the captured owner, who can read it now, gets it back' },
+        { captured: 0o600, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: SERVICE, gid: SERVICE }, why: 'the captured owner, who cannot read it now, does not' },
+      ])('$why', async ({ captured, live, uid, gid, restored }) => {
+        const { generationId, restore } = await prepare({ kind, content, captured, live });
+        const giveTo = await simulateOwners();
+        await giveTo(uid, gid);
+
+        await restore();
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('captured\n');
+        expect(await accessNow()).toEqual(restored);
+
+        await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe(content);
+        expect(await accessNow()).toEqual({ mode: octal(live), uid, gid });
+      });
     });
   });
 

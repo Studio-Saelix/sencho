@@ -225,7 +225,7 @@ Permission changes work on protected stack-source names too, including `.env`, t
 
 While another stack operation is running, permission changes on the compose filenames and `.blueprint.json` at the stack source root are refused the same way a content save is. `.env` is not part of that lock. Retry after the operation finishes.
 
-Saving, uploading a replacement, applying a blueprint, or restoring a backup returns the file's mode bits to the filesystem default (typically `644` inside the Sencho container). Re-apply permissions after those writes if you had tightened them.
+Saving, uploading a replacement, or applying a blueprint returns the file's mode bits to the filesystem default (typically `644` inside the Sencho container). Re-apply permissions after those writes if you had tightened them. A rollback does not reset them; see [File permissions](/features/atomic-deployments#file-permissions).
 
 ## Deleting
 
@@ -291,7 +291,7 @@ The Permissions dialog opens for everyone; only users with stack edit permission
     Another stack operation is running. Permission changes on compose filenames and `.blueprint.json` at the stack source are refused until that operation finishes. `.env` and ordinary files are not part of that lock. Retry after it completes.
   </Accordion>
   <Accordion title="Mode bits went back to 644 after a save">
-    A content save, upload replacement, blueprint apply, or backup restore returns mode bits to the filesystem default (typically `644` inside the Sencho container). Open **Permissions** again and re-apply the bits you want.
+    A content save, upload replacement, or blueprint apply returns mode bits to the filesystem default (typically `644` inside the Sencho container). Open **Permissions** again and re-apply the bits you want.
   </Accordion>
   <Accordion title="Save returns 'file changed elsewhere'">
     Another writer (a teammate, a deploy hook, or an out-of-band edit on the host) saved the file after you loaded it. Use the diff to compare your edits against the current version, then save again. Your typed buffer is kept so you do not have to retype your changes.

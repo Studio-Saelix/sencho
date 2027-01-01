@@ -126,16 +126,28 @@ The same steps apply in these cases:
 
 ### File permissions
 
-A file that can hold secrets keeps the access that the running stack has: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. A service that runs as another user can therefore still read its config or secret file after a rollback. The rollback never gives such a file more access than it had when the recovery generation was captured, or more than it has now:
+These rules are for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. Who could read such a file when the recovery generation was captured, and can read it just before the rollback, can still read it afterwards. A service that runs as another user therefore keeps its config or secret file. Nobody else gets to read it:
 
 | The file in the stack folder | Permissions after the rollback |
 |---|---|
 | Is there | The captured ones, without any access that the current file does not give. For example, a file captured with `644` that is `600` now stays `600`. A file captured with `600` that is `644` now goes back to `600`. |
 | Was deleted | The captured ones. |
 
-The file also goes back to the owner and group it had at the capture. When its group changed since, the captured group gets only the access that the current file gives to everyone. When Sencho does not run as root, it cannot always keep the owner and group; see [Running as a non-root user](/getting-started/configuration#running-as-a-non-root-user).
+The file also goes back to the owner and group it had at the capture, if everyone who can read it both times then still can, and the captured owner can read it now. Otherwise it keeps the owner and group it has now:
 
-A generation from an older release may not hold the permissions. The file then keeps the ones it has now, and a deleted file comes back readable only by its owner. The same applies to a file backup, which never holds permissions. If a rollback fails and Sencho undoes it, the file gets back the permissions it had before the rollback. Every other file, such as a Compose file or a script, gets the captured permissions as they were.
+- A file was `644` and owned by `root` at the capture. Since then you gave it to the user of the service with `chown`, and made it `600`. It stays with that user.
+- A file was `644` at the capture. Since then you gave it to a group of the service with `chgrp`, and made it `640`. It stays in that group, with `640`.
+- A file was `600` and owned by user 1000 at the capture. Since then you gave it to `root`. It stays with `root`, because user 1000 cannot read it now.
+
+When a file was `640` both times but its group changed, neither group could read it both times, so only its owner can read it after the rollback. Sencho does not know which users are in a group. It counts the owner of a file as a member of the group of that file, and of the group with the same number. When Sencho does not run as root, it cannot always keep the owner and group; see [Running as a non-root user](/getting-started/configuration#running-as-a-non-root-user).
+
+If the system does not let Sencho set the permissions of such a file, the rollback stops and puts the files back.
+
+<Warning>
+  A rollback does not take access control lists (ACLs) into account, which you set with `setfacl`. When it replaces a file that has one, the list is lost: a user or group that only the list let in can no longer read the file. The group of the file can get access that the list withheld, because the group permissions of such a file show the most that the list allows. Give a service access to a secret through the owner or group of the file instead of an ACL.
+</Warning>
+
+A generation from an older release may not hold the permissions. The file then keeps the ones it has now, and a deleted file comes back readable only by its owner. The same applies to a file backup, which never holds permissions. Another older generation holds the permissions but not the owner and group. The file then keeps the owner and group it has now, and the group of a deleted file gets only the access that everyone had. If a rollback fails and Sencho undoes it, the file gets back the permissions it had before the rollback. Every other file, such as a Compose file or a script, gets the captured permissions as they were.
 
 The copies inside a recovery generation are encrypted for these files, and readable only by their owner.
 

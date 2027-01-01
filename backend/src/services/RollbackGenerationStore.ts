@@ -34,6 +34,7 @@ import {
 } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
 import { RollbackCopyError, keptFilesOf } from '../helpers/keptFilesNote';
+import { restoredFileAccess, type FileAccess } from '../helpers/restoredFileAccess';
 import type { GitProjectManifest, InputSensitivity } from '../types/gitProjectManifest';
 
 const GENERATION_JSON = 'generation.json';
@@ -120,32 +121,19 @@ interface MountedFilePlan {
   folder?: string;
 }
 
-/** Permission bits, owner and group of a stack file. */
-interface FileAccess {
-  mode: number;
-  uid: number;
-  gid: number;
-}
-
-/**
- * The permission bits a restore gives a sensitive file: the captured ones,
- * limited to those of `live`, the file as the restore found it. A service that
- * runs as another user keeps its access, and nobody gets access that the file
- * did not give at capture or does not give now. With only one of the two known
- * that one decides, and with neither the file is owner-only.
- */
-function sensitiveMode(
-  captured: { mode: number | null; owner: { uid: number; gid: number } | undefined },
-  live: FileAccess | undefined,
-): number {
-  const mode = captured.mode ?? live?.mode ?? 0o600;
-  // An unknown group: its bits would go to whichever group the new file gets.
-  if (!live) return captured.owner ? mode : mode & 0o707;
-  if (!captured.owner || captured.owner.gid === live.gid) return mode & live.mode;
-  // The file goes back to another group. To the live file that group is among
-  // the others, and the live file's group is among the others afterwards.
-  const others = live.mode & 0o007;
-  return mode & ((live.mode & 0o700) | (others << 3) | (others & (live.mode >> 3)));
+/** A mode that the system refused fails the restore for a sensitive file, and is only logged for another one. */
+function reportRefusedMode(relativePath: string, sensitive: boolean, e: unknown): void {
+  if (!isModeApplicationError(e)) throw e;
+  if (sensitive) {
+    throw Object.assign(
+      new Error(`Could not apply permissions on sensitive restored path "${relativePath}": ${(e as Error).message}`),
+      { code: 'RESTORE_CHMOD_FAILED', cause: e },
+    );
+  }
+  console.warn(
+    `[RollbackGenerationStore] Could not restore mode on "${sanitizeForLog(relativePath)}":`,
+    sanitizeForLog((e as Error).message),
+  );
 }
 
 export interface RestoreGenerationOptions {
@@ -1044,11 +1032,18 @@ export class RollbackGenerationStore {
         const sensitive = item.sensitivity === 'high' || item.sensitivity === 'medium';
         // From before the restore: a file that is kept has left its place by now.
         const live = liveAccess.get(posixRel(item.relativePath));
-        const targetMode = sensitive ? sensitiveMode(item, live) : (item.mode ?? live?.mode ?? null);
-        const owner = item.owner ?? (live && { uid: live.uid, gid: live.gid });
+        const liveOwner = live && { uid: live.uid, gid: live.gid };
+        const { mode: targetMode, owner } = sensitive
+          ? restoredFileAccess(item, live)
+          : { mode: item.mode ?? live?.mode ?? null, owner: item.owner ?? liveOwner };
         if (plan.leftAlone.has(posixRel(item.relativePath))) continue;
         if (plan.inPlace.has(posixRel(item.relativePath))) {
-          if (targetMode !== null) await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner);
+          if (targetMode === null) continue;
+          try {
+            await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner);
+          } catch (e) {
+            reportRefusedMode(item.relativePath, sensitive, e);
+          }
           continue;
         }
         if (targetMode === null || process.platform === 'win32') {
@@ -1061,28 +1056,17 @@ export class RollbackGenerationStore {
         // does not publish group access the file never had there, whether the
         // live file was deleted, belongs to someone else, or was already
         // moved to this process's group by a save or an earlier restore. A
-        // generation captured before the owner was kept falls back to the
-        // live file's. A mode applied by path afterwards would put the
-        // captured bits back whatever the group.
+        // file that can hold secrets can stay with the live owner and group
+        // instead (restoredFileAccess), and a generation captured before the
+        // owner was kept falls back to them. A mode applied by path afterwards
+        // would put the captured bits back whatever the group.
         try {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content, {
             mode: targetMode,
             ...(owner ? { owner } : {}),
           });
         } catch (e) {
-          if (!isModeApplicationError(e)) throw e;
-          if (sensitive) {
-            throw Object.assign(
-              new Error(
-                `Could not apply permissions on sensitive restored path "${item.relativePath}": ${(e as Error).message}`,
-              ),
-              { code: 'RESTORE_CHMOD_FAILED', cause: e },
-            );
-          }
-          console.warn(
-            `[RollbackGenerationStore] Could not restore mode on "${sanitizeForLog(item.relativePath)}":`,
-            sanitizeForLog((e as Error).message),
-          );
+          reportRefusedMode(item.relativePath, sensitive, e);
           // Nothing was published. The bytes still come back, with the mode
           // the file already had.
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content);

@@ -4010,7 +4010,8 @@ export class FileSystemService {
   /**
    * Give a file that keeps its content this mode and owner, without replacing it:
    * a container that has it mounted goes on using the same file. The rules are
-   * those of `writeStackFileAtomic`, and a change the system refuses is skipped.
+   * those of `writeStackFileAtomic`: a mode that the system refuses is an error
+   * (`isModeApplicationError`), and an owner that it refuses is skipped.
    */
   async setStackFileAccess(
     stackName: string,
@@ -4025,14 +4026,20 @@ export class FileSystemService {
     try {
       const { fh } = await openRegularFile(safePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW, nonRegularEnvFileError);
       try {
+        // First only what both modes allow: the content is in place already, so
+        // the new owner and group must not find the old permissions on it.
+        const shared = was.mode & mode;
+        if (shared !== was.mode) await fh.chmod(shared);
         await chownStaged(fh, owner);
         const held = await fh.stat();
-        await fh.chmod(!owner || held.gid === owner.gid ? mode : mode & 0o707);
+        const finalMode = !owner || held.gid === owner.gid ? mode : mode & 0o707;
+        if (finalMode !== shared) await fh.chmod(finalMode);
       } finally {
         await fh.close();
       }
     } catch (err: unknown) {
       if (!isChangeRefused(err) && (err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
+      if (was.mode !== mode) throw modeApplicationError(err);
       console.warn('[FileSystemService] Could not restore the permissions of %s:', sanitizeForLog(relPath), sanitizeForLog((err as Error).message));
     }
   }
