@@ -38,6 +38,12 @@ A proxy node at 0.100.0 or later takes a hub operator key retirement from the hu
 
 The hub stores its delivery records in two new tables. They are additive, and a rollback to an earlier version ignores them.
 
+**Recovery point verification requires sign-in in 0.100.0**
+
+Before upgrading, remove any automated calls to `POST /api/recovery/points/{pointId}/verify` that use an API token. Full Admin tokens will receive `403 SESSION_REQUIRED`. To verify a recovery point, sign in to Sencho with an account that has permission to protect the storage and start verification from Recovery.
+
+Verifying one point checks the entire repository and can block other operations while it holds the repository lock. Requiring a signed-in person keeps long-lived tokens from starting that work and matches the rule for repository checks.
+
 ### Everyone signs in once
 
 Signing out now ends the session on the server. Each sign-in is recorded on the instance that issued it, and the session cookie names that record. Session cookies issued by earlier releases name no record, so they are refused after the upgrade and every user signs in once, including browsers left open on a wall screen. Node tokens, API tokens and Pilot credentials are not session cookies and keep working with no step.

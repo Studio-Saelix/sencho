@@ -7,11 +7,13 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import http from 'http';
+import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import request from 'supertest';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { signTestSession } from './helpers/sessionToken';
+import { OPERATOR_ASSERTION_HEADER } from '../services/operatorAssertion/types';
 
 vi.mock('../services/recovery/remoteSupport', async (importOriginal) => {
   const original = await importOriginal<typeof import('../services/recovery/remoteSupport')>();
@@ -24,7 +26,7 @@ vi.mock('../services/recovery/remoteSupport', async (importOriginal) => {
 let tmpDir: string;
 let app: import('express').Express;
 let server: http.Server;
-let hops: Array<{ method: string; url: string; role: string | undefined }> = [];
+let hops: Array<{ method: string; url: string; role: string | undefined; assertion: string | undefined }> = [];
 let proxyNodeId: number;
 let pilotNodeId: number;
 let otherNodeId: number;
@@ -58,10 +60,11 @@ beforeAll(async () => {
   server = http.createServer((req, res) => {
     if (req.url?.startsWith('/api/meta')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ version: '0.99.0', capabilities: ['cross-node-rbac'] }));
+      res.end(JSON.stringify({ version: '0.99.0', capabilities: ['cross-node-rbac', 'operator-sessions-v1', 'operator-assertion-v1'] }));
       return;
     }
-    hops.push({ method: req.method ?? '', url: req.url ?? '', role: req.headers[PROXY_ROLE_HEADER] as string | undefined });
+    hops.push({ method: req.method ?? '', url: req.url ?? '', role: req.headers[PROXY_ROLE_HEADER] as string | undefined,
+      assertion: req.headers[OPERATOR_ASSERTION_HEADER] as string | undefined });
     res.writeHead(202, { 'Content-Type': 'application/json' });
     res.end('{}');
   });
@@ -103,8 +106,8 @@ beforeEach(async () => {
   for (const id of userIds.values()) DatabaseService.getInstance().deleteRoleAssignmentsByUser(id);
 });
 
-// These two writes deliberately keep the existing permission: verification
-// writes integrity evidence only, and the overwrite preview writes nothing.
+// One write that needs a person session and one that keeps the existing
+// permission, because the overwrite preview writes nothing.
 const MUTATIONS: Array<[string, string]> = [
   ['verify', '/api/recovery/points/p1/verify'],
   ['overwrite preview', '/api/recovery/points/p1/overwrite/preview'],
@@ -182,6 +185,28 @@ describe('a node grant on a relayed recovery call', () => {
       expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role, role).toBe(role);
     }
   });
+
+  it.each([['direct proxy', () => proxyNodeId], ['Pilot', () => pilotNodeId]] as const)(
+    'over %s: signs a verification as the person, with the role their node grant carries',
+    async (_label, nodeId) => {
+      const { DatabaseService } = await import('../services/DatabaseService');
+      DatabaseService.getInstance().bindNodeOperatorIdentity(nodeId(), crypto.randomUUID());
+      await grant('relay-viewer', 'node-admin', nodeId());
+      const login = await request(app).post('/api/auth/login').send({ username: 'relay-viewer', password: 'password123' });
+      const res = await request(app).post('/api/recovery/points/p1/verify').set('Cookie', login.headers['set-cookie'])
+        .set('x-node-id', String(nodeId())).send({});
+
+      expect(res.status).toBe(202);
+      expect(hops).toHaveLength(1);
+      const claims = JSON.parse(Buffer.from(hops[0].assertion!.split('.')[1], 'base64url').toString('utf8'));
+      expect(claims).toMatchObject({
+        username: 'relay-viewer', role: 'node-admin', htm: 'POST', htu: '/api/recovery/points/p1/verify',
+      });
+      // A version 1 assertion is a person's session and carries no token.
+      expect(claims.cred).toBeUndefined();
+      expect(claims.token_id).toBeUndefined();
+    },
+  );
 
   it('does not carry a grant on another node to this one', async () => {
     await grant('relay-viewer', 'node-admin', otherNodeId);

@@ -22,6 +22,7 @@ import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECR
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
 import { ADMIN_ROUTE_TABLE, adminRouteFor, SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import { signTestSession } from './helpers/sessionToken';
 import {
   OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
   OPERATOR_SESSION_REQUIRED_CODE,
@@ -287,6 +288,136 @@ describe('the node refuses a non-person credential directly', () => {
   });
 });
 
+describe('point verification is person-only and a refusal changes nothing', () => {
+  const RECOVERY_TABLES = ['recovery_operations', 'recovery_locks', 'recovery_point_verifications'] as const;
+  let engine: typeof import('../services/recovery/operationRunner');
+  let recoveryDb: typeof import('../services/recovery/recoveryDb').recoveryDb;
+  let pointId: string;
+  let verifyPoint: ReturnType<typeof vi.fn>;
+
+  const rowCounts = (): Record<string, number> => Object.fromEntries(RECOVERY_TABLES.map((table) => [
+    table,
+    (recoveryDb().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n,
+  ]));
+
+  const verify = (authorization?: string) => {
+    const call = request(app).post(`/api/recovery/points/${pointId}/verify`);
+    if (authorization) call.set('Authorization', authorization);
+    else call.set('Cookie', adminCookie);
+    return call.send({ idempotencyKey: crypto.randomUUID() });
+  };
+
+  // A ready engine and a point that can be verified, so a call that gets past
+  // the guard is admitted. Without them every refusal below would be vacuous.
+  beforeAll(async () => {
+    engine = await import('../services/recovery/operationRunner');
+    ({ recoveryDb } = await import('../services/recovery/recoveryDb'));
+    const { RecoveryRepositoryStore } = await import('../services/recovery/repositories');
+    const { RecoveryPointStore } = await import('../services/recovery/recoveryPoints');
+    const { StorageIdentityStore } = await import('../services/recovery/storageIdentity');
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
+      info: async () => ({ ID: 'verify-session' }),
+      listVolumes: async () => ({ Volumes: [] }),
+      listContainers: async () => [],
+      getVolume: () => ({
+        inspect: async () => { throw Object.assign(new Error('no such volume'), { statusCode: 404 }); },
+      }),
+    } as unknown as import('dockerode'));
+
+    const repositories = RecoveryRepositoryStore.getInstance();
+    const repository = repositories.register({
+      ownerNodeKey: 'docker-engine:verify-session', kind: 'local_volume',
+      locator: 'sencho-recovery-verify-session-g1', failureDomain: 'same_failure_domain',
+    });
+    repositories.storeSecret(repository.id, 'password');
+    repositories.setFingerprint(repository.id, 'a'.repeat(32));
+    repositories.setActive(repository.id);
+    const storage = StorageIdentityStore.getInstance().observe({
+      ownerNodeKey: 'docker-engine:verify-session', kind: 'named_volume',
+      locator: 'verify_data', generationToken: 't1', dependents: [],
+    });
+    const point = RecoveryPointStore.getInstance().begin({
+      kind: 'root', storageId: storage.id, expectedGenerationToken: 't1', repositoryId: repository.id,
+      trigger: 'manual', actor: 'admin', sourceOperationId: 'op-src',
+      sourceNodeKey: 'docker-engine:verify-session', engineId: 'restic',
+    });
+    RecoveryPointStore.getInstance().finalize(point.id, {
+      status: 'succeeded',
+      evidence: { snapshotId: 'snap', capture: { fileCount: 1, byteCount: 1, skippedCount: 0 }, exclusions: [], consistency: 'unknown' },
+    });
+    pointId = point.id;
+
+    engine.RecoveryEngineService.resetForTests();
+    verifyPoint = vi.fn(async () => ({ ok: true as const, evidence: { result: 'verified' } }));
+    engine.RecoveryEngineService.setEngineFactoryForTests(() => ({
+      engineId: 'fake', contractVersion: 1, storageKinds: ['named_volume'],
+      probe: async () => ({ engineId: 'fake', build: 'test', usable: true }),
+      createPoint: async () => ({ ok: false as const, errorClass: 'internal' }),
+      verifyPoint,
+      restore: async () => ({ ok: false as const, errorClass: 'internal' }),
+    }) as never);
+    engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).markReadyForTests();
+  });
+
+  afterAll(() => {
+    engine.RecoveryEngineService.resetForTests();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['an ungranted Full Admin token', () => apiToken()],
+    ['a Full Admin token with the node-administration grant', () => grantedToken()],
+    ['a bare node credential', () => machineAuth],
+  ] as const)('refuses %s before an operation, a lock or a check', async (_name, credential) => {
+    const before = rowCounts();
+    const res = await verify(credential());
+    await engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).whenIdleForTests();
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    expect(res.body.error).toMatch(/signed-in person session/i);
+    expect(rowCounts()).toEqual(before);
+    expect(verifyPoint).not.toHaveBeenCalled();
+  });
+
+  it.each(['read-only', 'deploy-only'] as const)('still refuses a %s token by its scope first', async (scope) => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const before = rowCounts();
+    const res = await verify(`Bearer ${createTestApiToken({ db: DatabaseService, scope, userId: adminUserId })}`);
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('SCOPE_DENIED');
+    expect(rowCounts()).toEqual(before);
+  });
+
+  it('still refuses a signed-in person who may not protect the storage', async () => {
+    const before = rowCounts();
+    db.addUser({ username: 'verify-viewer', password_hash: 'x', role: 'viewer' });
+    const res = await verify(`Bearer ${signTestSession({ username: 'verify-viewer', role: 'viewer' })}`);
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('PERMISSION_DENIED');
+    expect(rowCounts()).toEqual(before);
+    expect(verifyPoint).not.toHaveBeenCalled();
+  });
+
+  it('admits the same request from a signed-in person with the permission', async () => {
+    const before = rowCounts();
+    const res = await verify();
+    await engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).whenIdleForTests();
+
+    expect(res.status).toBe(202);
+    expect(res.body.operation.kind).toBe('verify_point');
+    expect(verifyPoint).toHaveBeenCalledTimes(1);
+    expect(rowCounts()).toEqual({
+      recovery_operations: before.recovery_operations + 1,
+      recovery_locks: before.recovery_locks,
+      recovery_point_verifications: before.recovery_point_verifications + 1,
+    });
+  });
+});
+
 describe('the deliberately ungated recovery reads stay reachable', () => {
   it('lets an API token browse a point without the session boundary', async () => {
     const res = await request(app)
@@ -362,7 +493,6 @@ describe('the allow side stays existing permission', () => {
   // Reads that can answer from the test node without seeded recovery data.
   const DATA_DEPENDENT = new Set([
     '/recovery/storage/:storageId/points',
-    '/recovery/points/:pointId/verify',
     '/recovery/points/:pointId/browse',
     '/recovery/points/:pointId/overwrite/preview',
     '/recovery/operations/:id',

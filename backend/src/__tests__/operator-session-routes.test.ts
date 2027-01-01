@@ -74,6 +74,7 @@ describe('isOperatorSessionAdminRoute', () => {
       ['POST', '/recovery/retention/execute'],
       ['POST', '/recovery/storage/points'],
       ['POST', '/recovery/storage/roots/points'],
+      ['POST', '/recovery/points/5b1c/verify'],
       ['POST', '/recovery/points/5b1c/restore'],
       ['POST', '/recovery/points/5b1c/restore/path'],
       ['GET', '/recovery/points/5b1c/download'],
@@ -92,7 +93,6 @@ describe('isOperatorSessionAdminRoute', () => {
     expect(isOperatorSessionAdminRoute('GET', '/recovery/points/5b1c/browse')).toBe(false);
     expect(isOperatorSessionAdminRoute('GET', '/recovery/repository')).toBe(false);
     expect(isOperatorSessionAdminRoute('GET', '/recovery/storage/abc/points')).toBe(false);
-    expect(isOperatorSessionAdminRoute('POST', '/recovery/points/5b1c/verify')).toBe(false);
   });
 
   it('matches security policy writes but not scans or status reads', () => {
