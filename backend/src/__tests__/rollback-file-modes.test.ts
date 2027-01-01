@@ -535,6 +535,21 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
           expect(await accessNow()).toEqual({ mode: '664', uid: SERVICE, gid: SERVICE });
         });
 
+        it.each([0o2660, 0o2640, 0o2770].map((mode) => ({ mode, name: octal(mode) })))('does not touch it when it has mode $name since the capture', async ({ mode }) => {
+          const { restore } = await prepare({
+            kind, content: 'captured\n', captured: mode, live: mode, edit: (entry) => Object.assign(entry, { uid: SERVICE, gid: group }),
+          });
+          const giveTo = await simulateOwners(isOwn);
+          await giveTo(SERVICE, group);
+          const chmod = vi.spyOn(await fileHandlePrototype(), 'chmod')
+            .mockRejectedValue(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
+          const before = await inode();
+          await restore();
+          chmod.mockRestore();
+          const { mode: now, uid, gid } = await fsp.stat(inStack(FILE));
+          expect([octal(now & 0o7777), uid, gid, await inode()]).toEqual([octal(mode), SERVICE, group, before]);
+        });
+
         it('leaves it alone in a folder that Sencho cannot write to', async () => {
           const { restore } = await prepare({ kind, content: 'captured\n', captured: 0o644, live: 0o640, edit: ofRoot });
           const giveTo = await simulateOwners(isOwn);

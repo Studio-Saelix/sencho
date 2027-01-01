@@ -36,7 +36,8 @@ describe('restoredFileAccess', () => {
     { captured: file(0o604, 0, 2000), live: file(0o644, 0, 2000), keeps: 'captured', why: 'the group was the one shut out' },
     { captured: file(0o640, 0, 2000), live: file(0o604, 0, 2000), keeps: 'captured', why: 'it has fewer permissions for one and more for another' },
     { captured: file(0o644, 0, 0), live: file(0o000, 0, 0), keeps: 'captured', why: 'not even its owner can read it' },
-    { captured: file(0o644, 0, 0), live: file(0o2644, 0, 0), keeps: 'captured', why: 'it got a special bit' },
+    { captured: file(0o660, 0, 2000), live: file(0o2660, 0, 2000), keeps: 'live', why: 'only a special bit differs, which is not recorded' },
+    { captured: file(0o640, 0, 2000), live: file(0o2660, 0, 2000), keeps: 'captured', why: 'its group can write now' },
   ] as const)('keeps the $keeps state when $why', ({ captured, live, keeps }) => {
     expect(show(restored(captured, live))).toBe(show(keeps === 'live' ? live : captured));
   });

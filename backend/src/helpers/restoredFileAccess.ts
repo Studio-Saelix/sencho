@@ -9,6 +9,8 @@ export interface FileAccess extends FileOwner {
   mode: number;
 }
 
+/** The bits that a recovery point records. */
+const PERMISSIONS = 0o777;
 const ALL_READ = 0o444;
 const OWNER_READ = 0o400;
 
@@ -21,7 +23,8 @@ export function everyoneReads(mode: number): boolean {
  * Whether the file was only closed since the capture: nothing was added, or
  * someone lost the right to read it and nobody got it. The second counts also
  * with a new permission of another kind, as `chmod 700` gives. A file that is as
- * readable as it was is not closed by such a permission.
+ * readable as it was is not closed by such a permission. A special bit says
+ * nothing here, as the recovery point does not record it.
  *
  * The owner and group are the same, as a new one may have the file while the
  * restored version of the service, which ran as another user, can no longer read
@@ -31,7 +34,7 @@ function isOnlyTightened(captured: FileAccess, live: FileAccess): boolean {
   const ownerStillReads = (live.mode & OWNER_READ) !== 0 || !(captured.mode & OWNER_READ);
   const [readThen, readNow] = [captured.mode & ALL_READ, live.mode & ALL_READ];
   const isClosedToSome = readNow !== readThen && !(readNow & ~readThen);
-  const isClosed = !(live.mode & ~captured.mode) || isClosedToSome;
+  const isClosed = !(live.mode & PERMISSIONS & ~captured.mode) || isClosedToSome;
   return live.uid === captured.uid && live.gid === captured.gid && isClosed && ownerStillReads;
 }
 

@@ -128,10 +128,7 @@ The same steps apply in these cases:
 
 A rollback gives a file the permissions, owner and group it had when the recovery generation was captured. The version of the service that comes back could work with those. The three always go together.
 
-There is one exception, for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. If you have only closed such a file further since the capture, it keeps the permissions it has now. This means that it still has the same owner and group, that its owner can still read it, and that one of these is true:
-
-- It has no permission that it did not have at the capture. A generation does not record special permission bits, such as setgid, so such a bit counts as a new permission.
-- Its group or everyone else can no longer read it, and neither of them can read it now who could not before. It can have other new permissions then. For example, `chmod 700` closes a `644` file and lets its owner execute it.
+There is one exception, for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. If you have only closed such a file further since the capture, it keeps the permissions it has now. Only closed means: it still has the same owner and group, its owner can still read it, and since the capture you have only taken permissions away, or taken the right to read from someone without giving it to anyone else. For example, `chmod 700` closes a `644` file, although its owner can now execute it.
 
 | A file that can hold secrets | Permissions, owner and group after the rollback |
 |---|---|
@@ -168,11 +165,11 @@ A folder that is there at the rollback stays as it is, also when something made 
 - The group of the file keeps access only if everyone could open the folder, or if it was also the group of the folder and could open it.
 - The owner of the file always keeps access.
 
-This does not apply to the stack folder itself, which a generation does not record. A secret directly in it, such as `.env`, can come back with `644` although you opened the stack folder since, and everyone can then read it. Close the stack folder again before the rollback to prevent this.
+This does not apply to the stack folder itself, which a generation does not record. A secret directly in it, such as `.env`, is not limited when you have opened the stack folder since. If it had `644` at the capture and was deleted, it comes back with `644` and everyone can read it, also when it always had the same owner. The same happens when it is still there and gets its captured permissions back. Close the stack folder again before the rollback to prevent this.
 
 A `644` file from a `700` folder in the stack folder comes back with `600`. This applies to a file that was deleted, and to one that gets its captured permissions back. A service that reads the file as another user can no longer do so. To prevent this, put the folder and the file back before the rollback, as described below for older generations.
 
-A file that keeps the permissions it has now is not closed further. If it has `644` and everyone can open its folder now, everyone can also read its restored content.
+A file that keeps the permissions it has now is not closed further, also when its folder was opened since. Whoever can read the file now can also read its restored content: everyone with `644`, and the group of the file with `660` or `640`.
 
 A generation from 0.99.0 or earlier does not hold the permissions of folders:
 
@@ -191,7 +188,7 @@ install -m 640 -o root -g 1000 /dev/null secrets/api-key.txt
 
 A file that can hold secrets and was a link at the capture can be missing at the rollback. A regular file then takes the place of the link, and only its owner can read it, because the folder of the link can be open to more users than the folder the file was in. Put the link back before the rollback to keep the permissions. If the folder of a deleted file was a link at the capture, and that link or a regular folder is there now, a file in it that can hold secrets also comes back readable only by its owner.
 
-If the link, or another file in its place, is still there, the table above applies to the file. A generation does not hold the permissions of a folder behind a link. If the file gets `644` and everyone can open its folder now, everyone can read the restored content, also users who could not at the capture.
+If the link, or another file in its place, is still there, the table above applies to the file. It also applies to a file that was a regular file at the capture and is a link now. A generation does not hold the permissions of a folder behind a link. If the file gets `644` and everyone can open its folder now, everyone can read the restored content, also users who could not at the capture.
 
 A generation from 0.99.0 or earlier does not say which files were links. Directly in the stack folder, such a deleted file comes back with its captured permissions. In a folder below it, it comes back readable only by its owner, like every deleted file that can hold secrets.
 
