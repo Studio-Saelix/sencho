@@ -1361,6 +1361,8 @@ services:
       await fs.promises.writeFile(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n', 'utf8');
       await fs.promises.writeFile(spacedEnv, 'VALUE=spaced\n', 'utf8');
       await fs.promises.writeFile(path.join(stackDir, 'select.env'), 'VALUE=explicit\n', 'utf8');
+      const recoveryOverride = path.join(stackDir, '.sencho-recovery-override.yml');
+      await fs.promises.writeFile(recoveryOverride, 'services: {}\n', 'utf8');
 
       const previous = process.env.COMPOSE_ENV_FILES;
       process.env.COMPOSE_ENV_FILES = ' plain.env ';
@@ -1382,7 +1384,7 @@ services:
 
         await expect(svc.composeUpWithRecoveryOverride(
           stackName,
-          path.join(stackDir, '.sencho-recovery-unused.yml'),
+          recoveryOverride,
         )).resolves.toEqual({ mutatedByCompose: true });
         expect(execute).toHaveBeenCalledTimes(1);
         // The child inherits the variable verbatim: the guard inspects the file
@@ -1393,7 +1395,7 @@ services:
         // so the spaced entry cannot reach this run and must not refuse it.
         await expect(svc.composeUpWithRecoveryOverride(
           stackName,
-          path.join(stackDir, '.sencho-recovery-unused.yml'),
+          recoveryOverride,
           undefined,
           layerInvocation(stackName, [], ['--env-file', path.join(stackDir, 'select.env')]),
         )).resolves.toEqual({ mutatedByCompose: true });

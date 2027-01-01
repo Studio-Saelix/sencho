@@ -1189,7 +1189,10 @@ describe('ComposeService - the record that a Compose run has begun', () => {
       const touches = args.some((arg) => TOUCHES_CONTAINERS.has(arg)) && !args.includes('--no-start');
       if (touches) openAtStart.push(composeRun.open);
       const proc = createMockProcess();
-      void Promise.resolve().then(() => proc.emit('close', touches ? code : 0));
+      void Promise.resolve().then(() => {
+        if (args.includes('config')) proc.stdout.emit('data', Buffer.from('{}'));
+        proc.emit('close', touches ? code : 0);
+      });
       return proc;
     });
     return openAtStart;
