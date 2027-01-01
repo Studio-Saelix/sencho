@@ -10,6 +10,7 @@ import { isPathWithinBase, isValidRelativeStackPath, isValidStackName } from '..
 import { COMPOSE_OVERRIDE_FILENAMES, COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
 import { isBinaryBuffer } from '../utils/binaryDetect';
 import { sanitizeForLog } from '../utils/safeLog';
+import { everyoneReads } from '../helpers/restoredFileAccess';
 import { sha256HexBuffer } from '../utils/hashing';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
 
@@ -182,7 +183,7 @@ function openDeclarationSet(key: string): DeclarationSetPublication {
  * the open descriptor: a path-based chown would follow a link swapped in for
  * the staging name by a container that shares the directory.
  */
-async function chownStaged(
+export async function chownStaged(
   handle: { chown(uid: number, gid: number): Promise<void> },
   owner: { uid: number; gid: number } | undefined,
 ): Promise<void> {
@@ -228,6 +229,41 @@ function modeApplicationError(err: unknown): Error {
   return Object.assign(error, { modeApplication: true as const });
 }
 
+/**
+ * For a write that must not change who can read the file when it cannot get its
+ * owner and group. `keep` comes as close as it can. `require` fails when someone
+ * would lose or gain the file, which is never so when everyone can read it.
+ */
+type ReaderRule = 'keep' | 'require';
+
+/**
+ * What of `mode` a file gets that may not have got `owner`. The group bits are
+ * for that group, and the special bits would run the file as someone else. To
+ * keep the readers, another group gets what everyone has.
+ */
+function modeFor(
+  mode: number,
+  owner: { uid: number; gid: number },
+  held: { uid: number; gid: number },
+  readers?: ReaderRule,
+): number {
+  if (held.gid !== owner.gid) return (mode & 0o707) | (readers ? (mode & 0o7) << 3 : 0);
+  return held.uid === owner.uid ? mode : mode & 0o777;
+}
+
+/** Fail when the file did not get its permissions, or not its owner and group while those decide who can read it. */
+function assertAccess(
+  held: { mode: number; uid: number; gid: number },
+  mode: number,
+  owner: { uid: number; gid: number } | undefined,
+): void {
+  const isHandedOver = !owner || (held.uid === owner.uid && held.gid === owner.gid);
+  const expected = owner ? modeFor(mode, owner, held, 'require') : mode;
+  if ((held.mode & 0o7777) === expected && (isHandedOver || everyoneReads(mode))) return;
+  const wanted = `${mode.toString(8)}${owner ? ` ${owner.uid}:${owner.gid}` : ''}`;
+  throw modeApplicationError(new Error(`the system does not let Sencho set ${wanted}`));
+}
+
 export function isModeApplicationError(err: unknown): boolean {
   return err instanceof Error && (err as { modeApplication?: unknown }).modeApplication === true;
 }
@@ -243,14 +279,17 @@ async function listFiles(dir: string, rel = ''): Promise<string[]> {
 }
 
 /**
- * Copy over a file, or only its permissions when its content is to stay. That is
- * for a file that may be mounted and already held what is restored: a service
- * can have written to it since.
+ * Write the content of `source` over `target`, or nothing when its content is to
+ * stay. That is for a file that may be mounted and already held what is restored:
+ * a service can have written to it since.
+ *
+ * A target that exists keeps its permissions. `copyFile` would give it those of
+ * `source`, a stored copy, which say nothing about the file it was made from.
+ * `newMode` is for a target that is missing.
  */
-export async function restoreFile(source: string, target: string, keepContent: boolean): Promise<void> {
-  if (!keepContent) return fsPromises.copyFile(source, target);
-  const [from, to] = await Promise.all([fsPromises.stat(source), fsPromises.stat(target)]);
-  if (((from.mode ^ to.mode) & 0o777) !== 0) await fsPromises.chmod(target, from.mode & 0o777);
+export async function restoreFile(source: string, target: string, keepContent: boolean, newMode: number): Promise<void> {
+  if (keepContent) return fsPromises.access(target);
+  await fsPromises.writeFile(target, await fsPromises.readFile(source), { mode: newMode });
 }
 
 /** Mode and owner of a regular file at `filePath`, or undefined for anything else. */
@@ -3030,7 +3069,10 @@ export class FileSystemService {
       if (!target.startsWith(baseResolved + path.sep)) {
         throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
       }
-      await restoreFile(path.join(backupDir, item), target, unchanged.has(item));
+      const source = path.join(backupDir, item);
+      // The backup does not say who could read an env file, and it can hold secrets.
+      const isCompose = (COMPOSE_ROOT_FILENAMES as readonly string[]).includes(item);
+      await restoreFile(source, target, unchanged.has(item), isCompose ? (await fsPromises.stat(source)).mode & 0o777 : 0o600);
     }
     if (debug) console.debug(`[FileSystemService:debug] Restore completed in ${Date.now() - t0}ms`, { stackName, restored: items.filter(i => !BACKUP_MARKER_FILES.has(i)).length, removedOrphans });
   }
@@ -3146,8 +3188,8 @@ export class FileSystemService {
    * It then throws RestoreUndoIncompleteError naming the files that are not back.
    *
    * A file that `keepReplacedMounts` found to hold the restored content already
-   * only gets its permissions back: the restore never wrote to it, so anything
-   * else in it now came from a service or an operator.
+   * is left alone: the restore never changed it, so what is in it now, and its
+   * permissions, came from a service or an operator.
    *
    * The caller holds the stack's compose lock from the capture to the record,
    * and again around `revert`, so a save made in Sencho lands before or after
@@ -3353,7 +3395,10 @@ export class FileSystemService {
       await returnFile(was.kept.root, was.kept.file);
       return;
     }
-    if (was.contentUntouched) return this.putPermissionsBack(stackName, file, was);
+    if (was.contentUntouched) {
+      if (!(await this.leafExists(target))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
+      return;
+    }
     const held = await this.fileHolds(target, content);
     if (held) {
       // Only the permissions can still be the restore's.
@@ -3370,24 +3415,6 @@ export class FileSystemService {
     try {
       await opened.writeFile(content);
       if (was.mode !== undefined && await this.permissions(target) !== was.mode) await opened.chmod(was.mode);
-    } finally {
-      await opened.close();
-    }
-  }
-
-  /** Give `file` its permissions back when they are still the ones the restore set. Its content is not read or written. */
-  private async putPermissionsBack(stackName: string, file: string, was: StackEntryBefore): Promise<void> {
-    const target = this.stackEntryPath(stackName, file);
-    if (!(await this.leafExists(target))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
-    const mode = await this.permissions(target);
-    if (was.mode === undefined || mode === was.mode || mode !== was.left?.atPlace?.mode) return;
-    // A shared folder can have become a stack since the capture.
-    await this.assertRestoreLinksAllowed(stackName, [file]);
-    // A plain file is opened without following a link put there since the check.
-    const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fsConstants;
-    const opened = await fsPromises.open(target, O_RDONLY | O_NONBLOCK | (was.link === undefined ? O_NOFOLLOW ?? 0 : 0));
-    try {
-      await opened.chmod(was.mode);
     } finally {
       await opened.close();
     }
@@ -3870,15 +3897,19 @@ export class FileSystemService {
    * it the replaced file's own are carried over. A caller that rewrites a file
    * another write has since changed passes the owner it recorded, so the group
    * bits are judged against that group.
+   *
+   * `readers` is for a file whose owner or group may be one that the process
+   * cannot set (`ReaderRule`). A failure publishes nothing, and is the one for a
+   * mode that the system refuses. Only such a write can set the special bits.
    */
   private async writeStackFileAtomic(
     safePath: string,
     data: string | Buffer | Readable,
-    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number } } = {},
+    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number }; readers?: ReaderRule } = {},
   ): Promise<void> {
     if (
       opts.mode !== undefined
-      && (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > 0o777)
+      && (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > (opts.readers ? 0o7777 : 0o777))
     ) {
       throw Object.assign(new Error('Invalid permission bits'), { code: 'INVALID_PATH' });
     }
@@ -3938,8 +3969,8 @@ export class FileSystemService {
           // the file over still holds it in the right group when the directory
           // or its own membership put it there.
           const handedOver = owner !== undefined && held.gid === owner.gid;
-          const finalMode = handedOver ? handoverMode : handoverMode & 0o707;
-          if (!handedOver) {
+          const finalMode = owner ? modeFor(handoverMode, owner, held, opts.readers) : handoverMode;
+          if (!handedOver && !opts.readers) {
             console.warn(
               `[FileSystemService] Could not keep ${sanitizeForLog(path.basename(safePath))} in its owner's group; its group permissions are dropped`,
             );
@@ -3966,6 +3997,7 @@ export class FileSystemService {
         }
         await fh.sync();
         staged = await fh.stat();
+        if (opts.readers === 'require' && opts.mode !== undefined) assertAccess(await fh.stat(), opts.mode, owner);
       } finally {
         await fh.close();
       }
@@ -4010,7 +4042,7 @@ export class FileSystemService {
     stackName: string,
     relPath: string,
     content: string | Buffer,
-    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number } },
+    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number }; readers?: ReaderRule },
   ): Promise<void> {
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
     await this.writeStackFileAtomic(safePath, content, opts);
@@ -4019,30 +4051,64 @@ export class FileSystemService {
   /**
    * Give a file that keeps its content this mode and owner, without replacing it:
    * a container that has it mounted goes on using the same file. The rules are
-   * those of `writeStackFileAtomic`, and a change the system refuses is skipped.
+   * those of `writeStackFileAtomic`: a mode that the system refuses is an error
+   * (`isModeApplicationError`), and an owner that it refuses is skipped, unless
+   * `readers` says otherwise.
    */
   async setStackFileAccess(
     stackName: string,
     relPath: string,
     mode: number,
     owner?: { uid: number; gid: number },
+    readers?: ReaderRule,
   ): Promise<void> {
     if (process.platform === 'win32') return;
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
-    const was = await existingFileIdentity(safePath);
-    if (!was || (was.mode === mode && (!owner || (was.uid === owner.uid && was.gid === owner.gid)))) return;
+    const found = await fsPromises.stat(safePath);
+    if (!found.isFile()) return;
+    const was = { mode: found.mode & 0o7777, uid: found.uid, gid: found.gid };
+    if ((was.mode === mode && (!owner || (was.uid === owner.uid && was.gid === owner.gid)))) return;
     try {
       const { fh } = await openRegularFile(safePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW, nonRegularEnvFileError);
       try {
+        // First only what both modes allow: the content is in place already, so
+        // the new owner and group must not find the old permissions on it.
+        const shared = was.mode & mode;
+        if (shared !== was.mode) await fh.chmod(shared);
         await chownStaged(fh, owner);
         const held = await fh.stat();
-        await fh.chmod(!owner || held.gid === owner.gid ? mode : mode & 0o707);
+        const finalMode = owner ? modeFor(mode, owner, held, readers) : mode;
+        // A change of owner also clears the special bits.
+        if (finalMode !== (held.mode & 0o7777)) await fh.chmod(finalMode);
+        if (readers === 'require') assertAccess(await fh.stat(), mode, owner);
       } finally {
         await fh.close();
       }
     } catch (err: unknown) {
+      if (isModeApplicationError(err)) throw err;
       if (!isChangeRefused(err) && (err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
+      if (readers === 'require' || was.mode !== mode) throw modeApplicationError(err);
       console.warn('[FileSystemService] Could not restore the permissions of %s:', sanitizeForLog(relPath), sanitizeForLog((err as Error).message));
+    }
+  }
+
+  /**
+   * Fail, as for a mode that the system refuses, when a file at this path could
+   * not get this owner and group. An empty file beside it is the test: a process
+   * that is not root can give a file to some groups and never take it back.
+   */
+  async assertCanGiveTo(stackName: string, relPath: string, owner: { uid: number; gid: number }): Promise<void> {
+    if (process.platform === 'win32') return;
+    const safePath = await this.resolveSafeStackPath(stackName, relPath);
+    const probe = `${safePath}.sencho-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    const fh = await fsPromises.open(probe, 'wx', 0o600);
+    try {
+      await chownStaged(fh, owner);
+      const held = await fh.stat();
+      assertAccess(held, held.mode & 0o7777, owner);
+    } finally {
+      await fh.close();
+      await fsPromises.unlink(probe).catch(() => undefined);
     }
   }
 

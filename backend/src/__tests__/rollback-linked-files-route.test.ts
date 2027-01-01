@@ -106,6 +106,15 @@ async function database() {
   return DatabaseService.getInstance();
 }
 
+/** Run `step` in the place of every write the restore makes into a stack. */
+function onRestoreWrite(step: (to: string, write: () => Promise<void>) => Promise<void>) {
+  const writeFile = fs.promises.writeFile.bind(fs.promises);
+  return vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (to, ...rest) => {
+    const write = () => writeFile(to, ...rest);
+    return String(to).startsWith(root + path.sep) ? step(String(to), write) : write();
+  });
+}
+
 /** The backup slot of stack a, holding its files as they are now. */
 async function captureSlot(): Promise<void> {
   await (await files()).backupStackFiles('a');
@@ -616,12 +625,11 @@ describe('putting the files back after a refused rollback', () => {
     put('a/compose.yaml', LIVE);
     put('a/.env', 'TAG=live\n');
     const before = listing();
-    const copy = fs.promises.copyFile;
     const copied: string[] = [];
-    const failing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to) => {
+    const failing = onRestoreWrite(async (to, write) => {
       if (copied.length === 1) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
-      copied.push(String(to));
-      await copy(from, to);
+      copied.push(to);
+      await write();
     });
     const res = await rollback();
     failing.mockRestore();
@@ -823,11 +831,10 @@ describe('putting the files back after a refused rollback', () => {
 
   it('keeps a compose file saved while the restore is still writing', async () => {
     put('a/compose.yaml', LIVE);
-    const copy = fs.promises.copyFile;
     let saving: Promise<void> | undefined;
-    const slow = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to) => {
-      await copy(from, to);
-      if (String(to) !== at('a/compose.yaml') || saving) return;
+    const slow = onRestoreWrite(async (to, write) => {
+      await write();
+      if (to !== at('a/compose.yaml') || saving) return;
       saving = save('compose.yaml', EDITED);
       await new Promise((resolve) => { setTimeout(resolve, 150); });
     });
@@ -865,10 +872,8 @@ describe('putting the files back after a refused rollback', () => {
     await captureSlot();
     put('shared/base.yaml', LIVE);
     const before = listing();
-    // A copy that fails leaves what it wrote so far, and removes the name it was given.
-    const failing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (_from, to) => {
-      fs.writeFileSync(String(to), OLD.slice(0, 5));
-      fs.rmSync(String(to));
+    const failing = onRestoreWrite(async (to) => {
+      fs.writeFileSync(to, OLD.slice(0, 5));
       throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
     });
     const res = await rollback();
@@ -892,9 +897,8 @@ describe('putting the files back after a refused rollback', () => {
 
   it('keeps a file that appeared while the restore ran and is not in the backup', async () => {
     put('a/compose.yaml', LIVE);
-    const copy = fs.promises.copyFile;
-    const writing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to) => {
-      await copy(from, to);
+    const writing = onRestoreWrite(async (_to, write) => {
+      await write();
       put('a/.env', 'TAG=mine\n');
     });
     failImageStep(() => undefined);
@@ -930,9 +934,8 @@ describe('putting the files back after a refused rollback', () => {
     link('a/.env', '../b/new.env');
     put('a/compose.yaml', LIVE);
     await deliver({ 'compose.yaml': OLD });
-    const copy = fs.promises.copyFile;
-    const writing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to) => {
-      await copy(from, to);
+    const writing = onRestoreWrite(async (_to, write) => {
+      await write();
       put('b/new.env', 'TAG=old\n');
     });
     failImageStep(() => undefined);
@@ -963,8 +966,8 @@ describe('putting the files back after a refused rollback', () => {
     fs.mkdirSync(at('other'));
     await selectEnvFiles(['conf/app.env']);
     await deliver({ 'conf/app.env': 'TAG=old\n' });
-    const failing = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (_from, to) => {
-      fs.rmSync(String(to));
+    const failing = onRestoreWrite(async (to) => {
+      fs.rmSync(to);
       link('a/conf', '../other');
       throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
     });
@@ -987,7 +990,7 @@ describe('putting the files back after a refused rollback', () => {
     ['a file the restore removed', false, 'TAG=live\n'],
     ['a file the restore replaced', true, 'TAG=live\n'],
     ['a file the backup holds with the same content', true, 'TAG=old\n'],
-  ])('gives %s its permissions back', async (_name, inBackup, content) => {
+  ])('leaves %s with the permissions it had', async (_name, inBackup, content) => {
     if (inBackup) {
       put('a/.env', 'TAG=old\n');
       fs.chmodSync(at('a/.env'), 0o644);
@@ -1000,7 +1003,7 @@ describe('putting the files back after a refused rollback', () => {
     let restored: number | undefined;
     failImageStep(() => { restored = fs.statSync(at('a/.env'), { throwIfNoEntry: false })?.mode; });
     expect((await rollback()).body.failureClass).toBe('pre_mutation');
-    expect(restored === undefined ? undefined : restored & 0o777).toBe(inBackup ? 0o644 : undefined);
+    expect(restored === undefined ? undefined : restored & 0o777).toBe(inBackup ? 0o600 : undefined);
     expect(read('a/.env')).toBe(content);
     expect(fs.statSync(at('a/.env')).mode & 0o777).toBe(0o600);
   });
