@@ -1101,8 +1101,8 @@ export class RollbackGenerationStore {
         // restore fails.
         try {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content, {
-            mode: targetMode,
-            specialBits: true,
+            // Another file does not get special bits back, as they can run it as someone else.
+            mode: sensitive ? targetMode : targetMode & 0o777,
             ...(owner ? { owner } : {}),
             ...(sensitive ? { readers: 'require' as const } : {}),
           });
@@ -1815,7 +1815,7 @@ export class RollbackGenerationStore {
         buf,
         mode === undefined && owner === undefined
           ? undefined
-          : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}), readers: 'keep', specialBits: true },
+          : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}), readers: 'keep' },
       );
     }
     await dropMadeFolders(realStackRoot, missingFolders);

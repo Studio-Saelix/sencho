@@ -3900,19 +3900,16 @@ export class FileSystemService {
    *
    * `readers` is for a file whose owner or group may be one that the process
    * cannot set (`ReaderRule`). A failure publishes nothing, and is the one for a
-   * mode that the system refuses.
-   *
-   * `specialBits` allows a mode with setuid, setgid or sticky, for a rollback
-   * that gives a file the mode it has already.
+   * mode that the system refuses. Only such a write can set the special bits.
    */
   private async writeStackFileAtomic(
     safePath: string,
     data: string | Buffer | Readable,
-    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number }; readers?: ReaderRule; specialBits?: boolean } = {},
+    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number }; readers?: ReaderRule } = {},
   ): Promise<void> {
     if (
       opts.mode !== undefined
-      && (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > (opts.specialBits ? 0o7777 : 0o777))
+      && (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > (opts.readers ? 0o7777 : 0o777))
     ) {
       throw Object.assign(new Error('Invalid permission bits'), { code: 'INVALID_PATH' });
     }
@@ -4045,7 +4042,7 @@ export class FileSystemService {
     stackName: string,
     relPath: string,
     content: string | Buffer,
-    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number }; readers?: ReaderRule; specialBits?: boolean },
+    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number }; readers?: ReaderRule },
   ): Promise<void> {
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
     await this.writeStackFileAtomic(safePath, content, opts);

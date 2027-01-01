@@ -167,24 +167,29 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
   });
 
   it.each([
-    { captured: 0o2770, live: 0o2770 },
-    { captured: 0o2660, live: 0o2660 },
-    { captured: 0o755, live: 0o2750 },
-    { captured: 0o755, live: 0o2755, edit: noMode },
-  ])('keeps the special bits of a file that is not sensitive and has mode $live now', async ({ captured, live, edit }) => {
-    const { restore } = await prepare({ kind: 'other', sensitivity: 'low', captured, live, edit });
+    { name: '2770', captured: 0o2770, live: 0o2770 },
+    { name: '2660', captured: 0o2660, live: 0o2660 },
+    { name: '2750 and was 755', captured: 0o755, live: 0o2750 },
+    { name: '2755 and has no recorded mode', captured: 0o755, live: 0o2755, edit: noMode },
+  ])('restores a file that is not sensitive without its special bits, and the undo gives them back, when it is $name', async ({ captured, live, edit }) => {
+    const { generationId, restore } = await prepare({ kind: 'other', sensitivity: 'low', captured, live, edit });
     await restore();
-    expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('captured\n');
-    expect(octal((await fsp.stat(inStack(FILE))).mode & 0o7777)).toBe(octal(live));
+    const now = async () => octal((await fsp.stat(inStack(FILE))).mode & 0o7777);
+    expect([await fsp.readFile(inStack(FILE), 'utf8'), await now()]).toEqual(['captured\n', octal(live & 0o777)]);
+    await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+    expect([await fsp.readFile(inStack(FILE), 'utf8'), await now()]).toEqual(['newer\n', octal(live)]);
   });
 
-  it('restores a stack whose Compose file has a special bit and is closed to others', async () => {
+  it.each([
+    { state: 'changed', content: 'services: {} # newer\n' },
+    { state: 'unchanged', content: 'services: {}\n' },
+  ])('restores a stack whose $state Compose file has a special bit and is closed to others', async ({ content }) => {
     await put('compose.yaml', 'services: {}\n', 0o2770);
     const { restore } = await prepare({ captured: 0o2770, live: 0o2770 });
-    await put('compose.yaml', 'services: {} # newer\n', 0o2770);
+    await put('compose.yaml', content, 0o2770);
     await restore();
     expect(await fsp.readFile(inStack('compose.yaml'), 'utf8')).toBe('services: {}\n');
-    expect(octal((await fsp.stat(inStack('compose.yaml'))).mode & 0o7777)).toBe('2770');
+    expect(octal((await fsp.stat(inStack('compose.yaml'))).mode & 0o7777)).toBe('770');
   });
 
   describe('with a file that was left in place and is gone', () => {
@@ -605,6 +610,16 @@ describe.skipIf(process.platform === 'win32')('a folder that a rollback makes ag
     }
     expect([await folderMode('d1'), await folderMode('d1/sub')]).toEqual([mode, mode]);
     await undo();
+    expect(await isThere('d1')).toBe(false);
+  });
+
+  it('may be gone with a file that was left in place, and the undo still puts the other files back', async () => {
+    const { restore, undo } = await capture();
+    await put('compose.yaml', 'services: {} # newer\n', 0o644);
+    await restore();
+    await dropFolder();
+    await undo();
+    expect(await fsp.readFile(inStack('compose.yaml'), 'utf8')).toBe('services: {} # newer\n');
     expect(await isThere('d1')).toBe(false);
   });
 
