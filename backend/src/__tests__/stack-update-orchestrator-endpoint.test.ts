@@ -567,7 +567,7 @@ describe('the image the Compose file names', () => {
   it('goes on with an update when a hook runs the image just built and another service declares the other spelling of its name', async () => {
     const model = files({ declaredImage: null, hasBuild: true, hookImages: ['project-socket-proxy'] });
     state.model = { ...model, projectName: 'project' } as EffectiveServiceModelResult;
-    state.listStackImages.mockImplementation(async (_stack: string, _invocation: unknown, _keepIds: boolean, _overlayDir: unknown, service?: string) =>
+    state.listStackImages.mockImplementation(async (_stack: string, _invocation: unknown, _overlayDir: unknown, service?: string) =>
       (service === 'socket-proxy' ? ['project-socket-proxy'] : ['project-socket-proxy', 'project_socket-proxy']));
     const run = composeRuns(() => { state.tags['project-socket-proxy'] = 'sha256:built'; });
 
@@ -600,6 +600,21 @@ describe('the image the Compose file names', () => {
     expect(await orch().execute(ctx, { policyOptions })).toMatchObject(refused);
     expect(state.imageGate).toHaveBeenCalledTimes(2);
     expect(run.started).toBe(false);
+  });
+
+  it.each([
+    ['another image', `sha256:${'c'.repeat(64)}`, { unproven: expect.stringContaining('docker rmi') }],
+    ['the image it names', `sha256:${'ab12'.repeat(16)}`, {}],
+  ])('tells the policy of a restore when the ID of a hook image means %s', async (_name, held, verdict) => {
+    const ref = 'sha256:ab12ab12ab12';
+    state.tags[ref] = held;
+    state.model = files({ hookImages: [ref] });
+    composeRuns(() => undefined);
+
+    await orch().restore(ctx, restoreOptions);
+
+    const targets = state.capturedGate.mock.calls[0][2];
+    expect(targets.at(-1)).toEqual({ ref, platform: null, names: [ref], ...verdict });
   });
 
   it('moves the tag as the file spells it for a restore', async () => {

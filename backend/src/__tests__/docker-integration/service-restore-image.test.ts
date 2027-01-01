@@ -237,6 +237,39 @@ describe.skipIf(!dockerAvailable())('restoring or updating one service', () => {
     expect(container().image).toBe(previous);
   });
 
+  it.each<[string, (id: string) => string]>([
+    ['whole', (id) => id],
+    ['shortened', (id) => id.slice(0, 'sha256:'.length + 12)],
+  ])('updates and restores a service that is given by its %s ID, and moves no tag', async (_name, form) => {
+    const [previous, next] = [imageId(PREVIOUS), imageId(UPDATED)];
+    write(form(previous));
+    up();
+    const { tags } = state();
+
+    // The policy judges the image the ID names.
+    write(form(next));
+    critical = [next];
+    expect((await post('update')).body).toMatchObject({ code: 'policy_blocked' });
+    expect(container().image).toBe(previous);
+    critical = [];
+    const update = await post('update');
+    expect(update.body).toMatchObject({ recoveryAvailable: true, newImageId: next });
+    expect(update.status).toBe(200);
+    expect(container().image).toBe(next);
+
+    write(form(previous));
+    const { recoveryId } = update.body;
+    critical = [previous];
+    expect((await post('restore', { recoveryId })).body).toMatchObject({ code: 'policy_blocked' });
+    expect(container().image).toBe(next);
+    critical = [];
+    const restore = await post('restore', { recoveryId });
+    expect(restore.body).toMatchObject({ newImageId: previous });
+    expect(restore.status).toBe(200);
+    expect(container().image).toBe(previous);
+    expect(state().tags).toEqual(tags);
+  });
+
   it.each<[string, () => string]>([
     ['a tag', () => OTHER_TAG],
     ['a local ID', () => imageId(OTHER)],

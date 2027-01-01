@@ -27,7 +27,7 @@ function composeAccepts(content?: string): boolean {
 
 const DIGEST = `sha256:${'d'.repeat(64)}`;
 /** What the node and the registry answer, and what the gate asked the registry for. */
-const outside = vi.hoisted(() => ({ present: true, absent: '', heldId: '', registry: 'resolves' as 'resolves' | 'fails' | 'real', resolved: [] as string[] }));
+const outside = vi.hoisted(() => ({ present: true, absent: '', heldId: '', taggedId: '', registry: 'resolves' as 'resolves' | 'fails' | 'real', resolved: [] as string[] }));
 vi.mock('../../services/candidateImage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../services/candidateImage')>();
   return {
@@ -37,7 +37,12 @@ vi.mock('../../services/candidateImage', async (importOriginal) => {
     localImageExists: async (_nodeId: number, ref: string, platform?: { architecture: string } | null) =>
       outside.present && ref !== outside.absent && (!platform || platform.architecture === 'amd64'),
     localImagePlatform: async () => 'linux/amd64',
-    heldImage: async () => (outside.present ? { id: outside.heldId, platform: 'linux/amd64', digests: [outside.heldId], severalVariants: true } : null),
+    heldImage: async (_nodeId: number, ref: string) => {
+      if (!outside.present) return null;
+      // Docker finds the image with an ID by the ID, unless a tag with the same text names another one.
+      const id = ref.startsWith('sha256:') && outside.taggedId === '' ? ref.padEnd('sha256:'.length + 64, '0') : outside.taggedId || outside.heldId;
+      return { id, platform: 'linux/amd64', digests: [id], severalVariants: true };
+    },
     resolveCandidateImage: async (...args: Parameters<typeof actual.resolveCandidateImage>) => {
       const [, ref, wanted] = args;
       outside.resolved.push(ref);
@@ -119,7 +124,7 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
     count += 1;
     stack = `gitstack${count}`;
     scanResult = 'clean';
-    Object.assign(outside, { present: true, absent: '', heldId: DIGEST, registry: 'resolves' });
+    Object.assign(outside, { present: true, absent: '', heldId: DIGEST, taggedId: '', registry: 'resolves' });
     const { gitSecretsAreaBase } = await import('../../services/gitops/managedPaths');
     overlayDir = path.join(gitSecretsAreaBase(), String(nodeId), stack, '00000000-0000-4000-8000-000000000001');
     const trivy = (await import('../../services/TrivyService')).default.getInstance();
@@ -187,7 +192,6 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
   });
 
   it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`)).each([
-    ['a local ID', service('web', 'image: web:1', 'pre_start:', '  - image: "${SECRET}"', '    command: ["true"]'), HELD_ID, HELD_ID],
     ['a tag another service builds', `${HOOK}${service('tools', 'image: hook:${SECRET}', 'build: .')}`, VALUE, `hook:${VALUE}`],
     ['a tag another service runs and never pulls', `${HOOK}${service('tools', 'image: hook:${SECRET}', 'pull_policy: never')}`, VALUE, `hook:${VALUE}`],
   ])('judges the image of a hook as the node holds it after the image step, with %s from an encrypted value', async (_name, services, value, ref) => {
@@ -214,6 +218,30 @@ describe.skipIf(!composeAccepts())('the project a deploy from Git runs', () => {
 
     scanResult = 'clean';
     await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
+  });
+
+  it.skipIf(!composeAccepts(`name: probe\nservices:\n${HOOK}`)).each([
+    ['a service', service('web', 'image: "${SECRET}"')],
+    ['a hook', service('web', 'image: web:1', 'pre_start:', '  - image: "${SECRET}"', '    command: ["true"]')],
+  ])('refuses an image %s gives by its ID in an encrypted value once Docker finds another one for it', async (_name, services) => {
+    const { evaluatedDeployCandidateVerification } = await import('../../helpers/policyGate');
+    project(services, HELD_ID);
+    const first = await gate();
+    expect(first.ok).toBe(true);
+    const boundary = evaluatedDeployCandidateVerification(stack, nodeId, first.evaluatedCandidates, { bypass: false, actor: 'u' }, first.pullServices, first.noPullOnUp);
+    await expect(boundary?.verifyPulled?.()).resolves.toBeUndefined();
+
+    outside.taggedId = `sha256:${'b'.repeat(64)}`;
+    scanned = [];
+    const blocked = await boundary?.verifyPulled?.().then(() => null, (error: Error & { gate?: unknown }) => error);
+    expect(scanned).toEqual([]);
+    expect(blocked?.message).toMatch(/\((hook )?image of service web\)/);
+    // The tag stays, so the next attempt is refused before anything is pulled.
+    const again = await gate();
+    expect(again).toMatchObject({ ok: false, violations: [{ imageRef: expect.stringMatching(/image of service web/), error: expect.stringContaining('docker rmi') }] });
+    expect(scanned).not.toContain(HELD_ID);
+    expect(JSON.stringify([blocked?.message, blocked?.gate, again.violations, again.evidence])).not.toContain(HELD_ID);
+    expect(logged.join('\n')).not.toContain(HELD_ID);
   });
 
   it.each([['nothing', false], ['the image for one platform', true]])('pulls an encrypted tag for each platform that runs it when the node holds %s', async (_held, present) => {
