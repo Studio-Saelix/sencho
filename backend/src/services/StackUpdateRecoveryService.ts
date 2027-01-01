@@ -570,6 +570,12 @@ export type CompensationComposeUp = (
   overlay: { overlayDir: string; overlayBinding: OverlayBinding } | undefined,
   /** Hand this to `composeUpWithRecoveryOverride`: it runs once every guard has passed, and can still refuse. */
   beforeUp: RecoveryBeforeUp,
+  /**
+   * The services that had no container at the capture, when a failed run is
+   * rolled back: that run made the ones they have now. Empty for a rollback
+   * that somebody asked for, whose containers can have run for days.
+   */
+  madeByRun?: ReadonlySet<string>,
 ) => Promise<ComposeMutationResult | void>;
 
 /** Answers with the files the restore kept, for the up to make every container again. */
@@ -2449,6 +2455,9 @@ export class StackUpdateRecoveryService {
           restoredInvocation,
           recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
           beforeUp,
+          new Set(cause === 'failed_run'
+            ? servicesParsed.services.filter(({ replicas }) => replicas.length === 0).map(({ serviceName }) => serviceName)
+            : []),
         );
       } finally {
         if (recoveryOverlay) await this.destroyOverlay(recoveryOverlay.binding);

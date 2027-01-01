@@ -103,26 +103,45 @@ export function findSharedLoss(
   return null;
 }
 
-/** The services that have more containers now than the rollback keeps. */
-export function findShrinking(restored: ReplicaProject, containers: readonly ListedContainer[]): Map<string, ListedContainer[]> {
+/**
+ * The services that have more containers now than the rollback keeps. Those in
+ * `madeByRun` are left out: the run that is rolled back made all their
+ * containers, so no data from before it goes with them.
+ */
+export function findShrinking(
+  restored: ReplicaProject, containers: readonly ListedContainer[], madeByRun: ReadonlySet<string> = new Set(),
+): Map<string, ListedContainer[]> {
   const services = restored.services ?? {};
   return new Map([...containersByService(containers)]
-    .filter(([name, own]) => Object.hasOwn(services, name) && own.length > replicasOf(services[name])));
+    .filter(([name, own]) => !madeByRun.has(name) && Object.hasOwn(services, name) && own.length > replicasOf(services[name])));
 }
 
 /**
- * A service of `shrinking` that has a volume without a name. Only one whose
- * files set a `deploy.replicas` other than the captured number counts:
- * `declared` is the project without the layer of the rollback, which overwrites
- * that number. Which container Compose removes is not known, so each one counts.
- * Throws when the mounts of a container are not known.
+ * A layer that takes `scale` from `names`. Compose prints `deploy.replicas` for
+ * a service that sets only `scale` beside a `deploy` block; with this layer it
+ * prints the number only when the files set it there.
+ */
+export const withoutScaleLayer = (names: Iterable<string>): string =>
+  `services:\n${[...names].map((name) => `  ${JSON.stringify(name)}:\n    scale: !reset null\n`).join('')}`;
+
+/**
+ * A service of `shrinking` that has a volume without a name. It counts only when
+ * the files set the `deploy.replicas` of a service, this one or another, to a
+ * number other than the captured one: an earlier release could not roll such a
+ * project back, so no data was lost. `declared` is the project without the layer
+ * of the rollback, which overwrites that number, and with `withoutScaleLayer`.
+ * Which container Compose removes is not known, so each one counts. Throws when
+ * the mounts of a container are not known.
  */
 export function findUnnamedVolumeLoss(
   restored: ReplicaProject, declared: ReplicaProject, shrinking: ReadonlyMap<string, readonly ListedContainer[]>,
 ): string | null {
-  for (const [name, containers] of shrinking) {
+  const hasOtherNumber = Object.entries(restored.services ?? {}).some(([name, service]) => {
     const set = declared.services?.[name]?.deploy?.replicas;
-    if (set === undefined || set === replicasOf(restored.services?.[name])) continue;
+    return set !== undefined && set !== replicasOf(service);
+  });
+  if (!hasOtherNumber) return null;
+  for (const [name, containers] of shrinking) {
     for (const { Mounts } of containers) {
       if (!Array.isArray(Mounts)) throw new Error('Docker did not list the mounts of a container');
       if (Mounts.some((mount) => mount.Type === 'volume' && (!mount.Name || DOCKER_ANONYMOUS_VOLUME_NAME.test(mount.Name)))) return name;

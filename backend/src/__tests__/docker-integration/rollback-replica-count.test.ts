@@ -211,7 +211,8 @@ describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
         ['image: web:1', 'deploy: { replicas: 3 }'], ['running', 'exited', 'running'], [], /^The rollback would remove a container of service "web", .* volume that has no name/],
     ];
 
-    it.each(LOSSY)('is refused and leaves everything as it was: %s', async (_name, web, states, side, message) => {
+    /** An up that ends where Compose would start; `run` has what it would have run. */
+    async function guardedUp() {
       const { ComposeService } = await import('../../services/ComposeService');
       const compose = ComposeService.getInstance(nodeId);
       const inner = compose as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
@@ -221,9 +222,18 @@ describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
       vi.spyOn(inner, 'assertSafePilotBindMapping').mockResolvedValue(undefined);
       vi.spyOn(inner, 'assertRenderedUpProjectClaimSafe').mockResolvedValue(stack);
       const run = vi.spyOn(inner, 'execute').mockResolvedValue(undefined);
-      const recoveryUp: CompensationComposeUp = async (override, invocation, overlay, beforeUp) => {
-        await compose.composeUpWithRecoveryOverride(stack, override, undefined, invocation, overlay, beforeUp);
+      const recoveryUp: CompensationComposeUp = async (override, invocation, overlay, beforeUp, madeByRun) => {
+        await compose.composeUpWithRecoveryOverride(stack, override, undefined, invocation, overlay, beforeUp, madeByRun);
       };
+      return { compose, recoveryUp, ups: () => run.mock.calls.filter(([, args]) => (args as string[]).includes('up')).length };
+    }
+    const running = (service: string, number = 1) => ({
+      ...container(service, number, 'running'), Mounts: [{ Type: 'volume', Name: 'a'.repeat(64) }],
+    });
+    const isRefused = { code: 'ROLLBACK_PROHIBITED', message: expect.stringContaining('volume that has no name') };
+
+    it.each(LOSSY)('is refused and leaves everything as it was: %s', async (_name, web, states, side, message) => {
+      const { compose, recoveryUp, ups } = await guardedUp();
 
       const file = path.join(stackDir, 'compose.yaml');
       const earlier = ['services:', '  web:', ...web.map((line) => `    ${line}`), '  side:', '    image: web:1', ...side.map((line) => `    ${line}`), ''].join('\n');
@@ -247,7 +257,7 @@ describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
       }
       await expect(recovery.compensateWithCandidate(point.id, recoveryUp)).rejects.toMatchObject({ message: expect.stringMatching(message) });
       expect(fs.readFileSync(file, 'utf8')).toBe(updated);
-      expect(run.mock.calls.filter(([, args]) => (args as string[]).includes('up'))).toEqual([]);
+      expect(ups()).toBe(0);
 
       // The way out the message names: a deploy of the earlier files keeps every container.
       fs.writeFileSync(file, earlier);
@@ -255,6 +265,67 @@ describe.skipIf(!composeAvailable())('the replicas a rollback starts', () => {
       render(args);
       expect(findSharedLoss({ services: started }, stack, now as never)).toBeNull();
       expect(findShrinking({ services: started }, now as never).size).toBe(0);
+    });
+
+    it('is done after a failed first deploy, whose own containers have the volume', async () => {
+      const { recoveryUp, ups } = await guardedUp();
+      fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: web:1\n    deploy: { replicas: 1 }\n');
+      containers = [];
+      const point = await recovery.captureCandidate({ nodeId, stackName: stack, createdBy: 'tester' });
+      containers = [running('web')];
+      // What is left to say: no version ran before.
+      await expect(recovery.compensateWithCandidate(point.id, recoveryUp)).rejects.toMatchObject({ code: 'NO_PREVIOUS_VERSION' });
+      expect(ups()).toBe(1);
+    });
+
+    it('is done when a deploy that added the service fails, and refused once that deploy has worked', async () => {
+      const { recoveryUp, ups } = await guardedUp();
+      // The edit that adds `web` is saved before the deploy, so the point holds it.
+      const point = await capture(['deploy: { replicas: 1 }'], []);
+      containers = [container('side', 1, 'running'), running('web')];
+      expect(await recovery.compensateWithCandidate(point.id, recoveryUp)).toBe(true);
+      expect(ups()).toBe(1);
+
+      for (const cause of ['manual', 'rollout'] as const) {
+        await expect(recovery.compensateWithCandidateOutcome(point.id, recoveryUp, undefined, cause), cause).rejects.toMatchObject(isRefused);
+      }
+      expect(ups()).toBe(1);
+    });
+
+    it('is refused after a failed run that scaled the service up: which container would stay is not known', async () => {
+      const { recoveryUp } = await guardedUp();
+      const point = await capture(['deploy: { replicas: 3 }'], ['running']);
+      containers = [container('side', 1, 'running'), ...[1, 2, 3].map((number) => running('web', number))];
+      await expect(recovery.compensateWithCandidate(point.id, recoveryUp)).rejects.toMatchObject(isRefused);
+    });
+
+    // An earlier release set only `scale`. What Compose refused then is refused here, and nothing else.
+    it.each<[string, string[]]>([
+      ['deploy.replicas', ['deploy: { replicas: 1 }']],
+      ['deploy.replicas and scale', ['scale: 1', 'deploy: { replicas: 1 }']],
+      ['scale, beside other deploy settings', ['scale: 1', 'deploy: { resources: { limits: { memory: 50M } } }']],
+      ['scale', ['scale: 1']],
+      ['nothing, beside other deploy settings', ['deploy: { resources: { limits: { memory: 50M } } }']],
+    ])('is refused only where an earlier release failed, with the number set by %s', async (_name, web) => {
+      const { compose, recoveryUp, ups } = await guardedUp();
+      const point = await capture(web, ['exited']);
+      containers = [container('side', 1, 'running'), running('web')];
+      asEarlierRelease(point.override_path!);
+      const before = await compose.buildComposeArgsWithRecoveryOverride(stack, ['config', '--format', 'json'], point.override_path, null);
+      let failedBefore = false;
+      try { render(before); } catch (error) {
+        failedBefore = true;
+        expect(String(error)).toContain("can't set distinct values on 'scale' and 'deploy.replicas'");
+      }
+      for (const cause of ['manual', 'rollout'] as const) {
+        const outcome = recovery.compensateWithCandidateOutcome(point.id, recoveryUp, undefined, cause);
+        if (failedBefore) await expect(outcome, cause).rejects.toMatchObject(isRefused);
+        else expect(await outcome, cause).toMatchObject({ rolledBack: true });
+      }
+      if (failedBefore) await expect(recovery.compensateWithCandidate(point.id, recoveryUp)).rejects.toMatchObject(isRefused);
+      else expect(await recovery.compensateWithCandidate(point.id, recoveryUp)).toBe(true);
+      expect(failedBefore).toBe(web.some((line) => line.includes('replicas')));
+      expect(ups()).toBe(failedBefore ? 0 : 3);
     });
   });
 });

@@ -73,15 +73,16 @@ const container = (service: string, number = 1, over: Partial<ListedContainer> =
   Mounts: volumes.map((Name) => ({ Type: 'volume', Name, Source: '', Destination: '/data', Mode: '', RW: true, Propagation: '' })),
   ...over,
 });
-const rollBack = () => compose.composeUpWithRecoveryOverride(STACK, override, undefined, undefined, undefined, beforeUp);
+const rollBack = (madeByRun?: ReadonlySet<string>) =>
+  compose.composeUpWithRecoveryOverride(STACK, override, undefined, undefined, undefined, beforeUp, madeByRun);
 
-async function expectRefusal(message: string) {
-  await expect(rollBack()).rejects.toMatchObject({ code: 'ROLLBACK_PROHIBITED', message });
+async function expectRefusal(message: string, madeByRun?: ReadonlySet<string>) {
+  await expect(rollBack(madeByRun)).rejects.toMatchObject({ code: 'ROLLBACK_PROHIBITED', message });
   expect(beforeUp).not.toHaveBeenCalled();
   expect(execute).not.toHaveBeenCalled();
 }
-async function expectRun() {
-  await rollBack();
+async function expectRun(madeByRun?: ReadonlySet<string>) {
+  await rollBack(madeByRun);
   expect(beforeUp).toHaveBeenCalledOnce();
   expect(execute).toHaveBeenCalledOnce();
 }
@@ -150,6 +151,22 @@ describe('a volume without a name', () => {
     restored = kept(1);
     declared = files({ deploy: { replicas: 2 } });
     containers = [container('db', 1, {}, [UNNAMED]), container('db', 2, {}, ['named'])];
+    await expectRefusal(unnamedVolumeRefusal('db', false));
+  });
+
+  it('does not count when the failed run made every container of the service', async () => {
+    restored = kept(0);
+    declared = files({ deploy: { replicas: 2 } });
+    containers = two([UNNAMED]);
+    await expectRun(new Set(['db']));
+    vi.clearAllMocks();
+    await expectRefusal(unnamedVolumeRefusal('db', false), new Set(['web']));
+  });
+
+  it('counts for every service once the files set another number for one of them', async () => {
+    restored = { services: { ...kept(0).services, web: { scale: 1, deploy: { replicas: 1 } } } };
+    declared = { services: { db: {}, web: { deploy: { replicas: 3 } } } };
+    containers = [container('db', 1, {}, [UNNAMED])];
     await expectRefusal(unnamedVolumeRefusal('db', false));
   });
 
