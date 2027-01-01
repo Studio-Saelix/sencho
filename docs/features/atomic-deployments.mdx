@@ -126,7 +126,7 @@ The same steps apply in these cases:
 
 ### File permissions
 
-These rules are for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. Who could read such a file when the recovery generation was captured, and can read it just before the rollback, can still read it afterwards. A service that runs as another user therefore keeps its config or secret file. Nobody else gets to read it:
+These rules are for a file that can hold secrets: a `.env` file, a file named by `env_file` or `label_file`, and a file used through `configs` or `secrets`. Who could read such a file when the recovery generation was captured, and can read it just before the rollback, can still read it afterwards. A service that runs as another user therefore keeps its config or secret file. Nobody else gets to read it, with the exceptions below the table:
 
 | The file in the stack folder | Permissions after the rollback |
 |---|---|
@@ -139,12 +139,24 @@ The file also goes back to the owner and group it had at the capture, if everyon
 - A file was `644` at the capture. Since then you gave it to a group of the service with `chgrp`, and made it `640`. It stays in that group, with `640`.
 - A file was `600` and owned by user 1000 at the capture. Since then you gave it to `root`. It stays with `root`, because user 1000 cannot read it now.
 
-When a file was `640` both times but its group changed, neither group could read it both times, so only its owner can read it after the rollback. Sencho does not know which users are in a group. It counts the owner of a file as a member of the group of that file, and of the group with the same number. When Sencho does not run as root, it cannot always keep the owner and group; see [Running as a non-root user](/getting-started/configuration#running-as-a-non-root-user).
+When a file was `640` both times but its group changed, neither group could read it both times, so only its owner can read it after the rollback.
 
-If the system does not let Sencho set the permissions of such a file, the rollback stops and puts the files back.
+There are two exceptions to these rules, and a third one for access control lists in the warning below:
+
+- **The current owner keeps the file.** When the file stays with the owner it has now, that user can read the restored content, even if they could not read the file at the capture.
+- **Sencho does not know which users are in a group.** It counts the owner of a file as a member of the group of that file, and of the group with the same number, such as group 1000 for user 1000. If that is wrong on your node, the captured owner can get back a file that they cannot read now. A user who could read the file through one group at the capture, and through another group now, can lose it.
+
+When Sencho does not run as root, it cannot always keep the owner and group; see [Running as a non-root user](/getting-started/configuration#running-as-a-non-root-user).
+
+If the system does not let Sencho set the permissions of such a file, the rollback stops and puts the files back. This can happen when Sencho does not run as root and the file belongs to another user. Give the file to the user that Sencho runs as with `chown` on the node, or use `chmod` there to set the permissions that it had at the capture. Then select **Rollback** again.
 
 <Warning>
-  A rollback does not take access control lists (ACLs) into account, which you set with `setfacl`. When it replaces a file that has one, the list is lost: a user or group that only the list let in can no longer read the file. The group of the file can get access that the list withheld, because the group permissions of such a file show the most that the list allows. Give a service access to a secret through the owner or group of the file instead of an ACL.
+  A rollback does not take access control lists (ACLs) into account, which you set with `setfacl`. When it replaces a file, two things can happen:
+
+  - The file has a list. That list is lost, so a user or group that only the list let in can no longer read the file. The group of the file can get access that the list withheld, because the group permissions of such a file show the most that the list allows.
+  - The folder of the file has a default list (`setfacl -d`). The restored file takes that list, also when the file had none before. A user or group in it can then read a secret that they could not read before the rollback.
+
+  Give a service access to a secret through the owner or group of the file instead of an ACL.
 </Warning>
 
 A generation from an older release may not hold the permissions. The file then keeps the ones it has now, and a deleted file comes back readable only by its owner. The same applies to a file backup, which never holds permissions. Another older generation holds the permissions but not the owner and group. The file then keeps the owner and group it has now, and the group of a deleted file gets only the access that everyone had. If a rollback fails and Sencho undoes it, the file gets back the permissions it had before the rollback. Every other file, such as a Compose file or a script, gets the captured permissions as they were.
