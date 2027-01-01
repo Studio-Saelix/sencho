@@ -34,7 +34,7 @@ import {
 } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
 import { RollbackCopyError, keptFilesOf } from '../helpers/keptFilesNote';
-import { everyoneReads, isPrivateFile, restoredFileAccess, type FileAccess } from '../helpers/restoredFileAccess';
+import { everyoneReads, restoredFileAccess, type FileAccess } from '../helpers/restoredFileAccess';
 import { RestoredFolders, dropMadeFolders, isFolderAccessList, lookAtFolders, type FolderAccess } from '../helpers/restoredFolders';
 import type { GitProjectManifest, InputSensitivity } from '../types/gitProjectManifest';
 
@@ -140,6 +140,16 @@ function reportRefusedMode(relativePath: string, sensitive: boolean, e: unknown)
   }
   console.warn(
     `[RollbackGenerationStore] Could not restore mode on "${sanitizeForLog(relativePath)}":`,
+    sanitizeForLog((e as Error).message),
+  );
+}
+
+/** An unchanged file stays as it is when the system does not let Sencho change its access, or test that beside it. */
+function reportLeftAlone(relativePath: string, e: unknown): void {
+  if (!isModeApplicationError(e) && !['EACCES', 'EPERM', 'EROFS'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+  console.warn(
+    '[RollbackGenerationStore] Left the permissions and owner of "%s" as they are:',
+    sanitizeForLog(relativePath),
     sanitizeForLog((e as Error).message),
   );
 }
@@ -1044,7 +1054,7 @@ export class RollbackGenerationStore {
     const folders = new RestoredFolders(
       realStackRoot,
       manifest.folders,
-      // Without records the folders get the usual permissions, and modeOfDeleted closes the files instead:
+      // Without records the folders get the usual permissions, and limitMode closes the files instead:
       // a folder at 700 would stop a service that mounts it as a whole.
       manifest.folders ? restores.filter((item) => isSensitive(item.sensitivity)).map((item) => posixRel(item.relativePath)) : [],
     );
@@ -1054,31 +1064,50 @@ export class RollbackGenerationStore {
         // From before the restore: a file that is kept has left its place by now.
         const live = liveAccess.get(posixRel(item.relativePath));
         const liveOwner = live && { uid: live.uid, gid: live.gid };
-        const { mode, owner } = isPrivateFile(sensitive, live)
+        const { mode, owner } = sensitive
           ? restoredFileAccess(item, live)
           : { mode: item.mode ?? live?.mode ?? null, owner: item.owner ?? liveOwner };
-        // The link is gone, so a plain file takes its place, perhaps in a more open folder than the file was in.
-        const targetMode = sensitive && !live && item.wasLink && mode !== null ? mode & 0o700 : mode;
         if (plan.leftAlone.has(posixRel(item.relativePath))) continue;
+        let targetMode = mode;
+        if (sensitive && mode !== null) {
+          // The link is gone, so a plain file takes its place, perhaps in a more open folder than the file was in.
+          if (!live && item.wasLink) targetMode = mode & 0o700;
+          else if (live && (mode !== live.mode || owner?.uid !== live.uid || owner.gid !== live.gid)) {
+            targetMode = await folders.limitMode(posixRel(item.relativePath), mode, owner?.gid, false);
+          }
+        }
         const isKept = plan.keep.has(posixRel(item.relativePath));
+        // A sensitive file that has the right content is not replaced: its owner can be one Sencho cannot set.
+        const isUnchanged = plan.inPlace.has(posixRel(item.relativePath))
+          || (sensitive && live && !isKept && await this.liveFileSha256(nodeId, stackName, item.relativePath) === sha256Of(item.content));
+        // Leaving such a file as it is shows nobody anything new. When everyone
+        // could read it at the capture, that is better than a failed rollback.
+        const canStay = sensitive && isUnchanged && item.mode !== null && everyoneReads(item.mode);
         // The undo has to give the file back, which a process that is not root cannot always do.
         if (sensitive && live && !everyoneReads(live.mode) && !isKept && (owner?.uid !== live.uid || owner.gid !== live.gid)) {
           try {
             await fsSvc.assertCanGiveTo(stackName, item.relativePath, live);
           } catch (e) {
+            if (canStay) {
+              reportLeftAlone(item.relativePath, e);
+              continue;
+            }
             reportRefusedMode(item.relativePath, sensitive, e);
           }
         }
-        // A sensitive file that has the right content is not replaced: its owner can be one Sencho cannot set.
-        const isUnchanged = plan.inPlace.has(posixRel(item.relativePath))
-          || (sensitive && live && !isKept && await this.liveFileSha256(nodeId, stackName, item.relativePath) === sha256Of(item.content));
         // One that disappeared since the restore looked at it is written below:
         // without it the rollback would go through with a file missing.
         if (isUnchanged && await this.realFilePlace(realStackRoot, posixRel(item.relativePath), false) !== null) {
           if (targetMode === null) continue;
           try {
+            // Before the change, which narrows the file first and would leave it so.
+            if (canStay && owner && (owner.uid !== live?.uid || owner.gid !== live.gid)) await fsSvc.assertCanGiveTo(stackName, item.relativePath, owner);
             await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner, sensitive ? 'require' : undefined);
           } catch (e) {
+            if (canStay) {
+              reportLeftAlone(item.relativePath, e);
+              continue;
+            }
             reportRefusedMode(item.relativePath, sensitive, e);
           }
           continue;
@@ -1095,15 +1124,14 @@ export class RollbackGenerationStore {
         // does not publish group access the file never had there, whether the
         // live file was deleted, belongs to someone else, or was already
         // moved to this process's group by a save or an earlier restore. A
-        // private file can stay with the live owner and group instead
-        // (restoredFileAccess), and a generation captured before the owner was
-        // kept falls back to them. A mode applied by path afterwards would put
+        // generation captured before the owner was kept falls back to the live
+        // owner and group. A mode applied by path afterwards would put
         // the captured bits back whatever the group. A file that can hold
         // secrets has the readers that its mode, owner and group give it, or the
         // restore fails. One that everyone could read is not worth a failure when
         // it is closed here only to be safe.
         const writtenMode = sensitive && !live
-          ? await folders.modeOfDeleted(posixRel(item.relativePath), targetMode, owner?.gid)
+          ? await folders.limitMode(posixRel(item.relativePath), targetMode, owner?.gid, true)
           : targetMode;
         const isClosedToBeSafe = mode !== null && everyoneReads(mode) && !everyoneReads(writtenMode);
         try {

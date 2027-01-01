@@ -90,23 +90,26 @@ export class RestoredFolders {
   }
 
   /**
-   * What of `mode` a deleted file that can hold secrets gets back in `group`,
-   * once `makeAbove` has run for it. The folder that kept others from it can be
-   * there again with other permissions, as Docker makes a missing mount source
-   * open to everyone. Each such folder takes away the access that it did not let
-   * through at the capture. A folder that this object made takes nothing away.
+   * What of the captured `mode` a file that can hold secrets gets back in
+   * `group`. The folder that kept others from it can have other permissions now,
+   * as Docker makes a missing mount source open to everyone. Each such folder
+   * takes away the access that it did not let through at the capture. A folder
+   * that this object made takes nothing away, so for a deleted file `makeAbove`
+   * comes first.
    *
-   * A recovery point without records does not say what the folders let through,
-   * so a file below one is for its owner only.
+   * Where nothing says what a folder let through, in a recovery point without
+   * records or behind a link, a deleted file is for its owner only. One that is
+   * still there is in use, and keeps the captured mode.
    */
-  async modeOfDeleted(rel: string, mode: number, group: number | undefined): Promise<number> {
+  async limitMode(rel: string, mode: number, group: number | undefined, isDeleted: boolean): Promise<number> {
     const above = foldersAbove(rel);
-    if (!this.hasRecords) return above.length > 0 ? 0o600 : mode;
+    if (!this.hasRecords) return isDeleted && above.length > 0 ? 0o600 : mode;
     const now = new Map((await lookAtFolders(this.root, [rel])).found.map((folder) => [folder.relativePath, folder]));
     let allowed = 0o7777;
     for (const folder of above) {
-      if (this.made.some((made) => made.folder === folder)) continue;
-      allowed &= letThrough(this.recorded.get(folder), now.get(folder), group);
+      const was = this.recorded.get(folder);
+      if (this.made.some((made) => made.folder === folder) || (!was && !isDeleted)) continue;
+      allowed &= letThrough(was, now.get(folder), group);
     }
     return mode & allowed;
   }

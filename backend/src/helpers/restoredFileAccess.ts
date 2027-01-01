@@ -11,8 +11,6 @@ export interface FileAccess extends FileOwner {
 
 const ALL_READ = 0o444;
 const OWNER_READ = 0o400;
-const GROUP_READ = 0o040;
-const OTHERS_READ = 0o004;
 
 /** Whether this mode lets every user read the file, whoever owns it. */
 export function everyoneReads(mode: number): boolean {
@@ -20,29 +18,22 @@ export function everyoneReads(mode: number): boolean {
 }
 
 /**
- * Whether the file was private at the capture and nobody can read it now who
- * could not then: it belongs to the captured owner or to root, and a group reads
- * it only when that is the captured group and it could read it then.
+ * Whether the file only lost permissions since the capture. The owner and group
+ * are the same, as a new one may have the file while the restored version of the
+ * service, which ran as another user, can no longer read it.
  */
 function isOnlyTightened(captured: FileAccess, live: FileAccess): boolean {
-  if (live.mode & OTHERS_READ || !(captured.mode & OWNER_READ)) return false;
-  const groupKnewIt = live.gid === captured.gid && (captured.mode & GROUP_READ) !== 0;
-  return (live.uid === captured.uid || live.uid === 0) && (groupKnewIt || !(live.mode & GROUP_READ));
-}
-
-/** Whether the live permissions of the file count in a restore: it could hold secrets at the capture, or is private now. */
-export function isPrivateFile(isSensitive: boolean, live: FileAccess | undefined): boolean {
-  return isSensitive || (live !== undefined && !(live.mode & OTHERS_READ));
+  const ownerStillReads = (live.mode & OWNER_READ) !== 0 || !(captured.mode & OWNER_READ);
+  return live.uid === captured.uid && live.gid === captured.gid && !(live.mode & ~captured.mode) && ownerStillReads;
 }
 
 /**
- * The permissions and owner that a restore gives a private file. `live` is the
- * file as the restore found it, undefined when it is gone.
+ * The permissions and owner that a restore gives a file that can hold secrets.
+ * `live` is the file as the restore found it, undefined when it is gone.
  *
- * The answer is the captured state or the live one as a whole, never a mixture.
- * Nothing tells which groups a user is in, but a user who could read the file in
- * both states can read it in either. The live state is kept only when it lets in
- * nobody who could not read the captured content.
+ * It is the captured state, which the restored version of the service could work
+ * with, or the live one when that is the same with fewer permissions. Either way
+ * nobody gets in who could not read the captured content.
  *
  * Without a recorded owner there is no captured state: the live owner and group
  * stay, with what both modes allow.
@@ -60,5 +51,5 @@ export function restoredFileAccess(
   const liveOwner = { uid: live.uid, gid: live.gid };
   if (mode === null) return { mode: live.mode, owner: liveOwner };
   if (!owner) return { mode: mode & live.mode, owner: liveOwner };
-  return everyoneReads(mode) || isOnlyTightened({ ...owner, mode }, live) ? { mode: live.mode, owner: liveOwner } : { mode, owner };
+  return isOnlyTightened({ ...owner, mode }, live) ? { mode: live.mode, owner: liveOwner } : { mode, owner };
 }
