@@ -166,6 +166,68 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
     });
   });
 
+  it.each([
+    { captured: 0o2770, live: 0o2770 },
+    { captured: 0o2660, live: 0o2660 },
+    { captured: 0o755, live: 0o2750 },
+    { captured: 0o755, live: 0o2755, edit: noMode },
+  ])('keeps the special bits of a file that is not sensitive and has mode $live now', async ({ captured, live, edit }) => {
+    const { restore } = await prepare({ kind: 'other', sensitivity: 'low', captured, live, edit });
+    await restore();
+    expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('captured\n');
+    expect(octal((await fsp.stat(inStack(FILE))).mode & 0o7777)).toBe(octal(live));
+  });
+
+  it('restores a stack whose Compose file has a special bit and is closed to others', async () => {
+    await put('compose.yaml', 'services: {}\n', 0o2770);
+    const { restore } = await prepare({ captured: 0o2770, live: 0o2770 });
+    await put('compose.yaml', 'services: {} # newer\n', 0o2770);
+    await restore();
+    expect(await fsp.readFile(inStack('compose.yaml'), 'utf8')).toBe('services: {}\n');
+    expect(octal((await fsp.stat(inStack('compose.yaml'))).mode & 0o7777)).toBe('2770');
+  });
+
+  describe('with a file that was left in place and is gone', () => {
+    const NEWER = 'services: {} # newer\n';
+    async function leftInPlace() {
+      const prepared = await prepare({ content: 'captured\n', captured: 0o644, live: 0o640 });
+      await put('compose.yaml', NEWER, 0o644);
+      return prepared;
+    }
+
+    it.each([
+      { name: 'the file was deleted', lose: () => fsp.rm(inStack(FILE)) },
+      { name: 'Docker made a folder in its place', lose: async () => { await fsp.rm(inStack(FILE)); await fsp.mkdir(inStack(FILE)); } },
+      { name: 'a link that leads nowhere is in its place', lose: async () => { await fsp.rm(inStack(FILE)); await fsp.symlink('gone.conf', inStack(FILE)); } },
+    ])('finishes the undo, and puts the other files back, when $name', async ({ lose }) => {
+      const { generationId, genDir, restore } = await leftInPlace();
+      await restore();
+      await lose();
+
+      await expect(RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId)).resolves.toBe(true);
+      expect(await fsp.readFile(inStack('compose.yaml'), 'utf8')).toBe(NEWER);
+      expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('is gone since the rollback left it in place'), FILE);
+      await expect(fsp.access(path.join(genDir, 'pre-restore'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('writes the file when it disappears during the restore, and the undo keeps it', async () => {
+      const { generationId, restore } = await leftInPlace();
+      const { writeFile } = fsp;
+      // The last thing the restore writes down before it touches the stack.
+      vi.spyOn(fsp, 'writeFile').mockImplementation(async (...args) => {
+        await writeFile(...args);
+        if (String(args[0]).endsWith('restore-intent.json')) await fsp.rm(inStack(FILE));
+      });
+
+      await restore();
+      expect([await fsp.readFile(inStack(FILE), 'utf8'), octal(await modeOf(inStack(FILE)))]).toEqual(['captured\n', '640']);
+
+      await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+      expect([await fsp.readFile(inStack(FILE), 'utf8'), octal(await modeOf(inStack(FILE)))]).toEqual(['captured\n', '640']);
+      expect(await fsp.readFile(inStack('compose.yaml'), 'utf8')).toBe(NEWER);
+    });
+  });
+
   it('applies the same to an env file, of medium sensitivity', async () => {
     const { restore } = await prepare({ kind: 'env_file', sensitivity: 'medium', captured: 0o644, live: 0o640 });
     await restore();

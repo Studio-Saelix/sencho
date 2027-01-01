@@ -1070,7 +1070,9 @@ export class RollbackGenerationStore {
         // A sensitive file that has the right content is not replaced: its owner can be one Sencho cannot set.
         const isUnchanged = plan.inPlace.has(posixRel(item.relativePath))
           || (sensitive && live && !isKept && await this.liveFileSha256(nodeId, stackName, item.relativePath) === sha256Of(item.content));
-        if (isUnchanged) {
+        // One that disappeared since the restore looked at it is written below:
+        // without it the rollback would go through with a file missing.
+        if (isUnchanged && await this.realFilePlace(realStackRoot, posixRel(item.relativePath), false) !== null) {
           if (targetMode === null) continue;
           try {
             await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner, sensitive ? 'require' : undefined);
@@ -1100,6 +1102,7 @@ export class RollbackGenerationStore {
         try {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content, {
             mode: targetMode,
+            specialBits: true,
             ...(owner ? { owner } : {}),
             ...(sensitive ? { readers: 'require' as const } : {}),
           });
@@ -1710,7 +1713,10 @@ export class RollbackGenerationStore {
       }
       if (entry.state === 'in_place') {
         const mode = this.preRestoreWriteMode(rel, entry.mode);
-        if (mode !== undefined) {
+        if (await this.realFilePlace(realStackRoot, rel, false) === null) {
+          // The restore did not change its content, so there is nothing to put back. Failing would stop every later try too.
+          console.warn('[RollbackGenerationStore] "%s" is gone since the rollback left it in place; the undo goes on without it', sanitizeForLog(rel));
+        } else if (mode !== undefined) {
           await fsSvc.setStackFileAccess(stackName, rel, mode, this.recordedWriteOwner(rel, entry, 'Pre-restore'), 'keep');
         }
         continue;
@@ -1809,7 +1815,7 @@ export class RollbackGenerationStore {
         buf,
         mode === undefined && owner === undefined
           ? undefined
-          : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}), readers: 'keep' },
+          : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}), readers: 'keep', specialBits: true },
       );
     }
     await dropMadeFolders(realStackRoot, missingFolders);
