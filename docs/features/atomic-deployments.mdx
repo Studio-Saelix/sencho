@@ -171,6 +171,8 @@ A `644` file from a `700` folder in the stack folder comes back with `600`. This
 
 A file that keeps the permissions it has now is not closed further, also when its folder was opened since. Whoever can read the file now can also read its restored content: everyone with `644`, and the group of the file with `660` or `640`.
 
+If the content of a secret is unchanged, the rollback sets its permissions without replacing the file. A hard link to the file, which is a second name for it, then gets the same permissions. If the file gets `644` and the other name is in a folder that everyone can open, everyone can read the secret there. Remove the other name before the rollback to prevent this.
+
 A generation from 0.99.0 or earlier does not hold the permissions of folders:
 
 - A deleted folder comes back with the usual permissions, which normally let everyone open it.
