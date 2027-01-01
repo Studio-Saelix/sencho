@@ -9,61 +9,38 @@ export interface FileAccess extends FileOwner {
   mode: number;
 }
 
-const READ = 0o4;
-
-/** What `file` allows the members of group `gid`. */
-function groupBits(file: FileAccess, gid: number): number {
-  return (file.gid === gid ? file.mode >> 3 : file.mode) & 0o7;
-}
+const ALL_READ = 0o444;
+const OWNER_READ = 0o400;
+const GROUP_READ = 0o040;
+const OTHERS_READ = 0o004;
 
 /**
- * What `file` allows `owner`, who owns another version of it. Nothing tells
- * which groups a user is in, so an owner counts as a member of the group of its
- * own version, and of the group that has the user's number.
+ * Whether the file was private at the capture and nobody can read it now who
+ * could not then: it belongs to the captured owner or to root, and a group reads
+ * it only when that is the captured group and it could read it then.
  */
-function ownerBits(file: FileAccess, owner: FileOwner): number {
-  if (file.uid === owner.uid) return (file.mode >> 6) & 0o7;
-  return groupBits(file, file.gid === owner.uid ? file.gid : owner.gid);
+function isOnlyTightened(captured: FileAccess, live: FileAccess): boolean {
+  if (live.mode & OTHERS_READ || !(captured.mode & OWNER_READ)) return false;
+  const groupKnewIt = live.gid === captured.gid && (captured.mode & GROUP_READ) !== 0;
+  return (live.uid === captured.uid || live.uid === 0) && (groupKnewIt || !(live.mode & GROUP_READ));
 }
 
-/** `file` without the access that `other`, another version of it, does not allow. */
-function limitedTo(file: FileAccess, other: FileAccess): FileAccess {
-  const group = (file.mode >> 3) & groupBits(other, file.gid);
-  let everyone = file.mode & other.mode & 0o7;
-  // The other version's group is among everyone else here.
-  if (other.gid !== file.gid) everyone &= other.mode >> 3;
-  return { ...file, mode: (file.mode & other.mode & 0o700) | (group << 3) | everyone };
+/** Whether the live permissions of the file count in a restore: it could hold secrets at the capture, or is private now. */
+export function isPrivateFile(isSensitive: boolean, live: FileAccess | undefined): boolean {
+  return isSensitive || (live !== undefined && !(live.mode & OTHERS_READ));
 }
 
 /**
- * True when the file can go back to the captured owner and group as `restored`:
- * everyone who can read both versions can read it, and the live file was not
- * taken back from that owner. Root reads every file, so it neither loses nor gains.
- */
-function canHandBack(restored: FileAccess, captured: FileAccess, live: FileAccess): boolean {
-  const lost = [
-    captured.mode & live.mode & ~restored.mode,
-    groupBits(captured, live.gid) & groupBits(live, live.gid) & ~groupBits(restored, live.gid),
-    live.uid === 0 ? 0 : ownerBits(captured, live) & ownerBits(live, live) & ~ownerBits(restored, live),
-  ];
-  // Root holds the file now, and no group reads it. A file that another user or
-  // a group holds was handed on, for example to the service user of a version
-  // that is rolled back now. The captured owner needs it again, and knew the
-  // captured content already.
-  const closed = live.uid === 0 && !((live.mode >> 3) & READ);
-  const takenBack = closed && restored.uid !== 0 && !(ownerBits(live, restored) & READ);
-  return !takenBack && !lost.some((bits) => bits & READ);
-}
-
-/**
- * The permissions and owner that a restore gives a file that can hold secrets.
- * `live` is the file as the restore found it, undefined when it is gone.
+ * The permissions and owner that a restore gives a private file. `live` is the
+ * file as the restore found it, undefined when it is gone.
  *
- * Who could read the file at the capture and can read it now still can. Nobody
- * else gets to read it, except the captured owner of a file that was handed on.
- * The file goes back to the captured owner and group when that keeps those
- * readers, and stays with the live ones otherwise: a service that could read the
- * file before it was handed to it does not lose it.
+ * The answer is the captured state or the live one as a whole, never a mixture.
+ * Nothing tells which groups a user is in, but a user who could read the file in
+ * both states can read it in either. The live state is kept only when it lets in
+ * nobody who could not read the captured content.
+ *
+ * Without a recorded owner there is no captured state: the live owner and group
+ * stay, with what both modes allow.
  */
 export function restoredFileAccess(
   captured: { mode: number | null; owner: FileOwner | undefined },
@@ -75,11 +52,9 @@ export function restoredFileAccess(
     // An unknown group gets what everyone had: its own access could go to another group.
     return { mode: owner ? mode : mode & (0o707 | ((mode & 0o7) << 3)), owner };
   }
-  if (mode === null || !owner) {
-    return { mode: mode === null ? live.mode : mode & live.mode, owner: { uid: live.uid, gid: live.gid } };
-  }
-  const before = { ...owner, mode };
-  const handedBack = limitedTo(before, live);
-  const { mode: restoredMode, uid, gid } = canHandBack(handedBack, before, live) ? handedBack : limitedTo(live, before);
-  return { mode: restoredMode, owner: { uid, gid } };
+  const liveOwner = { uid: live.uid, gid: live.gid };
+  if (mode === null) return { mode: live.mode, owner: liveOwner };
+  if (!owner) return { mode: mode & live.mode, owner: liveOwner };
+  const everyoneReadIt = (mode & ALL_READ) === ALL_READ;
+  return everyoneReadIt || isOnlyTightened({ ...owner, mode }, live) ? { mode: live.mode, owner: liveOwner } : { mode, owner };
 }

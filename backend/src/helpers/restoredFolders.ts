@@ -1,0 +1,141 @@
+/**
+ * The folders above the files of a rollback. A folder can be all that keeps
+ * other users from a file, so one that was deleted must not come back more open
+ * than it was.
+ */
+import { constants as fsConstants, promises as fsPromises } from 'fs';
+import path from 'path';
+import { chownStaged } from '../services/FileSystemService';
+import type { FileAccess } from './restoredFileAccess';
+import { sanitizeForLog } from '../utils/safeLog';
+
+/** Permissions and owner of a folder in the stack. The stack folder itself is `.`. */
+export interface FolderAccess extends FileAccess {
+  /** Stack-relative POSIX path. */
+  relativePath: string;
+}
+
+/** The folders above `rel`, from the stack folder down. */
+function foldersAbove(rel: string): string[] {
+  const folders: string[] = [];
+  for (let dir = path.posix.dirname(rel); dir !== '.'; dir = path.posix.dirname(dir)) folders.unshift(dir);
+  return ['.', ...folders];
+}
+
+function inside(root: string, rel: string): string {
+  const base = path.resolve(root);
+  const target = path.resolve(base, rel);
+  if (target !== base && !target.startsWith(base + path.sep)) {
+    throw Object.assign(new Error('Path escapes stack root'), { code: 'INVALID_PATH' });
+  }
+  return target;
+}
+
+/**
+ * What is above these files now: the folders with their permissions, and the
+ * paths where nothing is. A link to a folder is in neither list, as its own
+ * permissions say nothing about who can pass.
+ */
+export async function lookAtFolders(root: string, files: Iterable<string>): Promise<{ found: FolderAccess[]; missing: string[] }> {
+  const found: FolderAccess[] = [];
+  const missing: string[] = [];
+  if (process.platform === 'win32') return { found, missing };
+  for (const relativePath of new Set([...files].flatMap(foldersAbove))) {
+    try {
+      const { mode, uid, gid, isFolder } = await statFolder(inside(root, relativePath));
+      if (isFolder) found.push({ relativePath, mode, uid, gid });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') missing.push(relativePath);
+      else if ((e as NodeJS.ErrnoException).code !== 'ENOTDIR') throw e;
+    }
+  }
+  return { found, missing };
+}
+
+async function statFolder(target: string): Promise<FileAccess & { isFolder: boolean }> {
+  const stat = await fsPromises.lstat(target);
+  return { mode: stat.mode & 0o7777, uid: stat.uid, gid: stat.gid, isFolder: stat.isDirectory() };
+}
+
+/** Makes the missing folders above the files that a restore, or the undo of one, puts back. */
+export class RestoredFolders {
+  private readonly recorded: Map<string, FolderAccess>;
+  private readonly aboveSecrets: Set<string>;
+  private readonly made: string[] = [];
+
+  /** `recorded` is undefined for a recovery point that holds no folders. `secrets` are the files that can hold secrets. */
+  constructor(private readonly root: string, recorded: readonly FolderAccess[] | undefined, secrets: Iterable<string>) {
+    this.recorded = new Map((recorded ?? []).map((folder) => [folder.relativePath, folder]));
+    this.aboveSecrets = new Set([...secrets].flatMap(foldersAbove));
+  }
+
+  /**
+   * Make what is missing above `rel`, before a file is written there. A folder
+   * that has a record, or that leads to a file that can hold secrets, is private
+   * until `finish`. One that is there already stays as it is.
+   */
+  async makeAbove(rel: string): Promise<void> {
+    if (process.platform === 'win32') return;
+    for (const folder of foldersAbove(rel)) {
+      const target = inside(this.root, folder);
+      const isPrivate = this.recorded.has(folder) || this.aboveSecrets.has(folder);
+      try {
+        await fsPromises.mkdir(target, isPrivate ? { mode: 0o700 } : {});
+        this.made.push(folder);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      }
+    }
+  }
+
+  /**
+   * Give the folders that were made their recorded permissions and owner. A
+   * restore does it when every file is in place. One without a record stays private when it leads to
+   * a file that can hold secrets: nothing says who was kept out.
+   */
+  async finish(): Promise<void> {
+    for (const folder of this.made.splice(0).reverse()) {
+      const recorded = this.recorded.get(folder);
+      if (recorded) await applyAccess(inside(this.root, folder), recorded);
+    }
+  }
+}
+
+async function applyAccess(target: string, recorded: FolderAccess): Promise<void> {
+  try {
+    // Through the open folder: a link that a container puts in its place is not followed.
+    const handle = await fsPromises.open(target, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+    try {
+      await chownStaged(handle, recorded);
+      const held = await handle.stat();
+      let { mode } = recorded;
+      // The captured group is among everyone else when the folder could not get it.
+      if (held.gid !== recorded.gid) mode &= 0o5707 | ((mode & 0o7) << 3);
+      // An undo has to be able to take the files out again.
+      if (held.uid === process.getuid?.()) mode |= 0o700;
+      await handle.chmod(mode);
+    } finally {
+      await handle.close();
+    }
+  } catch (e) {
+    console.warn('[RestoredFolders] Could not set the permissions of %s; only its owner can open it:', sanitizeForLog(recorded.relativePath), sanitizeForLog((e as Error).message));
+  }
+}
+
+/** Remove the folders that were missing before a restore, as far as nothing is in them. */
+export async function dropMadeFolders(root: string, missing: readonly string[]): Promise<void> {
+  for (const rel of [...missing].sort((a, b) => b.length - a.length)) {
+    if (rel === '.') continue;
+    // Not empty, or gone already.
+    await fsPromises.rmdir(inside(root, rel)).catch(() => undefined);
+  }
+}
+
+/** Whether a record read from disk has the right form. */
+export function isFolderAccessList(value: unknown): value is FolderAccess[] {
+  const isNumber = (n: unknown, max: number): boolean => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= max;
+  return Array.isArray(value) && value.every((folder: Partial<FolderAccess> | null) => (
+    typeof folder?.relativePath === 'string' && isNumber(folder.mode, 0o7777)
+    && isNumber(folder.uid, 0xffffffff) && isNumber(folder.gid, 0xffffffff)
+  ));
+}

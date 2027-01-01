@@ -182,7 +182,7 @@ function openDeclarationSet(key: string): DeclarationSetPublication {
  * the open descriptor: a path-based chown would follow a link swapped in for
  * the staging name by a container that shares the directory.
  */
-async function chownStaged(
+export async function chownStaged(
   handle: { chown(uid: number, gid: number): Promise<void> },
   owner: { uid: number; gid: number } | undefined,
 ): Promise<void> {
@@ -226,6 +226,18 @@ async function tryChown(
 function modeApplicationError(err: unknown): Error {
   const error = err instanceof Error ? err : new Error(String(err));
   return Object.assign(error, { modeApplication: true as const });
+}
+
+/** For a caller that needs the permissions, owner and group as a whole: fail when the file did not get them. */
+function assertAccess(
+  held: { mode: number; uid: number; gid: number },
+  mode: number,
+  owner: { uid: number; gid: number } | undefined,
+): void {
+  const isRight = (held.mode & 0o7777) === mode && (!owner || (held.uid === owner.uid && held.gid === owner.gid));
+  if (isRight) return;
+  const wanted = `${mode.toString(8)}${owner ? ` ${owner.uid}:${owner.gid}` : ''}`;
+  throw modeApplicationError(new Error(`the system does not let Sencho set ${wanted}`));
 }
 
 export function isModeApplicationError(err: unknown): boolean {
@@ -3861,15 +3873,18 @@ export class FileSystemService {
    * it the replaced file's own are carried over. A caller that rewrites a file
    * another write has since changed passes the owner it recorded, so the group
    * bits are judged against that group.
+   *
+   * `exact` publishes nothing unless the file has this mode, owner and group,
+   * and fails as for a mode that the system refuses.
    */
   private async writeStackFileAtomic(
     safePath: string,
     data: string | Buffer | Readable,
-    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number } } = {},
+    opts: { exclusive?: boolean; mode?: number; createParent?: boolean; owner?: { uid: number; gid: number }; exact?: boolean } = {},
   ): Promise<void> {
     if (
       opts.mode !== undefined
-      && (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > 0o777)
+      && (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > 0o7777)
     ) {
       throw Object.assign(new Error('Invalid permission bits'), { code: 'INVALID_PATH' });
     }
@@ -3930,7 +3945,7 @@ export class FileSystemService {
           // or its own membership put it there.
           const handedOver = owner !== undefined && held.gid === owner.gid;
           const finalMode = handedOver ? handoverMode : handoverMode & 0o707;
-          if (!handedOver) {
+          if (!handedOver && !opts.exact) {
             console.warn(
               `[FileSystemService] Could not keep ${sanitizeForLog(path.basename(safePath))} in its owner's group; its group permissions are dropped`,
             );
@@ -3957,6 +3972,7 @@ export class FileSystemService {
         }
         await fh.sync();
         staged = await fh.stat();
+        if (opts.exact && opts.mode !== undefined) assertAccess(await fh.stat(), opts.mode, owner);
       } finally {
         await fh.close();
       }
@@ -4001,7 +4017,7 @@ export class FileSystemService {
     stackName: string,
     relPath: string,
     content: string | Buffer,
-    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number } },
+    opts?: { exclusive?: boolean; mode?: number; owner?: { uid: number; gid: number }; exact?: boolean },
   ): Promise<void> {
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
     await this.writeStackFileAtomic(safePath, content, opts);
@@ -4011,18 +4027,22 @@ export class FileSystemService {
    * Give a file that keeps its content this mode and owner, without replacing it:
    * a container that has it mounted goes on using the same file. The rules are
    * those of `writeStackFileAtomic`: a mode that the system refuses is an error
-   * (`isModeApplicationError`), and an owner that it refuses is skipped.
+   * (`isModeApplicationError`), and an owner that it refuses is skipped, or an
+   * error too when the access has to be `exact`.
    */
   async setStackFileAccess(
     stackName: string,
     relPath: string,
     mode: number,
     owner?: { uid: number; gid: number },
+    exact = false,
   ): Promise<void> {
     if (process.platform === 'win32') return;
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
-    const was = await existingFileIdentity(safePath);
-    if (!was || (was.mode === mode && (!owner || (was.uid === owner.uid && was.gid === owner.gid)))) return;
+    const found = await fsPromises.stat(safePath);
+    if (!found.isFile()) return;
+    const was = { mode: found.mode & 0o7777, uid: found.uid, gid: found.gid };
+    if ((was.mode === mode && (!owner || (was.uid === owner.uid && was.gid === owner.gid)))) return;
     try {
       const { fh } = await openRegularFile(safePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW, nonRegularEnvFileError);
       try {
@@ -4033,14 +4053,37 @@ export class FileSystemService {
         await chownStaged(fh, owner);
         const held = await fh.stat();
         const finalMode = !owner || held.gid === owner.gid ? mode : mode & 0o707;
-        if (finalMode !== shared) await fh.chmod(finalMode);
+        // A change of owner also clears the special bits.
+        if (finalMode !== (held.mode & 0o7777)) await fh.chmod(finalMode);
+        if (exact) assertAccess(await fh.stat(), mode, owner);
       } finally {
         await fh.close();
       }
     } catch (err: unknown) {
+      if (isModeApplicationError(err)) throw err;
       if (!isChangeRefused(err) && (err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
-      if (was.mode !== mode) throw modeApplicationError(err);
+      if (exact || was.mode !== mode) throw modeApplicationError(err);
       console.warn('[FileSystemService] Could not restore the permissions of %s:', sanitizeForLog(relPath), sanitizeForLog((err as Error).message));
+    }
+  }
+
+  /**
+   * Fail, as for a mode that the system refuses, when a file at this path could
+   * not get this owner and group. An empty file beside it is the test: a process
+   * that is not root can give a file to some groups and never take it back.
+   */
+  async assertCanGiveTo(stackName: string, relPath: string, owner: { uid: number; gid: number }): Promise<void> {
+    if (process.platform === 'win32') return;
+    const safePath = await this.resolveSafeStackPath(stackName, relPath);
+    const probe = `${safePath}.sencho-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    const fh = await fsPromises.open(probe, 'wx', 0o600);
+    try {
+      await chownStaged(fh, owner);
+      const held = await fh.stat();
+      assertAccess(held, held.mode & 0o7777, owner);
+    } finally {
+      await fh.close();
+      await fsPromises.unlink(probe).catch(() => undefined);
     }
   }
 

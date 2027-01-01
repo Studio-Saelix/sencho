@@ -22,7 +22,8 @@ import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMateria
 import { FileSystemService } from '../services/FileSystemService';
 import { MountedFiles } from '../services/mountedFiles';
 import { RollbackGenerationStore } from '../services/RollbackGenerationStore';
-import type { ResolvedRollbackInventory, RollbackEntryKind, RollbackGenerationEntry } from '../types/rollbackGeneration';
+import { lookAtFolders } from '../helpers/restoredFolders';
+import type { ResolvedRollbackInventory, RollbackEntryKind, RollbackGenerationEntry, RollbackGenerationManifest } from '../types/rollbackGeneration';
 import type { InputSensitivity } from '../types/gitProjectManifest';
 
 const STACK = 'app';
@@ -68,12 +69,12 @@ async function put(rel: string, content: string, mode: number): Promise<void> {
   await fsp.chmod(inStack(rel), mode);
 }
 
-function inventory(kind: RollbackEntryKind, sensitivity: InputSensitivity): ResolvedRollbackInventory {
+function inventory(kind: RollbackEntryKind, sensitivity: InputSensitivity, file = FILE): ResolvedRollbackInventory {
   const entry = (relativePath: string, dependencyKind: RollbackEntryKind, level: InputSensitivity) => ({
     relativePath, dependencyKind, provenance: 'authored' as const, sensitivity: level, absolutePath: inStack(relativePath),
   });
   return {
-    entries: [entry(FILE, kind, sensitivity), entry('compose.yaml', 'compose-root', 'low')],
+    entries: [entry(file, kind, sensitivity), entry('compose.yaml', 'compose-root', 'low')],
     invocation: {
       composeArgsPrefix: [], projectDirectory: null, projectName: STACK, explicitComposeFiles: ['compose.yaml'],
       meshEnabled: false, meshOverrideRelativePath: null,
@@ -145,7 +146,7 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
       { captured: 0o640, live: 0o640, restored: 0o640, why: 'the group keeps the access it had' },
       { captured: 0o644, live: 0o600, restored: 0o600, why: 'a file that was made private stays private' },
       { captured: 0o600, live: 0o644, restored: 0o600, why: 'a file that was private at capture is private again' },
-      { captured: 0o640, live: 0o604, restored: 0o600, why: 'no class gets access that only one side gave' },
+      { captured: 0o640, live: 0o604, restored: 0o640, why: 'a private file that was opened to everyone is as it was captured' },
     ])('$why', async ({ captured, live, restored }) => {
       const { generationId, restore } = await prepare({ kind, content, captured, live });
 
@@ -171,10 +172,22 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
     expect(octal(await modeOf(inStack(FILE)))).toBe('640');
   });
 
-  it('gives a file that is not sensitive the captured permissions', async () => {
-    const { restore } = await prepare({ kind: 'other', sensitivity: 'low', captured: 0o755, live: 0o600 });
+  it.each([
+    { captured: 0o755, live: 0o644, restored: 0o755, why: 'the captured permissions' },
+    { captured: 0o755, live: 0o600, restored: 0o600, why: 'those it has now when it was made private since' },
+    { captured: 0o600, live: 0o644, restored: 0o600, why: 'the captured permissions when it was private' },
+  ])('gives a file that is not sensitive $why', async ({ captured, live, restored }) => {
+    const { restore } = await prepare({ kind: 'other', sensitivity: 'low', captured, live });
     await restore();
-    expect(octal(await modeOf(inStack(FILE)))).toBe('755');
+    expect(octal(await modeOf(inStack(FILE)))).toBe(octal(restored));
+  });
+
+  it.each(Object.entries(WAYS))('gives a file that is %s its special bits back in the undo', async (_way, { kind, content }) => {
+    const { generationId, restore } = await prepare({ kind, content, captured: 0o600, live: 0o2644 });
+    await restore();
+    expect(octal(await modeOf(inStack(FILE)))).toBe('600');
+    await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+    expect(octal((await fsp.stat(inStack(FILE))).mode & 0o7777)).toBe('2644');
   });
 
   it.each([
@@ -199,9 +212,9 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
       it.each([
         { captured: 0o644, live: 0o640, restored: 0o640, group: other, why: 'the live group keeps what it had both times' },
         { captured: 0o640, live: 0o644, restored: 0o640, group: own, why: 'the captured group keeps what it had both times' },
-        { captured: 0o640, live: 0o640, restored: 0o600, group: own, why: 'neither group gets what it had only once' },
+        { captured: 0o640, live: 0o640, restored: 0o640, group: own, why: 'the captured group gets its file back' },
         { captured: 0o644, live: 0o604, restored: 0o604, group: other, why: 'the group that is shut out stays shut out' },
-        { captured: 0o644, live: 0o644, restored: 0o644, group: own, why: 'the file goes back to the captured group' },
+        { captured: 0o644, live: 0o644, restored: 0o644, group: other, why: 'a file that everyone could read stays in the live group' },
       ])('$why', async ({ captured, live, restored, group }) => {
         const { generationId, restore } = await prepare({ kind, content, captured, live });
         await fsp.chown(inStack(FILE), process.getuid?.() ?? 0, other);
@@ -225,7 +238,7 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
     });
 
     it('never has the old permissions on a file left in place while it changes group', async () => {
-      const { generationId, restore } = await prepare({ content: 'captured\n', captured: 0o640, live: 0o640 });
+      const { generationId, restore } = await prepare({ content: 'captured\n', captured: 0o640, live: 0o660 });
       await fsp.chown(inStack(FILE), process.getuid?.() ?? 0, other);
       const handle = await fileHandlePrototype();
       const { chown } = handle;
@@ -238,11 +251,11 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
       });
 
       await restore();
-      expect(seen).toEqual([`600 in ${own}`]);
+      expect(seen).toEqual([`640 in ${own}`]);
 
       await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
-      expect(seen).toEqual([`600 in ${own}`, `600 in ${other}`]);
-      expect(octal(await modeOf(inStack(FILE)))).toBe('640');
+      expect(seen).toEqual([`640 in ${own}`, `640 in ${other}`]);
+      expect(octal(await modeOf(inStack(FILE)))).toBe('660');
     });
 
     it.each([
@@ -268,7 +281,7 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
      * Only root can give a file away, so this keeps the owners by itself: each
      * change goes into a list, and each look at a file answers from it.
      */
-    async function simulateOwners() {
+    async function simulateOwners(isAllowed: (uid: number, gid: number) => boolean = () => true) {
       const owners = new Map<string, { uid: number; gid: number }>();
       const key = (found: Stats) => `${found.ino}:${found.birthtimeMs}`;
       const shown = (found: Stats) => Object.assign(found, owners.get(key(found)));
@@ -279,6 +292,7 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
         return shown(await handleStat.call(this));
       }) as typeof handle.stat);
       vi.spyOn(handle, 'chown').mockImplementation(async function (this: fsp.FileHandle, uid, gid) {
+        if (!isAllowed(uid, gid)) throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
         owners.set(key(await handleStat.call(this)), { uid, gid });
       });
       vi.spyOn(fsp, 'stat').mockImplementation((async (file: string) => shown(await stat(file))) as typeof fsp.stat);
@@ -293,6 +307,8 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
     describe.each(Object.entries(WAYS))('with a file that is %s', (_way, { kind, content }) => {
       it.each([
         { captured: 0o644, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: SERVICE, gid: SERVICE }, why: 'a service that was given the file keeps it' },
+        { captured: 0o644, live: 0o640, uid: SERVICE, gid: group, restored: { mode: '640', uid: SERVICE, gid: group }, why: 'also when its group is another one' },
+        { captured: 0o640, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '640', uid: user, gid: group }, why: 'a service that read it through the captured group gets that group back' },
         { captured: 0o644, live: 0o640, uid: SERVICE, gid: SERVICE, restored: { mode: '640', uid: SERVICE, gid: SERVICE }, why: 'so does its group' },
         { captured: 0o600, live: 0o644, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: user, gid: group }, why: 'the captured owner, who can read it now, gets it back' },
         { captured: 0o600, live: 0o600, uid: SERVICE, gid: SERVICE, restored: { mode: '600', uid: user, gid: group }, why: 'so does one whose file was handed to the service user of a newer version' },
@@ -312,6 +328,57 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
         expect(await accessNow()).toEqual({ mode: octal(live), uid, gid });
       });
     });
+
+    describe('and Sencho cannot give a file to another user or group', () => {
+      const isOwn = (uid: number, gid: number) => uid === user && gid === group;
+      const inode = async () => (await fsp.lstat(inStack(FILE))).ino;
+
+      it.each([
+        { way: 'left in place', kind: 'config', content: 'captured\n' },
+        { way: 'replaced', kind: 'env_file', content: 'newer\n' },
+      ] as const)('fails and changes nothing when the undo of a file that is $way could not give it back', async ({ kind, content }) => {
+        const { restore } = await prepare({ kind, content, captured: 0o600, live: 0o644 });
+        const giveTo = await simulateOwners(isOwn);
+        await giveTo(user, SERVICE);
+        const before = await inode();
+
+        await expect(restore()).rejects.toMatchObject({ code: 'RESTORE_CHMOD_FAILED', message: expect.stringContaining(`"${FILE}"`) });
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe(content);
+        expect(await accessNow()).toEqual({ mode: '644', uid: user, gid: SERVICE });
+        expect(await inode()).toBe(before);
+        expect((await fsp.readdir(inStack())).filter((name) => name.includes('sencho-tmp'))).toEqual([]);
+      });
+
+      it.each(['config', 'env_file'] as const)('fails and is undone when it cannot keep the live owner of a changed %s', async (kind) => {
+        const { restore } = await prepare({ kind, captured: 0o644, live: 0o644 });
+        const giveTo = await simulateOwners(isOwn);
+        await giveTo(SERVICE, SERVICE);
+
+        await expect(restore()).rejects.toMatchObject({ code: 'RESTORE_CHMOD_FAILED', message: expect.stringContaining(`"${FILE}"`) });
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('newer\n');
+        expect(await accessNow()).toEqual({ mode: '644', uid: SERVICE, gid: SERVICE });
+      });
+
+      it('goes on for a file that is not sensitive', async () => {
+        const { restore } = await prepare({ kind: 'other', sensitivity: 'low', captured: 0o644, live: 0o644 });
+        const giveTo = await simulateOwners(isOwn);
+        await giveTo(SERVICE, SERVICE);
+        await restore();
+        expect(await fsp.readFile(inStack(FILE), 'utf8')).toBe('captured\n');
+      });
+
+      it.each(['config', 'env_file'] as const)('does not touch a %s that has the right content, owner and permissions', async (kind) => {
+        const { generationId, restore } = await prepare({ kind, content: 'captured\n', captured: 0o644, live: 0o640 });
+        const giveTo = await simulateOwners(isOwn);
+        await giveTo(SERVICE, SERVICE);
+        const before = await inode();
+
+        await restore();
+        await RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+        expect(await accessNow()).toEqual({ mode: '640', uid: SERVICE, gid: SERVICE });
+        expect(await inode()).toBe(before);
+      });
+    });
   });
 
   it('keeps its own copies owner-only', async () => {
@@ -321,6 +388,160 @@ describe.skipIf(process.platform === 'win32')('a recovery generation', () => {
     const stored = [path.join(genDir, 'files', FILE), ...(await fsp.readdir(blobs)).map((name) => path.join(blobs, name))];
     expect(stored.length).toBeGreaterThan(1);
     for (const file of stored) expect(octal(await modeOf(file))).toBe('600');
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('a folder that a rollback makes again', () => {
+  const SECRET = 'd1/sub/s.txt';
+  const folderMode = async (rel: string) => octal((await fsp.stat(inStack(rel))).mode & 0o7777);
+  const isThere = (rel: string) => fsp.access(inStack(rel)).then(() => true, () => false);
+
+  interface Folders {
+    kind?: RollbackEntryKind;
+    sensitivity?: InputSensitivity;
+    d1?: number;
+    sub?: number;
+    edit?: (manifest: RollbackGenerationManifest) => void;
+  }
+
+  async function capture({ kind = 'secret', sensitivity = 'high', d1 = 0o700, sub = 0o755, edit }: Folders = {}) {
+    const inv = inventory(kind, sensitivity, SECRET);
+    await put(SECRET, 'captured\n', 0o644);
+    await fsp.chmod(inStack('d1'), d1);
+    await fsp.chmod(inStack('d1/sub'), sub);
+    const generationId = randomUUID();
+    await RollbackGenerationStore.captureGeneration({
+      nodeId: 1, stackName: STACK, generationId, inventory: inv, operationKind: 'deployment',
+    });
+    if (edit) {
+      const manifestPath = path.join(RollbackGenerationStore.getGenerationDir(1, STACK, generationId), 'generation.json');
+      const manifest = JSON.parse(await fsp.readFile(manifestPath, 'utf8'));
+      edit(manifest);
+      await fsp.writeFile(manifestPath, JSON.stringify(manifest));
+    }
+    const restore = async () => RollbackGenerationStore.restoreGeneration(1, STACK, generationId, [], undefined, false, false, [], [], {
+      mounted: await MountedFiles.current(1, STACK, inv),
+    });
+    const undo = () => RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId);
+    return { restore, undo };
+  }
+  const dropFolder = () => fsp.rm(inStack('d1'), { recursive: true });
+  const unrecorded = (manifest: RollbackGenerationManifest) => { delete manifest.folders; };
+
+  /** What the folders let others do each time a file is written in them, its temporary copy included. */
+  function watchWrites(): string[] {
+    const seen: string[] = [];
+    const { open } = fsp;
+    vi.spyOn(fsp, 'open').mockImplementation((async (...args: Parameters<typeof open>) => {
+      if (String(args[0]).includes('s.txt.sencho-tmp-')) seen.push(`${await folderMode('d1')} ${await folderMode('d1/sub')}`);
+      return open(...args);
+    }) as typeof open);
+    return seen;
+  }
+
+  it.each([
+    { kind: 'secret', sensitivity: 'high', d1: 0o700, sub: 0o755 },
+    { kind: 'env_file', sensitivity: 'medium', d1: 0o750, sub: 0o711 },
+    { kind: 'config', sensitivity: 'high', d1: 0o2755, sub: 0o700 },
+    { kind: 'other', sensitivity: 'low', d1: 0o700, sub: 0o755 },
+  ] as const)('has its captured permissions for a $kind, and is private until then', async ({ d1, sub, ...file }) => {
+    const { restore, undo } = await capture({ ...file, d1, sub });
+    await dropFolder();
+    const seen = watchWrites();
+
+    await restore();
+    expect(seen).toEqual(['700 700']);
+    expect([await folderMode('d1'), await folderMode('d1/sub')]).toEqual([octal(d1), octal(sub)]);
+    expect([await fsp.readFile(inStack(SECRET), 'utf8'), octal(await modeOf(inStack(SECRET)))]).toEqual(['captured\n', '644']);
+
+    await undo();
+    expect(await isThere('d1')).toBe(false);
+  });
+
+  it.skipIf(otherGroup === undefined)('has its captured group', async () => {
+    await put(SECRET, '', 0o644);
+    await fsp.chown(inStack('d1'), process.getuid?.() ?? 0, otherGroup ?? 0);
+    const { restore } = await capture({ d1: 0o750 });
+    await dropFolder();
+    await restore();
+    expect([await folderMode('d1'), (await fsp.stat(inStack('d1'))).gid]).toEqual(['750', otherGroup]);
+  });
+
+  it.each([
+    { sensitivity: 'high' as const, mode: '700', why: 'stays private above a file that can hold secrets' },
+    { sensitivity: 'low' as const, mode: '755', why: 'gets the usual permissions above another file' },
+  ])('$why when the recovery point has no record of it', async ({ sensitivity, mode }) => {
+    const { restore, undo } = await capture({ sensitivity, kind: sensitivity === 'low' ? 'other' : 'secret', edit: unrecorded });
+    await dropFolder();
+    const umask = process.umask(0o022);
+    try {
+      await restore();
+    } finally {
+      process.umask(umask);
+    }
+    expect([await folderMode('d1'), await folderMode('d1/sub')]).toEqual([mode, mode]);
+    await undo();
+    expect(await isThere('d1')).toBe(false);
+  });
+
+  it('is removed when the rollback fails', async () => {
+    const { restore } = await capture();
+    await dropFolder();
+    await put('compose.yaml', 'services: {} # newer\n', 0o644);
+    const seen = watchWrites();
+    const { rename } = fsp;
+    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      if (String(from).includes('compose.yaml.sencho-tmp-') && await isThere('d1')) throw new Error('disk full');
+      return rename(from, to);
+    });
+    await expect(restore()).rejects.toThrow('disk full');
+    expect(seen).toEqual(['700 700']);
+    expect(await isThere('d1')).toBe(false);
+  });
+
+  it('stays when something else is in it by the time of the undo', async () => {
+    const { restore, undo } = await capture();
+    await dropFolder();
+    await restore();
+    await put('d1/mine.txt', 'mine\n', 0o644);
+    await undo();
+    expect([await isThere(SECRET), await isThere('d1/mine.txt'), await folderMode('d1')]).toEqual([false, true, '700']);
+  });
+
+  it.each(['secret', 'env_file'] as const)('has the permissions from before the rollback when the undo makes it for a %s', async (kind) => {
+    const { restore, undo } = await capture({ kind, d1: 0o755 });
+    await put(SECRET, 'newer\n', 0o644);
+    await fsp.chmod(inStack('d1'), 0o710);
+    await restore();
+    await dropFolder();
+
+    await undo();
+    expect([await folderMode('d1'), await folderMode('d1/sub')]).toEqual(['710', '755']);
+    expect(await fsp.readFile(inStack(SECRET), 'utf8')).toBe('newer\n');
+  });
+
+  it('leaves a folder that is there as it is', async () => {
+    const { restore, undo } = await capture({ d1: 0o700 });
+    await put(SECRET, 'newer\n', 0o644);
+    await fsp.chmod(inStack('d1'), 0o755);
+    await restore();
+    expect(await folderMode('d1')).toBe('755');
+    await undo();
+    expect(await folderMode('d1')).toBe('755');
+  });
+
+  it('is not made from a damaged record', async () => {
+    const { restore } = await capture({ edit: (manifest) => { manifest.folders![0].mode = -1; } });
+    await dropFolder();
+    await expect(restore()).rejects.toThrow('malformed folders');
+    expect(await isThere('d1')).toBe(false);
+  });
+
+  it('has no record of a link, whose own permissions say nothing', async () => {
+    await put('real/s.txt', 'x', 0o644);
+    await fsp.symlink('real', inStack('linked'));
+    const { found, missing } = await lookAtFolders(inStack(), ['linked/s.txt', 'gone/s.txt']);
+    expect([found.map((folder) => folder.relativePath), missing]).toEqual([['.'], ['gone']]);
   });
 });
 

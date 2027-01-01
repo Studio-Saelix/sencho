@@ -34,7 +34,8 @@ import {
 } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
 import { RollbackCopyError, keptFilesOf } from '../helpers/keptFilesNote';
-import { restoredFileAccess, type FileAccess } from '../helpers/restoredFileAccess';
+import { isPrivateFile, restoredFileAccess, type FileAccess } from '../helpers/restoredFileAccess';
+import { RestoredFolders, dropMadeFolders, isFolderAccessList, lookAtFolders, type FolderAccess } from '../helpers/restoredFolders';
 import type { GitProjectManifest, InputSensitivity } from '../types/gitProjectManifest';
 
 const GENERATION_JSON = 'generation.json';
@@ -98,6 +99,9 @@ interface PreRestoreIndex {
   entries: PreRestoreIndexEntry[];
   /** The folder in the stack for the files this restore keeps, when it needs one. */
   keptFolder?: string;
+  /** The folders above the entries: their permissions, and the paths where none was. Omitted by earlier releases. */
+  folders?: FolderAccess[];
+  missingFolders?: string[];
 }
 
 /** What the next try of an undo has to know, perhaps after a restart. It is beside the intent, and without one it says nothing. */
@@ -121,12 +125,16 @@ interface MountedFilePlan {
   folder?: string;
 }
 
-/** A mode that the system refused fails the restore for a sensitive file, and is only logged for another one. */
+function isSensitive(sensitivity: InputSensitivity | undefined): boolean {
+  return sensitivity === 'high' || sensitivity === 'medium';
+}
+
+/** Access that the system refused fails the restore for a sensitive file, and is only logged for another one. */
 function reportRefusedMode(relativePath: string, sensitive: boolean, e: unknown): void {
   if (!isModeApplicationError(e)) throw e;
   if (sensitive) {
     throw Object.assign(
-      new Error(`Could not apply permissions on sensitive restored path "${relativePath}": ${(e as Error).message}`),
+      new Error(`Could not restore the permissions, owner and group of "${relativePath}": ${(e as Error).message}`),
       { code: 'RESTORE_CHMOD_FAILED', cause: e },
     );
   }
@@ -236,7 +244,7 @@ async function readSnapshotBytes(
       { code: 'DIRECTORY_COLLISION' },
     );
   }
-  return { bytes: await fh.readFile(), mode: st.mode & 0o777, uid: st.uid, gid: st.gid };
+  return { bytes: await fh.readFile(), mode: st.mode & 0o7777, uid: st.uid, gid: st.gid };
 }
 
 function assertSafeGenerationId(generationId: string): void {
@@ -436,7 +444,7 @@ export class RollbackGenerationStore {
         }
 
         const contentSha256 = sha256Of(plaintext);
-        const encrypt = inv.sensitivity === 'high' || inv.sensitivity === 'medium';
+        const encrypt = isSensitive(inv.sensitivity);
         // Inline barrier at the write / mkdir sinks under the staging files tree.
         const dest = path.resolve(filesRoot, relativePath);
         if (!dest.startsWith(filesRoot + path.sep)) {
@@ -505,6 +513,8 @@ export class RollbackGenerationStore {
         }
       }
 
+      const captured = entries.filter((entry) => entry.state === 'present').map((entry) => entry.relativePath);
+      const { found: folders } = await lookAtFolders(realStackRoot, captured);
       const mountedAtCapture = await MountedFiles.atCapture(nodeId, stackName, realStackRoot, inventory);
       const manifest: RollbackGenerationManifest = {
         schemaVersion: ROLLBACK_GENERATION_SCHEMA_VERSION,
@@ -516,6 +526,7 @@ export class RollbackGenerationStore {
         operationKind,
         entries,
         managedRelativePaths,
+        ...(folders.length > 0 ? { folders } : {}),
         uncapturedRelativePaths: [...inventory.uncapturedRelativePaths],
         uncapturedInputs: [...inventory.uncapturedInputs],
         ...(inventory.dynamicApplicationDataSources.length > 0
@@ -1027,25 +1038,44 @@ export class RollbackGenerationStore {
       this.settleRestoreBracket(bracketKey, false);
       throw Object.assign(e instanceof Error ? e : new Error(String(e)), { restoreRevertFailed: true });
     }
+    const folders = new RestoredFolders(
+      realStackRoot,
+      manifest.folders,
+      restores.filter((item) => isSensitive(item.sensitivity)).map((item) => posixRel(item.relativePath)),
+    );
     try {
       for (const item of restores) {
-        const sensitive = item.sensitivity === 'high' || item.sensitivity === 'medium';
+        const sensitive = isSensitive(item.sensitivity);
         // From before the restore: a file that is kept has left its place by now.
         const live = liveAccess.get(posixRel(item.relativePath));
         const liveOwner = live && { uid: live.uid, gid: live.gid };
-        const { mode: targetMode, owner } = sensitive
+        const { mode: targetMode, owner } = isPrivateFile(sensitive, live)
           ? restoredFileAccess(item, live)
           : { mode: item.mode ?? live?.mode ?? null, owner: item.owner ?? liveOwner };
         if (plan.leftAlone.has(posixRel(item.relativePath))) continue;
-        if (plan.inPlace.has(posixRel(item.relativePath))) {
+        const isKept = plan.keep.has(posixRel(item.relativePath));
+        // The undo has to give the file back, which a process that is not root cannot always do.
+        if (sensitive && liveOwner && !isKept && (owner?.uid !== liveOwner.uid || owner.gid !== liveOwner.gid)) {
+          try {
+            await fsSvc.assertCanGiveTo(stackName, item.relativePath, liveOwner);
+          } catch (e) {
+            reportRefusedMode(item.relativePath, sensitive, e);
+          }
+        }
+        // A sensitive file that has the right content is not replaced: its owner can be one Sencho cannot set.
+        const isUnchanged = plan.inPlace.has(posixRel(item.relativePath))
+          || (sensitive && live && !isKept && await this.liveFileSha256(nodeId, stackName, item.relativePath) === sha256Of(item.content));
+        if (isUnchanged) {
           if (targetMode === null) continue;
           try {
-            await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner);
+            await fsSvc.setStackFileAccess(stackName, item.relativePath, targetMode, owner, sensitive);
           } catch (e) {
             reportRefusedMode(item.relativePath, sensitive, e);
           }
           continue;
         }
+        await this.assertManagedParentContained(nodeId, stackName, item.relativePath);
+        await folders.makeAbove(posixRel(item.relativePath));
         if (targetMode === null || process.platform === 'win32') {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content);
           continue;
@@ -1056,14 +1086,16 @@ export class RollbackGenerationStore {
         // does not publish group access the file never had there, whether the
         // live file was deleted, belongs to someone else, or was already
         // moved to this process's group by a save or an earlier restore. A
-        // file that can hold secrets can stay with the live owner and group
-        // instead (restoredFileAccess), and a generation captured before the
-        // owner was kept falls back to them. A mode applied by path afterwards
-        // would put the captured bits back whatever the group.
+        // private file can stay with the live owner and group instead
+        // (restoredFileAccess), and a generation captured before the owner was
+        // kept falls back to them. A mode applied by path afterwards would put
+        // the captured bits back whatever the group. A file that can hold
+        // secrets gets its mode, owner and group as a whole, or the restore fails.
         try {
           await fsSvc.writeStackFile(stackName, item.relativePath, item.content, {
             mode: targetMode,
             ...(owner ? { owner } : {}),
+            exact: sensitive,
           });
         } catch (e) {
           reportRefusedMode(item.relativePath, sensitive, e);
@@ -1091,6 +1123,7 @@ export class RollbackGenerationStore {
         }
       }
 
+      await folders.finish();
       // The bracket stays open: the Git side still has to be restored, and
       // commitRestoreTransaction or a revert ends the transaction.
       // Leave restore-intent.json + pre-restore/ until commitRestoreTransaction
@@ -1467,12 +1500,12 @@ export class RollbackGenerationStore {
         const keptFile = plan.keep.get(rel);
         if (keptFile || plan.inPlace.has(rel)) {
           const { mode, uid, gid } = await fsPromises.stat(realSrc);
-          liveAccess.set(rel, { mode: mode & 0o777, uid, gid });
+          liveAccess.set(rel, { mode: mode & 0o7777, uid, gid });
           index.entries.push({
             relativePath: rel,
             ...(keptFile
               ? { state: 'kept', keptFile, restoredSha256: plan.restored.get(rel) ?? null }
-              : { state: 'in_place', mode: mode & 0o777, uid, gid }),
+              : { state: 'in_place', mode: mode & 0o7777, uid, gid }),
             linkTarget,
           });
           continue;
@@ -1525,6 +1558,11 @@ export class RollbackGenerationStore {
         throw e;
       }
     }
+
+    const places = [...plan.keep.values()].map((file) => file.place);
+    const { found, missing } = await lookAtFolders(realStackRoot, [...seen, ...places]);
+    index.folders = found;
+    index.missingFolders = missing;
 
     const indexPath = path.resolve(preRoot, PRE_RESTORE_INDEX);
     if (!indexPath.startsWith(preRoot + path.sep)) {
@@ -1604,7 +1642,28 @@ export class RollbackGenerationStore {
       this.recordedWriteOwner(rel, entry, 'Pre-restore');
     }
 
+    const { folders, missingFolders = [] } = index;
+    if (
+      (folders !== undefined && !isFolderAccessList(folders))
+      || !Array.isArray(missingFolders) || !missingFolders.every((rel) => typeof rel === 'string')
+    ) {
+      throw Object.assign(new Error('Pre-restore index has malformed folders'), { code: 'PRE_RESTORE_INDEX_INVALID' });
+    }
+
     const { real: realStackRoot } = await resolveStackRoots(nodeId, stackName);
+    // Every file counts as one that can hold secrets: the index does not say which can.
+    const restoredFolders = new RestoredFolders(
+      realStackRoot,
+      folders,
+      index.entries.flatMap((entry) => [posixRel(entry.relativePath), ...(entry.keptFile ? [entry.keptFile.place] : [])]),
+    );
+    const makeAbove = async (rel: string): Promise<void> => {
+      await this.assertManagedParentContained(nodeId, stackName, rel);
+      await restoredFolders.makeAbove(rel);
+      // At once, as another try of this undo no longer knows which ones it made.
+      // The files get the access from before the restore too.
+      await restoredFolders.finish();
+    };
     // A restore that kept nothing has made no folder, but an earlier try of this undo can have.
     let keptFolder = index.keptFolder ?? (await this.undoNotes(genResolved)).folder;
     const folder = async (): Promise<string> => {
@@ -1630,12 +1689,14 @@ export class RollbackGenerationStore {
     for (const entry of index.entries) {
       const rel = posixRel(entry.relativePath);
       if (!rel) continue;
+      // A folder that was deleted since the restore looked at it.
+      if (['kept', 'link', 'present'].includes(entry.state)) await makeAbove(rel);
       if (entry.state === 'kept') {
         if (!entry.keptFile) {
           throw Object.assign(new Error(`Pre-restore entry for "${rel}" is incomplete`), { code: 'PRE_RESTORE_INDEX_INVALID' });
         }
         if (entry.linkTarget) await this.restoreManagedLinkShape(nodeId, stackName, rel, entry.linkTarget);
-        await this.assertManagedParentContained(nodeId, stackName, entry.keptFile.place);
+        await makeAbove(entry.keptFile.place);
         await this.undoKeptFile(realStackRoot, rel, entry.keptFile, () => (
           setAside(rel, entry.keptFile!.place, entry.restoredSha256 ?? null)
         ));
@@ -1734,6 +1795,8 @@ export class RollbackGenerationStore {
       // file back in its group publishes it without the group bits.
       const mode = this.preRestoreWriteMode(rel, entry.mode);
       const owner = this.recordedWriteOwner(rel, entry, 'Pre-restore');
+      // The restore left it alone, or stopped before it. Its owner can be one Sencho cannot set.
+      if (await this.isAsRecorded(nodeId, stackName, rel, buf, mode, owner)) continue;
       await fsSvc.writeStackFile(
         stackName,
         rel,
@@ -1743,9 +1806,31 @@ export class RollbackGenerationStore {
           : { ...(mode === undefined ? {} : { mode }), ...(owner ? { owner } : {}) },
       );
     }
+    await dropMadeFolders(realStackRoot, missingFolders);
     await fsPromises.rm(preRoot, { recursive: true, force: true });
     if (keptFolder) await dropEmptyKeptFolder(realStackRoot, keptFolder);
     return true;
+  }
+
+  /** Whether the live file has this content, and this mode and owner. */
+  private static async isAsRecorded(
+    nodeId: number,
+    stackName: string,
+    rel: string,
+    content: Buffer,
+    mode: number | undefined,
+    owner: { uid: number; gid: number } | undefined,
+  ): Promise<boolean> {
+    if (mode === undefined || !owner) return false;
+    try {
+      if (await this.liveFileSha256(nodeId, stackName, rel) !== sha256Of(content)) return false;
+      const { lexical } = await resolveStackRoots(nodeId, stackName);
+      const live = await fsPromises.stat(path.join(lexical, rel));
+      return (live.mode & 0o7777) === mode && live.uid === owner.uid && live.gid === owner.gid;
+    } catch {
+      // It cannot be read, so it is replaced.
+      return false;
+    }
   }
 
   /** Put back a file the restore kept, after `setAside` has seen to what is in its place now. */
@@ -1827,7 +1912,7 @@ export class RollbackGenerationStore {
     recorded: number | null | undefined,
   ): number | undefined {
     if (recorded === undefined || recorded === null) return undefined;
-    if (!Number.isInteger(recorded) || recorded < 0 || recorded > 0o777) {
+    if (!Number.isInteger(recorded) || recorded < 0 || recorded > 0o7777) {
       throw Object.assign(
         new Error(`Pre-restore entry for "${rel}" has invalid permission bits`),
         { code: 'PRE_RESTORE_INDEX_INVALID' },
@@ -1961,6 +2046,9 @@ export class RollbackGenerationStore {
       if (field !== undefined && !(Array.isArray(field) && field.every((v) => typeof v === 'string'))) {
         throw new Error('Generation manifest has a malformed uncaptured list');
       }
+    }
+    if (manifest.folders !== undefined && !isFolderAccessList(manifest.folders)) {
+      throw new Error('Generation manifest has malformed folders');
     }
     await this.verifyManifestContent(genResolved, manifest);
     return manifest;
