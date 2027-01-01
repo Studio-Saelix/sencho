@@ -3142,6 +3142,7 @@ function serviceFailureStatus(code: string): number {
     case 'update_policy_blocked':
     case 'recovery_not_restorable':
     case 'recovery_claim_failed':
+    case 'service_image_changed':
     case DOCKER_ENDPOINT_PROTECTED_CODE:
     case PROJECT_CLAIM_CONFLICT_CODE:
       return 409;
@@ -3275,6 +3276,9 @@ async function handleServiceScopedMutation(
         newImageId: result.newImageId,
         nodeId: req.nodeId,
       });
+    }
+    // A failure found by inspecting the new container comes after the old one was replaced.
+    if (ok || (result.kind === 'service_failed' && result.mutationStage === 'inspect')) {
       NotificationService.getInstance().broadcastEvent({
         type: 'state-invalidate',
         scope: 'image-updates',
@@ -3283,7 +3287,8 @@ async function handleServiceScopedMutation(
         action: 'stack-updated',
         ts: Date.now(),
       });
-    } else if (result.kind === 'service_failed' && result.code !== PROJECT_CLAIM_CONFLICT_CODE) {
+    }
+    if (result.kind === 'service_failed' && result.code !== PROJECT_CLAIM_CONFLICT_CODE) {
       // A project claim refusal replaced nothing, so it stays out of the
       // failure feed, as it does for a stack update.
       notifyActionFailure(
