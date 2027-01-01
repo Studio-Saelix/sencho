@@ -1293,6 +1293,8 @@ export class ImageUpdateService {
         try {
             allContainers = await withTimeout(docker.getAllContainers(), ImageUpdateService.SOCKET_TIMEOUT_MS, 'getAllContainers');
             for (const c of allContainers) {
+                // The image of a hook is not one that the stack's services run.
+                if (isPreStartHookContainer(c.Labels)) continue;
                 // Prefer the pinned project label (== stackName for Sencho-deployed
                 // stacks, including multi-file / context-dir ones where
                 // --project-directory would otherwise change the working-dir

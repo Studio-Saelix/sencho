@@ -3131,6 +3131,28 @@ services:
     ]);
   });
 
+  it.each([
+    ['its service has checks off', true],
+    ['the model does not render', false],
+  ])('does not check the image of a hook in the scan when %s', async (_when, renders) => {
+    if (!renders) {
+      mockBuildEffectiveServiceModel.mockResolvedValue({ renderable: false, code: 'effective_model_render_failed', error: 'render failed' });
+    }
+    mockReadLabels.mockResolvedValue(labelsFor({ web: {}, worker: { updateCheck: false } }));
+    const labels = { 'com.docker.compose.project': 'stackA', 'com.docker.compose.service': 'worker' };
+    mockGetAllContainers.mockResolvedValue([
+      { Id: 'h1', Image: 'hook:latest', Labels: { ...labels, 'com.docker.compose.hook': 'pre_start' } },
+      { Id: 'c1', Image: 'worker:latest', Labels: labels },
+    ]);
+    const service = ImageUpdateService.getInstance();
+    const checkImage = vi.fn().mockResolvedValue(upToDate());
+    (service as any).checkImage = checkImage;
+
+    await (service as any).checkNode(1, fakeDb());
+
+    expect(checkImage.mock.calls.map(call => call[1]).sort()).toEqual(renders ? ['web:latest'] : ['web:latest', 'worker:latest']);
+  });
+
   it('skips a checks-off service image on a stack recheck, rendering once', async () => {
     mockReadLabels.mockResolvedValue(labelsFor({ web: {}, worker: { updateCheck: false } }));
     const service = ImageUpdateService.getInstance();
