@@ -23,6 +23,8 @@ const KEPT_TWICE = 'If a file is there more than once, the name with the highest
 /** While an undo is not done: a later try moves files again, also one that the user has put in the normal place. */
 const NOT_DONE_YET = 'Sencho has not finished undoing the rollback. It tries again by itself, and its log says what is in the way. '
   + 'A later try can put a kept file back, and can move a copy that you made in the normal place to a new kept name.';
+/** The same without what `UNDO_PENDING_NOTE` says too, for a note that is too long for an alert. */
+const NOT_DONE_YET_SHORT = 'A later try can move a copy that you made in the normal place to a new kept name.';
 
 /**
  * For a rollback that did not go through. A container follows the file it was
@@ -34,8 +36,9 @@ const MAY_BE_IN_USE = 'Containers that were running may still be writing to the 
   + 'copy the kept file over it, and start the stack.';
 
 /**
- * For a rollback whose undo is not done and that has no kept file to name. The
- * undo writes back what was there before the rollback, also over a later edit.
+ * For a rollback whose undo is not done: it writes back what was there before
+ * the rollback, also over a later edit. It ends the note on kept files, or
+ * stands alone when there is none to name.
  */
 export const UNDO_PENDING_NOTE = 'Sencho finishes undoing the rollback by itself, usually within a few minutes. '
   + 'An edit to the stack files before that can be lost.';
@@ -49,7 +52,7 @@ const NOTE = new RegExp(
   'g',
 );
 /** What can follow them, in this order. */
-const ADVICE = [KEPT_TWICE, NOT_DONE_YET, MAY_BE_IN_USE];
+const ADVICE = [KEPT_TWICE, NOT_DONE_YET, MAY_BE_IN_USE, UNDO_PENDING_NOTE];
 
 /** Whether a kept file is one that a rollback had restored before it was undone. */
 function isUndoneFile(file: string): boolean {
@@ -100,6 +103,7 @@ export function keptFilesNote(files: readonly string[] | undefined, hasFailed = 
     undone.some((file) => versionOf(file).nth > 1) ? KEPT_TWICE : '',
     isUndoPending ? NOT_DONE_YET : '',
     hasFailed || undone.length > 0 ? MAY_BE_IN_USE : '',
+    isUndoPending ? UNDO_PENDING_NOTE : '',
   ].filter(Boolean).join(' ');
 }
 
@@ -116,9 +120,14 @@ export function keptFilesNoteIn(text: string | null | undefined): string {
   ), found[0]);
 }
 
-/** The note on kept files that `text` holds, or else the one on an undo that is not done. Empty when there is neither. */
+/**
+ * The note on kept files that `text` holds, or the one on an undo that is not
+ * done when that stands alone. The last one counts here too. Empty when there is neither.
+ */
 export function undoNoteIn(text: string | null | undefined): string {
-  return keptFilesNoteIn(text) || (text?.includes(UNDO_PENDING_NOTE) ? UNDO_PENDING_NOTE : '');
+  const kept = keptFilesNoteIn(text);
+  const keptEnd = kept ? (text ?? '').lastIndexOf(kept) + kept.length : 0;
+  return (text ?? '').includes(UNDO_PENDING_NOTE, keptEnd) ? UNDO_PENDING_NOTE : kept;
 }
 
 /** A note with each file name passed through `change`, for one that can hold a secret. */
@@ -128,20 +137,22 @@ export function withNoteNames(note: string, change: (name: string) => string): s
 }
 
 /**
- * The note `text` holds, in at most `max` characters: when it is longer it names
- * fewer files and counts the others, and what to do with them stays. Empty when
- * there is none.
+ * The note `undoNoteIn` finds, in at most `max` characters: when it is longer it
+ * says nothing twice, then names fewer files and counts the others. What to do
+ * with them stays. Empty when there is none.
  */
 export function keptFilesNoteWithin(text: string, max: number): string {
-  const note = keptFilesNoteIn(text);
+  const note = undoNoteIn(text);
   const files = note.match(NOTE)?.[0] ?? '';
   const parts = [...files.matchAll(new RegExp(`((?:${REPLACED_START}|${ALSO_UNDONE_START}|${UNDONE_START})${ANY_PLACE})${FILES}`, 'g'))].map(([part, lead]) => {
     const names = part.match(new RegExp(QUOTED, 'g')) ?? [];
     return { lead, names, total: names.length + Number(/ and (\d+) more\.$/.exec(part)?.[1] ?? 0) };
   });
-  let fitting = note;
+  const advice = note.slice(files.length);
+  const shortAdvice = note.endsWith(UNDO_PENDING_NOTE) ? advice.replace(NOT_DONE_YET, NOT_DONE_YET_SHORT) : advice;
+  let fitting = note.length > max ? files + shortAdvice : note;
   for (let shown = MAX_NAMES - 1; fitting.length > max && shown >= 0; shown -= 1) {
-    fitting = parts.map(({ lead, names, total }) => filesSentence(lead, names, total, shown)).join(' ') + note.slice(files.length);
+    fitting = parts.map(({ lead, names, total }) => filesSentence(lead, names, total, shown)).join(' ') + shortAdvice;
   }
   return fitting;
 }

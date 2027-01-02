@@ -136,15 +136,22 @@ function reasonFor(code: unknown, message: string): string | null {
 
 /**
  * The note for a restore that did not complete. `changedNothing` is set when it
- * was refused before it touched the stack.
+ * was refused before it touched the stack. `runtimeNote` is for an error that has
+ * the note on kept files or on the undo only there, and not in its message.
  */
-export function rollbackNote(failure: { code?: unknown; error?: string } | null, changedNothing: boolean): string {
+export function rollbackNote(
+  failure: { code?: unknown; error?: string; runtimeNote?: string } | null, changedNothing: boolean,
+): string {
   if (UNCONFIRMED_CODES.has(failure?.code)) return UNCONFIRMED_ROLLBACK_NOTE;
   const afterKeep = changedNothing ? undefined : REASONS_AFTER_KEEP.get(failure?.code);
-  const reason = afterKeep ?? reasonFor(failure?.code, failure?.error ?? '');
+  const message = failure?.error ?? '';
+  const noteInMessage = undoNoteIn(message);
+  // A message that is repeated must have a known shape, and Sencho's own note after it is no part of that.
+  const ownMessage = noteInMessage && message.endsWith(noteInMessage) ? message.slice(0, -noteInMessage.length) : message;
+  const reason = afterKeep ?? reasonFor(failure?.code, ownMessage);
   // The last one leaves the previous version where it is, whatever else it removed.
   const notStarted = changedNothing || afterKeep !== undefined || failure?.code === PREVIOUS_VERSION_RUNS;
-  const undo = undoNoteIn(failure?.error);
+  const undo = noteInMessage || undoNoteIn(failure?.runtimeNote);
   return `${NOTE_START}${reason ? `: ${reason}` : ''}. ${notStarted
     ? 'It did not restore the previous version.'
     : 'It may not have started the previous version.'}${undo && ` ${undo}`}`;
@@ -182,10 +189,10 @@ export function completedRollbackNote(
 
 /** The note for the error a rollback on this node ended with. */
 export function rollbackErrorNote(error: unknown): string {
-  const { code, failureClass } = (error ?? {}) as { code?: unknown; failureClass?: unknown };
+  const { code, failureClass, runtimeNote } = (error ?? {}) as { code?: unknown; failureClass?: unknown; runtimeNote?: string };
   if (code === 'SERVICES_NOT_RESTORED') return incompleteRollbackNote(error instanceof Error ? error.message : '');
   return rollbackNote(
-    { code, error: error instanceof Error ? error.message : '' },
+    { code, error: error instanceof Error ? error.message : '', runtimeNote },
     // This one is thrown after the clean-up, when it is certain that no version was started.
     failureClass === 'pre_mutation' || code === 'NO_PREVIOUS_VERSION',
   );

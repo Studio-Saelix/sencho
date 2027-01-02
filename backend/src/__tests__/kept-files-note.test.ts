@@ -1,6 +1,6 @@
 /** What a rollback says about the files it kept, and that another node's answer is repeated whole. */
 import { describe, expect, it } from 'vitest';
-import { keptFilesNote, keptFilesNoteIn, keptFilesNoteWithin, withNoteNames } from '../helpers/keptFilesNote';
+import { UNDO_PENDING_NOTE, keptFilesNote, keptFilesNoteIn, keptFilesNoteWithin, undoNoteIn, withNoteNames } from '../helpers/keptFilesNote';
 import { rollbackErrorNote, rollbackNoteIn } from '../helpers/rollbackNote';
 
 const REPLACED = 'rollback-kept/20260114T093012Z/data/app.db';
@@ -64,6 +64,31 @@ describe('the note about kept files', () => {
     expect(note).toContain('can move a copy that you made in the normal place to a new kept name.');
     expect(note.indexOf('has not finished undoing')).toBeLessThan(note.indexOf('first stop the stack'));
     expect(keptFilesNote([UNDONE], true)).not.toContain('has not finished undoing');
+  });
+
+  it.each([
+    ['replaced files', [REPLACED]],
+    ['restored files', [UNDONE]],
+    ['both, with an earlier version', [REPLACED, UNDONE, `${BESIDE}-2`]],
+  ])('ends with the warning about edits, once, only while the undo is not done, and drops nothing else for it: %s', (_what, files) => {
+    const note = keptFilesNote(files, true, true);
+
+    expect(note.endsWith(`and start the stack. ${UNDO_PENDING_NOTE}`)).toBe(true);
+    expect(note.split(UNDO_PENDING_NOTE)).toHaveLength(2);
+    for (const text of [keptFilesNote(files, true), keptFilesNote(files)]) expect(text).not.toContain(UNDO_PENDING_NOTE);
+    const names: string[] = [];
+    withNoteNames(note, (name) => { names.push(name); return name; });
+    expect(names.sort()).toEqual([...files].sort());
+    expect(undoNoteIn(`Rollback failed. ${note}`)).toBe(note);
+  });
+
+  it('is found whichever of the two stands last, also when a log quotes the other', () => {
+    const kept = keptFilesNote([UNDONE], true);
+
+    expect(undoNoteIn(`Rollback failed. ${UNDO_PENDING_NOTE}`)).toBe(UNDO_PENDING_NOTE);
+    expect(undoNoteIn(`${kept} Container web exited. ${UNDO_PENDING_NOTE}`)).toBe(UNDO_PENDING_NOTE);
+    expect(undoNoteIn(`${UNDO_PENDING_NOTE} Container web exited. ${kept}`)).toBe(kept);
+    expect(undoNoteIn('Rollback failed.')).toBe('');
   });
 
   it('does not take a sentence that Compose printed directly before it for a part of it', () => {

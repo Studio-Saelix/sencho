@@ -15,6 +15,7 @@ import request from 'supertest';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 import { keptFilesNoteIn } from '../helpers/keptFilesNote';
 import { keptEntryOf } from '../services/keptFiles';
+import { rollbackErrorNote } from '../helpers/rollbackNote';
 import { sanitizeNotificationMessage } from '../utils/notificationMessage';
 
 const { mockDeployStack, mockComposeUp } = vi.hoisted(() => ({
@@ -1827,10 +1828,48 @@ describe('a rollback that stops after files were kept', () => {
         expect(read('a/compose.yaml')).toBe(before);
       });
 
-      it('is told by the note on kept files when one is left', async () => {
+      it('is told at the end of the note on kept files when one is left', async () => {
         const error = await failRollback('a return fails');
         expect(keptFilesNoteIn(error)).toContain('Sencho has not finished undoing the rollback.');
-        expect(error).not.toContain(WARNING);
+        expect(keptFilesNoteIn(error).endsWith(`and start the stack. ${WARNING}`)).toBe(true);
+        expect(error.split(WARNING)).toHaveLength(2);
+        expect(sent()).toEqual([error]);
+      });
+
+      /** The start of the containers fails with `error`, and then the undo fails too. */
+      async function failStartAndUndo(error: Error): Promise<void> {
+        const generations = await store();
+        mockComposeUp.mockImplementationOnce(async () => {
+          vi.spyOn(generations, 'reconcileInterruptedRestore').mockRejectedValueOnce(new Error('disk full'));
+          throw error;
+        });
+      }
+      const sameEnvFiles = () => { put('a/one.env', 'O=old\n'); put('a/prod.env', 'P=old\n'); };
+
+      it.each([['no kept file', true], ['a kept file', false]])('stays in the alert after a long error, with %s', async (_what, isSame) => {
+        if (isSame) sameEnvFiles();
+        const folder = at('a', 'a-long-folder-name/'.repeat(30));
+        await failStartAndUndo(new Error(`EACCES: permission denied, rename '${folder}app.conf.tmp' -> '${folder}app.conf'`));
+        const res = await rollback();
+        expect(res.status, JSON.stringify(res.body)).toBe(500);
+        expect(res.body.error.length).toBeGreaterThan(1000);
+        expect(sent()).toHaveLength(1);
+        const stored = sanitizeNotificationMessage(sent()[0]);
+        expect(stored.length).toBeLessThanOrEqual(1000);
+        expect(stored).toMatch(/^Rollback restore did not complete: EACCES: permission denied/);
+        expect(stored.endsWith(WARNING)).toBe(true);
+        expect(keptInStack()).toHaveLength(isSame ? 0 : 2);
+        for (const kept of keptInStack()) expect(stored).toContain(`"${kept}"`);
+      });
+
+      it.each([
+        ['a start that failed', undefined, ''],
+        ['a refusal', 'ROLLBACK_PROHIBITED', ': The held image for service "web" could not be checked'],
+      ])('is in the note of a failed apply after %s, with the reason when it is known', async (_what, code, reason) => {
+        sameEnvFiles();
+        await failStartAndUndo(Object.assign(new Error('The held image for service "web" could not be checked.'), code ? { code } : {}));
+        const error = await (await recovery()).getInstance().compensateWithCandidate(id, mockComposeUp).then(() => null, (e: unknown) => e);
+        expect(rollbackErrorNote(error)).toBe(`The automatic rollback failed${reason}. It may not have started the previous version. ${WARNING}`);
       });
 
       it('is told after a failed check of the restored containers, when the undo of it fails', async () => {

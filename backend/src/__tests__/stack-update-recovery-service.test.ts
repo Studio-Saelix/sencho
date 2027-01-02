@@ -1739,6 +1739,7 @@ describe('StackUpdateRecoveryService', () => {
       expect(messages[0]).toContain(`"${KEPT}"`);
       expect(messages[0]).not.toContain('Sencho undid a rollback');
       expect(messages[0]).toContain('Sencho has not finished undoing the rollback.');
+      expect(messages[0].endsWith('An edit to the stack files before that can be lost.')).toBe(true);
     });
 
     it('tells it once also when it cannot save that', async () => {
@@ -1753,6 +1754,7 @@ describe('StackUpdateRecoveryService', () => {
       expect(messages).toEqual([expect.stringContaining('could not undo all'), expect.stringContaining('Sencho undid a rollback of my-stack')]);
       expect(messages[1]).toContain(`"${KEPT}"`);
       expect(messages[1]).not.toContain('has not finished undoing');
+      expect(messages[1]).not.toContain('can be lost');
     });
 
     it('does not repeat after a restart of Sencho what the try before it told, but says when the undo is done', async () => {

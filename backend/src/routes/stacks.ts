@@ -3764,7 +3764,7 @@ function withKeptNote(text: string, keptFiles: readonly string[]): string {
   return note ? `${text.replace(/\.$/, '')}. ${note}` : text;
 }
 
-/** The alert for a rollback that failed, with where content was kept, or that its undo is not done. */
+/** The alert for a rollback that failed, with where content was kept and whether its undo is not done. */
 function failedRollbackAlert(message: string, runtimeNote: string | undefined): string {
   const note = undoNoteIn(runtimeNote);
   return note ? `${message.replace(/\.$/, '')}. ${note}` : message;

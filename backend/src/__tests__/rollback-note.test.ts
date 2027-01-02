@@ -4,6 +4,7 @@ import { describePolicyBlock } from '../helpers/policyGate';
 import {
   UNCONFIRMED_ROLLBACK_NOTE, completedRollbackNote, incompleteRollbackNote, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
 } from '../helpers/rollbackNote';
+import { UNDO_PENDING_NOTE, keptFilesNote } from '../helpers/keptFilesNote';
 import { HOOK_IMAGES_UNREADABLE } from '../helpers/hookImagePins';
 import { CONTAINER_LOSS_UNREADABLE, sharedContainerRefusal, unnamedVolumeRefusal } from '../helpers/rollbackContainerLoss';
 import { decideEvidenceGate } from '../services/securityEvidence';
@@ -51,6 +52,34 @@ describe('the note about a failed automatic rollback', () => {
     for (const text of [`${message}: ${RAW_ROLLBACK_ERROR}`, `${RAW_ROLLBACK_ERROR} ${message}`]) {
       expect(refused(text)).toBe(`${START}. It did not restore the previous version.`);
     }
+  });
+
+  describe.each([
+    ['the warning about edits', UNDO_PENDING_NOTE],
+    ['the note on kept files', keptFilesNote(['rollback-kept/t/.env'], true)],
+    ['both', keptFilesNote(['rollback-kept/t/.env'], true, true)],
+  ])('with %s', (_what, added) => {
+    it.each([
+      ['a held image that could not be checked', 'The held image for service "web" could not be checked'],
+      ['a point that does not record its project', PROJECT_NOT_RECORDED.replace('Nothing was changed', 'No container was changed, but the files of the recovery point are in place now').replace(/\.$/, '')],
+      ['a policy', describePolicyBlock(policy, [violation('web:1')], 'rollback').replace(/\.$/, '')],
+    ])('still repeats the refusal for %s, and adds that once', (_name, message) => {
+      const note = rollbackErrorNote(Object.assign(new Error(`${message}. ${added}`), { code: 'ROLLBACK_PROHIBITED', failureClass: 'post_mutation', runtimeNote: added }));
+      expect(note).toBe(`${START}: ${message}. It may not have started the previous version. ${added}`);
+      expect(rollbackNoteIn(withRollbackNote('crash', note))).toBe(note);
+    });
+
+    it('repeats no refusal that has anything else between', () => {
+      expect(refused(`The held image for service "web" could not be checked. ${RAW_ROLLBACK_ERROR}. ${added}`))
+        .toBe(`${START}. It did not restore the previous version. ${added}`);
+    });
+
+    it('is taken from an error that has it only beside its message, without the rest of that text', () => {
+      const error = Object.assign(new Error('The previous version could not be started'), {
+        code: 'RECOVERY_UP_FAILED', failureClass: 'post_mutation', runtimeNote: `${RAW_ROLLBACK_ERROR} ${added}`,
+      });
+      expect(rollbackErrorNote(error)).toBe(`${START}. It may not have started the previous version. ${added}`);
+    });
   });
 
   describe('of a refusal that names very many images', () => {

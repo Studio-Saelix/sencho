@@ -2581,8 +2581,8 @@ export class StackUpdateRecoveryService {
         : await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED');
       const isUndoPending = generationContentPath !== null
         && await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, generationContentPath).catch(() => false);
-      const keptNote = keptFilesNote((await keptNow()).map((file) => file.path), true, isUndoPending);
-      const undoNote = keptNote || (isUndoPending ? UNDO_PENDING_NOTE : '');
+      const undoNote = keptFilesNote((await keptNow()).map((file) => file.path), true, isUndoPending)
+        || (isUndoPending ? UNDO_PENDING_NOTE : '');
       const runtimeNote = [containersNote, undoNote].filter(Boolean).join(' ') || null;
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, a data restore's fence on a compose file the recovery up names,

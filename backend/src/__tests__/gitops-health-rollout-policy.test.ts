@@ -2019,6 +2019,7 @@ describe('retry, stop, and rollback', () => {
 
     describe.each(['this node', 'a proxy node'] as const)('when files had been kept before it stopped, on %s', (where) => {
       const KEPT = keptFilesNote(['rollback-kept/t/.env'], true);
+      const KEPT_PENDING = keptFilesNote(['rollback-kept/t/.env'], true, true);
       it.each([
         ['restore_link_refused', new RestoreLinkRefusedError('compose.yaml', 'other_stack'), KEPT,
           'The automatic rollback failed: a link in the stack leads somewhere a rollback must not write, and files that services mount had already been replaced with copies of themselves. '
@@ -2026,6 +2027,9 @@ describe('retry, stop, and rollback', () => {
         ['rollback_copy_failed', new RollbackCopyError('.env', null, false), UNDO_PENDING_NOTE,
           'The automatic rollback failed: Sencho could not keep a copy of a file that a service mounts and the rollback would replace, and a file that it had already kept was gone, so check the files that the services mount. '
           + `It did not restore the previous version. ${UNDO_PENDING_NOTE}`],
+        ['rollback_copy_failed', new RollbackCopyError('.env', null, false), KEPT_PENDING,
+          'The automatic rollback failed: Sencho could not keep a copy of a file that a service mounts and the rollback would replace, and a file that it had already kept was gone, so check the files that the services mount. '
+          + `It did not restore the previous version. ${KEPT_PENDING}`],
         ['no code', undefined, '', 'The automatic rollback failed. It may not have started the previous version.'],
       ])('says why for %s, with the note of the node and nothing else of its error', async (code, stoppedBy, added, note) => {
         const { fixture, row, notice } = await deployed();
