@@ -749,6 +749,22 @@ describe.each<[string, Apply]>([
     expect(world.containers).toMatchObject([{ image, state: 'running' }]);
     expect(current()).toMatchObject({ gitops_generation_id: 'B', status: 'restored_current' });
   });
+
+  it.each([
+    ['knows that the failed apply made the containers of a service that had none', false],
+    ['does not assume it when an earlier apply took the point', true],
+  ])('%s', async (_name, cutShort) => {
+    const withDb = (version: string) => `${compose(version)}  db:\n    image: db:1\n`;
+    await applies(apply, 'B', 'A', withDb('B'));
+    world.containers = world.containers.filter((container) => container.service !== 'db');
+    if (cutShort) await stopDuringUp(apply, 'C', 'B', undefined, withDb('C'));
+    const { ComposeService } = await import('../services/ComposeService');
+    const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride');
+    world.up = failingUp;
+    expect((await apply('C', 'B', withDb('C'))).ok).toBe(false);
+    expect(up).toHaveBeenCalledOnce();
+    expect(up.mock.calls[0][6]).toEqual(cutShort ? undefined : new Set(['db']));
+  });
 });
 
 describe.each<[string, string, Apply, string]>([
