@@ -16,6 +16,7 @@ import http from 'http';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import dns, { promises as dnsPromises } from 'dns';
 import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
@@ -23,6 +24,9 @@ import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
 import { ADMIN_ROUTE_TABLE, adminRouteFor, SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { signTestSession } from './helpers/sessionToken';
+import { stackLabels } from './__helpers__/composeLabels';
+import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { OPERATOR_ASSERTION_HEADER, type OperatorAssertionClaims } from '../services/operatorAssertion/types';
 import {
   OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
   OPERATOR_SESSION_REQUIRED_CODE,
@@ -307,6 +311,39 @@ describe('point verification is person-only and a refusal changes nothing', () =
     return call.send({ idempotencyKey: crypto.randomUUID() });
   };
 
+  /** The hop a hub makes for a signed-in person: its node credential, the role and a signed assertion. */
+  const verifyDelegated = async (role: 'node-admin' | 'viewer', credential: Partial<OperatorAssertionClaims>) => {
+    const { HubOperatorKeyService } = await import('../services/operatorAssertion/hubKey');
+    const { NodeInstallationIdentity } = await import('../services/operatorAssertion/nodeIdentity');
+    const { signOperatorAssertion } = await import('../services/operatorAssertion/assertion');
+    const hubKey = HubOperatorKeyService.getInstance().getSigningMaterial();
+    const url = `/api/recovery/points/${pointId}/verify`;
+    const body = { idempotencyKey: crypto.randomUUID() };
+    const now = Math.floor(Date.now() / 1000);
+    const assertion = signOperatorAssertion({
+      iss: HubOperatorKeyService.getInstance().getActivePublicKey().instanceId,
+      kid: hubKey.kid,
+      aud: NodeInstallationIdentity.getInstance().getInstallationId(),
+      sub: '41',
+      username: `hub-${role}`,
+      role,
+      stack_evidence: [],
+      node_evidence: [],
+      htm: 'POST',
+      htu: url,
+      body_rule: 'sha256',
+      body_sha256: crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex'),
+      idem: body.idempotencyKey,
+      jti: crypto.randomUUID(),
+      iat: now,
+      exp: now + 60,
+      corr: crypto.randomUUID(),
+      ...credential,
+    }, hubKey.privateKeyPem);
+    return request(app).post(url).set('Authorization', machineAuth).set(PROXY_ROLE_HEADER, role)
+      .set(OPERATOR_ASSERTION_HEADER, assertion).send(body);
+  };
+
   // A ready engine and a point that can be verified, so a call that gets past
   // the guard is admitted. Without them every refusal below would be vacuous.
   beforeAll(async () => {
@@ -315,11 +352,27 @@ describe('point verification is person-only and a refusal changes nothing', () =
     const { RecoveryRepositoryStore } = await import('../services/recovery/repositories');
     const { RecoveryPointStore } = await import('../services/recovery/recoveryPoints');
     const { StorageIdentityStore } = await import('../services/recovery/storageIdentity');
+    const { HubOperatorKeyService } = await import('../services/operatorAssertion/hubKey');
+    const { NodeOperatorKeyring } = await import('../services/operatorAssertion/nodeIdentity');
+    const { ComposeService } = await import('../services/ComposeService');
     const DockerController = (await import('../services/DockerController')).default;
+    const hubKey = HubOperatorKeyService.getInstance().getActivePublicKey();
+    NodeOperatorKeyring.getInstance().trust({
+      kid: hubKey.kid, publicKeyPem: hubKey.publicKeyPem, hubInstanceId: hubKey.instanceId, activatedAt: Date.now() - 60_000,
+    });
+    // The stack "web" uses the volume, so protecting it is a permission on that
+    // stack. Storage no stack uses would need the instance settings permission.
+    vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+      rendered: JSON.stringify({ name: 'web', services: {}, networks: {}, volumes: {} }),
+      stderr: '', code: 0, timedOut: false,
+    });
     vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
       info: async () => ({ ID: 'verify-session' }),
       listVolumes: async () => ({ Volumes: [] }),
-      listContainers: async () => [],
+      listContainers: async () => [{
+        Id: 'web-app', Names: ['/web-app-1'], Labels: stackLabels('web', 'app'),
+        Mounts: [{ Type: 'volume', Name: 'verify_data' }],
+      }],
       getVolume: () => ({
         inspect: async () => { throw Object.assign(new Error('no such volume'), { statusCode: 404 }); },
       }),
@@ -360,6 +413,10 @@ describe('point verification is person-only and a refusal changes nothing', () =
     engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).markReadyForTests();
   });
 
+  beforeEach(() => {
+    verifyPoint.mockClear();
+  });
+
   afterAll(() => {
     engine.RecoveryEngineService.resetForTests();
     vi.restoreAllMocks();
@@ -395,6 +452,60 @@ describe('point verification is person-only and a refusal changes nothing', () =
     const before = rowCounts();
     db.addUser({ username: 'verify-viewer', password_hash: 'x', role: 'viewer' });
     const res = await verify(`Bearer ${signTestSession({ username: 'verify-viewer', role: 'viewer' })}`);
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('PERMISSION_DENIED');
+    expect(rowCounts()).toEqual(before);
+    expect(verifyPoint).not.toHaveBeenCalled();
+  });
+
+  it('refuses a node credential that forwards the admin role without a person', async () => {
+    const before = rowCounts();
+    const res = await verify(machineAuth).set(PROXY_ROLE_HEADER, 'admin');
+    await engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).whenIdleForTests();
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    expect(rowCounts()).toEqual(before);
+    expect(verifyPoint).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Pilot tunnel credential that forwards the admin role before it reaches the route', async () => {
+    // A tunnel credential only opens a tunnel. No HTTP route accepts it.
+    const before = rowCounts();
+    const tunnel = jwt.sign({ scope: 'pilot_tunnel', nodeId: 1 }, TEST_JWT_SECRET, { expiresIn: '5m' });
+    const res = await verify(`Bearer ${tunnel}`).set(PROXY_ROLE_HEADER, 'admin');
+    await engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).whenIdleForTests();
+
+    expect(res.status).toBe(401);
+    expect(rowCounts()).toEqual(before);
+    expect(verifyPoint).not.toHaveBeenCalled();
+  });
+
+  const SESSION_ASSERTIONS = [
+    ['a version 1 assertion', {}],
+    ['a version 2 session assertion', { cred: 'session', token_id: null }],
+  ] as const;
+
+  it.each(SESSION_ASSERTIONS)('admits a person the hub delegates who may protect the storage, with %s', async (_name, credential) => {
+    const before = rowCounts();
+    const res = await verifyDelegated('node-admin', credential);
+    await engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).whenIdleForTests();
+
+    expect(res.status).toBe(202);
+    expect(res.body.operation.kind).toBe('verify_point');
+    expect(verifyPoint).toHaveBeenCalledTimes(1);
+    expect(rowCounts()).toEqual({
+      recovery_operations: before.recovery_operations + 1,
+      recovery_locks: before.recovery_locks,
+      recovery_point_verifications: before.recovery_point_verifications + 1,
+    });
+  });
+
+  it.each(SESSION_ASSERTIONS)('refuses a viewer the hub delegates, with %s', async (_name, credential) => {
+    const before = rowCounts();
+    const res = await verifyDelegated('viewer', credential);
+    await engine.RecoveryEngineService.getInstance(db.getDefaultNode()!.id!).whenIdleForTests();
 
     expect(res.status).toBe(403);
     expect(res.body.code).toBe('PERMISSION_DENIED');
@@ -773,6 +884,40 @@ describe('S-6 body binding and transport refusal', () => {
     expect(proceed).toBe(false);
     expect(res.statusCode).toBe(403);
     expect((res.body as { code?: string }).code).toBe('OPERATOR_ASSERTION_TLS_REQUIRED');
+  });
+
+  it('refuses a signed-in person verifying a point on a plain-HTTP proxy node before the hop', async () => {
+    // A name that is not a loopback literal makes the node a network target. It
+    // resolves to the stand-in here, so a hop that did leave would be recorded.
+    vi.stubEnv('SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND', 'true');
+    const host = 'plain-http-node.test';
+    const answer = [{ address: '127.0.0.1', family: 4 }];
+    const lookup = vi.spyOn(dns, 'lookup').mockImplementation(((
+      _hostname: string, _options: unknown, callback: (error: null, addresses: typeof answer) => void,
+    ) => callback(null, answer)) as unknown as typeof dns.lookup);
+    const lookupAsync = vi.spyOn(dnsPromises, 'lookup').mockResolvedValue(answer as never);
+    const { port } = currentServer.address() as import('net').AddressInfo;
+    const nodeId = db.addNode({
+      name: 'plain-http-verify-remote', type: 'remote', mode: 'proxy', compose_dir: '/tmp',
+      is_default: false, api_url: `http://${host}:${port}`, api_token: 'plain-http-verify-token',
+    });
+    db.bindNodeOperatorIdentity(nodeId, crypto.randomUUID());
+    try {
+      const res = await request(app)
+        .post('/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/verify')
+        .set('Cookie', adminCookie)
+        .set('x-node-id', String(nodeId))
+        .send({ idempotencyKey: crypto.randomUUID() });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe('OPERATOR_ASSERTION_TLS_REQUIRED');
+      expect(currentHops).toEqual([]);
+    } finally {
+      lookup.mockRestore();
+      lookupAsync.mockRestore();
+      vi.unstubAllEnvs();
+      db.deleteNode(nodeId);
+    }
   });
 
   it('binds a session-gated JSON mutation by the SHA-256 of its bytes', async () => {

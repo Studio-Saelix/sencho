@@ -110,8 +110,12 @@ describe('enforceApiTokenScope', () => {
 
 // --- Recovery API scope matrix ---
 // docs/operations/volume-recovery-points.mdx and docs/openapi.yaml state that
-// reads take a Read Only, Deploy Only, or Full Admin token, every write needs
-// Full Admin, and an Observe Only token is refused all of them. This pins that table.
+// reads take a Read Only, Deploy Only, or Full Admin token, and an Observe Only
+// token is refused all of them. Every write listed here needs a signed-in person
+// session; among the recovery POST calls only the read-only overwrite preview
+// still takes a Full Admin token. This pins the scope gate alone, which runs
+// first: a narrower token is refused with SCOPE_DENIED, and a Full Admin token
+// passes it and is then refused by the route with SESSION_REQUIRED.
 
 const RECOVERY_READS = [
   '/api/recovery/node',
