@@ -1,0 +1,198 @@
+name: Dev image browser journeys
+
+# Report only. Runs the core browser journeys against the production UI of an
+# already published dev image, pulled by digest. The Build and Publish Dev Image
+# workflow calls this after its push; a maintainer can also run it by hand for
+# any published digest.
+#
+# It cannot publish anything: the token is read-only, no secret or environment
+# is used, and every job has continue-on-error, so a failed journey shows as a
+# failed job in a run that still succeeds. Nothing may depend on these jobs.
+on:
+  workflow_call:
+    inputs:
+      digest:
+        description: 'Digest of the dev image to test (sha256:...); blank tests the current dev tag'
+        type: string
+        required: false
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: 'Digest of the dev image to test (sha256:...); blank tests the current dev tag'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  REPOSITORY: ghcr.io/studio-saelix/sencho-dev
+
+jobs:
+  resolve:
+    name: Resolve the dev image digest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - name: Resolve the digest
+        id: digest
+        env:
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DIGEST" ]; then
+            DIGEST=$(docker buildx imagetools inspect "$REPOSITORY:dev" --format '{{json .Manifest}}' | jq -r .digest)
+          fi
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "FAILED: digest must match sha256:<64 lowercase hex characters>"
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  journeys:
+    name: Browser journeys (${{ matrix.platform }})
+    needs: resolve
+    if: needs.resolve.outputs.digest != ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      DIGEST: ${{ needs.resolve.outputs.digest }}
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version-file: '.node-version'
+
+      - name: Install the browser suite
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # The same shape as an operator's install: the Docker socket, a data
+      # folder, and a compose folder mounted at the same path inside and out.
+      # The browser suite expects the app on port 5173, which the proxy provides.
+      - name: Start the production container
+        env:
+          COMPOSE_DIR: ${{ runner.temp }}/sencho/compose
+          DATA_DIR: ${{ runner.temp }}/sencho/data
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$COMPOSE_DIR" "$DATA_DIR" report
+          docker pull --quiet --platform "$PLATFORM" "$REPOSITORY@$DIGEST"
+          gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+          docker run --detach --name sencho-journeys \
+            --publish 127.0.0.1:1852:1852 \
+            --volume /var/run/docker.sock:/var/run/docker.sock \
+            --volume "$DATA_DIR:/app/data" \
+            --volume "$COMPOSE_DIR:$COMPOSE_DIR" \
+            --env DATA_DIR=/app/data \
+            --env COMPOSE_DIR="$COMPOSE_DIR" \
+            --env SENCHO_TRUSTED_PROXY_CIDRS="$gateway/32" \
+            --env API_RATE_LIMIT=10000 \
+            --env API_POLLING_RATE_LIMIT=10000 \
+            --env SENCHO_COMMUNITY_SUPPORT_DISABLED=1 \
+            "$REPOSITORY@$DIGEST"
+          nohup node scripts/release-report/client-address-proxy.mjs \
+            --listen 5173 --target http://127.0.0.1:1852 > report/proxy.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:5173/api/health; then
+              echo " healthy after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "FAILED: /api/health did not become ready within 60s"
+          exit 1
+
+      - name: Run the journeys
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/report/playwright.json
+        run: |
+          mapfile -t specs < <(node scripts/release-report/journeys.mjs --list)
+          npx playwright test --project=chromium --reporter=list,json "${specs[@]}"
+
+      # Runs after a failed start or a failed journey too: a failure is exactly
+      # what the report has to record. Skipped on cancellation, so a newer push
+      # to main is not held up.
+      - name: Write the report
+        if: ${{ !cancelled() }}
+        env:
+          LEG: ${{ matrix.platform }}
+        run: |
+          docker logs sencho-journeys > report/container.log 2>&1 || true
+          node scripts/release-report/journeys.mjs \
+            --results report/playwright.json \
+            --image "$REPOSITORY@$DIGEST" \
+            --digest "$DIGEST" \
+            --leg "$LEG" \
+            --out report/report.json
+
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-image-journeys-${{ matrix.arch }}
+          path: |
+            report/
+            test-results/
+          retention-days: 30
+          overwrite: true
+
+  report:
+    name: Dev image journeys report
+    needs: [resolve, journeys]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the platform reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dev-image-journeys-*
+          path: reports
+
+      - name: Combine the reports
+        env:
+          DIGEST: ${{ needs.resolve.outputs.digest }}
+        run: |
+          node scripts/release-report/merge.mjs \
+            --kind dev-image-journeys \
+            --dir reports \
+            --expect linux/amd64,linux/arm64 \
+            --digest "$DIGEST" \
+            --out combined/dev-image-journeys.json
+
+      - name: Upload the combined report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-image-report
+          path: combined/
+          retention-days: 90
+          overwrite: true
