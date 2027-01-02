@@ -1,0 +1,90 @@
+name: Docker integration tests
+description: >
+  Runs the Docker integration tests, one file at a time, on the Docker daemon
+  of this runner, and uploads the result of each test as JSON.
+
+inputs:
+  name:
+    description: Names the report and its artifact, docker-integration-<name>.
+    required: true
+  shard:
+    description: The part to run, such as 1/4. Empty runs every test file.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      with:
+        node-version-file: '.node-version'
+        cache: 'npm'
+        cache-dependency-path: backend/package-lock.json
+
+    - name: Install Dependencies
+      shell: bash
+      working-directory: ./backend
+      run: npm ci
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4
+
+    # The recovery integration suite starts the real helper, so it needs the
+    # image built from this commit. It is passed as an image id: that is one of
+    # the two references the runtime accepts, and it is what a `docker load`
+    # leaves on an air-gapped host.
+    - name: Build the recovery helper for the integration suite
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      with:
+        context: docker/recovery-helper
+        push: false
+        load: true
+        platforms: linux/amd64
+        tags: localhost/sencho-recovery-helper:integration
+        cache-from: type=gha,scope=recovery-helper
+        cache-to: type=gha,scope=recovery-helper,mode=max
+
+    - name: Resolve the helper image id
+      shell: bash
+      run: |
+        set -euo pipefail
+        digest=$(docker image inspect --format '{{.Id}}' localhost/sencho-recovery-helper:integration)
+        echo "SENCHO_RECOVERY_HELPER_IMAGE=$digest" >> "$GITHUB_ENV"
+
+    # The whole-node journey layers this checkout's compiled dist onto the
+    # published Sencho image, so the Docker integration job needs a build.
+    - name: Build backend
+      shell: bash
+      working-directory: ./backend
+      run: npm run build
+
+    # No `env:` here. The tests hand their environment to Compose, which reads
+    # any variable a project names, so an extra one can change a result.
+    - name: Docker integration tests (dedicated Vitest config)
+      id: tests
+      shell: bash
+      working-directory: ./backend
+      run: >-
+        npm run test:docker-integration --
+        --reporter=default --reporter=github-actions --reporter=json
+        --outputFile.json=../docker-integration-${{ inputs.name }}.json
+        ${{ inputs.shard && format('--shard={0}', inputs.shard) }}
+
+    - name: Summarize the results
+      if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+      run: node scripts/docker-integration-report.mjs summary "docker-integration-$NAME.json" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload the results
+      if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: docker-integration-${{ inputs.name }}
+        path: docker-integration-${{ inputs.name }}.json
+        if-no-files-found: error
+        # A rerun of a failed shard replaces its own report.
+        overwrite: true
+        retention-days: 14
