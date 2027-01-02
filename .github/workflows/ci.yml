@@ -54,8 +54,10 @@ jobs:
           else
             code=false
           fi
-          # A PR that changes how the Docker integration tests are split also
-          # runs them unsplit, to compare the two.
+          # A PR that changes one of these four also runs the Docker integration
+          # tests unsplit, to compare the two: the local action, the report
+          # script, the Vitest config and the sharding helper. A change to the
+          # jobs in this workflow alone does not.
           if grep -Eq '^(\.github/actions/docker-integration/|scripts/docker-integration-report\.mjs$|backend/vitest\.docker-integration\.config\.ts$|backend/src/__tests__/helpers/dockerIntegrationSharding\.ts$)' <<<"$files"; then
             docker_split=true
           else
@@ -135,7 +137,8 @@ jobs:
           shard: ${{ matrix.shard }}/4
 
   # Every file on one runner, for comparison with the shards of the same run.
-  # Only on a PR that changes the split itself. Not part of a required check.
+  # Only on a PR that changes the local action, the report script, the Vitest
+  # config or the sharding helper (docker_split above). Not part of a required check.
   backend-docker-integration-unsplit:
     name: Backend Docker integration unsplit
     runs-on: ubuntu-latest

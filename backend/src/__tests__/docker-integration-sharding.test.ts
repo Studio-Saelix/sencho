@@ -26,6 +26,13 @@ describe('the shards of the Docker integration tests', () => {
     expect(planShards(added, SHARDS).flat().sort()).toEqual(added.sort());
   });
 
+  it('are balanced by recorded time, not by the number of files', () => {
+    const long = 'rollback-compose-project-name.test.ts';
+    const short = ['new-a.test.ts', 'new-b.test.ts', 'new-c.test.ts'];
+    // The three short files take less time together than the long one alone.
+    expect(planShards([...short, long], 2)).toEqual([[long], short]);
+  });
+
   it('are refused for a repeated file or more shards than files', () => {
     expect(() => planShards(['a.test.ts', 'a.test.ts'], 1)).toThrow('listed twice');
     expect(() => planShards(['a.test.ts'], 2)).toThrow('cannot fill 2 shards');

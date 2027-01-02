@@ -13,7 +13,18 @@ import { fileURLToPath } from 'node:url'
 const SUITE = '/docker-integration/'
 const OUTCOMES = ['passed', 'failed', 'skipped']
 
-/** The report as `{ name, seconds, files }`, where files maps a file to its outcome and its tests. */
+/**
+ * Seconds from the start of a file's first test to the end of its last one.
+ * Tests of one file can run at the same time, so their sum can be longer. It is
+ * only used for a file with no usable timestamps.
+ */
+function fileSeconds({ startTime, endTime, assertionResults }) {
+  const timed = Number.isFinite(startTime) && Number.isFinite(endTime) && endTime >= startTime
+  const ms = timed ? endTime - startTime : assertionResults.reduce((sum, test) => sum + (test.duration ?? 0), 0)
+  return ms / 1000
+}
+
+/** The report as `{ name, seconds, files }`, where files maps a file to its outcome, seconds and tests. */
 export function parseReport(json, name) {
   const files = new Map()
   let end = json.startTime
@@ -27,10 +38,10 @@ export function parseReport(json, name) {
       // Tests may share a title. The position among them tells them apart.
       let id = title
       for (let n = 2; tests.has(id); n += 1) id = `${title} (${n})`
-      tests.set(id, { status: test.status, ms: test.duration ?? 0 })
+      tests.set(id, { status: test.status })
     }
-    files.set(file, { status: result.status, tests })
-    end = Math.max(end, result.endTime)
+    files.set(file, { status: result.status, seconds: fileSeconds(result), tests })
+    if (Number.isFinite(result.endTime)) end = Math.max(end, result.endTime)
   }
   return { name, seconds: Math.round((end - json.startTime) / 1000), files }
 }
@@ -108,10 +119,8 @@ function problemList(problems, fine) {
 }
 
 function summary(report) {
-  const files = [...report.files].map(([file, { status, tests }]) => {
-    const list = [...tests.values()]
-    return { file, status, list, seconds: list.reduce((sum, test) => sum + test.ms, 0) / 1000 }
-  }).sort((a, b) => b.seconds - a.seconds)
+  const files = [...report.files].map(([file, { status, seconds, tests }]) => ({ file, status, seconds, list: [...tests.values()] }))
+    .sort((a, b) => b.seconds - a.seconds)
   return [
     `### Docker integration: ${report.name}`, '', ...totalsTable([report]), '',
     row('File', 'Result', 'Passed', 'Failed', 'Skipped', 'Test time'),

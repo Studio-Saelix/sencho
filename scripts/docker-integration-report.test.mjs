@@ -140,7 +140,22 @@ describe('summary', () => {
     const { status, stdout } = cli('summary', { 'shard-1': report({ 'a.test.ts': A, 'b.test.ts': B }) })
     assert.equal(status, 0)
     assert.match(stdout, /\| shard-1 \| 2 \| 3 \| 2 \| 0 \| 1 \| 3s \|/)
-    assert.match(stdout, /\| a\.test\.ts \| passed \| 1 \| 0 \| 1 \| 1\.0s \|/)
+    assert.match(stdout, /\| a\.test\.ts \| passed \| 1 \| 0 \| 1 \| 2\.0s \|/)
     assert.match(stdout, / {2}- suite > two/)
   })
+  it('gives the elapsed time of a file whose tests ran at the same time, not the sum of its tests', () => {
+    const s1 = report({ 'a.test.ts': { one: 'passed', two: 'passed', three: 'passed' } })
+    for (const test of s1.testResults[0].assertionResults) test.duration = 1900
+    assert.match(cli('summary', { s1 }).stdout, /\| a\.test\.ts \| passed \| 3 \| 0 \| 0 \| 2\.0s \|/)
+  })
+  for (const key of ['startTime', 'endTime']) {
+    it(`falls back to the sum of the tests for a file with no ${key}`, () => {
+      const s1 = report({ 'a.test.ts': A, 'b.test.ts': B })
+      delete s1.testResults[0][key]
+      const { status, stdout } = cli('summary', { s1 })
+      assert.equal(status, 0)
+      assert.match(stdout, /\| s1 \| 2 \| 3 \| 2 \| 0 \| 1 \| 3s \|/)
+      assert.match(stdout, /\| a\.test\.ts \| passed \| 1 \| 0 \| 1 \| 1\.0s \|/)
+    })
+  }
 })
