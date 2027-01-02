@@ -1,4 +1,4 @@
-import { keptFilesNoteIn, keptFilesNoteWithin, withNoteNames } from '../helpers/keptFilesNote';
+import { keptFilesNoteWithin, undoNoteIn, withNoteNames } from '../helpers/keptFilesNote';
 
 const MAX_MESSAGE_CHARS = 1000;
 // U+2026 ellipsis (one codepoint), not three ASCII dots; tests assert this exact suffix.
@@ -30,14 +30,16 @@ function redact(text: string, composeDir?: string): string {
     return s;
 }
 
-/** A text up to this long before the note on kept files is Sencho's own, and can be the only place that names the stack. */
+/** A text up to this long before the note on kept files or on the undo is Sencho's own, and can be the only place that names the stack. */
 const MAX_OPENING_CHARS = 160;
+/** What stays of a longer one, however long the note is, as it can name the stack too. */
+const MIN_OPENING_CHARS = 100;
 
 export function sanitizeNotificationMessage(raw: string, opts: { composeDir?: string } = {}): string {
     if (!raw) return raw;
     // Where a rollback kept content is taken off first: a value with an open
     // quote in the text before it would take the start of it along.
-    const found = keptFilesNoteIn(raw);
+    const found = undoNoteIn(raw);
     const at = found ? raw.lastIndexOf(found) : raw.length;
     const before = redact(raw.slice(0, at), opts.composeDir);
     const kept = withNoteNames(found, (name) => redact(name, opts.composeDir));
@@ -51,7 +53,7 @@ export function sanitizeNotificationMessage(raw: string, opts: { composeDir?: st
             const note = keptFilesNoteWithin(kept, MAX_MESSAGE_CHARS - before.length);
             if (before.length + note.length <= MAX_MESSAGE_CHARS) return before + note;
         }
-        const note = keptFilesNoteWithin(kept, room - 1);
+        const note = keptFilesNoteWithin(kept, room - 1 - MIN_OPENING_CHARS);
         return note
             ? `${before.slice(0, room - 1 - note.length).trimEnd()}${TRUNCATION_SUFFIX} ${note}`
             : s.slice(0, room) + TRUNCATION_SUFFIX;

@@ -11,6 +11,8 @@ import { randomUUID } from 'crypto';
 import { ComposeService } from './ComposeService';
 import { FileSystemService } from './FileSystemService';
 import { buildEffectiveServiceModel } from './effectiveServiceModel';
+import { RollbackCopyError } from '../helpers/keptFilesNote';
+import { isRestoreLinkRefusedError, linkRefusalAfterKeep } from '../helpers/restoreLinkRefusal';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 import { lexicalComposePath } from '../utils/authoredComposeArgs';
@@ -19,6 +21,7 @@ import {
   recoveryInvocationEnvFiles,
   resolveRollbackInventory,
 } from './rollbackInventory';
+import type { KeptEntry } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
 import { RollbackGenerationStore } from './RollbackGenerationStore';
 import { COMPOSE_ROOT_FILENAMES } from '../utils/composeFilenames';
@@ -52,8 +55,8 @@ export interface RestoreFilesOptions {
    * writes those too.
    */
   filesOnly?: boolean;
-  /** Told the path of each file kept before it was replaced, relative to the stack folder. */
-  onKept?: (file: string) => void;
+  /** Told each file that was kept before it was replaced. */
+  onKept?: (entry: KeptEntry) => void;
 }
 
 /** What an apply that is not from Git writes in a stack folder. */
@@ -135,10 +138,7 @@ class AuthoredComposeProjectContext implements ComposeProjectContext {
     const generationId = this.backupSlotId;
     if (!generationId) {
       // Legacy pre-migration restore: only when no generation id is bound.
-      const fsSvc = FileSystemService.getInstance(this.nodeId);
-      const kept = await fsSvc.keepReplacedMounts(this.stackName, await mountedFilesForBackup(this.nodeId, this.stackName));
-      for (const file of await fsSvc.keptPathsOf(this.stackName, kept)) onKept?.(file);
-      await fsSvc.restoreStackFiles(this.stackName, kept.unchanged);
+      await this.restoreFileBackup(onKept);
       return;
     }
 
@@ -201,6 +201,32 @@ class AuthoredComposeProjectContext implements ComposeProjectContext {
         onKept,
       },
     );
+  }
+
+  /**
+   * Restore the single file backup. It has no undo, so an error is marked
+   * `restoreRevertFailed` unless it is proven that nothing was changed: no file
+   * was kept and no write had begun. A keep that failed marks its own error.
+   */
+  private async restoreFileBackup(onKept: RestoreFilesOptions['onKept']): Promise<void> {
+    const fsSvc = FileSystemService.getInstance(this.nodeId);
+    const mounted = await mountedFilesForBackup(this.nodeId, this.stackName);
+    // Before the keep: a damaged backup would leave a kept file behind at every try.
+    await fsSvc.assertBackupIntact(this.stackName);
+    let hasKept = false;
+    let hasWritten = false;
+    try {
+      const { unchanged } = await fsSvc.keepReplacedMounts(this.stackName, mounted, undefined, (entry) => {
+        hasKept = true;
+        onKept?.(entry);
+      });
+      await fsSvc.restoreStackFiles(this.stackName, unchanged, () => { hasWritten = true; });
+    } catch (e) {
+      if (e instanceof RollbackCopyError || (!hasKept && !hasWritten)) throw e;
+      const error = e instanceof Error ? e : new Error(String(e));
+      if (isRestoreLinkRefusedError(error)) error.message = linkRefusalAfterKeep(error);
+      throw Object.assign(error, { restoreRevertFailed: true });
+    }
   }
 
   /**

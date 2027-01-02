@@ -135,14 +135,17 @@ describe('a pre_start hook of a recovery up', () => {
     services = { web: { image: 'repo:v', pre_start: [{ image: 'repo:v', command: ['true'] }] } };
     const sent: string[] = [];
     const ws = { readyState: WebSocket.OPEN, send: (data: string) => { sent.push(data); } } as unknown as WebSocket;
-    const keptFiles = ['rollback-kept/20260114T093012Z/data/app.db'];
+    const FILE = 'rollback-kept/20260114T093012Z/data/app.db';
+    const keptFiles = [{ place: `${STACK}/${FILE}`, inStack: FILE }];
+    const { FileSystemService } = await import('../services/FileSystemService');
+    vi.spyOn(FileSystemService.prototype, 'keptFilesNow').mockResolvedValueOnce([{ entry: keptFiles[0], path: FILE }]);
     await compose.composeUpWithRecoveryOverride(STACK, override, ws, undefined, undefined, async () => ({ keptFiles }));
     expect(ups).toHaveLength(1);
     expect(ups[0].hooks).toEqual({ web: [{ image: HELD('web'), command: ['true'] }] });
     expect(ups[0].args.slice(ups[0].args.indexOf('up'))).toEqual([
       'up', '-d', '--remove-orphans', '--pull', 'never', '--no-build', '--force-recreate',
     ]);
-    expect(sent.join('')).toContain(`=== ${keptFilesNote(keptFiles)} ===`);
+    expect(sent.join('')).toContain(`=== ${keptFilesNote([FILE])} ===`);
   });
 
   /** A hook that failed before, and its service container, which an earlier rollback with a layer started. */

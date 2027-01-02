@@ -452,7 +452,7 @@ describe('GitOpsRolloutControls', () => {
     const user = userEvent.setup();
     vi.mocked(rollbackGitOpsRollout).mockResolvedValue({
       ok: true,
-      results: [{ nodeId: 1, status: 'restored', keptFiles: ['rollback-kept/20260102T030405Z/state.db'] }],
+      results: [{ nodeId: 1, status: 'restored', keptFiles: ['rollback-kept/20260102T030405Z/state.db', '../shared/app.env.before-rollback-20260102T030405Z'] }],
       skipped: [],
     });
     renderControls(
@@ -466,7 +466,7 @@ describe('GitOpsRolloutControls', () => {
     await user.click(screen.getByTestId('gitops-action-rollback'));
     await user.click(screen.getByTestId('gitops-confirm-rollback'));
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith(
-      'Rolled back 1 target. Content that the rollback replaced on node 1 is kept in the stack folder: rollback-kept/20260102T030405Z/state.db.',
+      'Rolled back 1 target. Content that the rollback replaced on node 1 is kept at paths relative to the stack folder: rollback-kept/20260102T030405Z/state.db, ../shared/app.env.before-rollback-20260102T030405Z.',
       { duration: 30_000 },
     ));
   });

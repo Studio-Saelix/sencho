@@ -13,6 +13,10 @@ import path from 'path';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import { keptFilesNoteIn } from '../helpers/keptFilesNote';
+import { keptEntryOf } from '../services/keptFiles';
+import { rollbackErrorNote } from '../helpers/rollbackNote';
+import { sanitizeNotificationMessage } from '../utils/notificationMessage';
 
 const { mockDeployStack, mockComposeUp } = vi.hoisted(() => ({
   mockDeployStack: vi.fn(),
@@ -54,6 +58,8 @@ let cookie: string;
 
 const at = (...parts: string[]) => path.join(root, ...parts);
 const read = (...parts: string[]) => fs.readFileSync(at(...parts), 'utf8');
+/** What a path holds for someone in the folder of stack a. Not `path.join`, which drops `a/..` before a link at `a` is followed. */
+const openFromStack = (rel: string) => fs.readFileSync(`${at('a')}/${rel}`, 'utf8');
 function put(rel: string, content: string): void {
   fs.mkdirSync(path.dirname(at(rel)), { recursive: true });
   fs.writeFileSync(at(rel), content);
@@ -101,9 +107,40 @@ async function files() {
   return FileSystemService.getInstance(NODE);
 }
 
+/** Watches `keptFilesNow`: a file service is made for every call, so on the class. */
+async function watchLookups(): Promise<import('vitest').MockInstance> {
+  const { FileSystemService } = await import('../services/FileSystemService');
+  return vi.spyOn(FileSystemService.prototype, 'keptFilesNow');
+}
+
+/** Runs `before` and `after` around the next keep of a file backup restore. The restore then looks at the links again. */
+async function aroundKeep({ before, after }: { before?: () => void; after?: () => void }): Promise<void> {
+  const { FileSystemService } = await import('../services/FileSystemService');
+  const keep = FileSystemService.prototype.keepReplacedMounts;
+  const spy = vi.spyOn(FileSystemService.prototype, 'keepReplacedMounts').mockImplementation(async function (this: InstanceType<typeof FileSystemService>, ...args) {
+    spy.mockRestore();
+    before?.();
+    const kept = await keep.apply(this, args);
+    after?.();
+    return kept;
+  });
+}
+
 async function database() {
   const { DatabaseService } = await import('../services/DatabaseService');
   return DatabaseService.getInstance();
+}
+
+/** Make the shared folder act as its own mount: neither a second name nor a move crosses its edge. */
+function mountShared(): import('vitest').MockInstance[] {
+  const isShared = (file: unknown) => String(file).startsWith(at('shared') + path.sep);
+  return (['link', 'rename'] as const).map((name) => {
+    const real = fs.promises[name].bind(fs.promises);
+    return vi.spyOn(fs.promises, name).mockImplementation(async (from, to) => {
+      if (isShared(from) !== isShared(to)) throw Object.assign(new Error(`EXDEV: cross-device link not permitted, ${name}`), { code: 'EXDEV' });
+      return real(from, to);
+    });
+  });
 }
 
 /** Run `step` in the place of every write the restore makes into a stack. */
@@ -181,6 +218,9 @@ beforeAll(async () => {
   vi.spyOn(StackUpdateRecoveryService.prototype, 'probeRecoveredStack').mockResolvedValue(true);
   // These stacks have no containers; without a Docker daemon that cannot be told, and the undo then keeps files.
   vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValue(false);
+  // With a daemon the capture would record that no container mounts these files, and nothing would be kept.
+  const { default: DockerController } = await import('../services/DockerController');
+  vi.spyOn(DockerController.prototype, 'listBindSources').mockRejectedValue(new Error('no Docker daemon'));
   const heldImages = await import('../services/capturedImageTarget');
   vi.spyOn(heldImages, 'resolveHeldImageTargets').mockResolvedValue({ ok: true, images: [], state: new Map() });
 });
@@ -242,6 +282,60 @@ describe('rollback from the backup slot', () => {
     link('a', '../outside/live');
     const before = listing();
     expectRefused(await send(), before, /^The stack folder is reached through a link that leaves the compose folder/);
+  });
+
+  describe.each(['store/a', 'store/sub/b'])('when the stack folder is a link to %s in the compose folder', (folder) => {
+    beforeEach(async () => {
+      await captureSlot();
+      fs.mkdirSync(path.dirname(at(folder)), { recursive: true });
+      fs.renameSync(at('a'), at(folder));
+      link('a', folder);
+      put('a/.env', 'TAG=live\n');
+    });
+
+    it('names the kept file by a path that opens from the stack folder', async () => {
+      const res = await rollback();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.keptFiles).toEqual([expect.stringMatching(/^\.env\.before-rollback-\d{8}T\d{6}Z$/)]);
+      const [kept] = res.body.keptFiles as string[];
+      expect(res.body.message).toContain(`"${kept}"`);
+      expect(openFromStack(kept)).toBe('TAG=live\n');
+      expect(read('a/.env')).toBe('TAG=old\n');
+    });
+
+    it('does the same for the restored file that an undo sets aside', async () => {
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValueOnce(true);
+      await refuseWith('data restore');
+      const res = await rollback();
+      expect(res.body.failureClass, JSON.stringify(res.body)).toBe('pre_mutation');
+      const [kept] = fs.readdirSync(at(folder)).filter((name) => name.includes('before-rollback'));
+      expect(kept).toMatch(/^\.env\.before-rollback-[^/]+-undone$/);
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(openFromStack(kept)).toBe('TAG=old\n');
+      expect(read('a/.env')).toBe('TAG=live\n');
+    });
+  });
+
+  it('names a file on another filesystem by a path that opens from a linked stack folder at another depth', async () => {
+    put('shared/app.env', 'TAG=old\n');
+    fs.mkdirSync(at('store/sub'), { recursive: true });
+    fs.renameSync(at('a'), at('store/sub/b'));
+    link('a', 'store/sub/b');
+    link('a/.env', '../../../shared/app.env');
+    await captureSlot();
+    put('shared/app.env', 'TAG=live\n');
+    const mounts = mountShared();
+    let res: request.Response;
+    try {
+      res = await rollback();
+    } finally {
+      mounts.forEach((mount) => mount.mockRestore());
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.keptFiles).toEqual([expect.stringMatching(/^\.\.\/\.\.\/\.\.\/shared\/app\.env\.before-rollback-\d{8}T\d{6}Z$/)]);
+    const [kept] = res.body.keptFiles as string[];
+    expect(openFromStack(kept)).toBe('TAG=live\n');
   });
 
   it('follows a chain of links to its end', async () => {
@@ -741,8 +835,9 @@ describe('putting the files back after a refused rollback', () => {
       expect(res.body.error).toContain(keptName);
       const messages = alerts.mock.calls.map((call) => String(call[2]));
       expect(messages[0]).toContain('".env" is reached through a link into another stack');
-      // A refusal is not an alert of its own, so there only the answer says where the file is.
-      expect(messages.some((message) => message.includes(keptName))).toBe(failure === 'failed image step');
+      // One alert, which also says where the file is.
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toContain(keptName);
     });
 
     it.each([false, true])('leaves a file the restore created there (a container has restarted: %s)', async (restarted) => {
@@ -961,10 +1056,12 @@ describe('putting the files back after a refused rollback', () => {
     expect(res.body.error.includes('Sencho kept content that the rollback replaced')).toBe(Object.keys(kept).length > 0);
     expect(res.body.failureClass).toBe('post_mutation');
     expect(res.body.error).toContain('could not be put back');
-    const named = alerts.mock.calls.map((call) => String(call[2])).filter((message) => message.includes('could not be put back'));
-    expect(named).toHaveLength(1);
-    expect(named[0]).toContain(`"${file}" was changed while the rollback ran`);
-    expect(named[0].match(/"/g)).toHaveLength(2);
+    const messages = alerts.mock.calls.map((call) => String(call[2]));
+    expect(messages).toHaveLength(1);
+    const [reason] = messages[0].split('Check them before deploying again.');
+    expect(reason).toContain(`could not be put back after the rollback was refused: "${file}" was changed while the rollback ran`);
+    expect(reason.match(/"/g)).toHaveLength(2);
+    expect(keptFilesNoteIn(messages[0])).toBe(keptFilesNoteIn(res.body.error));
   });
 
   it('does not bring back a file that was removed while the rollback ran, and says so', async () => {
@@ -1179,6 +1276,1047 @@ describe('putting the files back after a refused rollback', () => {
     await refuseWith('data restore');
     expect((await rollback()).body.failureClass).toBe('pre_mutation');
     expect(listing()).toEqual(before);
+  });
+
+  describe('when a linked file is on another filesystem than the stack folder', () => {
+    const beside = /^\.\.\/shared\/app\.env\.before-rollback-\d{8}T\d{6}Z$/;
+    let mounts: import('vitest').MockInstance[];
+
+    beforeEach(async () => {
+      put('shared/app.env', 'TAG=old\n');
+      link('a/.env', '../shared/app.env');
+      await captureSlot();
+      put('shared/app.env', 'TAG=live\n');
+      put('a/compose.yaml', LIVE);
+      mounts = mountShared();
+    });
+
+    afterEach(() => mounts.forEach((mount) => mount.mockRestore()));
+
+    /** The files in the shared folder that a rollback kept there, by their path from the stack folder. */
+    const keptThere = () => fs.readdirSync(at('shared')).filter((name) => name !== 'app.env').map((name) => `../shared/${name}`);
+
+    it('answers that the rollback went through, and names the file kept beside the original', async () => {
+      const res = await rollback();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.body.keptFiles).toEqual([kept]);
+      expect(res.body.message).toContain(`"${kept}"`);
+      expect(read('a', kept)).toBe('TAG=live\n');
+      expect(read('shared/app.env')).toBe('TAG=old\n');
+      expect(alerts.mock.calls.map((call) => call[1])).toEqual(['deploy_success']);
+      expect(alerts.mock.calls[0][2]).toContain(`"${kept}"`);
+    });
+
+    it('does the same for a recovery point that only has the file backup', async () => {
+      const id = await captureGeneration();
+      (await database()).getDb().prepare('UPDATE stack_update_recovery_generations SET content_path = NULL, backup_slot_id = NULL WHERE id = ?').run(id);
+      const res = await rollback();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.body.keptFiles).toEqual([kept]);
+      expect(read('a', kept)).toBe('TAG=live\n');
+      expect(mockComposeUp).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['policy', 'data restore'] as const)('puts the file back when a %s refuses the rollback', async (refusal) => {
+      const before = listing();
+      let during: string[] = [];
+      await refuseWith(refusal, () => { during = keptThere(); });
+      const res = await rollback();
+      expect(during).toEqual([expect.stringMatching(beside)]);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).not.toContain('before-rollback');
+      expect(res.body.failureClass ?? 'pre_mutation').toBe('pre_mutation');
+      expect(listing()).toEqual(before);
+      expect(alerts).not.toHaveBeenCalled();
+    });
+
+    it.each(['policy', 'data restore', 'failed image step'] as const)('names the kept file when it cannot be put back after a %s', async (failure) => {
+      const edit = () => put('shared/app.env', 'TAG=mine\n');
+      if (failure === 'failed image step') failImageStep(edit);
+      else await refuseWith(failure, edit);
+      const res = await rollback();
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.status, JSON.stringify(res.body)).toBe(failure === 'failed image step' ? 500 : 409);
+      expect(res.body.failureClass).toBe('post_mutation');
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(read('a', kept)).toBe('TAG=live\n');
+      expect(read('shared/app.env')).toBe('TAG=mine\n');
+      expect(alerts).toHaveBeenCalledTimes(1);
+      const alert = String(alerts.mock.calls[0][2]);
+      const reason = alert.indexOf('".env" was changed while the rollback ran');
+      expect(reason).toBeGreaterThan(0);
+      expect(alert.indexOf(`"${kept}"`)).toBeGreaterThan(reason);
+      expect(keptFilesNoteIn(alert)).toBe(keptFilesNoteIn(res.body.error));
+    });
+
+    it('names the restored file it set aside when a container has restarted before the refusal', async () => {
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValueOnce(true);
+      await refuseWith('data restore');
+      const res = await rollback();
+      const [kept] = keptThere();
+      expect(kept).toMatch(/^\.\.\/shared\/app\.env\.before-rollback-[^/]+-undone$/);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.failureClass).toBe('pre_mutation');
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(read('a', kept)).toBe('TAG=old\n');
+      expect(read('shared/app.env')).toBe('TAG=live\n');
+      expect(alerts.mock.calls.map((call) => call[2])).toEqual([res.body.error]);
+    });
+
+    it('names the kept file when Compose has started and then fails', async () => {
+      mockDeployStack.mockImplementationOnce(async (...args: unknown[]) => {
+        (args[3] as { beforeUp: () => void }).beforeUp();
+        throw new Error('container exited');
+      });
+      const res = await rollback();
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.status).toBe(500);
+      expect(res.body.error).toMatch(/^container exited\. /);
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(alerts.mock.calls[0][2]).toContain(`"${kept}"`);
+    });
+  });
+});
+
+/** Alerts sent since this was called. */
+async function watchAlerts(): Promise<() => string[]> {
+  const { NotificationService } = await import('../services/NotificationService');
+  const alerts = vi.spyOn(NotificationService.getInstance(), 'dispatchAlert').mockResolvedValue({ persisted: true });
+  alerts.mockClear();
+  return () => alerts.mock.calls.map((call) => String(call[2]));
+}
+
+describe('the folder of the stack changes between the keep and the answer', () => {
+  const OUTSIDE = ['removed', '../outside'];
+  const shapes: Array<[becomes: string, up: string]> = [
+    ['unchanged', '../../../'], ['c', '../'], ['x/y/z/b', '../../../../'], ['../outside', '../'], ['removed', '../'],
+  ];
+  let sent: () => string[];
+
+  /** Move what `a` leads to, and let the link follow. */
+  function become(folder: string): void {
+    if (folder === 'unchanged') return;
+    if (folder === 'removed') {
+      fs.rmSync(at('store'), { recursive: true });
+      fs.rmSync(at('a'));
+      return;
+    }
+    fs.mkdirSync(path.dirname(at(folder)), { recursive: true });
+    fs.renameSync(at('store/sub/b'), at(folder));
+    link('a', folder);
+  }
+
+  /** Stack a is a link to a folder two levels down. */
+  async function nest(): Promise<void> {
+    fs.mkdirSync(at('store/sub'), { recursive: true });
+    fs.renameSync(at('a'), at('store/sub/b'));
+    link('a', 'store/sub/b');
+  }
+
+  beforeEach(async () => { sent = await watchAlerts(); });
+
+  /** What the operator finds at `name`. A folder that is gone or outside opens nothing, so the name is then read as text. */
+  const opened = (becomes: string, name: string) => (
+    OUTSIDE.includes(becomes) ? fs.readFileSync(path.join(at('a'), name), 'utf8') : openFromStack(name)
+  );
+
+  describe.each(shapes)('to %s, with a file kept beside the original on another filesystem', (becomes, up) => {
+    const name = /"([./]*shared\/app\.env\.before-rollback-\d{8}T\d{6}Z)"/;
+    let mounts: import('vitest').MockInstance[];
+
+    beforeEach(async () => {
+      put('shared/app.env', 'TAG=old\n');
+      await nest();
+      link('a/.env', '../../../shared/app.env');
+      await captureSlot();
+      put('shared/app.env', 'TAG=live\n');
+      mounts = mountShared();
+    });
+    afterEach(() => mounts.forEach((mount) => mount.mockRestore()));
+
+    it.each(['went through', 'data restore', 'failed image step', 'failed after Compose started'] as const)('names it when the rollback ends as: %s', async (outcome) => {
+      // The edit leaves the undo a file that it cannot return.
+      const change = (edit = '') => { if (edit) put('shared/app.env', edit); become(becomes); };
+      if (outcome === 'data restore') await refuseWith('data restore', () => change('TAG=mine\n'));
+      else if (outcome === 'failed image step') failImageStep(() => change('TAG=mine\n'));
+      else {
+        mockDeployStack.mockImplementationOnce(async (...args: unknown[]) => {
+          (args[3] as { beforeUp: () => void }).beforeUp();
+          change();
+          if (outcome !== 'went through') throw new Error('container exited');
+          return { recoveryId: null, deployedGenerationId: null, gitopsOperationId: null };
+        });
+      }
+      const lookUp = await watchLookups();
+      const res = await rollback();
+      const lookups = lookUp.mock.calls.length;
+      lookUp.mockRestore();
+
+      expect(res.status, JSON.stringify(res.body)).toBe({
+        'went through': 200, 'data restore': 409, 'failed image step': 500, 'failed after Compose started': 500,
+      }[outcome]);
+      expect(res.body.failureClass).toBe(['data restore', 'failed image step'].includes(outcome) ? 'post_mutation' : undefined);
+      const text: string = res.body.message ?? res.body.error;
+      const [, kept] = name.exec(text) ?? [];
+      expect(kept, text).toBeDefined();
+      expect(kept.startsWith(`${up}shared/`), kept).toBe(true);
+      expect(opened(becomes, kept)).toBe('TAG=live\n');
+      expect(text).not.toContain('outside');
+      expect(res.body.keptFiles).toEqual(outcome === 'went through' ? [kept] : undefined);
+      if (outcome === 'failed after Compose started') expect(text).toMatch(/^container exited\. /);
+      expect(sent()).toHaveLength(1);
+      expect(keptFilesNoteIn(sent()[0])).toBe(keptFilesNoteIn(text));
+      if (res.body.failureClass === 'post_mutation') {
+        expect(sent()[0]).toMatch(/^Some stack files could not be put back.* (?:image download failed|.*data restore.*)\. Sencho /);
+      }
+      expect(lookups).toBe(1);
+    });
+  });
+
+  describe.each(['went through', 'failed image step'] as const)('with a file kept inside that folder, when the rollback ends as: %s', (outcome) => {
+    it.each([
+      ['the folder is moved and the link follows', () => become('c'), /^\.env\.before-rollback-\d{8}T\d{6}Z$/],
+      ['only the link is moved', () => { put('c/compose.yaml', OLD); link('a', 'c'); }, /^\.\.\/store\/sub\/b\/\.env\.before-rollback-\d{8}T\d{6}Z$/],
+      ['the folder is moved and the link removed', () => { fs.renameSync(at('store/sub/b'), at('c')); fs.rmSync(at('a')); }, null],
+    ])('answers when %s', async (_how, change, name) => {
+      await nest();
+      await captureSlot();
+      put('a/.env', 'TAG=live\n');
+      const edit = () => { put('a/.env', 'TAG=mine\n'); change(); };
+      if (outcome === 'failed image step') failImageStep(edit);
+      else mockDeployStack.mockImplementationOnce(async () => { change(); });
+      const res = await rollback();
+      expect(res.status, JSON.stringify(res.body)).toBe(outcome === 'went through' ? 200 : 500);
+      const [, kept] = /"([^"]*before-rollback-[^"]*)"/.exec(keptFilesNoteIn(res.body.message ?? res.body.error)) ?? [];
+      if (name === null) expect(kept).toBeUndefined();
+      else {
+        expect(kept).toMatch(name);
+        expect(openFromStack(kept)).toBe('TAG=live\n');
+      }
+      expect(sent()).toHaveLength(1);
+    });
+  });
+});
+
+describe('a rollback that stops after files were kept', () => {
+  const ENV_LIVE = 'TAG=live\n';
+  let sent: () => string[];
+
+  beforeEach(async () => {
+    sent = await watchAlerts();
+    await captureSlot();
+    put('a/.env', ENV_LIVE);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  const afterKeep = (after: () => void) => aroundKeep({ after });
+
+  async function onlyFileBackup(): Promise<string> {
+    const id = await captureGeneration();
+    (await database()).getDb().prepare('UPDATE stack_update_recovery_generations SET content_path = NULL, backup_slot_id = NULL WHERE id = ?').run(id);
+    return id;
+  }
+
+  const sources = {
+    'the backup slot': { status: 409, send: () => rollback() },
+    'a delivered source': {
+      status: 409,
+      send: async () => { await deliver({ 'compose.yaml': OLD, '.env': 'TAG=old\n' }); return deliveredRollback(); },
+    },
+    'a recovery point that only has the file backup': {
+      status: 500,
+      send: async () => { await onlyFileBackup(); return rollback(); },
+    },
+  };
+  const sourceNames = Object.keys(sources) as Array<keyof typeof sources>;
+  const keptInStack = () => Object.entries(listing(at('a'))).filter(([file, held]) => file.includes('rollback-kept') && held !== 'dir').map(([file]) => path.relative(at('a'), file));
+
+  function expectStopped(res: request.Response, source: keyof typeof sources): void {
+    expect(res.status, JSON.stringify(res.body)).toBe(sources[source].status);
+    expect(res.body.failureClass).toBe('post_mutation');
+    expect(res.body.code).toBe('restore_link_refused');
+    expect(res.body.error).toContain('is reached through a link into another stack, so the rollback stopped before it restored any file. ');
+    expect(res.body.error).toContain('were not put back');
+    expect(res.body.error).toContain('Replace the link with a regular file or folder');
+    expect(res.body.error).not.toContain('no files were written');
+    expect(mockDeployStack).not.toHaveBeenCalled();
+    expect(mockComposeUp).not.toHaveBeenCalled();
+    expect(sent()).toHaveLength(1);
+    if (sources[source].status === 500) {
+      expect(res.body.error).toMatch(/^Rollback restore did not complete: "compose\.yaml" is reached through a link/);
+      expect(sent()).toEqual([res.body.error]);
+    }
+  }
+
+  it.each(sourceNames)('leaves the kept file and its copy alone when a link appears before %s is restored', async (source) => {
+    const original = fs.statSync(at('a/.env')).ino;
+    await afterKeep(() => link('a/compose.yaml', '../b/compose.yaml'));
+    const res = await sources[source].send();
+    expectStopped(res, source);
+    const [kept] = keptInStack();
+    expect(fs.statSync(at('a', kept)).ino).toBe(original);
+    expect(read('a/.env')).toBe(ENV_LIVE);
+    expect(res.body.error).toContain(`"${kept}"`);
+    expect(sent()[0]).toContain(`"${kept}"`);
+    expect(read('b/compose.yaml')).toBe(OTHER);
+  });
+
+  it.each(sourceNames)('does not touch what is written to either file after %s was refused', async (source) => {
+    const changes: string[] = [];
+    const spies: import('vitest').MockInstance[] = [];
+    await afterKeep(() => {
+      put('a/.env', 'TAG=edited before\n');
+      link('a/compose.yaml', '../b/compose.yaml');
+      for (const name of ['rename', 'link', 'unlink', 'rm', 'writeFile', 'copyFile', 'open'] as const) {
+        const real = (fs.promises[name] as (...args: unknown[]) => Promise<unknown>).bind(fs.promises);
+        spies.push(vi.spyOn(fs.promises, name).mockImplementation((async (...args: unknown[]) => {
+          const isRead = name === 'open' && (args[1] === undefined || args[1] === 'r' || args[1] === 0);
+          if (String(args[0]).startsWith(at('a')) && !isRead) changes.push(`${name} ${args[0]}`);
+          return real(...args);
+        }) as never));
+      }
+    });
+    const res = await sources[source].send();
+    spies.forEach((spy) => spy.mockRestore());
+    expectStopped(res, source);
+    expect(changes).toEqual([]);
+    expect(read('a/.env')).toBe('TAG=edited before\n');
+    expect(read('a', keptInStack()[0])).toBe(ENV_LIVE);
+  });
+
+  it.each(sourceNames)('still says that files changed when the kept file is gone before %s is refused', async (source) => {
+    await afterKeep(() => {
+      for (const kept of keptInStack()) fs.rmSync(at('a', kept));
+      link('a/compose.yaml', '../b/compose.yaml');
+    });
+    const res = await sources[source].send();
+    expectStopped(res, source);
+    expect(keptFilesNoteIn(res.body.error)).toBe('');
+    expect(read('a/.env')).toBe(ENV_LIVE);
+  });
+
+  it('does the same when the folder of the stack was pointed at another stack', async () => {
+    await afterKeep(() => {
+      fs.renameSync(at('a'), at('moved'));
+      link('a', 'b');
+    });
+    const res = await rollback();
+    expectStopped(res, 'the backup slot');
+    expect(read('b/.env')).toBe('TAG=b\n');
+    expect(read('moved/.env')).toBe(ENV_LIVE);
+  });
+
+  it('keeps an edit made on the host when the link refuses after the keep', async () => {
+    put('a/compose.yaml', LIVE);
+    await afterKeep(() => {
+      put('a/compose.yaml', EDITED);
+      link('a/.env', '../b/.env');
+    });
+    const res = await rollback();
+    expectStopped(res, 'the backup slot');
+    expect(read('a/compose.yaml')).toBe(EDITED);
+    expect(keptInStack().map((kept) => read('a', kept))).toEqual([ENV_LIVE]);
+    expect(res.body.error).toContain(`"${keptInStack()[0]}"`);
+  });
+
+  it.each([
+    ['the backup slot', 'after the keep', async () => rollback()],
+    ['a recovery point that only has the file backup', 'after the keep', async () => { await onlyFileBackup(); return rollback(); }],
+  ])('names the kept file when the link leads out of the compose folder, for %s, %s', async (_source, _when, send) => {
+    await afterKeep(() => {
+      fs.mkdirSync(path.join(path.dirname(root), 'outside'), { recursive: true });
+      fs.cpSync(at('a'), at('../outside/a'), { recursive: true });
+      fs.renameSync(at('a'), at('moved'));
+      link('a', '../outside/a');
+    });
+    const res = await send();
+    expect(res.status, JSON.stringify(res.body)).toBe(500);
+    expect(res.body.failureClass).toBe('post_mutation');
+    expect(sent()).toHaveLength(1);
+  });
+
+  describe('a keep that fails half way', () => {
+    /** The first file is kept, and then the second cannot be, in the folder nor beside itself. `between` runs in the middle. */
+    function failSecondKeep(between: () => void = () => undefined): import('vitest').MockInstance {
+      const real = fs.promises.link.bind(fs.promises);
+      let first: string | undefined;
+      return vi.spyOn(fs.promises, 'link').mockImplementation(async (from, to) => {
+        if (!/rollback-kept|before-rollback/.test(String(to)) || String(from) === (first ??= String(from))) return real(from, to);
+        between();
+        throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+      });
+    }
+    beforeEach(async () => {
+      put('a/prod.env', 'P=old\n');
+      await selectEnvFiles(['prod.env']);
+      put('a/.env', 'TAG=old\n');
+      await captureSlot();
+      put('a/.env', ENV_LIVE);
+      put('a/prod.env', 'P=live\n');
+    });
+    afterEach(() => selectEnvFiles([]));
+
+    /** Both files are kept, and then the disk is full while the copy for the second one is made. */
+    async function failSecondCopy(between: () => void = () => undefined, isDiskFull = true): Promise<import('vitest').MockInstance> {
+      const { FileSystemService } = await import('../services/FileSystemService');
+      const service = FileSystemService.prototype as unknown as { writeStackFileAtomic(...args: unknown[]): Promise<unknown> };
+      const real = service.writeStackFileAtomic;
+      let calls = 0;
+      return vi.spyOn(service, 'writeStackFileAtomic').mockImplementation(async function (this: unknown, ...args) {
+        calls += 1;
+        if (calls === 2) between();
+        if (calls !== 2 || !isDiskFull) return real.apply(this, args);
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      });
+    }
+
+    type Source = 'route' | 'recovery point' | 'recovery generation';
+    const steps = ['the second file cannot be kept', 'the disk is full for its copy'] as const;
+    const cases = (['route', 'recovery point'] as const).flatMap((source) => steps.map((step) => [source, step] as const));
+
+    async function send(source: Source, between?: () => void, step: (typeof steps)[number] | 'nothing else fails' = steps[0]): Promise<request.Response> {
+      if (source === 'recovery point') await onlyFileBackup();
+      const failing = step === steps[0] ? failSecondKeep(between) : await failSecondCopy(between, step === steps[1]);
+      try {
+        return await rollback();
+      } finally {
+        failing.mockRestore();
+      }
+    }
+
+    it.each(cases)('changes nothing when every kept file is back, for the %s when %s', async (source, step) => {
+      const inodes = () => ['a/.env', 'a/prod.env'].map((file) => fs.statSync(at(file)).ino);
+      const before = inodes();
+      const res = await send(source, undefined, step);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+      expect(res.body.error).toContain('No files were changed.');
+      expect(res.body.error).not.toContain('Sencho kept');
+      expect(inodes()).toEqual(before);
+      expect(fs.existsSync(at('a/rollback-kept'))).toBe(false);
+      expect(sent()).toEqual([]);
+    });
+
+    it.each([
+      ...cases, ['recovery generation', steps[0]] as const,
+      // Gone just before its copy is made from it.
+      ['route', 'nothing else fails'] as const, ['recovery point', 'nothing else fails'] as const,
+    ])('does not say so when a kept file is gone by then, for the %s when %s', async (source, step) => {
+      if (source === 'recovery generation') {
+        // Only what the invocation reads is in a generation, so this has its own pair of mounted files.
+        put('a/compose.yaml', `${OLD}    env_file: [one.env, prod.env]\n`);
+        put('a/one.env', 'O=old\n');
+        put('a/prod.env', 'P=old\n');
+        await captureGeneration();
+        put('a/one.env', 'O=live\n');
+        put('a/prod.env', 'P=live\n');
+      }
+      const res = await send(source, () => keptInStack().forEach((kept) => fs.rmSync(at('a', kept), { force: true })), step);
+      expect(res.status, JSON.stringify(res.body)).toBe(source === 'route' ? 409 : 500);
+      expect(res.body.code).toBe('rollback_copy_failed');
+      expect(res.body.failureClass).toBe('post_mutation');
+      expect(res.body.error).not.toContain('No files were changed');
+      expect(res.body.error).toContain('A file that it had already kept was gone');
+      expect(read('a/prod.env')).toBe('P=live\n');
+      expect(read('a/.env')).toBe(ENV_LIVE);
+      expect(sent()).toHaveLength(1);
+      if (source !== 'route') {
+        expect(res.body.error).toMatch(/^Rollback restore did not complete: Sencho could not keep a copy of "/);
+        expect(sent()).toEqual([res.body.error]);
+      }
+    });
+
+    describe.each([
+      ['on another filesystem', 'shared/app.env'], ['in a stack folder that is a link', 'a/prod.env'],
+    ] as const)('when two names lead to one file %s', (where, real) => {
+      let mounts: import('vitest').MockInstance[] = [];
+
+      beforeEach(async () => {
+        fs.rmSync(at('a/.env'));
+        fs.rmSync(at('a/prod.env'));
+        put(real, 'TAG=old\n');
+        if (where === 'on another filesystem') {
+          link('a/.env', '../shared/app.env');
+          link('a/prod.env', '../shared/app.env');
+        } else {
+          link('a/.env', 'prod.env');
+          fs.mkdirSync(at('store'));
+          fs.renameSync(at('a'), at('store/b'));
+          link('a', 'store/b');
+        }
+        await captureSlot();
+        put(real, ENV_LIVE);
+        if (where === 'on another filesystem') mounts = mountShared();
+      });
+      afterEach(() => mounts.splice(0).forEach((mount) => mount.mockRestore()));
+
+      it.each(['route', 'recovery point'] as const)('counts the one return for both, for the %s', async (source) => {
+        const inode = fs.statSync(at(real)).ino;
+        const before = listing();
+        const res = await send(source, undefined, steps[1]);
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+        expect(res.body.error).toContain('No files were changed.');
+        expect(listing()).toEqual(before);
+        expect(fs.statSync(at(real)).ino).toBe(inode);
+        expect(sent()).toEqual([]);
+      });
+
+      it.each(['route', 'recovery point'] as const)('does not when the file they share was gone, for the %s', async (source) => {
+        const res = await send(source, () => {
+          for (const file of Object.keys(listing(root))) if (file.includes('.before-rollback-')) fs.rmSync(file);
+        }, steps[1]);
+        expect(res.body.failureClass).toBe('post_mutation');
+        expect(res.body.error).toContain('A file that it had already kept was gone');
+        expect(sent()).toHaveLength(1);
+      });
+    });
+
+    describe('what a recovery generation leaves for the undo', () => {
+      let id: string;
+      const store = async () => (await import('../services/RollbackGenerationStore')).RollbackGenerationStore;
+      const recovery = async () => (await import('../services/StackUpdateRecoveryService')).StackUpdateRecoveryService;
+      const inGeneration = async () => {
+        const held = fs.readdirSync((await store()).getGenerationDir(NODE, 'a', id));
+        return { intent: held.includes('restore-intent.json'), snapshot: held.includes('pre-restore') };
+      };
+      const live = () => ['a/one.env', 'a/prod.env'].map((file) => read(file));
+
+      beforeEach(async () => {
+        put('a/compose.yaml', `${OLD}    env_file: [one.env, prod.env]\n`);
+        put('a/one.env', 'O=old\n');
+        put('a/prod.env', 'P=old\n');
+        id = await captureGeneration();
+        put('a/one.env', 'O=live\n');
+        put('a/prod.env', 'P=live\n');
+      });
+
+      const removeKept = () => keptInStack().forEach((kept) => fs.rmSync(at('a', kept)));
+      const failReturn = () => {
+        const unlink = fs.promises.unlink.bind(fs.promises);
+        return vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+          if (String(target).includes('rollback-kept')) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+          return unlink(target);
+        });
+      };
+      async function failRollback(way: 'a kept file is gone' | 'a return fails'): Promise<string> {
+        const blocked = way === 'a return fails' ? failReturn() : undefined;
+        const res = await send('recovery generation', way === 'a kept file is gone' ? removeKept : undefined);
+        blocked?.mockRestore();
+        expect(res.status, JSON.stringify(res.body)).toBe(500);
+        expect(res.body.failureClass).toBe('post_mutation');
+        return res.body.error;
+      }
+
+      const WARNING = 'Sencho finishes undoing the rollback by itself, usually within a few minutes. An edit to the stack files before that can be lost.';
+
+      it('is told in the answer and the alert when no kept file is left, as the undo writes over an edit', async () => {
+        const error = await failRollback('a kept file is gone');
+        expect(error).toMatch(/^Rollback restore did not complete: Sencho could not keep a copy of "/);
+        expect(error.endsWith(`so check the files that the services mount. ${WARNING}`)).toBe(true);
+        expect(sent()).toEqual([error]);
+        const before = read('a/compose.yaml');
+        put('a/compose.yaml', EDITED);
+        await (await recovery()).getInstance().reconcileInterruptedRestoresAtStartup();
+        expect(read('a/compose.yaml')).toBe(before);
+      });
+
+      it('is told at the end of the note on kept files when one is left', async () => {
+        const error = await failRollback('a return fails');
+        expect(keptFilesNoteIn(error)).toContain('Sencho has not finished undoing the rollback.');
+        expect(keptFilesNoteIn(error).endsWith(`and start the stack. ${WARNING}`)).toBe(true);
+        expect(error.split(WARNING)).toHaveLength(2);
+        expect(sent()).toEqual([error]);
+      });
+
+      /** The start of the containers fails with `error`, and then the undo fails too. */
+      async function failStartAndUndo(error: Error): Promise<void> {
+        const generations = await store();
+        mockComposeUp.mockImplementationOnce(async () => {
+          vi.spyOn(generations, 'reconcileInterruptedRestore').mockRejectedValueOnce(new Error('disk full'));
+          throw error;
+        });
+      }
+      const sameEnvFiles = () => { put('a/one.env', 'O=old\n'); put('a/prod.env', 'P=old\n'); };
+
+      it.each([['no kept file', true], ['a kept file', false]])('stays in the alert after a long error, with %s', async (_what, isSame) => {
+        if (isSame) sameEnvFiles();
+        const folder = at('a', 'a-long-folder-name/'.repeat(30));
+        await failStartAndUndo(new Error(`EACCES: permission denied, rename '${folder}app.conf.tmp' -> '${folder}app.conf'`));
+        const res = await rollback();
+        expect(res.status, JSON.stringify(res.body)).toBe(500);
+        expect(res.body.error.length).toBeGreaterThan(1000);
+        expect(sent()).toHaveLength(1);
+        const stored = sanitizeNotificationMessage(sent()[0]);
+        expect(stored.length).toBeLessThanOrEqual(1000);
+        expect(stored).toMatch(/^Rollback restore did not complete: EACCES: permission denied/);
+        expect(stored.endsWith(WARNING)).toBe(true);
+        expect(keptInStack()).toHaveLength(isSame ? 0 : 2);
+        for (const kept of keptInStack()) expect(stored).toContain(`"${kept}"`);
+      });
+
+      it.each([
+        ['a start that failed', undefined, ''],
+        ['a refusal', 'ROLLBACK_PROHIBITED', ': The held image for service "web" could not be checked'],
+      ])('is in the note of a failed apply after %s, with the reason when it is known', async (_what, code, reason) => {
+        sameEnvFiles();
+        await failStartAndUndo(Object.assign(new Error('The held image for service "web" could not be checked.'), code ? { code } : {}));
+        const error = await (await recovery()).getInstance().compensateWithCandidate(id, mockComposeUp).then(() => null, (e: unknown) => e);
+        expect(rollbackErrorNote(error)).toBe(`The automatic rollback failed${reason}. It may not have started the previous version. ${WARNING}`);
+      });
+
+      it('is told after a failed check of the restored containers, when the undo of it fails', async () => {
+        const service = await recovery();
+        vi.spyOn(service.prototype, 'probeRecoveredStack').mockResolvedValueOnce(false);
+        const generations = await store();
+        // Not before the restore, which ends an earlier one first.
+        mockComposeUp.mockImplementationOnce(async () => {
+          vi.spyOn(generations, 'reconcileInterruptedRestore').mockRejectedValueOnce(new Error('disk full'));
+        });
+        put('a/one.env', 'O=old\n');
+        put('a/prod.env', 'P=old\n');
+        const res = await rollback();
+        expect(res.body.code, JSON.stringify(res.body)).toBe('RECOVERY_PROBE_FAILED');
+        expect(res.body.error.endsWith(WARNING)).toBe(true);
+        expect(sent()).toEqual([`recovery probe failed. ${WARNING}`]);
+      });
+
+      describe.each(['a kept file is gone', 'a return fails'] as const)('when %s', (way) => {
+        it('is the intent and its snapshot, which the next start uses up', async () => {
+          await failRollback(way);
+          expect(await inGeneration()).toEqual({ intent: true, snapshot: true });
+          const service = await recovery();
+          await expect(service.getInstance().assertNoBlockingRestoreIntent(NODE, 'a')).rejects.toMatchObject({ code: 'RESTORE_INTENT_BLOCKING' });
+
+          service.resetForTests();
+          await service.getInstance().reconcileInterruptedRestoresAtStartup();
+          expect(await inGeneration()).toEqual({ intent: false, snapshot: false });
+          await service.getInstance().assertNoBlockingRestoreIntent(NODE, 'a');
+          expect(service.getInstance().get(id)?.status).toBe('recovery_required');
+          expect(live()).toEqual(['O=live\n', 'P=live\n']);
+          expect(fs.existsSync(at('a/rollback-kept'))).toBe(false);
+        });
+
+        it('does not stop the next attempt', async () => {
+          await failRollback(way);
+          const res = await rollback();
+          expect(res.status, JSON.stringify(res.body)).toBe(200);
+          expect(live()).toEqual(['O=old\n', 'P=old\n']);
+          expect(await inGeneration()).toEqual({ intent: false, snapshot: false });
+        });
+      });
+
+      it('is nothing when every kept file is back, and the next attempt goes through', async () => {
+        const res = await send('recovery generation');
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+        expect(res.body.error).not.toContain(WARNING);
+        expect(await inGeneration()).toEqual({ intent: false, snapshot: false });
+        expect(fs.existsSync(at('a/rollback-kept'))).toBe(false);
+        expect(live()).toEqual(['O=live\n', 'P=live\n']);
+
+        const service = (await recovery()).getInstance();
+        await service.assertNoBlockingRestoreIntent(NODE, 'a');
+        await service.reconcileInterruptedRestoresAtStartup();
+        expect(service.get(id)?.status).toBe('active');
+        expect((await rollback()).status).toBe(200);
+        expect(live()).toEqual(['O=old\n', 'P=old\n']);
+      });
+    });
+
+    describe('after a deploy or update that failed', () => {
+      async function automatic(id: string): Promise<Error & { code?: string; failureClass?: string }> {
+        const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+        const ended = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(id, async () => undefined).catch((e: unknown) => e);
+        expect(ended).toBeInstanceOf(Error);
+        return ended as Error;
+      }
+      const removeKept = () => keptInStack().forEach((kept) => fs.rmSync(at('a', kept)));
+
+      it.each(['still there', 'gone'])('gives the link and the fix when one appears after the keep, with the kept file %s', async (state) => {
+        const id = await onlyFileBackup();
+        let kept: string[] = [];
+        await afterKeep(() => {
+          if (state === 'gone') removeKept();
+          kept = keptInStack();
+          link('a/compose.yaml', '../b/compose.yaml');
+        });
+        const error = await automatic(id);
+        expect(error).toMatchObject({ code: 'restore_link_refused', failureClass: 'post_mutation' });
+        expect(error.message).toMatch(/^"compose\.yaml" is reached through a link into another stack, so the rollback stopped before it restored any file\. /);
+        expect(error.message).toContain('Replace the link with a regular file or folder');
+        expect(error.message).not.toContain('no files were written');
+        expect(kept).toHaveLength(state === 'gone' ? 0 : 2);
+        for (const file of kept) expect(error.message).toContain(`"${file}"`);
+        if (state === 'gone') expect(keptFilesNoteIn(error.message)).toBe('');
+      });
+
+      it.each(['recovery point', 'recovery generation'] as const)('gives the file that could not be kept when another kept one is gone, for the %s', async (source) => {
+        if (source === 'recovery generation') {
+          put('a/compose.yaml', `${OLD}    env_file: [one.env, prod.env]\n`);
+          put('a/one.env', 'O=old\n');
+        }
+        const id = source === 'recovery point' ? await onlyFileBackup() : await captureGeneration();
+        if (source === 'recovery generation') {
+          put('a/one.env', 'O=newer\n');
+          put('a/prod.env', 'P=newer\n');
+        }
+        const failing = failSecondKeep(removeKept);
+        const error = await automatic(id);
+        failing.mockRestore();
+        expect(error).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'post_mutation' });
+        expect(error.message).toMatch(/^Sencho could not keep a copy of "prod\.env", which a service mounts and the rollback would replace: /);
+        expect(error.message).toContain('A file that it had already kept was gone');
+        expect(error.message).not.toContain('No files were changed');
+      });
+    });
+
+    it.each(['route', 'recovery point'] as const)('names a file that it cannot return, and says that files changed, for the %s', async (source) => {
+      const unlink = fs.promises.unlink.bind(fs.promises);
+      const blocked = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+        if (String(target).includes('rollback-kept')) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        return unlink(target);
+      });
+      const res = await send(source);
+      blocked.mockRestore();
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.failureClass).toBe('post_mutation');
+      const [kept] = keptInStack();
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(sent()).toHaveLength(1);
+      expect(sent()[0]).toContain(`"${kept}"`);
+    });
+
+    it('leaves what a service wrote since the snapshot', async () => {
+      await aroundKeep({ before: () => put('a/.env', 'TAG=written-by-service\n') });
+      const res = await send('route');
+      expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+      expect(read('a/.env')).toBe('TAG=written-by-service\n');
+    });
+  });
+
+  describe('a recovery point that only has the file backup', () => {
+    const ways = ['the rollback button', 'a failed run'] as const;
+
+    async function run(way: (typeof ways)[number]): Promise<{ failureClass?: string; text: string }> {
+      const id = await onlyFileBackup();
+      if (way === 'the rollback button') {
+        const res = await rollback();
+        expect(res.status, JSON.stringify(res.body)).toBe(500);
+        expect(sent()).toHaveLength(1);
+        return { failureClass: res.body.failureClass, text: res.body.error };
+      }
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      // The public call for a failed run answers the reason only for a link or a copy that failed.
+      const service = StackUpdateRecoveryService.getInstance() as unknown as {
+        compensate(...args: unknown[]): ReturnType<typeof StackUpdateRecoveryService.prototype.compensateWithCandidateOutcome>;
+      };
+      const outcome = await service.compensate(id, async () => undefined, undefined, 'failed_run');
+      if (outcome.rolledBack) throw new Error('rolled back');
+      return { failureClass: outcome.failureClass, text: outcome.reason ?? '' };
+    }
+
+    async function mountOnly(...names: string[]): Promise<import('vitest').MockInstance> {
+      const { MountedFiles } = await import('../services/mountedFiles');
+      return vi.spyOn(MountedFiles.prototype, 'has').mockImplementation((rel) => names.includes(rel));
+    }
+
+    it.each(ways.flatMap((way) => [[way, 'a file was kept'], [way, 'nothing was kept']] as const))('does not call it unchanged for %s when a write fails after the first one and %s', async (way, state) => {
+      const isKept = state === 'a file was kept';
+      const mounted = await mountOnly(...(isKept ? ['.env'] : []));
+      // Not in the backup, and not mounted.
+      put('a/docker-compose.yml', LIVE);
+      put('a/compose.yaml', LIVE);
+      const failing = onRestoreWrite(async (to, write) => {
+        if (to !== at('a/compose.yaml') && to !== at('a/.env')) return write();
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      });
+      const { failureClass, text } = await run(way);
+      failing.mockRestore();
+      mounted.mockRestore();
+      expect(fs.existsSync(at('a/docker-compose.yml'))).toBe(false);
+      expect(failureClass).toBe('post_mutation');
+      expect(text).toContain('no space left on device');
+      expect(keptInStack().map((kept) => read('a', kept))).toEqual(isKept ? [ENV_LIVE] : []);
+      expect(read('a/.env')).toBe(ENV_LIVE);
+      if (isKept) expect(text).toContain(`"${keptInStack()[0]}"`);
+      else expect(text).not.toContain('Sencho kept');
+    });
+
+    it.each(ways)('does not call it unchanged for %s when a removal fails after another one', async (way) => {
+      const mounted = await mountOnly();
+      const added = ['a/docker-compose.yml', 'a/docker-compose.yaml', 'a/compose.yml'];
+      for (const file of added) put(file, LIVE);
+      const unlink = fs.promises.unlink.bind(fs.promises);
+      let removals = 0;
+      const blocked = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+        if (added.some((file) => String(target) === at(file)) && (removals += 1) === 2) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return unlink(target);
+      });
+      const { failureClass, text } = await run(way);
+      blocked.mockRestore();
+      mounted.mockRestore();
+      expect(added.filter((file) => fs.existsSync(at(file)))).toHaveLength(2);
+      expect(failureClass).toBe('post_mutation');
+      expect(text).toMatch(/Rollback aborted: could not remove stale .* \(EACCES\)/);
+    });
+
+    it.each(ways)('keeps nothing when the backup is damaged, for %s', async (way) => {
+      const inode = fs.statSync(at('a/.env')).ino;
+      fs.writeFileSync(path.join(tmpDir, 'backups', String(NODE), 'a', 'compose.yaml'), 'damaged');
+      const { failureClass, text } = await run(way);
+      expect(failureClass).toBe('pre_mutation');
+      expect(text).toContain('the backup of compose.yaml is corrupt');
+      expect(fs.existsSync(at('a/rollback-kept'))).toBe(false);
+      expect(fs.statSync(at('a/.env')).ino).toBe(inode);
+    });
+
+    it('stays usable when a link was there before the keep', async () => {
+      const id = await onlyFileBackup();
+      link('a/compose.yaml', '../b/compose.yaml');
+      const before = listing();
+      expectRefused(await rollback(), before, /^"compose\.yaml" is reached through a link into another stack/);
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      expect(StackUpdateRecoveryService.getInstance().getCurrent(NODE, 'a')).toMatchObject({ id, status: 'active' });
+      expect(sent()).toEqual([]);
+    });
+  });
+
+  describe('an error after the rollback went through', () => {
+    it('names the file from the answer of a recovery generation, without another lookup', async () => {
+      await captureGeneration();
+      put('a/.env', 'TAG=newer\n');
+      const caches = await import('../helpers/cacheInvalidation');
+      const failing = vi.spyOn(caches, 'invalidateNodeCaches').mockImplementationOnce(() => { throw new Error('cache failed'); });
+      const lookUp = await watchLookups();
+      const res = await rollback();
+      failing.mockRestore();
+      const lookups = lookUp.mock.calls.length;
+      lookUp.mockRestore();
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      const [kept] = keptInStack();
+      expect(res.body.error).toMatch(/^cache failed\. /);
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(sent()).toEqual([res.body.error]);
+      // The service's own, before the answer.
+      expect(lookups).toBe(1);
+    });
+
+    it('names the file that the file backup kept, also when it is gone by then', async () => {
+      mockDeployStack.mockImplementationOnce(async (...args: unknown[]) => { (args[3] as { beforeUp: () => void }).beforeUp(); });
+      const notes = await import('../services/gitops/blueprintDeploymentProducers');
+      let kept: string[] = [];
+      const failing = vi.spyOn(notes, 'clearRollbackNoteForStack').mockImplementationOnce(() => {
+        kept = keptInStack();
+        kept.forEach((file) => fs.rmSync(at('a', file)));
+        throw new Error('late failure');
+      });
+      const res = await rollback();
+      failing.mockRestore();
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(kept).toHaveLength(1);
+      expect(res.body.error).toMatch(/^late failure\. /);
+      expect(res.body.error).toContain(`"${kept[0]}"`);
+      expect(sent()).toEqual([res.body.error]);
+    });
+  });
+
+  it('sends one alert that names what the undo of a recovery generation set aside', async () => {
+    await captureGeneration();
+    put('a/.env', 'TAG=newer\n');
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const started = vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValueOnce(true);
+    const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+    mockComposeUp.mockRejectedValueOnce(new DataRestoreFenceError('/srv/data', 'stack', 'directory'));
+    const res = await rollback();
+    expect(started).toHaveBeenCalled();
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.failureClass).toBe('pre_mutation');
+    expect(res.body.error).toMatch(/"rollback-kept\/[^/]+-undone\/\.env"/);
+    expect(sent()).toEqual([res.body.error]);
+  });
+
+  it.each([
+    ['ROLLBACK_PROHIBITED', false], ['ROLLBACK_PROHIBITED', true],
+    ['PREVIOUS_VERSION_RUNS', false], ['PREVIOUS_VERSION_RUNS', true],
+  ] as const)('alerts for a recovery point refused with %s only when its undo is incomplete (complete: %s)', async (code, isComplete) => {
+    await captureGeneration();
+    // No service mounts it, so no kept file is named and only the undo decides.
+    put('a/compose.yaml', LIVE);
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    mockComposeUp.mockImplementationOnce(async () => {
+      if (!isComplete) vi.spyOn(RollbackGenerationStore, 'reconcileInterruptedRestore').mockRejectedValueOnce(new Error('disk full'));
+      throw Object.assign(new Error('The recovery point was refused.'), { code });
+    });
+    const res = await rollback();
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.code).toBe(code);
+    expect(res.body.failureClass).toBe(isComplete ? 'pre_mutation' : 'post_mutation');
+    expect(keptInStack()).toEqual([]);
+    expect(sent()).toEqual(isComplete ? [] : [res.body.error]);
+  });
+
+  it('keeps the reason and the name in an alert with a long policy text', async () => {
+    const policy = await import('../services/PolicyEnforcement');
+    vi.spyOn(policy, 'enforcePolicyPreDeploy').mockImplementationOnce(async () => {
+      put('a/.env', 'TAG=mine\n');
+      return { ok: false, bypassed: false, violations: [], policy: { name: 'x'.repeat(2000) } } as never;
+    });
+    const res = await rollback();
+    expect(res.status).toBe(409);
+    expect(sent()).toHaveLength(1);
+    const shown = sanitizeNotificationMessage(sent()[0]);
+    expect(shown.length).toBeLessThanOrEqual(1000);
+    expect(shown).toContain('".env" was changed while the rollback ran');
+    expect(shown).toContain(`"${keptInStack()[0]}"`);
+  });
+});
+
+describe('looking up the files a rollback kept', () => {
+  const now = async (...entries: Array<[place: string, inStack?: string]>) => (
+    await (await files()).keptFilesNow('a', entries.map((parts) => keptEntryOf(...parts)))
+  ).map((file) => file.path);
+
+  it('finds them in the stack folder and elsewhere in the compose folder, and leaves out those that are gone', async () => {
+    put('a/rollback-kept/t/.env', 'x');
+    put('shared/app.env.before-rollback-t', 'x');
+    put('common.env.before-rollback-t', 'x');
+    expect(await now(
+      ['a/rollback-kept/t/.env', 'rollback-kept/t/.env'], ['shared/app.env.before-rollback-t'], ['common.env.before-rollback-t'],
+      ['shared/gone'], ['gone/app.env'], ['a/gone', 'gone'],
+    )).toEqual(['rollback-kept/t/.env', '../shared/app.env.before-rollback-t', '../common.env.before-rollback-t']);
+  });
+
+  it.each(['..', '../x', 'a/../../x', '/x', '.', ''])('has no entry for a path that leads out of its folder: "%s"', (bad) => {
+    const refused = expect.objectContaining({ code: 'INVALID_PATH' });
+    expect(() => keptEntryOf(bad)).toThrow(refused);
+    expect(() => keptEntryOf('shared/x', bad)).toThrow(refused);
+  });
+
+  it('has one entry for two spellings of a place', () => {
+    expect(keptEntryOf('a/./x', './x')).toEqual(keptEntryOf('a/x', 'x'));
+  });
+
+  it.each(['../outside/secret', '/outside/secret'])('refuses a place %s that did not come from there', async (place) => {
+    put('../outside/secret', 'x');
+    await expect((await files()).keptFilesNow('a', [{ place }])).rejects.toMatchObject({ code: 'INVALID_PATH' });
+  });
+
+  it.each([
+    ['../outside/z', 'an entry', () => [keptEntryOf('shared/x')]],
+    ['../outside/z', 'no entry', () => []],
+    ['..', 'an entry', () => [keptEntryOf('shared/x')]],
+    ['a/../../outside', 'an entry', () => [keptEntryOf('shared/x')]],
+  ])('refuses the stack name %s with %s before it looks at the disk', async (name, _what, entries) => {
+    put('shared/x', 'x');
+    const svc = await files();
+    const spies = (['realpath', 'lstat'] as const).map((fn) => vi.spyOn(fs.promises, fn));
+    try {
+      spies.forEach((spy) => spy.mockClear());
+      await expect(svc.keptFilesNow(name, entries())).rejects.toMatchObject({ code: 'INVALID_PATH' });
+      spies.forEach((spy) => expect(spy).not.toHaveBeenCalled());
+      fs.renameSync(root, `${root}-gone`);
+      await expect(svc.keptFilesNow(name, entries())).rejects.toMatchObject({ code: 'INVALID_PATH' });
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+    expect(await svc.keptFilesNow('a', [keptEntryOf('shared/x')])).toEqual([]);
+  });
+
+  it('answers a place that is told twice once, where it was told first', async () => {
+    put('a/one', 'x');
+    put('shared/two', 'x');
+    expect(await now(['a/one', 'one'], ['shared/two'], ['a/./one'])).toEqual(['one', '../shared/two']);
+  });
+
+  it('goes on with the next stack when the folder of one leads out of the compose folder', async () => {
+    const sent = await watchAlerts();
+    fs.mkdirSync(path.join(path.dirname(root), 'outside'), { recursive: true });
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const { keptEntryInStack } = await import('../services/keptFiles');
+    for (const stack of ['a', 'b']) put(`${stack}/rollback-kept/T/.env`, 'TAG=kept\n');
+    link('a', '../outside');
+    const spies = [
+      vi.spyOn(console, 'error').mockImplementation(() => undefined),
+      vi.spyOn(DatabaseService.prototype, 'listStackUpdateRecoveryGenerationsForNode').mockReturnValue(
+        ['a', 'b'].map((stack) => ({ id: `gen-${stack}`, node_id: NODE, stack_name: stack, content_path: `gen-${stack}`, status: 'active' })) as never,
+      ),
+      vi.spyOn(RollbackGenerationStore, 'reconcileInterruptedRestore').mockImplementation(async (_node, stack, _path, options) => {
+        options?.onKept?.(keptEntryInStack(stack, 'rollback-kept/T/.env'));
+        throw new Error('disk full');
+      }),
+      vi.spyOn(RollbackGenerationStore, 'recordToldKeptFiles').mockResolvedValue(undefined),
+    ];
+    await StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup().catch(() => undefined);
+    spies.forEach((spy) => spy.mockRestore());
+    StackUpdateRecoveryService.resetForTests();
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]).toMatch(/a rollback of b .*"rollback-kept\/T\/\.env"/);
+  });
+
+  it.each(['outside', 'compose-other'])('does not follow a folder that is a link out of the compose folder, to %s', async (name) => {
+    expect(path.basename(root)).toBe('compose');
+    put(`../${name}/secret`, 'x');
+    link('shared', `../${name}`);
+    expect(await now(['shared/secret'])).toEqual([]);
+  });
+
+  it('finds them when the compose folder is itself a link', async () => {
+    fs.renameSync(root, path.join(path.dirname(root), 'real'));
+    fs.symlinkSync('real', root);
+    put('a/rollback-kept/t/.env', 'x');
+    put('shared/k', 'x');
+    expect(await now(['a/.env', '.env'], ['a/rollback-kept/t/.env', 'rollback-kept/t/.env'], ['shared/k'])).toEqual(['.env', 'rollback-kept/t/.env', '../shared/k']);
+  });
+
+  it('leaves them out when the stack folder has become a link out of the compose folder', async () => {
+    put('../outside/rollback-kept/t/.env', 'x');
+    put('shared/k', 'x');
+    link('a', '../outside');
+    expect(await now(['a/rollback-kept/t/.env', 'rollback-kept/t/.env'], ['shared/k'])).toEqual(['../shared/k']);
+  });
+
+  it.each([
+    ['the compose folder itself', '.', 'shared/k'],
+    ['nothing', 'gone', '../shared/k'],
+    ['itself', 'a', '../shared/k'],
+  ])('shows a path when the stack folder has become a link to %s', async (_what, target, shown) => {
+    put('shared/k', 'x');
+    link('a', target);
+    expect(await now(['shared/k'])).toEqual([shown]);
+  });
+
+  it('leaves out a link or a folder in the place of a kept file', async () => {
+    put('shared/k', 'x');
+    link('shared/linked', 'k');
+    fs.mkdirSync(at('shared/folder'));
+    expect(await now(['shared/linked'], ['shared/folder'], ['shared/k'])).toEqual(['../shared/k']);
+  });
+
+  it.each([
+    ['one folder that cannot be read', () => at('shared'), ['one', '../shared/gone']],
+    ['a compose folder that cannot be read', () => root, ['one', 'two', '../shared/gone']],
+  ])('names what it cannot check behind %s', async (_what, folder, shown) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    put('a/one', 'x');
+    const real = fs.promises.realpath.bind(fs.promises) as (target: unknown) => Promise<string>;
+    const blocked = vi.spyOn(fs.promises, 'realpath').mockImplementation((async (target: unknown) => {
+      if (String(target) === folder()) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return real(target);
+    }) as never);
+    const found = await now(['a/one', 'one'], ['a/two', 'two'], ['shared/gone']).finally(() => blocked.mockRestore());
+    expect(found).toEqual(shown);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
 
