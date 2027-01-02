@@ -717,7 +717,9 @@ describe('putting the files back after a refused rollback', () => {
 
   describe.each(['failed image step', 'policy', 'data restore'] as const)('when a shared folder has become another stack before a %s', (failure) => {
     /** The rollback fails once the folder is a stack. Answers the response and the files right before the undo. */
-    async function rollbackInto(meanwhile: () => void): Promise<[res: request.Response, before: Record<string, string>]> {
+    async function rollbackInto(meanwhile: () => void, restarted: boolean): Promise<[res: request.Response, before: Record<string, string>]> {
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValueOnce(restarted);
       let before: Record<string, string> = {};
       const step = () => { meanwhile(); before = listing(); };
       if (failure === 'failed image step') failImageStep(step);
@@ -727,18 +729,13 @@ describe('putting the files back after a refused rollback', () => {
     }
 
     it.each([false, true])('leaves a replaced file where it was kept (a container has restarted: %s)', async (restarted) => {
-      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
-      vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValueOnce(restarted);
       await linkedEnv('TAG=live\n');
-      const [res, before] = await rollbackInto(() => put('shared/compose.yaml', OTHER));
+      const [res, before] = await rollbackInto(() => put('shared/compose.yaml', OTHER), restarted);
       const [kept] = Object.keys(before).filter((abs) => abs.startsWith(at('a/rollback-kept')) && abs.endsWith('/.env'));
       expect(before[kept]).toBe('TAG=live\n');
-      const after = listing();
-      expect(after[kept]).toBe('TAG=live\n');
-      const inShared = (all: Record<string, string>) => Object.entries(all).filter(([abs]) => abs.startsWith(at('shared')));
-      expect(inShared(after)).toEqual(inShared(before));
-      expect(read('shared/app.env')).toBe('TAG=old\n');
-      expect(read('a/compose.yaml')).toBe(LIVE);
+      expect(before[at('shared/app.env')]).toBe('TAG=old\n');
+      // Nothing else moved: with a restarted container, a second kept copy would show up here.
+      expect(listing()).toEqual({ ...before, [at('a/compose.yaml')]: LIVE });
       expect(res.body.failureClass).toBe('post_mutation');
       const keptName = `"${path.relative(at('a'), kept)}"`;
       expect(res.body.error).toContain(keptName);
@@ -748,9 +745,9 @@ describe('putting the files back after a refused rollback', () => {
       expect(messages.some((message) => message.includes(keptName))).toBe(failure === 'failed image step');
     });
 
-    it('leaves a file the restore created there', async () => {
+    it.each([false, true])('leaves a file the restore created there (a container has restarted: %s)', async (restarted) => {
       await linkedEnv();
-      const [res, before] = await rollbackInto(() => put('shared/compose.yaml', OTHER));
+      const [res, before] = await rollbackInto(() => put('shared/compose.yaml', OTHER), restarted);
       expect(before[at('shared/app.env')]).toBe('TAG=old\n');
       expect(listing()).toEqual({ ...before, [at('a/compose.yaml')]: LIVE });
       expect(res.body.failureClass).toBe('post_mutation');
@@ -758,7 +755,10 @@ describe('putting the files back after a refused rollback', () => {
     });
   });
 
-  it('removes every file the restore created in a shared folder that only its own Compose files make a stack', async () => {
+  it.each([
+    ['a plain folder', false],
+    ['itself a link', true],
+  ])('removes every file the restore created in a shared folder that only its own Compose files make a stack (the compose folder is %s)', async (_name, linkedRoot) => {
     const created = { 'compose.yml': 'compose.yml', 'docker-compose.yml': 'docker-compose.yml', '.env': 'app.env' };
     for (const [file, target] of Object.entries(created)) {
       put(`shared/${target}`, file === '.env' ? 'TAG=old\n' : OLD);
@@ -766,6 +766,10 @@ describe('putting the files back after a refused rollback', () => {
     }
     await captureSlot();
     for (const target of Object.values(created)) fs.rmSync(at('shared', target));
+    if (linkedRoot) {
+      fs.renameSync(root, path.join(path.dirname(root), 'real'));
+      fs.symlinkSync('real', root);
+    }
     const before = listing();
     let written: string[] = [];
     await refuseWith('data restore', () => { written = fs.readdirSync(at('shared')).sort(); });
@@ -785,6 +789,21 @@ describe('putting the files back after a refused rollback', () => {
     expect(read('shared/app.env')).toBe('TAG=old\n');
   });
 
+  it('leaves a Compose file the restore created in a shared folder when another one there, which goes after it, was edited since', async () => {
+    for (const file of ['compose.yml', 'docker-compose.yml']) {
+      put(`shared/${file}`, OLD);
+      link(`a/${file}`, `../shared/${file}`);
+    }
+    await captureSlot();
+    for (const file of ['compose.yml', 'docker-compose.yml']) fs.rmSync(at('shared', file));
+    let before: Record<string, string> = {};
+    await refuseWith('data restore', () => { put('shared/docker-compose.yml', EDITED); before = listing(); });
+    expect((await rollback()).body.failureClass).toBe('post_mutation');
+    expect(before[at('shared/compose.yml')]).toBe(OLD);
+    expect(listing()).toEqual(before);
+    expect(alerts.mock.calls[0][2]).toContain('"compose.yml" is reached through a link into another stack');
+  });
+
   it.each([
     ['before its own turn', 'before'],
     ['right after it was removed', 'after'],
@@ -802,8 +821,12 @@ describe('putting the files back after a refused rollback', () => {
       await remove.call(this, stack, file, ...rest);
       save();
     });
-    const res = await rollback();
-    saved.mockRestore();
+    let res: request.Response;
+    try {
+      res = await rollback();
+    } finally {
+      saved.mockRestore();
+    }
     expect(read('shared/compose.yaml')).toBe(EDITED);
     expect(read('shared/app.env')).toBe('TAG=old\n');
     expect(res.body.failureClass).toBe('post_mutation');
