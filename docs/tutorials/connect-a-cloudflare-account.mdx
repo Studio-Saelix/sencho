@@ -1,0 +1,182 @@
+---
+title: Get Your Cloudflare Account ID and Create an API Token for Sencho
+sidebarTitle: Connect a Cloudflare account
+description: Find your Cloudflare account ID, create a least-privilege API token with Cloudflare Tunnel and DNS access, verify it, and connect the account to Sencho.
+---
+
+<Warning>
+  This tutorial describes the Cloudflare account connection while it is in preview. The **Cloudflare** tab appears only for Admins on a control instance with experimental features enabled, and it is not part of the published operator workflow yet. The page stays a draft until the connection is available without that gate and the public exposure flow has been checked against a real Cloudflare zone.
+</Warning>
+
+Sencho connects to Cloudflare through an API token that you create. The token is scoped for the work Sencho needs with Cloudflare: reading the account's tunnels, listing its zones, and writing the DNS records that point a public hostname at a tunnel. On the current build, connecting the account reads the tunnel list and lists zones. DNS write is not part of connecting: it is a separate **Check DNS write** action per enabled zone, which creates and deletes a temporary TXT record. Creating a tunnel or publishing a CNAME for a service belongs to the public exposure flow and is not part of this connection.
+
+Connecting also records what the token can actually read. Cloudflare can accept a token that is valid for the account while it still lacks a scope the connection needs, so a saved account can still show a missing zone or tunnel permission.
+
+This tutorial finds the account ID, builds the token with only the permissions Sencho needs, checks that Cloudflare accepts it, and connects it in Sencho.
+
+## Prerequisites
+
+- A Cloudflare account with at least one active zone (domain).
+- Permission to create API tokens in the Cloudflare account. If **Create Token** is not available, ask an account administrator for access.
+- Admin access to the Sencho control instance, with experimental features enabled. The Cloudflare account belongs to the control instance, not to an individual node.
+- A secure place to keep the token until you connect the account. Treat it as a password.
+
+## Step 1: Copy the account ID
+
+1. Sign in at [dash.cloudflare.com](https://dash.cloudflare.com).
+2. If the account switcher shows more than one account, select the account that owns the zones Sencho will use.
+3. Press `Cmd/Ctrl + K`, enter `Copy account ID`, and select the result. The account ID is also the 32-character hexadecimal segment directly after the domain in the address bar:
+
+   ```text
+   https://dash.cloudflare.com/<account-id>/home
+   ```
+
+   For example, in `https://dash.cloudflare.com/0123456789abcdef0123456789abcdef/home`, the account ID is `0123456789abcdef0123456789abcdef`.
+
+Copy that segment. The account ID is an identifier, not a secret. The API token is the secret.
+
+## Step 2: Create the API token
+
+<Steps>
+  <Step title="Open the token creator">
+    Go to [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) and select **Create Token**. This creates a user token. If you prefer a token that is not tied to your user account, an administrator can create an Account API token under **Manage Account** > **Account API tokens** instead; Sencho accepts both.
+
+    Give the token a name that identifies this connection, such as `Sencho control instance`, then continue.
+  </Step>
+  <Step title="Start a custom token">
+    Select **Start from scratch**. Under **Permissions**, create an **Account** policy. Leave the rule action on **Include** and select the account whose ID you copied. Add **Cloudflare Tunnel** and set its access to **Edit**.
+
+    Sencho asks for Edit rather than Read because the public exposure flow creates and deletes the tunnel that serves a node. This build's connection check only reads the account's tunnel list, so it cannot prove Edit. The draft must be rechecked against the flow before it is published.
+  </Step>
+  <Step title="Add the zone policy">
+    Create another policy and select **Zone**.
+
+    Under **Zone Resources**, choose one of these scopes:
+
+    - **All zones from an account** and select the same account. Sencho can list and edit DNS in every zone in that account, including zones added later. This is the simplest choice when Sencho manages every zone in the account.
+    - **Specific zone** and add each zone Sencho may use, one rule per zone. This is the narrowest choice.
+
+    Add **DNS: Edit** and **Zone: Read**. The separate **Check DNS write** action uses DNS Edit to prove write access by creating and deleting a temporary TXT record; the public exposure flow also needs it to publish the CNAME record for a hostname. Zone Read lets Sencho list the zones so you can choose one. This build writes only the permission-check TXT record.
+  </Step>
+  <Step title="Set an expiration">
+    Under **Token expiration**, choose an expiry that matches your rotation policy. **No expiration** works, but you then own rotating the token by hand.
+  </Step>
+  <Step title="Review the summary">
+    Select **Continue to summary**. Confirm the summary shows:
+
+    - An account policy on your account with **Cloudflare Tunnel: Edit**
+    - A zone policy on the zones you chose with **DNS: Edit** and **Zone: Read**
+
+    Then select **Create Token** and copy the token. Cloudflare shows it once and cannot show it again.
+  </Step>
+</Steps>
+
+Store the token in the place you use for secrets. Do not commit it, paste it into a ticket or chat, or leave it in shell history.
+
+<Note>
+  The API token is not a tunnel connector. Public traffic reaches a connector running next to the services it exposes. The account connection only manages the account and its permission checks; the connector and the publishing flow are separate.
+</Note>
+
+## Step 3: Verify the token
+
+Cloudflare's verify endpoint reports whether the token is active. It does not prove the scopes, so also list the zones. Load the token with a silent prompt so it never becomes a command in your shell history:
+
+```bash
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+read -r -s -p "Cloudflare API token: " CLOUDFLARE_API_TOKEN
+printf '\n'
+read -r -p "Cloudflare account ID: " CLOUDFLARE_ACCOUNT_ID
+```
+
+The `unset` clears any earlier value and drops the export attribute, so a variable that was already exported in this shell is not exported after the prompt. The token stays a shell variable, not an exported environment variable. If you use a password manager's command-line tool, assign its output to the variable without `export`. Do not put the token in an `export` line or in a command argument.
+
+For a user token:
+
+```bash
+printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" |
+  curl -s --header @- https://api.cloudflare.com/client/v4/user/tokens/verify
+```
+
+For an Account API token, verify it at the account instead. Quote the URL because it contains a variable:
+
+```bash
+printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" |
+  curl -s --header @- "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify"
+```
+
+Expected: `"success":true` and `"status":"active"`. A disabled, expired, or rejected token does not answer with an active status.
+
+List the zones in the selected account:
+
+```bash
+printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" |
+  curl -s --header @- "https://api.cloudflare.com/client/v4/zones?account.id=$CLOUDFLARE_ACCOUNT_ID&per_page=50&page=1"
+```
+
+The answer covers one page. If `result_info.total_pages` is greater than 1, request the same URL with `page=2`, replacing the `page` value rather than adding a second one, then each later page until you have read them all. An empty `result` can mean the token can see no zone in that account, or it can mean the selected account genuinely has no zones. Check that the account you selected is the one that holds the zone before you broaden the token. A `success:false` answer or a Cloudflare error is not an empty list. A zone missing from page 1 may still be on a later page.
+
+This proves Zone Read for the zones returned. It does not prove DNS Edit or Cloudflare Tunnel access.
+
+After the calls, clear the variables:
+
+```bash
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+```
+
+## Step 4: Connect the account in Sencho
+
+1. Sign in to the Sencho control instance as an Admin, with experimental features enabled.
+2. Open **Networking** and select the **Cloudflare** tab.
+3. Select **Connect account**.
+4. Paste the account ID and the API token, then select **Connect account** again.
+
+Sencho sends the token only to `api.cloudflare.com` and stores it encrypted on the control instance only after Cloudflare accepts it and the account is reachable. It never shows the token again and never sends it to a remote node. On a first connection, a token that is rejected, expired, or cannot reach the account is not stored.
+
+Partial scope results are stored. A connected account can still show a missing zone or tunnel permission, and the tab names what to fix. Add the missing permission or zone in Cloudflare, then select **Recheck**.
+
+After the account is connected, enable the zones Sencho may use on the **Zones** tab. For an enabled zone without a current proof, select **Check DNS write**. Sencho creates one temporary TXT record and normally deletes it right away. If the create times out before Cloudflare answers, or the delete fails, the check does not finish: the zone shows **Cleanup pending**, keeps the record details, and offers **Recheck**. That is an unfinished check, not a success. Fix the token or wait for Cloudflare, then select **Recheck**.
+
+## Step 5: Rotate or remove the token
+
+To rotate the token:
+
+1. Create a replacement token with the same policies.
+2. In Sencho, select **Replace token**, paste the replacement, and select **Replace token** again.
+3. Wait for the replacement to be accepted. Acceptance is not enough on its own: a replacement can be accepted while it still lacks a zone or tunnel permission. A failed replacement leaves the old token in place.
+4. Replacement resets the saved DNS write proof for every zone. Before you delete the old token, confirm the replacement can do the old token's work:
+   - the zones you need are visible and the connection does not report Zone Read missing;
+   - the **Cloudflare Tunnel** row does not read missing;
+   - **Check DNS write** finishes for each enabled zone.
+5. If a check fails or is unfinished, keep the old token. Fix the replacement in Cloudflare and select **Recheck**, or replace it again. Delete the old token only after every check has passed and no zone shows **Cleanup pending**.
+
+Sencho uses the stored token to finish pending cleanup. If a zone shows **Cleanup pending**, keep the token in place until **Recheck** finishes, or a record can be left in Cloudflare.
+
+To remove the account from Sencho, select **Disconnect**. Disconnect is refused while a node still uses the account's tunnels; remove those endpoints first. It can also be refused while a permission-check record cannot be deleted. The one exception is a record in a zone that was missing from the latest complete zone listing and whose delete Cloudflare refused for that zone: the disconnect then goes through and names the record it left in Cloudflare. A timeout or another credential error is not that exception and still refuses the disconnect; fix the token or delete the record, then try again. Delete the named record in the dashboard.
+
+Disconnecting removes the token and zone choices from the control instance, but it does not revoke the token in Cloudflare. Delete the token in Cloudflare once the account is disconnected and no cleanup is pending.
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="I cannot see the zones I expected">
+    Check that the zone policy includes **Zone: Read** and that the zones belong to the account selected in the policy. A token only sees zones in its own zone resources. An empty `result` from the filtered request can mean this token sees no zone in the selected account, or it can mean the account has no zones yet. Check the account you selected against the zone before you change the token. A `success:false` answer or a Cloudflare error is not an empty list; fix the token or try again. The API returns one page at a time: replace the `page` value (do not add a second `page`) when you request the next page. Select **Recheck** after you change the token.
+  </Accordion>
+  <Accordion title="Sencho reports that Cloudflare Tunnel access is missing">
+    The token cannot read the account's tunnel list. Add **Cloudflare Tunnel: Edit** to the account policy. The connection can only read the list; Edit is used when the public exposure flow creates a tunnel.
+  </Accordion>
+  <Accordion title="Sencho reports that DNS access is missing">
+    Add **DNS: Edit** to the zone policy for the zone that holds the hostname. DNS Read alone is not enough to create or remove records. Then run **Check DNS write** for that zone.
+  </Accordion>
+  <Accordion title="Sencho reports that the account is not reachable">
+    Check that the account ID is the 32-character hexadecimal ID of the account the token was scoped to. A mistyped ID, or a token whose account policy covers a different account, fails this check. Depending on Cloudflare's answer, a wrong account can also appear as a rejected token, so check both the ID and the account policy.
+  </Accordion>
+  <Accordion title="Sencho says Cloudflare refuses the token from its address">
+    The token has **Client IP Address Filtering** enabled. Remove the filter, or add the address the Sencho control instance uses to reach Cloudflare, then select **Recheck**.
+  </Accordion>
+  <Accordion title="Sencho says the token is inactive">
+    The token is disabled or expired in Cloudflare. Create a replacement with the same policies, select **Replace token** in Sencho, then run **Check DNS write** again on each enabled zone before deleting the old token.
+  </Accordion>
+  <Accordion title="I lost the token">
+    Cloudflare cannot show it again, but Sencho still holds the stored copy. If a zone shows **Cleanup pending**, select **Recheck** and let it finish before you revoke the token in Cloudflare. If you need a new token, create a replacement with the same policies, select **Replace token**, verify the zones and the tunnel result, and run **Check DNS write** before deleting the old token.
+  </Accordion>
+</AccordionGroup>
