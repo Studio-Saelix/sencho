@@ -5,6 +5,7 @@ import {
   UNCONFIRMED_ROLLBACK_NOTE, completedRollbackNote, incompleteRollbackNote, rollbackErrorNote, rollbackNote, keepRollbackNote, rollbackNoteIn, withRollbackNote, withoutRollbackNote,
 } from '../helpers/rollbackNote';
 import { HOOK_IMAGES_UNREADABLE } from '../helpers/hookImagePins';
+import { CONTAINER_LOSS_UNREADABLE, sharedContainerRefusal, unnamedVolumeRefusal } from '../helpers/rollbackContainerLoss';
 import { decideEvidenceGate } from '../services/securityEvidence';
 import { VOLUMES_OF_EARLIER_NAME } from '../services/recoveryEarlierProject';
 import { NOTHING_TO_ROLL_BACK_TO, PROJECT_NOT_RECORDED, servicesNotInFilesRefusal, servicesNotRestored } from '../services/StackUpdateRecoveryService';
@@ -40,6 +41,11 @@ describe('the note about a failed automatic rollback', () => {
     ['a point whose files lack a service that is not named', servicesNotInFilesRefusal([])],
     ['a point that does not record its project', PROJECT_NOT_RECORDED],
     ['hooks whose images could not be read', HOOK_IMAGES_UNREADABLE],
+    ['a container that another service runs on', sharedContainerRefusal('web-1.a', 'db_1', false)],
+    ['a container that another service runs on, without names', sharedContainerRefusal('web', 'db', true)],
+    ['a volume without a name', unnamedVolumeRefusal('db_1', false)],
+    ['a volume without a name, without the service', unnamedVolumeRefusal('db', true)],
+    ['containers that could not be read', CONTAINER_LOSS_UNREADABLE],
   ])('repeats the refusal for %s, and nothing added to it', (_name, message) => {
     expect(refused(message)).toBe(`${START}: ${message.replace(/\.$/, '')}. It did not restore the previous version.`);
     for (const text of [`${message}: ${RAW_ROLLBACK_ERROR}`, `${RAW_ROLLBACK_ERROR} ${message}`]) {
