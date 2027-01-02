@@ -1,0 +1,52 @@
+name: Release report checks
+
+# Tests the report-only release checks when a pull request changes them, or
+# changes a publish workflow they attach to. The unit tests also assert that the
+# checks stay read-only and that the publish gates stay blocking. The other two
+# jobs run the checks for real against images that are already published, so
+# nothing is built or pushed here.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/release-report/**'
+      - '.github/workflows/release-report-checks.yml'
+      - '.github/workflows/dev-image-journeys.yml'
+      - '.github/workflows/verify-published-image.yml'
+      - '.github/workflows/docker-dev.yml'
+      - '.github/workflows/docker-publish.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-report-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Report scripts and workflow guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version-file: '.node-version'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: node --test scripts/release-report/*.test.mjs
+
+  dev_image:
+    name: Current dev image
+    uses: ./.github/workflows/dev-image-journeys.yml
+
+  published_image:
+    name: Latest release
+    uses: ./.github/workflows/verify-published-image.yml
