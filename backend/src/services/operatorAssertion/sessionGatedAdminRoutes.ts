@@ -41,13 +41,15 @@
  *      destroys a stored copy and is also in the destructive group.
  *   3. `recovery-custody`: it changes who holds recovery data or how long it is
  *      kept, or writes the repository that holds it: retention settings,
- *      repository setup and a repository-wide check. The three repository-write
+ *      repository setup and a repository-wide check. The four repository-write
  *      rows, `POST /recovery/storage/points`,
- *      `POST /recovery/storage/roots/points` and
- *      `POST /recovery/repository/check`, stay person-only by owner decision:
- *      point creation consumes repository quota, and a repository check takes
- *      the repository lock, so a long-lived token must not drive either. That is
- *      a recorded decision, not an oversight.
+ *      `POST /recovery/storage/roots/points`,
+ *      `POST /recovery/repository/check` and
+ *      `POST /recovery/points/:pointId/verify`, stay person-only by owner
+ *      decision: point creation consumes repository quota, and verifying a point
+ *      runs the same repository-wide check under the same repository lock as
+ *      the repository check, so a long-lived token must not drive any of them.
+ *      That is a recorded decision, not an oversight.
  *   4. `in-flight-restore-control`: it resolves a restore intent, cancels an
  *      operation or releases a lock.
  *   5. `security-posture`: security policy writes and vulnerability-scanner
@@ -183,7 +185,8 @@ export type AdminRouteEntry = ExistingPermissionAdminRouteEntry | GatedAdminRout
  *
  * Destructive recovery and security writes are `person-only`, grant or no
  * grant:
- *   - recovery repository writes and repository checks
+ *   - recovery repository writes, repository checks and point verification,
+ *     which is a repository-wide check that names a point
  *   - retention settings and retention execution
  *   - recovery point creation, restore, path restore, overwrite and download
  *   - recovery intent resolution, operation cancellation and lock release
@@ -193,7 +196,6 @@ export type AdminRouteEntry = ExistingPermissionAdminRouteEntry | GatedAdminRout
  * Deliberately not gated:
  *   - the read-only overwrite preview
  *   - recovery metadata and path browsing
- *   - point verification, which only writes integrity evidence
  */
 export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   // --- Operational settings -------------------------------------------------
@@ -226,6 +228,7 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   // --- Recovery: person-only destructive writes and exfiltration-reach reads -
   { method: 'POST', path: '/recovery/repository', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Provisioning or replacing the recovery repository is a repository write.' },
   { method: 'POST', path: '/recovery/repository/check', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'A repository-wide check is a repository write and takes the repository lock.' },
+  { method: 'POST', path: '/recovery/points/:pointId/verify', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Verifying one point runs the same repository-wide check and takes the same repository lock as the repository check.' },
   { method: 'PUT', path: '/recovery/settings', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Retention settings decide which points are deleted, so this is gated as a repository write.' },
   { method: 'POST', path: '/recovery/retention/execute', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'A retention run deletes points, so a token must not start one.' },
   { method: 'POST', path: '/recovery/storage/points', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Creating a point consumes repository space.' },
@@ -246,7 +249,6 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'GET', path: '/recovery/retention/plan', decision: 'existing-permission', note: 'Retention plan preview, which changes nothing.' },
   { method: 'GET', path: '/recovery/storage', decision: 'existing-permission', note: 'Storage coverage read.' },
   { method: 'GET', path: '/recovery/storage/:storageId/points', decision: 'existing-permission', note: 'Point listing read.' },
-  { method: 'POST', path: '/recovery/points/:pointId/verify', decision: 'existing-permission', note: 'Verification writes integrity evidence only and does not delete or restore data.' },
   { method: 'GET', path: '/recovery/points/:pointId/browse', decision: 'existing-permission', note: 'Browse returns metadata and path listings, never file contents. A token can browse but cannot download or restore.' },
   { method: 'POST', path: '/recovery/points/:pointId/overwrite/preview', decision: 'existing-permission', note: 'The overwrite preview is read-only: no row, no Docker mutation and no writing helper, so it stays on the existing permission.' },
   { method: 'GET', path: '/recovery/operations/:id', decision: 'existing-permission', note: 'Operation status read.' },

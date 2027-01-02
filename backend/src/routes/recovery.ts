@@ -1114,6 +1114,7 @@ async function adapterForRequest(req: Request, storage: StorageIdentity) {
 
 /** Verify a point. The check is repository-wide, and its result covers every point. */
 recoveryRouter.post('/points/:pointId/verify', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(verifyBody, req.body);
   const pointId = paramOf(req, 'pointId');
   const result = await engineService(req).admitVerify({

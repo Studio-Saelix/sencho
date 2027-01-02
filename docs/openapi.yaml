@@ -75,7 +75,7 @@ tags:
   - name: Image Updates
     description: Check for available container image updates across stacks
   - name: Recovery
-    description: Create, verify, and restore application-data recovery points for named Docker volumes on a node. The read calls (`GET`) work with a Read Only, Deploy Only, or Full Admin token, except a point-file download, which requires a signed-in person session. A destructive write call also requires a signed-in person session; a Full Admin token is refused with `403 SESSION_REQUIRED`. Point verification and the overwrite preview keep the Full Admin token rule. A write call with any other scope, and every recovery call with an Observe Only token, gets `403 SCOPE_DENIED`.
+    description: Create, verify, and restore application-data recovery points for named Docker volumes on a node. The read calls (`GET`) work with a Read Only, Deploy Only, or Full Admin token, except a point-file download, which requires a signed-in person session. A destructive write call also requires a signed-in person session; a Full Admin token is refused with `403 SESSION_REQUIRED`. Only the overwrite preview keeps the Full Admin token rule; point verification requires a signed-in person session. A write call with any other scope, and every recovery call with an Observe Only token, gets `403 SCOPE_DENIED`.
   - name: Socket
     description: Read-only Docker socket access discovery for one node. Reports socket proxies, direct socket consumers, and the container carrying Sencho's own Docker connection; it never changes Docker, a Compose file, or a provider.
 
@@ -8340,6 +8340,7 @@ paths:
         a check that could not run ends `failed` with its class. Requires
         permission to change system settings. A new request answers `202`; a
         replay of the same key answers `200`.
+        Requires a signed-in person session; a Full Admin API token is refused with `403 SESSION_REQUIRED`.
       parameters:
         - $ref: "#/components/parameters/nodeId"
       requestBody:

@@ -701,6 +701,36 @@ describe('version 2 claims and node verification', () => {
     },
   );
 
+  it.each([
+    ['a v1 session assertion', {}],
+    ['a v2 session assertion', { cred: 'session', token_id: null }],
+  ])('lets %s verify a recovery point at the node', async (_name, credential) => {
+    const { RecoveryEngineService } = await import('../services/recovery/operationRunner');
+    const admit = vi.spyOn(RecoveryEngineService.prototype, 'admitVerify')
+      .mockResolvedValue({ operation: { id: 'op-verify' }, replayed: false } as never);
+    try {
+      const url = '/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/verify';
+      const body = { idempotencyKey: `verify-${crypto.randomUUID()}` };
+      const res = await request(app)
+        .post(url)
+        .set('Authorization', machineAuth)
+        .set(OPERATOR_ASSERTION_HEADER, sign({
+          ...credential,
+          htm: 'POST',
+          htu: url,
+          body_rule: 'sha256',
+          body_sha256: crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex'),
+          idem: body.idempotencyKey,
+        }))
+        .send(body);
+
+      expect(res.status).toBe(202);
+      expect(admit).toHaveBeenCalledTimes(1);
+    } finally {
+      admit.mockRestore();
+    }
+  });
+
   it('records the token id and credential on the node audit row', async () => {
     const token = createToken('full-admin', { flag: true });
     const spy = vi.spyOn(db, 'insertAuditLog').mockImplementation(() => undefined);
