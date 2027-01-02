@@ -671,8 +671,11 @@ export class FileSystemService {
    * (the stack's own, or one a link to it points into), or cannot be checked
    * against a held fence: it may only be mid-swap, so the stack is not known
    * to be gone.
+   *
+   * A compose file at one of the `except` places (real paths) does not count. A
+   * link does, wherever it leads: a file made there is not a link.
    */
-  async hasComposeFile(dir: string): Promise<boolean> {
+  async hasComposeFile(dir: string, except: ReadonlySet<string> = new Set()): Promise<boolean> {
     // Canonical inline js/path-injection barrier at the fs sink below: CodeQL
     // credits neither the wrapped isPathWithinBase helper nor a check in a
     // caller's scope, so the containment check has to be here. The compose base
@@ -687,6 +690,10 @@ export class FileSystemService {
     for (const file of COMPOSE_ROOT_FILENAMES) {
       try {
         await fsPromises.access(path.join(resolvedDir, file));
+        if (except.size > 0) {
+          const entry = path.join(await this.realPlace(resolvedDir), file);
+          if (except.has(entry) && await this.realPlace(entry) === entry) continue;
+        }
         return true;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
@@ -2499,11 +2506,13 @@ export class FileSystemService {
    *
    * Another stack is what the stack list says it is: a folder directly under the
    * compose folder that holds a compose file. `shared` is any other place inside
-   * the compose folder, and the compose folder itself.
+   * the compose folder, and the compose folder itself. Compose files at the
+   * places in `except` do not make a folder a stack.
    */
   private async restoreDestination(
     stackName: string,
     relPath: string,
+    except?: ReadonlySet<string>,
   ): Promise<'own' | 'shared' | 'other_stack' | 'unreadable' | 'outside_compose' | 'unresolved'> {
     const stackDir = this.resolveStackDir(stackName);
     const lexical = path.resolve(stackDir, relPath);
@@ -2519,7 +2528,7 @@ export class FileSystemService {
     const folder = path.relative(realBase, target).split(path.sep)[0];
     if (folder === stackName) return 'own';
     try {
-      return await this.hasComposeFile(path.join(this.baseDir, folder)) ? 'other_stack' : 'shared';
+      return await this.hasComposeFile(path.join(this.baseDir, folder), except) ? 'other_stack' : 'shared';
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'STACK_UNREADABLE') return 'unreadable';
       throw err;
@@ -2553,12 +2562,13 @@ export class FileSystemService {
    *
    * Asked when the restore runs, never remembered from the capture, so a link
    * added since then, or a shared folder that has become a stack, is judged by
-   * what it is now.
+   * what it is now. An undo passes the places of the files that the restore made
+   * as `except`: a compose file among them does not make a folder a stack.
    */
-  async assertRestoreLinksAllowed(stackName: string, relPaths: Iterable<string>): Promise<void> {
+  async assertRestoreLinksAllowed(stackName: string, relPaths: Iterable<string>, except?: ReadonlySet<string>): Promise<void> {
     // The stack folder first: one that is itself a link carries every write.
     for (const relPath of new Set(['', ...relPaths])) {
-      const destination = await this.restoreDestination(stackName, relPath);
+      const destination = await this.restoreDestination(stackName, relPath, except);
       if (destination !== 'own' && destination !== 'shared') throw new RestoreLinkRefusedError(relPath, destination);
       if (await this.linksIntoMissingFolder(stackName, relPath)) throw new RestoreLinkRefusedError(relPath, 'missing');
     }
@@ -3348,8 +3358,14 @@ export class FileSystemService {
     for (const [file, was] of before) await attempt(file, () => this.putLinkBack(stackName, file, was));
     // What the restore added goes next: a compose file it created in a shared
     // folder makes that folder count as a stack until it is gone.
+    const added = new Set<string>();
     for (const [file, was] of before) {
-      if (was.content === undefined && !was.contentUntouched) await attempt(file, () => this.removeAddedFile(stackName, file, was, setAside));
+      if (was.content === undefined && await this.isAdded(stackName, file, was.place, was.left?.atPlace)) added.add(was.place);
+    }
+    for (const [file, was] of before) {
+      if (was.content === undefined && !was.contentUntouched) await attempt(file, () => this.removeAddedFile(stackName, file, was, added, setAside));
+      // Removed or not, what is there from now on is not the restore's.
+      added.delete(was.place);
     }
     for (const [file, was] of before) {
       const { content } = was;
@@ -3425,18 +3441,30 @@ export class FileSystemService {
   }
 
   /**
-   * Remove what the restore put where nothing was before: a file that is as the
-   * restore left it, and that holds what the backup holds, so one that appeared
-   * while the restore ran is not taken for its work.
+   * Whether the file at `at` is one that the restore made for `file`: it is as the
+   * restore left it, and holds what the backup holds, so one that appeared while
+   * the restore ran is not taken for its work.
    */
-  private async removeAddedFile(stackName: string, file: string, was: StackEntryBefore, setAside: SetAside): Promise<void> {
+  private async isAdded(stackName: string, file: string, at: string, left: LeftContent): Promise<boolean> {
+    return !!left?.bytes && await this.stillAsLeft(at, left) && this.backupSlotHolds(stackName, file, left.bytes);
+  }
+
+  /**
+   * Remove what the restore put where nothing was before. `added` holds the
+   * places of all such files that are still to be removed.
+   */
+  private async removeAddedFile(
+    stackName: string,
+    file: string,
+    was: StackEntryBefore,
+    added: ReadonlySet<string>,
+    setAside: SetAside,
+  ): Promise<void> {
     const target = this.stackEntryPath(stackName, file);
     if (!(await this.leafExists(target))) return;
-    const added = async (at: string, left: LeftContent) => await this.stillAsLeft(at, left)
-      && await this.backupSlotHolds(stackName, file, await fsPromises.readFile(at));
     if (was.link === undefined) {
       await this.assertSameFolder(stackName, file, was);
-      if (await this.linkText(target) !== undefined || !(await added(target, was.left?.entry))) {
+      if (await this.linkText(target) !== undefined || !(await this.isAdded(stackName, file, target, was.left?.entry))) {
         throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
       }
       await setAside(file, was.place);
@@ -3450,9 +3478,11 @@ export class FileSystemService {
     const created = await fsPromises.realpath(target);
     const realBase = await fsPromises.realpath(this.baseDir);
     if (!was.creatable || created !== was.place || !created.startsWith(realBase + path.sep)
-      || !(await added(created, was.left?.atPlace))) {
+      || !(await this.isAdded(stackName, file, created, was.left?.atPlace))) {
       throw new RestoreEntryChangedError('linked to a missing file before, and that file exists now');
     }
+    // A shared folder can have become a stack since the capture, by more than the compose files the restore made.
+    await this.assertRestoreLinksAllowed(stackName, [file], added);
     await setAside(file, created);
     await fsPromises.rm(created, { force: true });
   }
@@ -3463,6 +3493,8 @@ export class FileSystemService {
     await this.assertSamePlace(stackName, file, was.place);
     const left = was.left?.atPlace;
     if (was.kept) {
+      // A shared folder can have become a stack since the capture. The file then stays where it was kept.
+      await this.assertRestoreLinksAllowed(stackName, [file]);
       // The file itself comes back: a container still has that one, and may have written to it since.
       if (!(await this.stillAsLeft(was.place, left))) throw new RestoreEntryChangedError(CHANGED_DURING_ROLLBACK);
       await setAside(file, was.place);
