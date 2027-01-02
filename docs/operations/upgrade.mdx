@@ -163,9 +163,9 @@ Known issues:
 - An edit that you make to `compose.yaml` after a rollback was cut short, and before Sencho has undone it, is overwritten. No copy of it is kept.
 - If Sencho is killed in the short moment while it cleans up after undoing a rollback, it can fail to start until you move the leftover folder away.
 
-The second case shows in the log of Sencho as `Unresolved interrupted restore intent(s) remain for generation(s): <id>`. A line above it, `Interrupted restore reconcile failed for <id>`, ends in `Pre-restore index missing` or in an `ENOENT` error for a file under `pre-restore`. In this case the files of the stack are already back. Follow these steps for that error only, not for any other.
+The second case shows in the log of Sencho as `Unresolved interrupted restore intent(s) remain for generation(s): <id>`. A line above it, `Interrupted restore reconcile failed for <id>`, says `Pre-restore index missing` or shows an `ENOENT` error for a file under `pre-restore`. In this case the files of the stack are already back. Follow these steps for that error only, not for any other.
 
-1. Find the leftover folder on the host. Replace `/path/to/sencho-data` with the directory that you mount at `/app/data`, and `<id>` with the number from the log:
+1. Find the leftover folder on the host. Replace `/path/to/sencho-data` with the directory that you mount at `/app/data`, and `<id>` with the ID from the log:
 
    ```bash
    sudo find /path/to/sencho-data/backups -type d -path '*/generations/<id>/pre-restore'
