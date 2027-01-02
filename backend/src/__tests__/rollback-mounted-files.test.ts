@@ -28,6 +28,7 @@ vi.mock('../services/DockerController', () => ({
 
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
 import { FileSystemService } from '../services/FileSystemService';
+import { keepFiles, keptFileAt, returnAfterFailedKeep, returnFile, type KeptEntry } from '../services/keptFiles';
 import { MountedFiles } from '../services/mountedFiles';
 import { RollbackGenerationStore } from '../services/RollbackGenerationStore';
 import type { ResolvedRollbackInventory, RollbackEntryKind } from '../types/rollbackGeneration';
@@ -89,17 +90,23 @@ async function capture(files: Record<string, string>, inv: ResolvedRollbackInven
   return generationId;
 }
 
+/** The path in the stack folder of a kept file, which is told with its path in the compose folder too. */
+function pathOf({ place, inStack: file }: KeptEntry): string {
+  expect(place).toBe(`${STACK}/${file}`);
+  return file!;
+}
+
 /** Restore as a rollback does, and answer the kept files it named. */
 async function restore(generationId: string, inv: ResolvedRollbackInventory): Promise<string[]> {
   const kept: string[] = [];
   await RollbackGenerationStore.restoreGeneration(1, STACK, generationId, [], undefined, false, false, [], [], {
-    mounted: await MountedFiles.current(1, STACK, inv), onKept: (file) => kept.push(file),
+    mounted: await MountedFiles.current(1, STACK, inv), onKept: (entry) => kept.push(pathOf(entry)),
   });
   return kept;
 }
 
 const undo = (generationId: string, onKept?: (file: string) => void) => (
-  RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId, { onKept })
+  RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, generationId, { onKept: (entry) => onKept?.(pathOf(entry)) })
 );
 const refusal = (code: string) => Object.assign(new Error(`refused: ${code}`), { code });
 
@@ -338,6 +345,21 @@ describe('keeping a file and putting it back', () => {
       return [...new Set(named)];
     };
 
+    it('tells a file again in a later try, and the lookup names it once', async () => {
+      const id = await interrupted('newer\n');
+      await block();
+      const entries: KeptEntry[] = [];
+      const onKept = (entry: KeptEntry) => { entries.push(entry); };
+      for (let i = 0; i < 2; i += 1) {
+        await expect(RollbackGenerationStore.reconcileInterruptedRestore(1, STACK, id, { onKept })).rejects.toThrow();
+      }
+      const places = [...new Set(entries.map(({ place }) => place))];
+      expect(entries.length).toBeGreaterThan(places.length);
+      const found = await FileSystemService.getInstance(1).keptFilesNow(STACK, entries);
+      expect(found.map(({ entry }) => entry.place)).toEqual(places);
+      expect(found.map(({ path: shown }) => `${STACK}/${shown}`)).toEqual(places);
+    });
+
     it('names what an earlier try had kept again when a later one finishes', async () => {
       const id = await interrupted('newer\n');
       await block();
@@ -451,14 +473,98 @@ describe('keeping a file and putting it back', () => {
     it('remembers which files were told until it is done', async () => {
       const id = await interrupted('newer\n');
       await block();
-      const told = await tryUndo(id, false);
+      const files = await tryUndo(id, false);
+      const told = files.map((file) => ({ place: `${STACK}/${file}`, inStack: file }));
       await RollbackGenerationStore.recordToldKeptFiles(1, STACK, id, told);
+      expect(await RollbackGenerationStore.toldKeptFiles(1, STACK, id)).toEqual(told);
+      // Another release reads and writes them relative to the stack folder.
+      const notes = path.join(RollbackGenerationStore.getGenerationDir(1, STACK, id), 'undo-notes.json');
+      expect(JSON.parse(await read(notes))).toMatchObject({ told: files });
+      await fsp.writeFile(notes, JSON.stringify({ told: ['../other/x', ...files, '/etc/x'] }));
       expect(await RollbackGenerationStore.toldKeptFiles(1, STACK, id)).toEqual(told);
 
       await unblock();
       await tryUndo(id, true);
       expect(await RollbackGenerationStore.toldKeptFiles(1, STACK, id)).toEqual([]);
     });
+  });
+});
+
+describe('what shows that a kept file is back', () => {
+  const FOLDER = 'rollback-kept/t';
+  const file = (rel: string) => keptFileAt(FOLDER, rel, rel);
+  const keepBoth = async () => {
+    const both = new Map(['x', 'y'].map((rel) => [rel, file(rel)]));
+    for (const rel of both.keys()) await write(rel, rel);
+    await fsp.mkdir(inStack('rollback-kept'));
+    return { both, kept: await keepFiles(inStack(), both) };
+  };
+
+  it.each(['with', 'without'])('is the return itself, %s hard links, so a second one shows nothing', async (links) => {
+    if (links === 'without') vi.spyOn(fsp, 'link').mockRejectedValue(refusal('EPERM'));
+    const { both, kept } = await keepBoth();
+    expect(await returnAfterFailedKeep(inStack(), both.values(), kept)).toBe(true);
+    expect(await returnFile(inStack(), file('x'))).toBe(false);
+    expect(await returnAfterFailedKeep(inStack(), both.values(), kept)).toBe(false);
+    expect(await contents()).toEqual({ x: 'x', y: 'y' });
+  });
+
+  it('is not there when one of them is gone, and the others still go back', async () => {
+    const { both, kept } = await keepBoth();
+    await fsp.rm(inStack(kept[0]));
+    expect(await returnAfterFailedKeep(inStack(), both.values(), kept)).toBe(false);
+    expect(await contents()).toEqual({ x: 'x', y: 'y' });
+  });
+
+  describe('when two names lead to one file', () => {
+    const other = 'rollback-kept/other';
+    const gone = ['gone', file('gone')] as const;
+    beforeEach(async () => {
+      await write('real', 'r');
+      await fsp.mkdir(inStack('rollback-kept'));
+    });
+
+    it('is the return for both when they share the kept path', async () => {
+      const inode = (await fsp.stat(inStack('real'))).ino;
+      const shared = keptFileAt(FOLDER, 'real', 'real');
+      await expect(keepFiles(inStack(), new Map([['a', shared], ['b', shared], gone])))
+        .rejects.toMatchObject({ code: 'rollback_copy_failed', restoreRevertFailed: false });
+      expect(await contents()).toEqual({ real: 'r' });
+      expect((await fsp.stat(inStack('real'))).ino).toBe(inode);
+    });
+
+    it('is not there when the kept path they share is gone', async () => {
+      const shared = keptFileAt(FOLDER, 'real', 'real');
+      const kept = await keepFiles(inStack(), new Map([['a', shared], ['b', shared]]));
+      await fsp.rm(inStack(kept[0]));
+      expect(await returnAfterFailedKeep(inStack(), [shared, shared], kept)).toBe(false);
+    });
+
+    it.each([[0, false], [1, false], [null, true]])('asks each of two kept paths for itself (gone: %s)', async (missing, expected) => {
+      const two = [keptFileAt(FOLDER, 'real', 'real'), keptFileAt(other, 'real', 'real')];
+      const kept = await keepFiles(inStack(), new Map(two.map((entry, i) => [String(i), entry])));
+      expect(kept).toEqual([`${FOLDER}/real`, `${other}/real`]);
+      if (missing !== null) await fsp.rm(inStack(kept[missing]));
+      expect(await returnAfterFailedKeep(inStack(), two, kept)).toBe(expected);
+      expect(await contents()).toEqual({ real: 'r' });
+    });
+  });
+
+  it('is not asked of a file that was never kept', async () => {
+    await write('x', 'x');
+    await fsp.mkdir(inStack('rollback-kept'));
+    const told: string[] = [];
+    const failed = keepFiles(inStack(), new Map([['x', file('x')], ['gone', file('gone')]]), (path) => told.push(path));
+    await expect(failed).rejects.toMatchObject({ code: 'rollback_copy_failed', restoreRevertFailed: false });
+    // It is told at once, and was returned after that.
+    expect(told).toEqual([`${FOLDER}/x`]);
+    expect(await contents()).toEqual({ x: 'x' });
+  });
+
+  it('is left open by an error, which says so', async () => {
+    const { both, kept } = await keepBoth();
+    vi.spyOn(fsp, 'unlink').mockRejectedValue(refusal('EIO'));
+    await expect(returnAfterFailedKeep(inStack(), both.values(), kept)).rejects.toMatchObject({ code: 'EIO', restoreRevertFailed: true });
   });
 });
 

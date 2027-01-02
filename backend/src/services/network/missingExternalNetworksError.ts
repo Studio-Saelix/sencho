@@ -1,6 +1,7 @@
 import type { MissingExternalNetwork } from '../network/missingExternalNetworks';
 import type { DigestPinsMap } from '../gitops/digestPins';
 import type { OverlayBinding } from '../gitops/sops/types';
+import type { KeptEntry } from '../keptFiles';
 
 export type MissingExternalNetworksKind =
   | 'prompt'
@@ -86,5 +87,5 @@ export interface DeployInvocationContext {
    * Files a rollback kept before it replaced them. The containers still have
    * those mounted, so every one is made again, also when nothing else changed.
    */
-  keptFiles?: readonly string[];
+  keptFiles?: readonly KeptEntry[];
 }

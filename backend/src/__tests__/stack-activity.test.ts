@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
-import { keptFilesNote } from '../helpers/keptFilesNote';
+import { UNDO_PENDING_NOTE, keptFilesNote } from '../helpers/keptFilesNote';
 import { sanitizeNotificationMessage } from '../utils/notificationMessage';
 
 let tmpDir: string;
@@ -148,6 +148,8 @@ describe('sanitizeNotificationMessage', () => {
       for (const part of ['1 file.', '2 files.', 'highest number', 'to a new kept name', 'do not delete them', 'and start the stack.']) {
         expect(out).toContain(part);
       }
+      expect(out.endsWith(` ${UNDO_PENDING_NOTE}`)).toBe(true);
+      expect(out.startsWith(compose.slice(0, 90))).toBe(true);
     });
 
     it.each(['web', 'n'.repeat(63)])('names the stack, the latest version and the steps with three versions of one file, for the stack %s', (stack) => {
@@ -160,15 +162,55 @@ describe('sanitizeNotificationMessage', () => {
       expect(out.length).toBeLessThanOrEqual(1000);
       expect(out.startsWith(opening)).toBe(true);
       expect(out).toContain(`"${file('-3')}"`);
-      expect(out.endsWith('and start the stack.')).toBe(true);
+      expect(out.endsWith(`and start the stack. ${UNDO_PENDING_NOTE}`)).toBe(true);
+    });
+
+    it('keeps the stack, the advice and the warning in the longest note after a short text', () => {
+      const long = 'x'.repeat(900);
+      const files = [`rollback-kept/20260114T093012Z/${long}`, ...undone(1, long), `rollback-kept/20260114T093012Z-undone-2/data/0/${long}`];
+      const opening = `Sencho could not undo all of a rollback of ${'n'.repeat(63)} that had not finished. `;
+      const out = sanitizeNotificationMessage(`${opening}${keptFilesNote(files, true, true)}`);
+
+      expect(out.length).toBeLessThanOrEqual(1000);
+      expect(out.startsWith(`${opening}Sencho kept content`)).toBe(true);
+      for (const part of ['1 file.', '2 files.', 'highest number', 'to a new kept name', 'do not delete them']) expect(out).toContain(part);
+      expect(out.endsWith(`and start the stack. ${UNDO_PENDING_NOTE}`)).toBe(true);
     });
 
     it('counts a file whose name alone is too long', () => {
       const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(undone(1, 'x'.repeat(900)), true)}`);
 
       expect(out.length).toBeLessThanOrEqual(1000);
-      expect(out).toContain('in the stack folder: 1 file. Containers');
+      expect(out).toContain('relative to the stack folder: 1 file. Containers');
       expect(out.endsWith('and start the stack.')).toBe(true);
+    });
+  });
+
+  describe('a stored alert about an undo that is not done, after an error of over 1000 characters', () => {
+    const folder = `/srv/compose/web/${'a-long-folder-name/'.repeat(28)}`;
+    const opening = 'Rollback restore of web did not complete: ';
+    const failed = `${opening}EACCES: permission denied, rename '${folder}app.conf.tmp' -> '${folder}app.conf'. `;
+    const names = Array.from({ length: 5 }, (_, i) => `rollback-kept/20260114T093012Z/${'config/'.repeat(12)}${i}.env`);
+
+    it.each([
+      ['the warning alone', UNDO_PENDING_NOTE, ''],
+      ['a kept file and the warning', keptFilesNote(names.slice(0, 1), true, true), names[0]],
+      ['more kept files than fit and the warning', keptFilesNote(names, true, true), names[0]],
+      ['a kept file without it', keptFilesNote(names.slice(0, 1), true), names[0]],
+    ])('has the stack and %s', async (_what, note, file) => {
+      const { NotificationService } = await import('../services/NotificationService');
+      const { NodeRegistry } = await import('../services/NodeRegistry');
+      expect(failed.length).toBeGreaterThan(1000);
+      await NotificationService.getInstance().dispatchAlert('error', 'deploy_failure', `${failed}${note}`, { stackName: 'long-alert' });
+
+      const [{ message }] = db.getStackActivity(NodeRegistry.getInstance().getOwnRecordsNodeId(), 'long-alert', { limit: 5 });
+      expect(message.length).toBeLessThanOrEqual(1000);
+      expect(message.startsWith(`${opening}EACCES: permission denied, rename '`)).toBe(true);
+      expect(message).toContain('… [truncated] ');
+      expect(message.split(UNDO_PENDING_NOTE)).toHaveLength(note.endsWith(UNDO_PENDING_NOTE) ? 2 : 1);
+      if (!file) return;
+      expect(message).toContain(`"${file}"`);
+      expect(message).toContain(keptFilesNote([file], true).split('". ')[1]);
     });
   });
 

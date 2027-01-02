@@ -28,9 +28,9 @@ import {
 } from '../types/rollbackGeneration';
 import { GitProjectManifestService } from './GitProjectManifestService';
 import {
-  dropEmptyFolder, dropEmptyKeptFolder, holds, isKeptFilePath, isKeptInPlace, keepFiles, keptFileAt, keptPathOf, reserveKeptFolder, reserveUndoFolder,
+  dropEmptyFolder, dropEmptyKeptFolder, holds, isKeptFilePath, isKeptInPlace, keepFiles, keptEntryInStack, keptFileAt, keptPathOf, reserveKeptFolder, reserveUndoFolder,
   returnFile, setAsideBefore, setAsideWritten,
-  type KeptFile,
+  type KeptEntry, type KeptFile,
 } from './keptFiles';
 import { MountedFiles } from './mountedFiles';
 import { RollbackCopyError, keptFilesOf } from '../helpers/keptFilesNote';
@@ -163,18 +163,18 @@ export interface RestoreGenerationOptions {
    * go on writing to the files they have.
    */
   replaceMountedOnly?: ReadonlySet<string>;
-  /** Told the path of each file that was kept, relative to the stack folder. */
-  onKept?: (file: string) => void;
+  /** Told each file as soon as it is kept. */
+  onKept?: (entry: KeptEntry) => void;
 }
 
 export interface UndoRestoreOptions {
   /** Whether containers of the restored version can have run. A crash leaves that open. */
   mayHaveRun?: boolean;
   /**
-   * Told the path of each file kept because the restored version may have written
-   * to it, also of those that an earlier try of this undo kept.
+   * Told each file kept because the restored version may have written to it, also
+   * those that an earlier try of this undo kept.
    */
-  onKept?: (file: string) => void;
+  onKept?: (entry: KeptEntry) => void;
 }
 
 /**
@@ -730,16 +730,28 @@ export class RollbackGenerationStore {
   }
 
   /** The kept files that an alert has named while the undo of this generation's restore was not done. */
-  static async toldKeptFiles(nodeId: number, stackName: string, generationId: string): Promise<string[]> {
+  static async toldKeptFiles(nodeId: number, stackName: string, generationId: string): Promise<KeptEntry[]> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
-    return (await this.undoNotes(path.resolve(this.getGenerationDir(nodeId, stackName, generationId)))).told ?? [];
+    const { told = [] } = await this.undoNotes(path.resolve(this.getGenerationDir(nodeId, stackName, generationId)));
+    return told.flatMap((file) => {
+      try {
+        return [keptEntryInStack(stackName, file)];
+      } catch (e) {
+        // A damaged file of notes must not stop the undo.
+        console.warn('[RollbackGenerationStore] Ignored a kept file in the notes of an unfinished undo: %s', sanitizeForLog((e as Error).message));
+        return [];
+      }
+    });
   }
 
-  static async recordToldKeptFiles(nodeId: number, stackName: string, generationId: string, told: string[]): Promise<void> {
+  /** The notes hold paths relative to the stack folder, as earlier releases read and write them. */
+  static async recordToldKeptFiles(nodeId: number, stackName: string, generationId: string, told: readonly KeptEntry[]): Promise<void> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
-    await this.addUndoNotes(path.resolve(this.getGenerationDir(nodeId, stackName, generationId)), { told });
+    await this.addUndoNotes(path.resolve(this.getGenerationDir(nodeId, stackName, generationId)), {
+      told: told.flatMap(({ inStack }) => (inStack === undefined ? [] : [inStack])),
+    });
   }
 
   /** Whether a restore of this generation has rewritten the live files and not yet been committed or reverted by this process. */
@@ -1034,11 +1046,10 @@ export class RollbackGenerationStore {
       throw e;
     }
     try {
-      const kept = await keepFiles(realStackRoot, plan.keep);
-      for (const file of kept) options.onKept?.(file);
+      await keepFiles(realStackRoot, plan.keep, (file) => options.onKept?.(keptEntryInStack(stackName, file)));
     } catch (e) {
-      // Any other error means that a file could not be returned: the intent stays, for the undo to be tried again.
-      if (e instanceof RollbackCopyError) {
+      // Otherwise a kept file is not proven to be back: the intent and its snapshot stay, for the undo to be tried again.
+      if (e instanceof RollbackCopyError && !e.restoreRevertFailed) {
         await fsPromises.rm(intentPath, { force: true });
         await fsPromises.rm(path.join(genResolved, PRE_RESTORE_DIR), { recursive: true, force: true });
         if (!carried) {
@@ -1722,14 +1733,14 @@ export class RollbackGenerationStore {
     };
     const setAside = async (rel: string, place: string, restoredSha256: string | null): Promise<void> => {
       const file = await setAsideWritten(realStackRoot, folder, rel, place, restoredSha256, mayHaveRun);
-      if (file) onKept?.(file);
+      if (file) onKept?.(keptEntryInStack(stackName, file));
     };
     // An earlier try that stopped part way, perhaps before a restart of Sencho, has kept these.
     if (keptFolder) {
       for (const { relativePath, keptFile, restoredSha256 } of index.entries) {
         const rel = posixRel(relativePath);
         if (!rel || (!keptFile && restoredSha256 === undefined)) continue;
-        for (const file of await setAsideBefore(realStackRoot, keptFolder, rel, keptFile?.place ?? rel)) onKept?.(file);
+        for (const file of await setAsideBefore(realStackRoot, keptFolder, rel, keptFile?.place ?? rel)) onKept?.(keptEntryInStack(stackName, file));
       }
     }
 

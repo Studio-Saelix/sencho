@@ -1,7 +1,8 @@
 /**
  * The refusal a restore answers with when a link would carry one of its writes
  * out of the folder it restores. It is thrown before the first write, so it
- * always means that no file was written.
+ * always means that no file was restored. A mounted file can have been kept by
+ * then, see `linkRefusalAfterKeep`.
  *
  * It lives in its own module so the file service, the recovery store and the
  * routes can all name it without importing each other.
@@ -31,18 +32,33 @@ const DESTINATION_TEXT: Record<RestoreLinkDestination, string> = {
   unresolved: 'is reached through a chain of links that is too long to follow',
 };
 
+const NOTHING_WRITTEN = 'so no files were written.';
+
 export class RestoreLinkRefusedError extends Error {
   readonly code = RESTORE_LINK_REFUSED_CODE;
 
   /** `relPath` is relative to the stack folder; empty for the folder itself. */
   constructor(relPath: string, readonly destination: RestoreLinkDestination) {
     super(
-      `${relPath === '' ? 'The stack folder' : `"${relPath}"`} ${DESTINATION_TEXT[destination]}, so no files were written. `
+      `${relPath === '' ? 'The stack folder' : `"${relPath}"`} ${DESTINATION_TEXT[destination]}, ${NOTHING_WRITTEN} `
       + 'Replace the link with a regular file or folder, then try again. '
       + 'To share a file between stacks, use include: instead of a link.',
     );
     this.name = 'RestoreLinkRefusedError';
   }
+}
+
+/**
+ * The text of a refusal that came after mounted files had been kept. Those are
+ * not put back: a file that takes the place of its copy can drop what was just
+ * written to that copy.
+ */
+export function linkRefusalAfterKeep(error: RestoreLinkRefusedError): string {
+  return error.message.replace(
+    NOTHING_WRITTEN,
+    'so the rollback stopped before it restored any file. '
+    + 'Mounted files had already been replaced with copies of themselves and were not put back.',
+  );
 }
 
 /** Why the undo of a refused rollback leaves one file as it found it. */

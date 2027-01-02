@@ -79,6 +79,8 @@ jobs:
       # using the auto-provisioned GITHUB_TOKEN. Docker Hub credentials still
       # come from the production environment above.
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Check out the repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -293,6 +295,33 @@ jobs:
           echo "FAILED: /api/health did not become ready within 30s"
           exit 1
 
+      # Report only, unlike the smoke gate above: reads the version the release
+      # build reports and signs in to it, before any tag moves. A failure is
+      # recorded and the publish continues. Both steps are bounded so they
+      # cannot use up the time the publish needs.
+      - name: Report on the release build (report only)
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: |
+          node scripts/release-report/image-smoke.mjs \
+            --kind pre-tag-release-build \
+            --leg linux/amd64 \
+            --image localhost/sencho:release-scan \
+            --expect-version "${RELEASE_TAG:-$(node -p "require('./package.json').version")}" \
+            --out "$RUNNER_TEMP/pre-tag-report/report.json"
+
+      - name: Upload the release build report (report only)
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pre-tag-release-build
+          path: ${{ runner.temp }}/pre-tag-report/
+          retention-days: 90
+          overwrite: true
+
       - name: Build and push Docker image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -462,6 +491,26 @@ jobs:
             sencho-recovery-helper.sbom.cdx.json
             sencho-recovery-helper.sbom.spdx.json
             security/vex/sencho-recovery-helper.openvex.json
+
+  # Report only, after publication: pulls the release from both registries by
+  # the digest pushed above and verifies it on native amd64 and arm64 runners.
+  # It also runs when a later publish step failed, since that is when the state
+  # of the registries matters most. The result never changes this run's outcome
+  # or any tag. The job has no environment and gets a read-only token.
+  verify_published_image:
+    name: Report only
+    needs: push_to_registry
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.push_to_registry.outputs.digest != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-published-image.yml
+    with:
+      version: ${{ github.ref_name }}
+      digest: ${{ needs.push_to_registry.outputs.digest }}
+      revision: ${{ github.sha }}
 
   sign_published_digests:
     name: Sign and attest published digests

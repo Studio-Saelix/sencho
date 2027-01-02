@@ -32,6 +32,8 @@ import type {
   GitOpsTargetCurrentRow,
 } from '../services/gitops/types';
 import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
+import { RollbackCopyError, UNDO_PENDING_NOTE, keptFilesNote } from '../helpers/keptFilesNote';
+import { RestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 
 let tmpDir: string;
 let GitOpsStore: typeof import('../services/gitops/store').GitOpsStore;
@@ -2012,6 +2014,46 @@ describe('retry, stop, and rollback', () => {
         expect(message).not.toContain('S3cretPw');
         const history = DatabaseService.getInstance().getDb().prepare('SELECT * FROM gitops_history').all();
         expect(JSON.stringify(history)).not.toContain('S3cretPw');
+      });
+    });
+
+    describe.each(['this node', 'a proxy node'] as const)('when files had been kept before it stopped, on %s', (where) => {
+      const KEPT = keptFilesNote(['rollback-kept/t/.env'], true);
+      const KEPT_PENDING = keptFilesNote(['rollback-kept/t/.env'], true, true);
+      it.each([
+        ['restore_link_refused', new RestoreLinkRefusedError('compose.yaml', 'other_stack'), KEPT,
+          'The automatic rollback failed: a link in the stack leads somewhere a rollback must not write, and files that services mount had already been replaced with copies of themselves. '
+          + `It did not restore the previous version. ${KEPT}`],
+        ['rollback_copy_failed', new RollbackCopyError('.env', null, false), UNDO_PENDING_NOTE,
+          'The automatic rollback failed: Sencho could not keep a copy of a file that a service mounts and the rollback would replace, and a file that it had already kept was gone, so check the files that the services mount. '
+          + `It did not restore the previous version. ${UNDO_PENDING_NOTE}`],
+        ['rollback_copy_failed', new RollbackCopyError('.env', null, false), KEPT_PENDING,
+          'The automatic rollback failed: Sencho could not keep a copy of a file that a service mounts and the rollback would replace, and a file that it had already kept was gone, so check the files that the services mount. '
+          + `It did not restore the previous version. ${KEPT_PENDING}`],
+        ['no code', undefined, '', 'The automatic rollback failed. It may not have started the previous version.'],
+      ])('says why for %s, with the note of the node and nothing else of its error', async (code, stoppedBy, added, note) => {
+        const { fixture, row, notice } = await deployed();
+        const reason = [RAW_ROLLBACK_ERROR, added].filter(Boolean).join('. ');
+        if (where === 'this node') {
+          const { ComposeService } = await import('../services/ComposeService');
+          const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+          const recovery = StackUpdateRecoveryService.getInstance();
+          vi.spyOn(recovery, 'getCurrent').mockReturnValue({
+            id: 'rec-node', services_json: '[]', gitops_generation_id: genId(fixture, 'pre-rollout'), from_git: 1,
+          } as never);
+          vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
+          vi.spyOn(recovery, 'compensateWithCandidateOutcome').mockResolvedValue({
+            rolledBack: false, failureClass: 'post_mutation', reason, ...(stoppedBy ? { stoppedBy } : {}),
+          });
+        } else {
+          await proxyAnswers(fixture, 500, {
+            error: `Rollback restore did not complete: ${reason}`, failureClass: 'post_mutation', ...(stoppedBy ? { code } : {}),
+          });
+        }
+        expect((await decide(fixture, 'failed', spyExecutor(), 'rollback')).action).toBe('rollback_partial_failed');
+        expect(row()?.last_error).toBe(note);
+        const [{ message }] = await notice();
+        expect(message.endsWith(`: ${note}`)).toBe(true);
       });
     });
 

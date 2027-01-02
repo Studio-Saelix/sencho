@@ -1,6 +1,6 @@
 /** What a rollback says about the files it kept, and that another node's answer is repeated whole. */
 import { describe, expect, it } from 'vitest';
-import { keptFilesNote, keptFilesNoteIn, keptFilesNoteWithin } from '../helpers/keptFilesNote';
+import { UNDO_PENDING_NOTE, keptFilesNote, keptFilesNoteIn, keptFilesNoteWithin, undoNoteIn, withNoteNames } from '../helpers/keptFilesNote';
 import { rollbackErrorNote, rollbackNoteIn } from '../helpers/rollbackNote';
 
 const REPLACED = 'rollback-kept/20260114T093012Z/data/app.db';
@@ -10,7 +10,7 @@ const IN_USE = 'may still be writing to the kept files, so do not delete them';
 
 describe('the note about kept files', () => {
   it('names what a rollback replaced, and warns of nothing when the rollback went through', () => {
-    expect(keptFilesNote([REPLACED])).toBe(`Sencho kept content that the rollback replaced, in the stack folder: "${REPLACED}".`);
+    expect(keptFilesNote([REPLACED])).toBe(`Sencho kept content that the rollback replaced, at paths relative to the stack folder: "${REPLACED}".`);
   });
 
   it.each([UNDONE, BESIDE])('does not call %s replaced content, and says that it may be in use', (file) => {
@@ -66,6 +66,31 @@ describe('the note about kept files', () => {
     expect(keptFilesNote([UNDONE], true)).not.toContain('has not finished undoing');
   });
 
+  it.each([
+    ['replaced files', [REPLACED]],
+    ['restored files', [UNDONE]],
+    ['both, with an earlier version', [REPLACED, UNDONE, `${BESIDE}-2`]],
+  ])('ends with the warning about edits, once, only while the undo is not done, and drops nothing else for it: %s', (_what, files) => {
+    const note = keptFilesNote(files, true, true);
+
+    expect(note.endsWith(`and start the stack. ${UNDO_PENDING_NOTE}`)).toBe(true);
+    expect(note.split(UNDO_PENDING_NOTE)).toHaveLength(2);
+    for (const text of [keptFilesNote(files, true), keptFilesNote(files)]) expect(text).not.toContain(UNDO_PENDING_NOTE);
+    const names: string[] = [];
+    withNoteNames(note, (name) => { names.push(name); return name; });
+    expect(names.sort()).toEqual([...files].sort());
+    expect(undoNoteIn(`Rollback failed. ${note}`)).toBe(note);
+  });
+
+  it('is found whichever of the two stands last, also when a log quotes the other', () => {
+    const kept = keptFilesNote([UNDONE], true);
+
+    expect(undoNoteIn(`Rollback failed. ${UNDO_PENDING_NOTE}`)).toBe(UNDO_PENDING_NOTE);
+    expect(undoNoteIn(`${kept} Container web exited. ${UNDO_PENDING_NOTE}`)).toBe(UNDO_PENDING_NOTE);
+    expect(undoNoteIn(`${UNDO_PENDING_NOTE} Container web exited. ${kept}`)).toBe(kept);
+    expect(undoNoteIn('Rollback failed.')).toBe('');
+  });
+
   it('does not take a sentence that Compose printed directly before it for a part of it', () => {
     const note = keptFilesNote([UNDONE], true);
 
@@ -81,6 +106,37 @@ describe('the note about kept files', () => {
     ['more files than it names', keptFilesNote(Array.from({ length: 7 }, (_, i) => `${UNDONE}${i}`))],
   ])('is repeated whole from the answer of another node after %s, and nothing around it', (_what, note) => {
     expect(keptFilesNoteIn(`Rollback failed: password=1. ${note} secret=1`)).toBe(note);
+  });
+
+  describe('in the wording of an earlier build', () => {
+    const OUTSIDE = '../shared/app.env.before-rollback-20260114T093012Z';
+    const earlier = (note: string) => note.replaceAll('at paths relative to the stack folder: ', 'in the stack folder: ');
+
+    it.each([
+      ['a replaced file', [REPLACED]],
+      ['a file outside the stack folder', [OUTSIDE]],
+      ['a restored file outside the stack folder', [`${OUTSIDE}-undone`]],
+      ['both kinds', [OUTSIDE, UNDONE, `${OUTSIDE}-undone-2`]],
+    ])('is read like the current one for %s', (_what, files) => {
+      const current = keptFilesNote(files, true, true);
+      const old = earlier(current);
+      expect(old).not.toBe(current);
+
+      for (const note of [current, old]) {
+        expect(keptFilesNoteIn(`Rollback failed: password=1. ${note} secret=1`)).toBe(note);
+        expect(withNoteNames(note, (name) => name.toUpperCase())).toContain(`"${files[0].toUpperCase()}"`);
+        expect(keptFilesNoteWithin(note, note.length)).toBe(note);
+        expect(rollbackNoteIn(`The deploy failed.\n${note}`)).toBe(note);
+      }
+      expect(keptFilesNoteWithin(old, 1)).toBe(earlier(keptFilesNoteWithin(current, 1)));
+    });
+
+    it('names fewer files when it is too long, and keeps its wording', () => {
+      const old = earlier(keptFilesNote([OUTSIDE, REPLACED, `${OUTSIDE}-undone`]));
+      const short = keptFilesNoteWithin(old, old.length - 1);
+      expect(short).toContain(`replaced, in the stack folder: "${OUTSIDE}" and 1 more. Sencho also took`);
+      expect(short).toContain(`since, in the stack folder: "${OUTSIDE}-undone".`);
+    });
   });
 
   it('is empty for a text without one', () => {

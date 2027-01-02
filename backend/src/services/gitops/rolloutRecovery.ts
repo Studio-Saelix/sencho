@@ -463,7 +463,7 @@ function restoreLocal(args: {
         if (!compensation.rolledBack) {
           return {
             ok: false as const,
-            code: 'ROLLBACK_FAILED',
+            code: compensation.stoppedBy?.code ?? 'ROLLBACK_FAILED',
             error: compensation.reason
               ? `The restore did not complete: ${compensation.reason}`
               : 'The restore did not complete.',

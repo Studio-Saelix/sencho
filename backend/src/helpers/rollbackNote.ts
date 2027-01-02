@@ -16,7 +16,7 @@
  */
 import { DATA_RESTORE_FENCE_CODE } from './dataRestoreFenceError';
 import { DOCKER_ENDPOINT_PROTECTED_CODE } from './dockerEndpointError';
-import { KEPT_FILES_NOTE_LEAD, ROLLBACK_COPY_FAILED_CODE, keptFilesNote, keptFilesNoteIn } from './keptFilesNote';
+import { KEPT_FILES_NOTE_LEAD, ROLLBACK_COPY_FAILED_CODE, keptFilesNote, keptFilesNoteIn, undoNoteIn } from './keptFilesNote';
 import { isRollbackPolicyBlock } from './policyGate';
 import { RESTORE_LINK_REFUSED_CODE } from './restoreLinkRefusal';
 import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
@@ -64,6 +64,14 @@ const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
   ['PERMISSION_DENIED', 'the node did not allow it'],
 ]);
 
+/** The reasons of a restore that one of these stopped when files had been kept already. It had not restored any file. */
+const REASONS_AFTER_KEEP: ReadonlyMap<unknown, string> = new Map([
+  [RESTORE_LINK_REFUSED_CODE, 'a link in the stack leads somewhere a rollback must not write, '
+    + 'and files that services mount had already been replaced with copies of themselves'],
+  [ROLLBACK_COPY_FAILED_CODE, 'Sencho could not keep a copy of a file that a service mounts and the rollback would replace, '
+    + 'and a file that it had already kept was gone, so check the files that the services mount'],
+]);
+
 const UNCONFIRMED_CODES: ReadonlySet<unknown> = new Set(['NODE_UNREACHABLE', 'RECOVERY_POINT_UNCONFIRMED']);
 
 /** Refusals under `ROLLBACK_PROHIBITED` that are not the policy's. */
@@ -77,6 +85,9 @@ const PROHIBITED_MESSAGES: readonly RegExp[] = [
   /^This recovery point cannot bring back the previous version: its files do not define (?:a service that was running when it was taken|the services? "[\w.-]+"(?:, "[\w.-]+")*, which ran when it was taken)\. The rollback changed nothing\. To go back, put the earlier Compose files back with an image version that worked \(the same tag may name a newer image now\), and deploy$/,
   /^The current files select another Compose project than this recovery point, and containers of this stack run under it\. Sencho has no record of whether its last deploy started them, so it cannot tell whether a rollback may replace them \(container ids: [0-9a-f]{12}(?:, [0-9a-f]{12})*\)\. (?:Nothing was changed|No container was changed, but the files of the recovery point are in place now)\. If nobody needs them, (?:remove them on the host|stop them(?:, with Stop on the stack or)? on the host), then roll back again$/,
   /^This recovery point does not say which Compose project it was taken from, and its files select a project name that differs from the stack name, so Sencho cannot tell whether it holds the previous version\. (?:Nothing was changed|No container was changed, but the files of the recovery point are in place now); the next deploy or update records a new recovery point$/,
+  /^The rollback would remove the container of (?:a service|service "[\w.-]+"), because it was not running when this recovery point was taken, and (?:a service|service "[\w.-]+") cannot start without that container: it uses its network, processes, memory or volumes\. (?:Nothing was changed|No container was changed, but the files of the recovery point are in place now)\. To go back, put the earlier Compose files back with an image version that worked \(the same tag may name a newer image now\), and deploy$/,
+  /^The rollback would remove a container of (?:a service|service "[\w.-]+"), because fewer of its containers ran when this recovery point was taken, and with it the use of a volume that has no name: the next deploy would start with an empty one\. (?:Nothing was changed|No container was changed, but the files of the recovery point are in place now)\. To go back, put the earlier Compose files back with an image version that worked \(the same tag may name a newer image now\), and deploy$/,
+  /^Sencho could not check whether the rollback would remove a container that holds data, so the rollback did not start\. (?:Nothing was changed|No container was changed, but the files of the recovery point are in place now)$/,
   /^Sencho could not read which images the pre_start hooks of this stack would run, so the rollback did not start\. (?:Nothing was changed|No container was changed, but the files of the recovery point are in place now)$/,
 ];
 
@@ -125,17 +136,25 @@ function reasonFor(code: unknown, message: string): string | null {
 
 /**
  * The note for a restore that did not complete. `changedNothing` is set when it
- * was refused before it touched the stack.
+ * was refused before it touched the stack. `runtimeNote` is for an error that has
+ * the note on kept files or on the undo only there, and not in its message.
  */
-export function rollbackNote(failure: { code?: unknown; error?: string } | null, changedNothing: boolean): string {
+export function rollbackNote(
+  failure: { code?: unknown; error?: string; runtimeNote?: string } | null, changedNothing: boolean,
+): string {
   if (UNCONFIRMED_CODES.has(failure?.code)) return UNCONFIRMED_ROLLBACK_NOTE;
-  const reason = reasonFor(failure?.code, failure?.error ?? '');
-  // This one leaves the previous version where it is, whatever else it removed.
-  const notStarted = changedNothing || failure?.code === PREVIOUS_VERSION_RUNS;
-  const kept = keptFilesNoteIn(failure?.error);
+  const afterKeep = changedNothing ? undefined : REASONS_AFTER_KEEP.get(failure?.code);
+  const message = failure?.error ?? '';
+  const noteInMessage = undoNoteIn(message);
+  // A message that is repeated must have a known shape, and Sencho's own note after it is no part of that.
+  const ownMessage = noteInMessage && message.endsWith(noteInMessage) ? message.slice(0, -noteInMessage.length) : message;
+  const reason = afterKeep ?? reasonFor(failure?.code, ownMessage);
+  // The last one leaves the previous version where it is, whatever else it removed.
+  const notStarted = changedNothing || afterKeep !== undefined || failure?.code === PREVIOUS_VERSION_RUNS;
+  const undo = noteInMessage || undoNoteIn(failure?.runtimeNote);
   return `${NOTE_START}${reason ? `: ${reason}` : ''}. ${notStarted
     ? 'It did not restore the previous version.'
-    : 'It may not have started the previous version.'}${kept && ` ${kept}`}`;
+    : 'It may not have started the previous version.'}${undo && ` ${undo}`}`;
 }
 
 /**
@@ -170,10 +189,10 @@ export function completedRollbackNote(
 
 /** The note for the error a rollback on this node ended with. */
 export function rollbackErrorNote(error: unknown): string {
-  const { code, failureClass } = (error ?? {}) as { code?: unknown; failureClass?: unknown };
+  const { code, failureClass, runtimeNote } = (error ?? {}) as { code?: unknown; failureClass?: unknown; runtimeNote?: string };
   if (code === 'SERVICES_NOT_RESTORED') return incompleteRollbackNote(error instanceof Error ? error.message : '');
   return rollbackNote(
-    { code, error: error instanceof Error ? error.message : '' },
+    { code, error: error instanceof Error ? error.message : '', runtimeNote },
     // This one is thrown after the clean-up, when it is certain that no version was started.
     failureClass === 'pre_mutation' || code === 'NO_PREVIOUS_VERSION',
   );

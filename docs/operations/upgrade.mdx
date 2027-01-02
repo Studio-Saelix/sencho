@@ -127,6 +127,78 @@ A stack that runs the node's own platform needs no pull. Neither does a service 
 
 When a service mounts a single file from its stack folder and writes to it, a rollback now [keeps the newer content](/features/atomic-deployments#mounted-files) of that file. The node that runs the stack does this. A node still on 0.99.0 or earlier replaces the file and loses the newer content, whatever version the control instance runs, so update every node.
 
+A recovery point made before 0.100.0 does not record which files a service mounted. A rollback to such a point therefore keeps every file whose content it replaces or deletes, apart from Compose files that no service mounts. Expect files such as `.env` in `rollback-kept`.
+
+Known issue: applying a Git source, and the automatic undo of an apply that failed partway, still replace a mounted file without keeping its newer content.
+
+### File permissions after a rollback
+
+A rollback gives a file that can hold secrets the permissions, owner and group that it had at the recovery point, or leaves them as they are when you have only closed the file since. It no longer makes every such file readable only by its owner. [File permissions](/features/atomic-deployments#file-permissions) lists which files these are and how the rules work.
+
+- After you close a secret or an env file, deploy once, so that the newest recovery point holds the new permissions. A secret that everyone could read at the recovery point, and that you closed since with a new owner or group, is readable by everyone again after a rollback to that point. In some cases this is so even when its folder was opened since; see [Deleted files and changed folders](/features/atomic-deployments#deleted-files-and-changed-folders). A file that you closed with `chmod` alone, and that its owner can still read, stays closed.
+- When Sencho does not run as root, a rollback can now stop where 0.99.0 went ahead, for example over a changed `640` `.env` that belongs to another user. See [When Sencho does not run as root](/features/atomic-deployments#when-sencho-does-not-run-as-root).
+- A rollback does not carry access control lists on env, config and secret files. A file that it replaces loses its own list, or takes the default list of its folder. Give access through the owner and group of the file instead.
+- When the content of a secret is unchanged, a rollback sets its permissions without replacing the file, so a hard link to it changes too. A secret that you gave a new owner, closed, and then hard-linked into another folder can be opened again this way. Remove such links before you roll back.
+- A file that an earlier rollback already made readable only by its owner stays that way. To repair it, follow **A service cannot read its config or secret file after a rollback** under [Troubleshooting](/features/atomic-deployments#troubleshooting).
+
+### Recovery and rollback across nodes
+
+Recovery fixes in 0.100.0 apply to a node only after that node is upgraded, and Sencho does not warn you about an older one. Upgrade every node before you restore, overwrite or roll back. A rollback, and its undo when it fails, run on the node that holds the stack, so upgrading only the control instance does not protect a remote node.
+
+- On a Distributed API Proxy node reached over plain HTTP, recovery actions that need your session are refused. Use HTTPS or a Pilot node. Stack Rollback works.
+- If a remote node answers that a session is required while you are signed in, check that its key is pinned and its identity bound.
+- Slow operations on remote nodes can be reported as failed. Check the node before retrying.
+- Check the deployment row for rollbacks on remote nodes. A rollback of a rollout there shows no notification.
+- Recovery points [live on the same node as the data](/operations/volume-recovery-points#points-live-on-the-same-node-as-the-data), so losing that host loses both. No alert is sent when a capture, verify or restore fails.
+- A role assigned on a single stack is refused for recovery on a remote node. See [Remote nodes](/operations/volume-recovery-points#remote-nodes).
+- Fleet Snapshot restore does not verify content integrity.
+
+### Deploy policy and Compose Doctor limits
+
+[Compose Doctor](/features/compose-doctor) does not check Compose jobs (`jobs:`) or the `use_api_socket` setting. It also does not report a mounted folder that contains the Docker socket, such as `/var/run`.
+
+A [deploy policy](/features/deploy-enforcement) does not judge these on a rollback:
+
+- The image of a job.
+- A `pre_start` hook image that the rollback cannot match to a service it starts. This includes a hook that names the image of a service that had no container at the recovery point, and a hook that names `app:1` while its service names `app:1@sha256:...`.
+
+A blocking deploy policy refuses, by default, an image whose registry is written as an IPv6 address, such as `[2001:db8::1]:5000/app:1`, because Sencho cannot read the reference. Name the registry by a hostname.
+
+### If Sencho stops during a rollback
+
+Sencho undoes the interrupted rollback when it starts again. After that, use **Deploy**, not **Start**. **Start** starts the containers that exist, which can run two copies of a service on the same file.
+
+Known issues:
+
+- An edit that you make to `compose.yaml` after a rollback was cut short, and before Sencho has undone it, is overwritten. No copy of it is kept.
+- If Sencho is killed in the short moment while it cleans up after undoing a rollback, it can fail to start until you move the leftover folder away.
+
+The second case shows in the log of Sencho as `Unresolved interrupted restore intent(s) remain for generation(s): <id>`. A line above it, `Interrupted restore reconcile failed for <id>`, says `Pre-restore index missing` or shows an `ENOENT` error for a file under `pre-restore`. In this case the files of the stack are already back. Follow these steps for that error only, not for any other.
+
+1. Find the leftover folder on the host. Replace `/path/to/sencho-data` with the directory that you mount at `/app/data`, and `<id>` with the ID from the log:
+
+   ```bash
+   sudo find /path/to/sencho-data/backups -type d -path '*/generations/<id>/pre-restore'
+   ```
+
+2. Move that folder out of the data directory. Do not remove anything else beside it:
+
+   ```bash
+   sudo mv /path/from/step-1/pre-restore /root/sencho-pre-restore-<id>
+   ```
+
+3. Start Sencho again. Once it runs and you have checked the stack, delete the moved folder. It holds copies of stack files.
+
+### Known issues with rollback
+
+- When Sencho does not run as root, a rollback can report success although a service can no longer write a data file that it mounts. After a rollback, check the owner and permissions of the data files your services write.
+- If the version that failed ran `chmod 600` on its own `.env`, the version that comes back may not be able to read it. A rollback does not always give a service its file back.
+- Do not click **Deploy** while a secret file is missing. The deploy can succeed, and the recovery point that it saves cannot be restored.
+- A file that a service mounted at the recovery point, and that you made secret later, can become readable by everyone after a rollback if its folder was opened since.
+- A rollback is refused while `compose.yaml` is broken. Fix the file first.
+- A service behind a profile that an encrypted `.env` switches on is not saved in the recovery point. A deploy policy judges the image that the node holds for it now, and can refuse the rollback. When the rollback goes ahead, also with an administrator's bypass, the service runs that current image instead of the earlier one.
+- If a `pre_start` hook has an image of its own and that image was removed from the node, for example by a prune, the rollback fails and the service stays down. Trying again fails the same way.
+
 ### Known issue: rollback of a stack with a Compose job
 
 This applies to a stack whose Compose file has `jobs:`.

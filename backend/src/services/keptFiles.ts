@@ -16,6 +16,7 @@ import { createHash } from 'crypto';
 import { constants as fsConstants, promises as fsPromises, type Stats } from 'fs';
 import path from 'path';
 import { RollbackCopyError } from '../helpers/keptFilesNote';
+import { sanitizeForLog } from '../utils/safeLog';
 
 export const KEPT_FILES_DIR = 'rollback-kept';
 
@@ -167,18 +168,46 @@ export async function keepFile(root: string, file: KeptFile): Promise<string> {
   throw failure;
 }
 
-/** Keep every file, or none and refuse the rollback. */
-export async function keepFiles(root: string, files: ReadonlyMap<string, KeptFile>): Promise<string[]> {
+/** Keep every file, or none and refuse the rollback. `onKept` is told each path as soon as the file is there. */
+export async function keepFiles(
+  root: string,
+  files: ReadonlyMap<string, KeptFile>,
+  onKept?: (kept: string) => void,
+): Promise<string[]> {
   const kept: string[] = [];
   for (const [rel, file] of files) {
+    let at: string;
     try {
-      kept.push(await keepFile(root, file));
+      at = await keepFile(root, file);
     } catch (e) {
-      for (const done of files.values()) await returnFile(root, done);
-      throw new RollbackCopyError(rel, e);
+      throw new RollbackCopyError(rel, e, await returnAfterFailedKeep(root, files.values(), kept));
     }
+    kept.push(at);
+    onKept?.(at);
   }
   return kept;
+}
+
+/**
+ * Put back the files that a keep had kept when it failed. `kept` holds the paths
+ * of the first ones of `files`, in the same order. The answer is whether it is
+ * proven that all of them are back: a file that is gone from its kept path was
+ * not put back, unless this run has just returned that path, as two names can
+ * lead to one file. An error is marked, as it leaves that open.
+ */
+export async function returnAfterFailedKeep(root: string, files: Iterable<KeptFile>, kept: readonly string[]): Promise<boolean> {
+  const all = [...files];
+  const returned = new Set<string>();
+  let areAllBack = true;
+  try {
+    for (const [i, keptAt] of kept.entries()) {
+      if (await returnFile(root, all[i])) returned.add(keptAt);
+      else if (!returned.has(keptAt)) areAllBack = false;
+    }
+  } catch (e) {
+    throw Object.assign(e instanceof Error ? e : new Error(String(e)), { restoreRevertFailed: true });
+  }
+  return areAllBack;
 }
 
 /** The path the file was kept under, or null when it was not kept or is back already. */
@@ -199,11 +228,12 @@ export async function isKeptInPlace(root: string, file: KeptFile): Promise<boole
 /**
  * Put a kept file back at its place. It is the file itself that returns, so a
  * container that still has it mounted and the path agree again. What is at the
- * place then is dropped: `setAsideWritten` first keeps what is worth it.
+ * place then is dropped: `setAsideWritten` first keeps what is worth it. Answers
+ * whether it did, which it did not when there is no kept file.
  */
-export async function returnFile(root: string, file: KeptFile): Promise<void> {
+export async function returnFile(root: string, file: KeptFile): Promise<boolean> {
   const kept = await keptPathOf(root, file);
-  if (!kept) return;
+  if (!kept) return false;
   const [source, target] = [inside(root, kept), inside(root, file.place)];
   let there = await statOf(target);
   if (await dropEmptyFolder(target)) there = null;
@@ -216,6 +246,7 @@ export async function returnFile(root: string, file: KeptFile): Promise<void> {
     await makeParents(root, file.place);
     await fsPromises.rename(source, target);
   }
+  return true;
 }
 
 /**
@@ -332,8 +363,83 @@ export async function dropEmptyKeptFolder(root: string, folder: string): Promise
   await fsPromises.rmdir(inside(root, path.dirname(folder))).catch(() => undefined);
 }
 
-/** The paths of `files` that still exist: an undo returns some of them. */
-export async function stillKept(root: string, files: readonly string[]): Promise<string[]> {
-  const found = await Promise.all(files.map(async (rel) => (await statOf(inside(root, rel)).catch(() => null)) !== null));
-  return [...new Set(files.filter((_rel, i) => found[i]))];
+/** Where a file was kept. It is for finding the file again, never for display. */
+export interface KeptEntry {
+  /** Relative to the real compose folder. Also the key when entries are compared. */
+  readonly place: string;
+  /** Relative to the stack folder, for a file kept inside it: it moves with that folder. */
+  readonly inStack?: string;
+}
+
+function keptPart(part: string): string {
+  const plain = path.posix.normalize(part);
+  if (plain === '.' || plain === '..' || plain.startsWith('../') || path.posix.isAbsolute(plain)) {
+    throw Object.assign(new Error('The path of a kept file escapes its folder'), { code: 'INVALID_PATH' });
+  }
+  return plain;
+}
+
+/** Throws INVALID_PATH when a part is absolute, empty, or leads out of its folder. */
+export function keptEntryOf(place: string, inStack?: string): KeptEntry {
+  return { place: keptPart(place), ...(inStack === undefined ? {} : { inStack: keptPart(inStack) }) };
+}
+
+/** The entry of a file that was kept in the folder of `stack`, by its path in there. */
+export function keptEntryInStack(stack: string, inStack: string): KeptEntry {
+  return keptEntryOf(`${stack}/${keptPart(inStack)}`, inStack);
+}
+
+/** The entry of a file kept at `place`, when the stack folder really is `folder`. Both are in `root`. */
+export function keptEntryAt(root: string, folder: string, place: string): KeptEntry {
+  const inStack = path.relative(folder, path.join(root, place));
+  return keptEntryOf(place, inStack.split(path.sep)[0] === '..' ? undefined : inStack);
+}
+
+/** Whether a kept file is at `rel`, in a folder that really is in `root`, which is a real path. */
+async function look(root: string, rel: string): Promise<'there' | 'gone' | 'unknown'> {
+  const base = path.resolve(root);
+  const target = inside(base, rel);
+  try {
+    const folder = await fsPromises.realpath(path.dirname(target));
+    if (folder !== base && !folder.startsWith(base + path.sep)) return 'gone';
+    return (await fsPromises.lstat(target)).isFile() ? 'there' : 'gone';
+  } catch (e) {
+    const { code } = e as NodeJS.ErrnoException;
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(code ?? '')) return 'gone';
+    console.warn('[KeptFiles] Could not check whether a kept file is still there: %s', code ?? 'unknown error');
+    return 'unknown';
+  }
+}
+
+/**
+ * The entries whose file is still there, or cannot be checked, and whether it
+ * was found by its path in the folder of `stack`: that folder can have moved
+ * since. Left out is only what is known to be gone, or behind a link out of
+ * `root`, the real compose folder.
+ */
+export async function findKept(
+  root: string,
+  stack: string,
+  entries: readonly KeptEntry[],
+): Promise<Array<{ entry: KeptEntry; isInStack: boolean }>> {
+  const found = await Promise.all(entries.map(async (entry) => {
+    const atPlace = await look(root, entry.place);
+    if (atPlace === 'there') return { entry, isInStack: false };
+    const inStack = entry.inStack === undefined ? 'gone' : await look(root, `${stack}/${entry.inStack}`);
+    if (inStack === 'there') return { entry, isInStack: true };
+    return atPlace === 'unknown' || inStack === 'unknown' ? { entry, isInStack: false } : null;
+  }));
+  return found.filter((item) => item !== null);
+}
+
+/** After a rollback that went through nothing returns a kept file, so one that is missing was taken away on the host. */
+export function logMissingKept(stack: string, entries: readonly KeptEntry[], found: ReadonlyArray<{ entry: KeptEntry }>): void {
+  const places = new Set(found.map(({ entry }) => entry.place));
+  const missing = new Set(entries.map((entry) => entry.place).filter((place) => !places.has(place)));
+  if (missing.size === 0) return;
+  console.warn(
+    '[KeptFiles] Files that the rollback of %s kept are no longer there: %s',
+    sanitizeForLog(stack),
+    sanitizeForLog(JSON.stringify([...missing])),
+  );
 }
