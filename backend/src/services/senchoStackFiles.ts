@@ -9,14 +9,15 @@ import { KEPT_FILES_DIR, isKeptFolderName } from './keptFiles';
 import { recoveryDb } from './recovery/recoveryDb';
 import { RECOVERY_WORK_DIR_PREFIX, isRecoveryWorkDirName } from './recovery/restoreIntents';
 
-const RECOVERY_FILE_NAME = /^\.sencho-recovery-([0-9a-f]{12})\.yml$/;
+const RECOVERY_FILE_NAME = /^\.sencho-recovery-([0-9a-f]{12})\.yml(?:\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.new)?$/;
 
 /**
  * Whether Sencho put this entry of a stack folder there, as opposed to the
  * operator or the repository. The name of the entry alone never decides:
  *
  * - a recovery file (`.sencho-recovery-<id>.yml`, top of the folder) counts when
- *   its id is that of a recovery point recorded for this stack;
+ *   its id is that of a recovery point recorded for this stack. A rollback that
+ *   was cut short can leave the next version of one, `<name>.<uuid>.new`;
  * - the work directory of an overwrite restore counts when its id is that of a
  *   recorded restore;
  * - the folder with the files that rollbacks kept (top of the folder) counts when

@@ -182,6 +182,8 @@ describe('the files Sencho writes into the folder of a Git stack', () => {
     });
 
     const FILES = { 'compose.yaml': ROOT_BUILD, Dockerfile: 'FROM scratch\n' };
+    /** What a rollback that is cut short can leave beside a recovery file. */
+    const unfinished = (recoveryFile: string) => `${recoveryFile}.${randomUUID()}.new`;
 
     /** The plan of a pull of a change, for a stack that builds its own folder. */
     async function planWith(prepare: (stackName: string) => Promise<void>, files: Record<string, string> = FILES) {
@@ -212,6 +214,21 @@ describe('the files Sencho writes into the folder of a Git stack', () => {
         await fsp.writeFile(inStack(stackName, tracked), 'edited here\n');
         commit({ ...files, Dockerfile: 'FROM scratch\n# two\n' });
         expect((await pullPlan(stackName)).blocked).toBe(true);
+    });
+
+    it('does not block on the unfinished next version of a recovery file, and still does on names like it', async () => {
+        const leave = (...names: Array<(own: string) => string>) => async (stackName: string) => {
+            const own = await capture(stackName);
+            for (const name of names) await fsp.writeFile(inStack(stackName, name(own)), 'services: {}\n');
+        };
+        expect(blockers((await planWith(leave(unfinished))).plan)).toEqual([]);
+        const { plan } = await planWith(leave(
+            (own) => `${own}.new`,
+            (own) => `${own}.mine.new`,
+            (own) => `${unfinished(own)}.bak`,
+            () => unfinished('.sencho-recovery-0123456789ab.yml'),
+        ));
+        expect(blockers(plan)).toHaveLength(4);
     });
 
     it.each([

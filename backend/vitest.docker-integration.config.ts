@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import { DockerIntegrationSequencer } from './src/__tests__/helpers/dockerIntegrationSharding';
 
 export default defineConfig({
   test: {
@@ -12,6 +13,7 @@ export default defineConfig({
     minWorkers: 1,
     testTimeout: 180_000,
     hookTimeout: 180_000,
-    sequence: { concurrent: false },
+    // CI runs one shard per runner: `--shard=1/4`. Without the flag every file runs.
+    sequence: { concurrent: false, sequencer: DockerIntegrationSequencer },
   },
 });
