@@ -139,7 +139,7 @@ RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
 # Range-header denial of service), CVE-2026-97031 (crypto/tls ECH denial
 # of service), CVE-2026-97054 (HTTP/1 MaxBytesReader header race) and
 # CVE-2026-97044 through CVE-2026-97053.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS cli-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS cli-builder
 
 ARG TARGETARCH
 
@@ -216,7 +216,7 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
 # move together.
 # Base image pinned by digest (same image as cli-builder above) so both
 # source builds share an identical, immutable Go toolchain.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS compose-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS compose-builder
 
 ARG TARGETARCH
 
