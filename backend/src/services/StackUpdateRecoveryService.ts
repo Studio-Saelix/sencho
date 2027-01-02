@@ -111,7 +111,7 @@ import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isRestoreLinkRefusedError, type RestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
-import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
+import { RollbackCopyError, UNDO_PENDING_NOTE, keptFilesNote } from '../helpers/keptFilesNote';
 import { isGitProject, leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { isGitGeneration } from './gitops/generationSource';
 import { namesMissingImage } from './updateGuard/failureClassifier';
@@ -540,7 +540,7 @@ export type CompensationOutcome =
   /** `notRestored` says what the previous version had and lacks now (services its files do not define, or its volumes), and what still runs beside it. */
   /** `keptFiles` are the copies of what the restore replaced in files a service mounts, relative to the stack folder. */
   | { rolledBack: true; notRestored?: string; keptFiles?: string[] }
-  /** `runtimeNote` is the part of `reason` about the containers and the kept files: what the undo did or could not do, and what still runs. */
+  /** `runtimeNote` is the part of `reason` about the containers, the kept files and the undo: what it did, could not do or still has to do, and what still runs. */
   /** `stoppedBy` is the link or the copy that stopped the file restore when files had been kept by then, so it is no clean refusal. */
   | {
     rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string; runtimeNote?: string;
@@ -2582,7 +2582,8 @@ export class StackUpdateRecoveryService {
       const isUndoPending = generationContentPath !== null
         && await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, generationContentPath).catch(() => false);
       const keptNote = keptFilesNote((await keptNow()).map((file) => file.path), true, isUndoPending);
-      const runtimeNote = [containersNote, keptNote].filter(Boolean).join(' ') || null;
+      const undoNote = keptNote || (isUndoPending ? UNDO_PENDING_NOTE : '');
+      const runtimeNote = [containersNote, undoNote].filter(Boolean).join(' ') || null;
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, a data restore's fence on a compose file the recovery up names,
       // or a held tag that moved while the images were judged, refused that up

@@ -33,6 +33,13 @@ const MAY_BE_IN_USE = 'Containers that were running may still be writing to the 
   + 'To go on with what they hold, first stop the stack (do not restart it), then save a copy of the file in its normal place, '
   + 'copy the kept file over it, and start the stack.';
 
+/**
+ * For a rollback whose undo is not done and that has no kept file to name. The
+ * undo writes back what was there before the rollback, also over a later edit.
+ */
+export const UNDO_PENDING_NOTE = 'Sencho finishes undoing the rollback by itself, usually within a few minutes. '
+  + 'An edit to the stack files before that can be lost.';
+
 const MAX_NAMES = 5;
 const QUOTED = '"(?:[^"\\\\\\n]|\\\\.)*"';
 const FILES = `${QUOTED}(?:, ${QUOTED}){0,${MAX_NAMES - 1}}(?: and \\d+ more)?\\.`;
@@ -107,6 +114,11 @@ export function keptFilesNoteIn(text: string | null | undefined): string {
   return ADVICE.reduce((note, advice) => (
     text.startsWith(` ${advice}`, found.index + note.length) ? `${note} ${advice}` : note
   ), found[0]);
+}
+
+/** The note on kept files that `text` holds, or else the one on an undo that is not done. Empty when there is neither. */
+export function undoNoteIn(text: string | null | undefined): string {
+  return keptFilesNoteIn(text) || (text?.includes(UNDO_PENDING_NOTE) ? UNDO_PENDING_NOTE : '');
 }
 
 /** A note with each file name passed through `change`, for one that can hold a secret. */

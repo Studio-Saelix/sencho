@@ -1540,7 +1540,7 @@ describe('a rollback that stops after files were kept', () => {
   function expectStopped(res: request.Response, source: keyof typeof sources): void {
     expect(res.status, JSON.stringify(res.body)).toBe(sources[source].status);
     expect(res.body.failureClass).toBe('post_mutation');
-    if (sources[source].status === 409) expect(res.body.code).toBe('restore_link_refused');
+    expect(res.body.code).toBe('restore_link_refused');
     expect(res.body.error).toContain('is reached through a link into another stack, so the rollback stopped before it restored any file. ');
     expect(res.body.error).toContain('were not put back');
     expect(res.body.error).toContain('Replace the link with a regular file or folder');
@@ -1719,7 +1719,7 @@ describe('a rollback that stops after files were kept', () => {
       }
       const res = await send(source, () => keptInStack().forEach((kept) => fs.rmSync(at('a', kept), { force: true })), step);
       expect(res.status, JSON.stringify(res.body)).toBe(source === 'route' ? 409 : 500);
-      if (source === 'route') expect(res.body.code).toBe('rollback_copy_failed');
+      expect(res.body.code).toBe('rollback_copy_failed');
       expect(res.body.failureClass).toBe('post_mutation');
       expect(res.body.error).not.toContain('No files were changed');
       expect(res.body.error).toContain('A file that it had already kept was gone');
@@ -1805,13 +1805,49 @@ describe('a rollback that stops after files were kept', () => {
           return unlink(target);
         });
       };
-      async function failRollback(way: 'a kept file is gone' | 'a return fails'): Promise<void> {
+      async function failRollback(way: 'a kept file is gone' | 'a return fails'): Promise<string> {
         const blocked = way === 'a return fails' ? failReturn() : undefined;
         const res = await send('recovery generation', way === 'a kept file is gone' ? removeKept : undefined);
         blocked?.mockRestore();
         expect(res.status, JSON.stringify(res.body)).toBe(500);
         expect(res.body.failureClass).toBe('post_mutation');
+        return res.body.error;
       }
+
+      const WARNING = 'Sencho finishes undoing the rollback by itself, usually within a few minutes. An edit to the stack files before that can be lost.';
+
+      it('is told in the answer and the alert when no kept file is left, as the undo writes over an edit', async () => {
+        const error = await failRollback('a kept file is gone');
+        expect(error).toMatch(/^Rollback restore did not complete: Sencho could not keep a copy of "/);
+        expect(error.endsWith(`so check the files that the services mount. ${WARNING}`)).toBe(true);
+        expect(sent()).toEqual([error]);
+        const before = read('a/compose.yaml');
+        put('a/compose.yaml', EDITED);
+        await (await recovery()).getInstance().reconcileInterruptedRestoresAtStartup();
+        expect(read('a/compose.yaml')).toBe(before);
+      });
+
+      it('is told by the note on kept files when one is left', async () => {
+        const error = await failRollback('a return fails');
+        expect(keptFilesNoteIn(error)).toContain('Sencho has not finished undoing the rollback.');
+        expect(error).not.toContain(WARNING);
+      });
+
+      it('is told after a failed check of the restored containers, when the undo of it fails', async () => {
+        const service = await recovery();
+        vi.spyOn(service.prototype, 'probeRecoveredStack').mockResolvedValueOnce(false);
+        const generations = await store();
+        // Not before the restore, which ends an earlier one first.
+        mockComposeUp.mockImplementationOnce(async () => {
+          vi.spyOn(generations, 'reconcileInterruptedRestore').mockRejectedValueOnce(new Error('disk full'));
+        });
+        put('a/one.env', 'O=old\n');
+        put('a/prod.env', 'P=old\n');
+        const res = await rollback();
+        expect(res.body.code, JSON.stringify(res.body)).toBe('RECOVERY_PROBE_FAILED');
+        expect(res.body.error.endsWith(WARNING)).toBe(true);
+        expect(sent()).toEqual([`recovery probe failed. ${WARNING}`]);
+      });
 
       describe.each(['a kept file is gone', 'a return fails'] as const)('when %s', (way) => {
         it('is the intent and its snapshot, which the next start uses up', async () => {
@@ -1842,6 +1878,7 @@ describe('a rollback that stops after files were kept', () => {
         const res = await send('recovery generation');
         expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+        expect(res.body.error).not.toContain(WARNING);
         expect(await inGeneration()).toEqual({ intent: false, snapshot: false });
         expect(fs.existsSync(at('a/rollback-kept'))).toBe(false);
         expect(live()).toEqual(['O=live\n', 'P=live\n']);

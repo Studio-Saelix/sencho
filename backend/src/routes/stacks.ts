@@ -132,7 +132,7 @@ import { ComposeServiceListRefusal, listComposeServiceNames, MAX_COMPOSE_ALIAS_C
 import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '../helpers/dockerEndpointGuard';
 import { isDataRestoreFenceError, DATA_RESTORE_FENCE_CODE } from '../helpers/dataRestoreFenceError';
 import { isRestoreLinkRefusedError, linkRefusalAfterKeep } from '../helpers/restoreLinkRefusal';
-import { RollbackCopyError, keptFilesNote, keptFilesNoteIn } from '../helpers/keptFilesNote';
+import { RollbackCopyError, keptFilesNote, keptFilesNoteIn, undoNoteIn } from '../helpers/keptFilesNote';
 import { logMissingKept, type KeptEntry } from '../services/keptFiles';
 import type { FsWorkLease } from '../services/recovery/restoreFence';
 import { RECOVERY_VOLUME_PROTECTED_CODE, sendIfRecoveryVolumeProtected } from '../helpers/recoveryVolumeGuard';
@@ -3764,10 +3764,10 @@ function withKeptNote(text: string, keptFiles: readonly string[]): string {
   return note ? `${text.replace(/\.$/, '')}. ${note}` : text;
 }
 
-/** The alert for a rollback that failed, with where content was kept. */
+/** The alert for a rollback that failed, with where content was kept, or that its undo is not done. */
 function failedRollbackAlert(message: string, runtimeNote: string | undefined): string {
-  const kept = keptFilesNoteIn(runtimeNote);
-  return kept ? `${message.replace(/\.$/, '')}. ${kept}` : message;
+  const note = undoNoteIn(runtimeNote);
+  return note ? `${message.replace(/\.$/, '')}. ${note}` : message;
 }
 
 stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) => {
@@ -3917,6 +3917,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
             : 'Rollback restore did not complete.';
           res.status(500).json({
             error,
+            ...(compensation.stoppedBy ? { code: compensation.stoppedBy.code } : {}),
             // The service classified how far the restore got; the hub
             // restoring through this node needs it and cannot guess it.
             failureClass: compensation.failureClass,

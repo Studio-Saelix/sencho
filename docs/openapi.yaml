@@ -4636,7 +4636,7 @@ paths:
                 code: restore_link_refused
                 failureClass: pre_mutation
         "500":
-          description: The rollback failed. When a file backup was restored and the rollback failed before Compose started the containers, the previous files are put back and `failureClass` is `pre_mutation`, or `post_mutation` when a file was changed meanwhile and is kept as it is, or could not be put back. When content of a mounted file was kept, `error` names the file, says that running containers may still be writing to it, and gives the steps to go on with what it holds. No container is restarted.
+          description: The rollback failed. When a file backup was restored and the rollback failed before Compose started the containers, the previous files are put back and `failureClass` is `pre_mutation`, or `post_mutation` when a file was changed meanwhile and is kept as it is, or could not be put back. When content of a mounted file was kept, `error` names the file, says that running containers may still be writing to it, and gives the steps to go on with what it holds. No container is restarted. `code` is present for some failures only. When a recovery point was restored and `code` is `restore_link_refused` or `rollback_copy_failed`, a link or a copy that failed stopped the rollback after mounted files had been kept, no file was restored, and `failureClass` is `post_mutation`. When `error` says that Sencho finishes undoing the rollback by itself, an edit to the stack files before that can be lost.
           content:
             application/json:
               schema:

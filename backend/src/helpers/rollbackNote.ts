@@ -16,7 +16,7 @@
  */
 import { DATA_RESTORE_FENCE_CODE } from './dataRestoreFenceError';
 import { DOCKER_ENDPOINT_PROTECTED_CODE } from './dockerEndpointError';
-import { KEPT_FILES_NOTE_LEAD, ROLLBACK_COPY_FAILED_CODE, keptFilesNote, keptFilesNoteIn } from './keptFilesNote';
+import { KEPT_FILES_NOTE_LEAD, ROLLBACK_COPY_FAILED_CODE, keptFilesNote, keptFilesNoteIn, undoNoteIn } from './keptFilesNote';
 import { isRollbackPolicyBlock } from './policyGate';
 import { RESTORE_LINK_REFUSED_CODE } from './restoreLinkRefusal';
 import { SECRET_VOLUME_PROTECTED_CODE } from './secretVolume';
@@ -144,10 +144,10 @@ export function rollbackNote(failure: { code?: unknown; error?: string } | null,
   const reason = afterKeep ?? reasonFor(failure?.code, failure?.error ?? '');
   // The last one leaves the previous version where it is, whatever else it removed.
   const notStarted = changedNothing || afterKeep !== undefined || failure?.code === PREVIOUS_VERSION_RUNS;
-  const kept = keptFilesNoteIn(failure?.error);
+  const undo = undoNoteIn(failure?.error);
   return `${NOTE_START}${reason ? `: ${reason}` : ''}. ${notStarted
     ? 'It did not restore the previous version.'
-    : 'It may not have started the previous version.'}${kept && ` ${kept}`}`;
+    : 'It may not have started the previous version.'}${undo && ` ${undo}`}`;
 }
 
 /**

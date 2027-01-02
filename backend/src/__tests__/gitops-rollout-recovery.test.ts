@@ -19,6 +19,8 @@ import {
   restoreTargetToGeneration,
   rollbackCandidatesForApplication,
 } from '../services/gitops/rolloutRecovery';
+import { RollbackCopyError } from '../helpers/keptFilesNote';
+import { RestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { PROXY_SCOPED_STACK_ACTIONS_HEADER, PROXY_SCOPED_STACK_NAME_HEADER } from '../services/license-headers';
 import type { GitOpsApplicationRow, GitOpsIntentRevisionRow, GitOpsRolloutCandidateRow, GitOpsRolloutGenerationRow, GitOpsTargetCurrentRow } from '../services/gitops/types';
@@ -570,6 +572,17 @@ describe('restoreTargetToGeneration on a remote node', () => {
     if (!outcome.ok) expect(restoreFailureMutated(outcome)).toBe(true);
   });
 
+  it.each(['restore_link_refused', 'rollback_copy_failed', undefined])('carries the code %s of a node whose restore did not complete', async (code) => {
+    const nodeId = insertNode('remote', 'https://remote.example.com:1852');
+    const app = remoteApp(nodeId);
+    const answer = { error: 'Rollback restore did not complete: why.', failureClass: 'post_mutation' as const };
+    vi.spyOn(axios, 'post').mockResolvedValue({ status: 500, data: { ...answer, ...(code ? { code } : {}) } });
+    const outcome = await restoreTargetToGeneration({
+      app, stackName: 'bp-stack', nodeId, generationId: 'gen-restore', actor: null, role: 'admin', scopedActions: ['stack:deploy'],
+    });
+    expect(outcome).toEqual({ ok: false, code: code ?? 'ROLLBACK_FAILED', ...answer });
+  });
+
   it('maps a bare 403 to PERMISSION_DENIED', async () => {
     const nodeId = insertNode('remote', 'https://remote.example.com:1852');
     const app = remoteApp(nodeId);
@@ -846,6 +859,28 @@ describe('restoreTargetToGeneration on a local node', () => {
       error: 'carries the Docker connection',
       failureClass: 'pre_mutation',
     });
+  });
+
+  it.each([
+    ['restore_link_refused', new RestoreLinkRefusedError('compose.yaml', 'other_stack')],
+    ['rollback_copy_failed', new RollbackCopyError('.env', null, false)],
+    ['ROLLBACK_FAILED', undefined],
+  ])('answers %s for a restore that did not complete, and that files may have changed', async (code, stoppedBy) => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const nodeId = DatabaseService.getInstance().getNodes().find(node => node.type === 'local')!.id;
+    const { app: seeded } = seedApplication({ nodeIds: [nodeId], stackName: 'bp-stack-7' });
+    const app = GitOpsStore.getInstance().getApplication(seeded.id)!;
+    const recovery = StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-7', gitops_generation_id: 'gen-restore', from_git: 1 } as never);
+    vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
+    vi.spyOn(recovery, 'compensateWithCandidateOutcome').mockResolvedValue({
+      rolledBack: false, failureClass: 'post_mutation', reason: 'why.', ...(stoppedBy ? { stoppedBy } : {}),
+    });
+    const outcome = await restoreTargetToGeneration({
+      app, stackName: 'bp-stack-7', nodeId, generationId: 'gen-restore', actor: 'operator', role: 'admin', scopedActions: ['stack:deploy'],
+    });
+    expect(outcome).toEqual({ ok: false, code, error: 'The restore did not complete: why.', failureClass: 'post_mutation' });
   });
 
   it('hands the restore\'s last held-image check to the up, which runs it just before Compose starts', async () => {
