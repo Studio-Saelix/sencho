@@ -217,6 +217,9 @@ beforeAll(async () => {
   vi.spyOn(StackUpdateRecoveryService.prototype, 'probeRecoveredStack').mockResolvedValue(true);
   // These stacks have no containers; without a Docker daemon that cannot be told, and the undo then keeps files.
   vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValue(false);
+  // With a daemon the capture would record that no container mounts these files, and nothing would be kept.
+  const { default: DockerController } = await import('../services/DockerController');
+  vi.spyOn(DockerController.prototype, 'listBindSources').mockRejectedValue(new Error('no Docker daemon'));
   const heldImages = await import('../services/capturedImageTarget');
   vi.spyOn(heldImages, 'resolveHeldImageTargets').mockResolvedValue({ ok: true, images: [], state: new Map() });
 });
@@ -1259,7 +1262,7 @@ describe('the folder of the stack changes between the keep and the answer', () =
   );
 
   describe.each(shapes)('to %s, with a file kept beside the original on another filesystem', (becomes, up) => {
-    const name = new RegExp(`"(${up.replace(/\./g, '\\.')}shared/app\\.env\\.before-rollback-\\d{8}T\\d{6}Z)"`);
+    const name = /"([./]*shared\/app\.env\.before-rollback-\d{8}T\d{6}Z)"/;
     let mounts: import('vitest').MockInstance[];
 
     beforeEach(async () => {
@@ -1297,6 +1300,7 @@ describe('the folder of the stack changes between the keep and the answer', () =
       const text: string = res.body.message ?? res.body.error;
       const [, kept] = name.exec(text) ?? [];
       expect(kept, text).toBeDefined();
+      expect(kept.startsWith(`${up}shared/`), kept).toBe(true);
       expect(opened(becomes, kept)).toBe('TAG=live\n');
       expect(text).not.toContain('outside');
       expect(res.body.keptFiles).toEqual(outcome === 'went through' ? [kept] : undefined);
