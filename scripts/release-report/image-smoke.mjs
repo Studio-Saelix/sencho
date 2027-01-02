@@ -18,7 +18,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { describeImage, hostPlatform, run } from './docker.mjs'
+import { describeImage, hostPlatform, platformDigest, readManifest, run } from './docker.mjs'
 import {
   SIGNING_ISSUER, buildReport, countImageSignatures, publish, renderReport,
   requireDigest, requireVersion, signingIdentity,
@@ -112,8 +112,8 @@ async function pull(ref, platform) {
 }
 
 function checkTag(repository, version, digest) {
-  const manifest = JSON.parse(run('docker', ['buildx', 'imagetools', 'inspect', `${repository}:${version}`, '--format', '{{json .Manifest}}']))
-  expect(manifest.digest === digest, `${repository}:${version} is ${manifest.digest}`)
+  const tagged = readManifest(`${repository}:${version}`).digest
+  expect(tagged === digest, `${repository}:${version} is ${tagged}`)
   return `${repository}:${version} is this digest`
 }
 
@@ -145,6 +145,7 @@ async function main() {
   const container = `sencho-report-${randomBytes(6).toString('hex')}`
   const checks = []
   let described = {}
+  let platformManifest = null
   let blockedBy = null
   // `blocks` marks a check the later ones depend on: once it fails, they are
   // recorded as not run instead of repeating its error.
@@ -175,6 +176,7 @@ async function main() {
   if (digest) {
     // The registry checks do not need the image, so they run before the pull can block the rest.
     await check('version tag resolves to the digest', () => checkTag(args.repository, version, digest))
+    await check('platform manifest', () => { platformManifest = platformDigest(image, platform); return platformManifest })
     await check('cosign signature', () => checkSignature(image, version, digest))
     await check('pull by digest', () => pull(image, platform), { blocks: true })
   }
@@ -222,7 +224,7 @@ async function main() {
         'The pushed image is a separate multi-platform build of the same commit and inputs, so its digest and labels differ from this one.',
       ]
   const report = buildReport({
-    kind: args.kind, leg: args.leg, image, digest, version, ...described, platform, checks, exclusions,
+    kind: args.kind, leg: args.leg, image, digest, platformDigest: platformManifest, version, ...described, platform, checks, exclusions,
   })
   publish(args.out, report, renderReport(report))
   process.exitCode = report.verdict === 'pass' ? 0 : 1

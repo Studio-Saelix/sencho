@@ -141,6 +141,7 @@ export function renderReport(report) {
     row('Workflow commit', report.gitSha),
     row('Image', report.image),
     row('Digest', report.digest ?? 'not published yet'),
+    row('Platform manifest digest', report.platformDigest ?? 'not read'),
     row('Image ID', report.imageId),
     row('Image revision label', report.imageRevision ?? 'none'),
     row('Platform', report.platform),

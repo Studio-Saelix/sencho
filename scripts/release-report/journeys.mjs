@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
-import { describeImage, hostPlatform } from './docker.mjs'
+import { describeImage, hostPlatform, platformDigest } from './docker.mjs'
 import { JOURNEYS, buildReport, journeyChecks, journeySpec, publish, renderReport, requireDigest } from './report.mjs'
 
 const EXCLUSIONS = [
@@ -44,8 +44,10 @@ if (args.list) {
   const checks = journeyChecks(results)
   const platform = hostPlatform()
   let described = {}
+  let platformManifest = null
   try {
     described = describeImage(args.image)
+    platformManifest = platformDigest(args.image, platform)
     const matches = described.platform === platform
     checks.unshift({
       name: 'native platform',
@@ -60,6 +62,7 @@ if (args.list) {
     leg: args.leg,
     image: args.image,
     digest: requireDigest(args.digest),
+    platformDigest: platformManifest,
     ...described,
     platform,
     checks,

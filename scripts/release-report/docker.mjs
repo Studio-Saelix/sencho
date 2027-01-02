@@ -14,6 +14,24 @@ export function run(command, args, { timeoutMs = 60_000 } = {}) {
   return result.stdout.trim()
 }
 
+/** Read a published manifest from its registry. Does not pull the image. */
+export function readManifest(ref) {
+  return JSON.parse(run('docker', ['buildx', 'imagetools', 'inspect', ref, '--format', '{{json .Manifest}}']))
+}
+
+/**
+ * The digest of one platform's manifest inside a multi-platform image. The
+ * local image ID cannot stand in for it: depending on the runner's image store
+ * that is the config digest or the digest of the whole index.
+ */
+export function platformDigest(ref, platform) {
+  const [os, architecture] = platform.split('/')
+  const match = (readManifest(ref).manifests ?? [])
+    .find((entry) => entry.platform?.os === os && entry.platform?.architecture === architecture)
+  if (!match) throw new Error(`${ref} has no ${platform} manifest`)
+  return match.digest
+}
+
 export function describeImage(image) {
   const [info] = JSON.parse(run('docker', ['image', 'inspect', image]))
   return {

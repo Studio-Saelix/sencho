@@ -31,7 +31,7 @@ if (tool === 'cosign') {
   out([{ critical: { type: process.env.STUB_ENTRY, image: { 'docker-manifest-digest': '${DIGEST}' } } }])
 } else if (args[0] === 'pull' && process.env.STUB_PULL_FAILS) { console.error('denied'); process.exit(1) }
 else if (args[0] === 'image') out([{ Id: 'sha256:id', Os: 'linux', Architecture: process.env.STUB_ARCH, Config: { Labels: { 'org.opencontainers.image.revision': 'rev1' } } }])
-else if (args[0] === 'buildx') out({ digest: '${DIGEST}' })
+else if (args[0] === 'buildx') out({ digest: '${DIGEST}', manifests: [{ digest: 'sha256:other', platform: { os: 'linux', architecture: 's390x' } }, { digest: 'sha256:native', platform: { os: 'linux', architecture: '${arch}' } }] })
 else if (args[0] === 'port') out('127.0.0.1:' + process.env.STUB_PORT)
 else if (args[0] === 'inspect') out('running 0')
 `
@@ -97,6 +97,7 @@ describe('image-smoke', () => {
     assert.equal(r.code, 0, JSON.stringify(r.report?.checks))
     assert.equal(r.report.verdict, 'pass')
     assert.equal(r.report.digest, DIGEST)
+    assert.equal(r.report.platformDigest, 'sha256:native')
     assert.equal(r.report.platform, hostPlatform())
     assert.match(r.commands, new RegExp(`docker pull --quiet --platform ${hostPlatform()} saelix/sencho@${DIGEST}`))
     assert.match(r.commands, /docker rm --force/)

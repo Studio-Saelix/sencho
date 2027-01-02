@@ -31,6 +31,9 @@ export function createProxy(target) {
     return http.request({
       hostname, port, method: req.method, path: req.url,
       headers: { ...req.headers, 'x-forwarded-for': address },
+      // A new connection each time: a pooled one the app has just closed would
+      // surface as a failed request that the image did not cause.
+      agent: false,
     })
   }
 
@@ -42,6 +45,8 @@ export function createProxy(target) {
       reply.on('error', () => res.destroy())
     })
     upstream.on('error', (error) => {
+      // A browser that navigated away also lands here; only a live request is news.
+      if (!res.destroyed) console.error(`${req.method} ${req.url}: ${error.message}`)
       if (res.headersSent) { res.destroy(); return }
       res.writeHead(502, { 'content-type': 'text/plain' }).end(`upstream: ${error.message}`)
     })
