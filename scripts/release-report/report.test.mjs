@@ -81,8 +81,17 @@ describe('journeys', () => {
 
   it('reports every journey as failed when setup failed, with the reason', () => {
     const checks = journeyChecks({ suites: [], errors: [{ message: 'no server' }] })
-    assert.equal(checks.length, JOURNEYS.length)
+    for (const name of JOURNEYS) assert.equal(status(checks, name), 'fail')
     assert.ok(checks.every((check) => check.status === 'fail' && check.detail.includes('no server')))
+  })
+
+  it('fails the run when every test passed but the run itself reported an error', () => {
+    const suites = JOURNEYS.map((name) => suite(name, 'expected'))
+    const verdict = (results) => buildReport({ checks: journeyChecks(results), exclusions: [] }, ENV).verdict
+    assert.equal(verdict({ suites, errors: [] }), 'pass')
+    assert.equal(verdict({ suites, errors: [{ message: 'teardown failed' }] }), 'fail')
+    const failed = journeyChecks({ suites, errors: [{ message: 'teardown failed' }] }).filter((check) => check.status === 'fail')
+    assert.deepEqual(failed, [{ name: 'browser run', status: 'fail', detail: 'teardown failed' }])
   })
 })
 
@@ -111,6 +120,31 @@ describe('reports', () => {
     assert.equal(merge(leg('amd'), leg('arm')).verdict, 'pass')
     assert.equal(merge(leg('amd'), leg('arm', 'fail')).verdict, 'fail')
   })
+
+  // The report names a leg, but only its digest and platform say what was tested.
+  for (const [reason, mismatch] of [
+    ['another digest', { digest: `sha256:${'b'.repeat(64)}` }],
+    ['another platform', { platform: 'linux/amd64' }],
+  ]) {
+    it(`does not count a passing report for ${reason} as coverage of its leg`, () => {
+      const report = (name, platform, overrides = {}) => buildReport({
+        kind: 'k', leg: name, digest: DIGEST, platform, checks: [{ name: 'health', status: 'pass' }], exclusions: [], ...overrides,
+      }, ENV)
+      const expected = ['ghcr linux/amd64', 'ghcr linux/arm64']
+      const amd = report(expected[0], 'linux/amd64')
+      const combine = (...reports) => mergeReports({ kind: 'k', digest: DIGEST, expected, reports }, ENV)
+      assert.equal(combine(amd, report(expected[1], 'linux/arm64')).verdict, 'pass')
+
+      const merged = combine(amd, report(expected[1], 'linux/arm64', mismatch))
+      assert.equal(merged.verdict, 'incomplete')
+      assert.deepEqual(merged.covered, [expected[0]])
+      assert.deepEqual(merged.missing, [expected[1]])
+      assert.deepEqual(merged.reports, [amd])
+      const { digest, platform } = { digest: DIGEST, platform: 'linux/arm64', ...mismatch }
+      assert.deepEqual(merged.rejected, [{ leg: expected[1], digest, platform }])
+      assert.ok(renderMerged(merged).includes(`| ${expected[1]} | NO NATIVE COVERAGE | report rejected: it is for ${platform}, ${digest} |`))
+    })
+  }
 
   it('renders the evidence on one table row per check', () => {
     const text = renderReport(leg('amd'))

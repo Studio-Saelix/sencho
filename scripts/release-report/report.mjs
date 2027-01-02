@@ -59,7 +59,11 @@ export function countImageSignatures(json, digest) {
   }).length
 }
 
-/** Turn a Playwright JSON report into one check per journey. */
+/**
+ * Turn a Playwright JSON report into one check per journey, plus a failed one
+ * when the run itself reported an error: setup or teardown can fail without
+ * failing any test.
+ */
 export function journeyChecks(playwright) {
   const counts = new Map(JOURNEYS.map((name) => [name, { expected: 0, unexpected: 0, flaky: 0, skipped: 0 }]))
   const visit = (suite) => {
@@ -73,15 +77,17 @@ export function journeyChecks(playwright) {
   }
   for (const suite of playwright?.suites ?? []) visit(suite)
 
-  const setupError = playwright?.errors?.[0]?.message
-  return [...counts].map(([name, c]) => {
+  const runErrors = (playwright?.errors ?? []).map((error) => error.message ?? error.value ?? 'unknown error')
+  const checks = [...counts].map(([name, c]) => {
     const ran = c.expected + c.unexpected + c.flaky
     const detail = ran + c.skipped === 0
-      ? `no test ran${setupError ? `: ${setupError}` : ''}`
+      ? `no test ran${runErrors.length > 0 ? `: ${runErrors[0]}` : ''}`
       : `${c.expected} passed, ${c.unexpected} failed, ${c.flaky} passed on retry, ${c.skipped} not run`
     // A journey cut short by the run's time limit reports its remaining tests as skipped.
     return { name: journeySpec(name), status: ran > 0 && c.unexpected === 0 && c.skipped === 0 ? 'pass' : 'fail', detail }
   })
+  if (runErrors.length > 0) checks.push({ name: 'browser run', status: 'fail', detail: runErrors.join('; ') })
+  return checks
 }
 
 export function runUrl(env = process.env) {
@@ -105,11 +111,19 @@ export function buildReport({ checks, exclusions, ...identity }, env = process.e
 }
 
 /**
- * Combine the per-platform reports. `expected` lists the legs that should have
- * reported; one that left no report is named as missing coverage, never
- * assumed to have passed.
+ * A leg's name ends with its platform (`linux/arm64`, `ghcr linux/arm64`). A
+ * report is evidence for that leg only if it tested that platform and digest.
  */
-export function mergeReports({ kind, digest, expected, reports }, env = process.env) {
+const isEvidence = (report, digest) => report.digest === digest && report.platform === report.leg.split(' ').at(-1)
+
+/**
+ * Combine the per-platform reports. `expected` lists the legs that should have
+ * reported; one that left no report, or only a report for another digest or
+ * platform, is named as missing coverage, never assumed to have passed.
+ */
+export function mergeReports({ kind, digest, expected, reports: candidates }, env = process.env) {
+  const reports = candidates.filter((report) => isEvidence(report, digest))
+  const rejected = candidates.filter((report) => !isEvidence(report, digest))
   const byLeg = new Map(reports.map((report) => [report.leg, report]))
   const missing = expected.filter((leg) => !byLeg.has(leg))
   const failed = reports.some((report) => report.verdict !== 'pass')
@@ -123,6 +137,7 @@ export function mergeReports({ kind, digest, expected, reports }, env = process.
     digest: digest || null,
     covered: expected.filter((leg) => byLeg.has(leg)),
     missing,
+    rejected: rejected.map(({ leg, digest: tested, platform }) => ({ leg, digest: tested, platform })),
     exclusions: [...new Set(reports.flatMap((report) => report.exclusions))],
     reports,
   }
@@ -156,6 +171,10 @@ export function renderReport(report) {
 }
 
 export function renderMerged(merged) {
+  const whyMissing = (leg) => {
+    const report = merged.rejected.find((candidate) => candidate.leg === leg)
+    return report ? `report rejected: it is for ${report.platform}, ${report.digest}` : 'no report was produced'
+  }
   return [
     `## ${merged.kind} (${merged.verdict.toUpperCase()}, report only)`,
     '',
@@ -168,7 +187,7 @@ export function renderMerged(merged) {
       report.verdict,
       report.checks.filter((check) => check.status !== 'pass').map((check) => check.name).join(', ') || 'none',
     )),
-    ...merged.missing.map((leg) => row(leg, 'NO NATIVE COVERAGE', 'no report was produced')),
+    ...merged.missing.map((leg) => row(leg, 'NO NATIVE COVERAGE', whyMissing(leg))),
     ...bullets('Not covered', merged.exclusions),
     '',
   ].join('\n')
