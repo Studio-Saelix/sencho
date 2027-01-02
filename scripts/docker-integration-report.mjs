@@ -6,9 +6,9 @@
 //   verify  <test-dir> <report>...            every test file ran in exactly one report
 //   compare <test-dir> <unsplit> <report>...  verify, and the split and unsplit
 //                                             runs had the same tests and outcomes
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { basename } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 const SUITE = '/docker-integration/'
 const OUTCOMES = ['passed', 'failed', 'skipped']
@@ -152,7 +152,18 @@ export function run([command, ...args]) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// realpath on both sides, so a symlinked checkout still runs the check
+// instead of importing it as a module and exiting 0. An argv[1] that is not a
+// file (`node -`, a REPL) means this was imported, not run.
+function isMain() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (process.argv[1] && isMain()) {
   try {
     const { lines, problems } = run(process.argv.slice(2))
     console.log(lines.join('\n'))

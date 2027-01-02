@@ -7,9 +7,9 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const SCRIPT = fileURLToPath(new URL('./docker-integration-report.mjs', import.meta.url))
@@ -33,7 +33,7 @@ const A = { one: 'passed', two: 'skipped' }
 const B = { three: 'passed' }
 
 /** Runs a command with the reports as files and `onDisk` as the test directory. */
-function cli(command, reports, onDisk = ['a.test.ts', 'b.test.ts']) {
+function cli(command, reports, onDisk = ['a.test.ts', 'b.test.ts'], script = SCRIPT) {
   const dir = mkdtempSync(join(tmpdir(), 'docker-report-'))
   try {
     const suite = join(dir, 'suite')
@@ -45,7 +45,7 @@ function cli(command, reports, onDisk = ['a.test.ts', 'b.test.ts']) {
       return path
     })
     const args = command === 'summary' ? paths : [suite, ...paths]
-    const { status, stdout, stderr } = spawnSync(process.execPath, [SCRIPT, command, ...args], { encoding: 'utf8' })
+    const { status, stdout, stderr } = spawnSync(process.execPath, [script, command, ...args], { encoding: 'utf8' })
     return { status, stdout, stderr }
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -76,6 +76,30 @@ describe('verify', () => {
   it('fails when there is no report at all', () => {
     assert.equal(cli('verify', {}).status, 2)
   })
+  it('fails when one report holds a file twice', () => {
+    const s1 = report({ 'a.test.ts': A, 'b.test.ts': B })
+    s1.testResults.push(s1.testResults[0])
+    const { status, stderr } = cli('verify', { s1 })
+    assert.equal(status, 2)
+    assert.match(stderr, /s1 holds a\.test\.ts twice/)
+  })
+  it('fails when the test folder holds no test file', () => {
+    const { status, stderr } = cli('verify', { s1: report({ 'a.test.ts': A }) }, ['helper.ts'])
+    assert.equal(status, 2)
+    assert.match(stderr, /holds no test file/)
+  })
+  it('runs the check when invoked through a symlinked directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'docker-report-link-'))
+    try {
+      const link = join(dir, 'scripts')
+      symlinkSync(dirname(SCRIPT), link)
+      const { status, stderr } = cli('verify', { s1: report({ 'a.test.ts': A }) }, undefined, join(link, basename(SCRIPT)))
+      assert.equal(status, 1, 'a symlinked invocation must not import and exit 0')
+      assert.match(stderr, /b\.test\.ts ran in no report/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('compare', () => {
@@ -97,6 +121,13 @@ describe('compare', () => {
       assert.match(stderr, problem)
     })
   }
+  it('fails on a file that failed in the shards only, with every test the same', () => {
+    const s2 = report({ 'b.test.ts': B })
+    s2.testResults[0].status = 'failed'
+    const { status, stderr } = cli('compare', { unsplit, s1: report({ 'a.test.ts': A }), s2 })
+    assert.equal(status, 1)
+    assert.match(stderr, /b\.test\.ts: file passed unsplit, failed in the shards/)
+  })
   it('fails when the unsplit run missed a file', () => {
     const { status, stderr } = cli('compare', { unsplit: report({ 'a.test.ts': A }), s1: report({ 'a.test.ts': A }), s2: report({ 'b.test.ts': B }) })
     assert.equal(status, 1)
