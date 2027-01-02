@@ -3171,9 +3171,14 @@ export class FileSystemService {
    * by its name when it is gone or leads out of `root`.
    */
   private async realStackFolder(root: string, stackName: string): Promise<string> {
-    const named = path.join(root, stackName);
+    // Canonical js/path-injection barrier inline with the realpath sink.
+    const base = path.resolve(root);
+    const named = path.resolve(base, stackName);
+    if (!named.startsWith(base + path.sep)) {
+      throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
+    }
     const real = await fsPromises.realpath(named).catch(() => named);
-    return real.startsWith(root + path.sep) ? real : named;
+    return real.startsWith(base + path.sep) ? real : named;
   }
 
   /** Where the files `keepReplacedMounts` kept are now, relative to the stack folder. */

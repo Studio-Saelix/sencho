@@ -1211,6 +1211,11 @@ describe('looking up the files a rollback kept', () => {
     await expect(still(rel())).rejects.toMatchObject({ code: 'INVALID_PATH' });
   });
 
+  it('refuses a stack name that leads out of the compose folder', async () => {
+    put('../outside/secret', 'x');
+    await expect((await files()).stillKeptFiles('../outside', ['secret'])).rejects.toMatchObject({ code: 'INVALID_PATH' });
+  });
+
   it.each(['outside', 'compose-other'])('does not follow a folder that is a link out of the compose folder, to %s', async (name) => {
     expect(path.basename(root)).toBe('compose');
     put(`../${name}/secret`, 'x');
