@@ -3,15 +3,19 @@
  * It lives in its own module so the file service, the recovery store and the
  * routes can all use it without importing each other.
  */
-const REPLACED_LEAD = 'Sencho kept content that the rollback replaced, in the stack folder: ';
+/** Before the paths. A link of the stack can lead to a file outside its folder, and that is then kept beside it. */
+const PLACE = 'at paths relative to the stack folder: ';
+/** The same as a pattern. Notes that are stored, or come from a node on an earlier build, have the second wording. */
+const ANY_PLACE = `(?:${PLACE}|in the stack folder: )`;
+const REPLACED_START = 'Sencho kept content that the rollback replaced, ';
 /** For a rollback that was undone: these are the files it had put in place, and not the ones from before it. */
 const UNDONE_REST = 'the files that the rollback had restored out of their normal place, '
-  + 'and kept them, with everything written to them since, in the stack folder: ';
-const UNDONE_LEAD = `Sencho took ${UNDONE_REST}`;
+  + 'and kept them, with everything written to them since, ';
+const UNDONE_START = `Sencho took ${UNDONE_REST}`;
 /** After the other sentence. Its own words show that the two are one note, and the first is not a text that Compose printed. */
-const ALSO_UNDONE_LEAD = `Sencho also took ${UNDONE_REST}`;
-/** How a note starts, as a pattern. The leads hold no character that a pattern gives a meaning. */
-export const KEPT_FILES_NOTE_LEAD = `(?:${REPLACED_LEAD}|${UNDONE_LEAD})`;
+const ALSO_UNDONE_START = `Sencho also took ${UNDONE_REST}`;
+/** How a note starts, as a pattern. The texts hold no character that a pattern gives a meaning. */
+export const KEPT_FILES_NOTE_LEAD = `(?:${REPLACED_START}|${UNDONE_START})${ANY_PLACE}`;
 
 /** For a file that an undo of several tries kept each time: its place can hold a new file at every try. */
 const KEPT_TWICE = 'If a file is there more than once, the name with the highest number after "-undone" is the latest version.';
@@ -33,7 +37,10 @@ const MAX_NAMES = 5;
 const QUOTED = '"(?:[^"\\\\\\n]|\\\\.)*"';
 const FILES = `${QUOTED}(?:, ${QUOTED}){0,${MAX_NAMES - 1}}(?: and \\d+ more)?\\.`;
 /** The sentences as `keptFilesNote` puts them together: one of either kind, or both in this order. */
-const NOTE = new RegExp(`${REPLACED_LEAD}${FILES}(?: ${ALSO_UNDONE_LEAD}${FILES})?|${UNDONE_LEAD}${FILES}`, 'g');
+const NOTE = new RegExp(
+  `${REPLACED_START}${ANY_PLACE}${FILES}(?: ${ALSO_UNDONE_START}${ANY_PLACE}${FILES})?|${UNDONE_START}${ANY_PLACE}${FILES}`,
+  'g',
+);
 /** What can follow them, in this order. */
 const ADVICE = [KEPT_TWICE, NOT_DONE_YET, MAY_BE_IN_USE];
 
@@ -66,8 +73,8 @@ function filesSentence(lead: string, names: readonly string[], total: number, sh
   return `${lead}${named.join(', ')}${rest > 0 ? ` and ${rest} more` : ''}.`;
 }
 
-function filesNote(lead: string, files: readonly string[]): string {
-  return files.length === 0 ? '' : filesSentence(lead, files.map((file) => JSON.stringify(file)), files.length);
+function filesNote(start: string, files: readonly string[]): string {
+  return files.length === 0 ? '' : filesSentence(start + PLACE, files.map((file) => JSON.stringify(file)), files.length);
 }
 
 /**
@@ -81,8 +88,8 @@ export function keptFilesNote(files: readonly string[] | undefined, hasFailed = 
   const undone = files.filter(isUndoneFile);
   const replaced = files.filter((file) => !isUndoneFile(file));
   return [
-    filesNote(REPLACED_LEAD, replaced),
-    filesNote(replaced.length > 0 ? ALSO_UNDONE_LEAD : UNDONE_LEAD, latestFirst(undone)),
+    filesNote(REPLACED_START, replaced),
+    filesNote(replaced.length > 0 ? ALSO_UNDONE_START : UNDONE_START, latestFirst(undone)),
     undone.some((file) => versionOf(file).nth > 1) ? KEPT_TWICE : '',
     isUndoPending ? NOT_DONE_YET : '',
     hasFailed || undone.length > 0 ? MAY_BE_IN_USE : '',
@@ -116,7 +123,7 @@ export function withNoteNames(note: string, change: (name: string) => string): s
 export function keptFilesNoteWithin(text: string, max: number): string {
   const note = keptFilesNoteIn(text);
   const files = note.match(NOTE)?.[0] ?? '';
-  const parts = [...files.matchAll(new RegExp(`(${REPLACED_LEAD}|${ALSO_UNDONE_LEAD}|${UNDONE_LEAD})${FILES}`, 'g'))].map(([part, lead]) => {
+  const parts = [...files.matchAll(new RegExp(`((?:${REPLACED_START}|${ALSO_UNDONE_START}|${UNDONE_START})${ANY_PLACE})${FILES}`, 'g'))].map(([part, lead]) => {
     const names = part.match(new RegExp(QUOTED, 'g')) ?? [];
     return { lead, names, total: names.length + Number(/ and (\d+) more\.$/.exec(part)?.[1] ?? 0) };
   });

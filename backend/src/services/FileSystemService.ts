@@ -611,7 +611,7 @@ export interface StackFilesUndo {
   /**
    * `mayHaveRun` is for a container that may have started since the restore: it
    * has the restored files open, so those are kept, and `onKept` is told each
-   * path in the stack folder.
+   * path, relative to the real stack folder.
    */
   revert(options?: { mayHaveRun?: boolean; onKept?: (file: string) => void }): Promise<void>;
 }
@@ -3160,13 +3160,27 @@ export class FileSystemService {
 
   /** The kept files that are still there, relative to the stack folder: an undo puts some of them back. */
   async stillKeptFiles(stackName: string, files: readonly string[]): Promise<string[]> {
-    return files.length === 0 ? [] : stillKept(path.dirname(await this.realStackRoot(stackName)), stackName, files);
+    if (files.length === 0) return [];
+    const root = path.dirname(await this.realStackRoot(stackName));
+    return stillKept(root, await this.realStackFolder(root, stackName), files);
+  }
+
+  /**
+   * The stack folder in `root`, the real compose folder, with a link in its place
+   * followed: a path with `..` opens from there and not from the link. The folder
+   * by its name when it is gone or leads out of `root`.
+   */
+  private async realStackFolder(root: string, stackName: string): Promise<string> {
+    const named = path.join(root, stackName);
+    const real = await fsPromises.realpath(named).catch(() => named);
+    return real.startsWith(root + path.sep) ? real : named;
   }
 
   /** Where the files `keepReplacedMounts` kept are now, relative to the stack folder. */
   async keptPathsOf(stackName: string, { root, files }: ReplacedMounts): Promise<string[]> {
     const kept = await Promise.all([...files.values()].map((file) => keptPathOf(root, file)));
-    return kept.flatMap((file) => (file === null ? [] : [path.posix.relative(stackName, file)]));
+    const folder = await this.realStackFolder(root, stackName);
+    return kept.flatMap((file) => (file === null ? [] : [path.relative(folder, path.join(root, file))]));
   }
 
   /**
@@ -3243,12 +3257,13 @@ export class FileSystemService {
       },
       revert: async ({ mayHaveRun = false, onKept } = {}) => {
         const root = await fsPromises.realpath(path.resolve(this.baseDir));
+        const stackFolder = await this.realStackFolder(root, stackName);
         // A restore that kept nothing has made no folder.
         const folder = async () => (keptFolder ??= await reserveUndoFolder(root, stackName));
         const setAside: SetAside = async (file, place) => {
           if (!mayHaveRun) return;
           const kept = await setAsideWritten(root, folder, file, path.relative(root, place), null, true);
-          if (kept) onKept?.(path.posix.relative(stackName, kept));
+          if (kept) onKept?.(path.relative(stackFolder, path.join(root, kept)));
         };
         try {
           await this.putStackFilesBack(stackName, before, setAside);

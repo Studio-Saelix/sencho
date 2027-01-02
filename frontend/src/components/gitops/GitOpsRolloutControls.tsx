@@ -646,7 +646,7 @@ function RollbackRolloutDialog({
           `Left stopped on ${label(entry.nodeId)}, as captured: ${entry.stoppedServices?.join(', ')}.`
         )),
         ...result.results.filter(entry => entry.keptFiles?.length).map(entry => (
-          `Content that the rollback replaced on ${label(entry.nodeId)} is kept in the stack folder: ${entry.keptFiles?.join(', ')}.`
+          `Content that the rollback replaced on ${label(entry.nodeId)} is kept at paths relative to the stack folder: ${entry.keptFiles?.join(', ')}.`
         )),
         ...result.skipped.map(entry => `Skipped ${label(entry.nodeId)}: ${entry.reason}`),
       ].filter(Boolean).join(' ');

@@ -167,7 +167,7 @@ describe('sanitizeNotificationMessage', () => {
       const out = sanitizeNotificationMessage(`${compose}${keptFilesNote(undone(1, 'x'.repeat(900)), true)}`);
 
       expect(out.length).toBeLessThanOrEqual(1000);
-      expect(out).toContain('in the stack folder: 1 file. Containers');
+      expect(out).toContain('relative to the stack folder: 1 file. Containers');
       expect(out.endsWith('and start the stack.')).toBe(true);
     });
   });

@@ -54,6 +54,8 @@ let cookie: string;
 
 const at = (...parts: string[]) => path.join(root, ...parts);
 const read = (...parts: string[]) => fs.readFileSync(at(...parts), 'utf8');
+/** What a path holds for someone in the folder of stack a. Not `path.join`, which drops `a/..` before a link at `a` is followed. */
+const openFromStack = (rel: string) => fs.readFileSync(`${at('a')}/${rel}`, 'utf8');
 function put(rel: string, content: string): void {
   fs.mkdirSync(path.dirname(at(rel)), { recursive: true });
   fs.writeFileSync(at(rel), content);
@@ -104,6 +106,18 @@ async function files() {
 async function database() {
   const { DatabaseService } = await import('../services/DatabaseService');
   return DatabaseService.getInstance();
+}
+
+/** Make the shared folder act as its own mount: neither a second name nor a move crosses its edge. */
+function mountShared(): import('vitest').MockInstance[] {
+  const isShared = (file: unknown) => String(file).startsWith(at('shared') + path.sep);
+  return (['link', 'rename'] as const).map((name) => {
+    const real = fs.promises[name].bind(fs.promises);
+    return vi.spyOn(fs.promises, name).mockImplementation(async (from, to) => {
+      if (isShared(from) !== isShared(to)) throw Object.assign(new Error(`EXDEV: cross-device link not permitted, ${name}`), { code: 'EXDEV' });
+      return real(from, to);
+    });
+  });
 }
 
 /** Run `step` in the place of every write the restore makes into a stack. */
@@ -244,18 +258,60 @@ describe('rollback from the backup slot', () => {
     expectRefused(await send(), before, /^The stack folder is reached through a link that leaves the compose folder/);
   });
 
-  it('answers that the rollback went through when the stack folder is a link inside the compose folder', async () => {
+  describe.each(['store/a', 'store/sub/b'])('when the stack folder is a link to %s in the compose folder', (folder) => {
+    beforeEach(async () => {
+      await captureSlot();
+      fs.mkdirSync(path.dirname(at(folder)), { recursive: true });
+      fs.renameSync(at('a'), at(folder));
+      link('a', folder);
+      put('a/.env', 'TAG=live\n');
+    });
+
+    it('names the kept file by a path that opens from the stack folder', async () => {
+      const res = await rollback();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.keptFiles).toEqual([expect.stringMatching(/^\.env\.before-rollback-\d{8}T\d{6}Z$/)]);
+      const [kept] = res.body.keptFiles as string[];
+      expect(res.body.message).toContain(`"${kept}"`);
+      expect(openFromStack(kept)).toBe('TAG=live\n');
+      expect(read('a/.env')).toBe('TAG=old\n');
+      expect(await (await files()).stillKeptFiles('a', [kept])).toEqual([kept]);
+    });
+
+    it('does the same for the restored file that an undo sets aside', async () => {
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValueOnce(true);
+      await refuseWith('data restore');
+      const res = await rollback();
+      expect(res.body.failureClass, JSON.stringify(res.body)).toBe('pre_mutation');
+      const [kept] = fs.readdirSync(at(folder)).filter((name) => name.includes('before-rollback'));
+      expect(kept).toMatch(/^\.env\.before-rollback-[^/]+-undone$/);
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(openFromStack(kept)).toBe('TAG=old\n');
+      expect(read('a/.env')).toBe('TAG=live\n');
+    });
+  });
+
+  it('names a file on another filesystem by a path that opens from a linked stack folder at another depth', async () => {
+    put('shared/app.env', 'TAG=old\n');
+    fs.mkdirSync(at('store/sub'), { recursive: true });
+    fs.renameSync(at('a'), at('store/sub/b'));
+    link('a', 'store/sub/b');
+    link('a/.env', '../../../shared/app.env');
     await captureSlot();
-    fs.mkdirSync(at('store'));
-    fs.renameSync(at('a'), at('store/a'));
-    link('a', 'store/a');
-    put('a/.env', 'TAG=live\n');
-    const res = await rollback();
+    put('shared/app.env', 'TAG=live\n');
+    const mounts = mountShared();
+    let res: request.Response;
+    try {
+      res = await rollback();
+    } finally {
+      mounts.forEach((mount) => mount.mockRestore());
+    }
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.keptFiles).toEqual([expect.stringMatching(/^\.\.\/store\/a\/\.env\.before-rollback-/)]);
-    expect(res.body.message).toContain(`"${res.body.keptFiles[0]}"`);
-    expect(fs.readFileSync(path.join(root, 'a', res.body.keptFiles[0]), 'utf8')).toBe('TAG=live\n');
-    expect(read('a/.env')).toBe('TAG=old\n');
+    expect(res.body.keptFiles).toEqual([expect.stringMatching(/^\.\.\/\.\.\/\.\.\/shared\/app\.env\.before-rollback-\d{8}T\d{6}Z$/)]);
+    const [kept] = res.body.keptFiles as string[];
+    expect(openFromStack(kept)).toBe('TAG=live\n');
+    expect(await (await files()).stillKeptFiles('a', [kept])).toEqual([kept]);
   });
 
   it('follows a chain of links to its end', async () => {
@@ -1041,15 +1097,7 @@ describe('putting the files back after a refused rollback', () => {
       await captureSlot();
       put('shared/app.env', 'TAG=live\n');
       put('a/compose.yaml', LIVE);
-      // The shared folder is its own mount: neither a second name nor a move crosses its edge.
-      const isShared = (file: unknown) => String(file).startsWith(at('shared') + path.sep);
-      mounts = (['link', 'rename'] as const).map((name) => {
-        const real = fs.promises[name].bind(fs.promises);
-        return vi.spyOn(fs.promises, name).mockImplementation(async (from, to) => {
-          if (isShared(from) !== isShared(to)) throw Object.assign(new Error(`EXDEV: cross-device link not permitted, ${name}`), { code: 'EXDEV' });
-          return real(from, to);
-        });
-      });
+      mounts = mountShared();
     });
 
     afterEach(() => mounts.forEach((mount) => mount.mockRestore()));
@@ -1163,10 +1211,26 @@ describe('looking up the files a rollback kept', () => {
     await expect(still(rel())).rejects.toMatchObject({ code: 'INVALID_PATH' });
   });
 
-  it('does not follow a folder that is a link out of the compose folder', async () => {
-    put('../outside/secret', 'x');
-    link('shared', '../outside');
+  it.each(['outside', 'compose-other'])('does not follow a folder that is a link out of the compose folder, to %s', async (name) => {
+    expect(path.basename(root)).toBe('compose');
+    put(`../${name}/secret`, 'x');
+    link('shared', `../${name}`);
     expect(await still('../shared/secret')).toEqual([]);
+  });
+
+  it('finds them when the compose folder is itself a link', async () => {
+    fs.renameSync(root, path.join(path.dirname(root), 'real'));
+    fs.symlinkSync('real', root);
+    put('a/rollback-kept/t/.env', 'x');
+    put('shared/k', 'x');
+    const there = ['.env', 'rollback-kept/t/.env', '../shared/k'];
+    expect(await still(...there)).toEqual(there);
+  });
+
+  it('leaves them out when the stack folder has become a link out of the compose folder', async () => {
+    put('../outside/rollback-kept/t/.env', 'x');
+    link('a', '../outside');
+    expect(await still('rollback-kept/t/.env')).toEqual([]);
   });
 });
 

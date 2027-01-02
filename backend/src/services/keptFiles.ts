@@ -345,12 +345,12 @@ async function isThere(root: string, target: string): Promise<boolean> {
 
 /**
  * The paths of `files` that still exist: an undo returns some of them. They are
- * relative to the folder of `stack` in `root`, the real compose folder. A file
- * kept beside its place can be elsewhere in `root`, when a link of the stack
- * leads there. A path out of `root` is refused.
+ * relative to `folder`, the real stack folder in `root`, the real compose folder.
+ * A file kept beside its place can be elsewhere in `root`, when a link of the
+ * stack leads there. A path out of `root` is refused.
  */
-export async function stillKept(root: string, stack: string, files: readonly string[]): Promise<string[]> {
+export async function stillKept(root: string, folder: string, files: readonly string[]): Promise<string[]> {
   const base = path.resolve(root);
-  const found = await Promise.all(files.map(async (rel) => isThere(base, inside(base, path.resolve(base, stack, rel)))));
+  const found = await Promise.all(files.map(async (rel) => isThere(base, inside(base, path.resolve(folder, rel)))));
   return [...new Set(files.filter((_rel, i) => found[i]))];
 }
