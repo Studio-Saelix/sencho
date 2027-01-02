@@ -12,6 +12,7 @@ import type WebSocket from 'ws';
 import { runWithDecryptedComposeOutput, WITHHELD_DECRYPTED_COMPOSE_OUTPUT } from '../helpers/decryptedComposeOutput';
 import { WITHHELD_DECRYPTED_RENDER_OUTPUT, WITHHELD_DECRYPTED_REQUIRED_ENV_OUTPUT } from '../helpers/decryptedComposeOutput';
 import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
+import type { KeptEntry } from '../services/keptFiles';
 
 // ── Hoisted mocks ──────────────────────────────────────────────────────
 
@@ -27,7 +28,7 @@ const {
   mockReadComposeProjectIdentity,
   mockContainerInspect, mockContainerLogs, mockImageInspect,
   mockGetRegistries, mockResolveDockerConfig,
-  mockBackupStackFiles, mockRestoreStackFiles,
+  mockBackupStackFiles, mockRestoreStackFiles, mockKeptFilesNow,
   mockGetComposeFilename, mockGetOverrideFilename, mockEnsureStackOverride,
   mockMkdtempSync, mockWriteFileSync, mockUnlinkSync, mockRmdirSync,
   mockGetGlobalSettings, mockPruneDanglingImages, mockGetBindMounts,
@@ -93,6 +94,9 @@ const {
   mockResolveDockerConfig: vi.fn().mockResolvedValue({ config: { auths: {} }, warnings: [] }),
   mockBackupStackFiles: vi.fn().mockResolvedValue(undefined),
   mockRestoreStackFiles: vi.fn().mockResolvedValue(undefined),
+  mockKeptFilesNow: vi.fn(async (_stack: string, entries: ReadonlyArray<{ place: string; inStack?: string }>) => (
+    entries.map((entry) => ({ entry, path: entry.inStack ?? entry.place }))
+  )),
   mockGetComposeFilename: vi.fn().mockResolvedValue('compose.yaml'),
   mockGetOverrideFilename: vi.fn().mockResolvedValue(null),
   mockEnsureStackOverride: vi.fn().mockResolvedValue(null),
@@ -287,6 +291,7 @@ vi.mock('../services/FileSystemService', () => ({
     getInstance: () => ({
       backupStackFiles: mockBackupStackFiles,
       restoreStackFiles: mockRestoreStackFiles,
+      keptFilesNow: mockKeptFilesNow,
       getComposeFilename: mockGetComposeFilename,
       getOverrideFilename: mockGetOverrideFilename,
       getStackContent: mockGetStackContent,
@@ -2131,7 +2136,7 @@ describe('ComposeService - same-named Compose project', () => {
       const ws = createMockWs();
       const told = () => vi.mocked(ws.send).mock.calls.some(([line]) => String(line).includes('"rollback-kept/1/app.conf"'));
       const ups = () => commands().filter((line) => / up -d /.test(line));
-      const step = vi.fn(async () => { expect(mockRemoveOwnHooks).not.toHaveBeenCalled(); return { keptFiles: ['rollback-kept/1/app.conf'] }; });
+      const step = vi.fn(async () => { expect(mockRemoveOwnHooks).not.toHaveBeenCalled(); return { keptFiles: [{ place: 'my-stack/rollback-kept/1/app.conf', inStack: 'rollback-kept/1/app.conf' }] }; });
       mockRemoveOwnHooks.mockImplementation(async () => {
         expect([step.mock.calls.length, told(), ups().length]).toEqual([1, true, 0]);
         if (failure) throw failure;
@@ -2144,6 +2149,27 @@ describe('ComposeService - same-named Compose project', () => {
         expect(ups()).toEqual(failure ? [] : [expect.stringMatching(/ --force-recreate$/)]);
       } finally {
         vi.mocked(ComposeService.prototype.renderConfig).mockRestore();
+      }
+    });
+
+    it.each([
+      ['a recovery up', (svc: ComposeService, ws: WebSocket, keptFiles: KeptEntry[]) => svc.composeUpWithRecoveryOverride('my-stack', '/recovery.yaml', ws, undefined, undefined, async () => ({ keptFiles }))],
+      ['a deploy', (svc: ComposeService, ws: WebSocket, keptFiles: KeptEntry[]) => svc.deployStack('my-stack', ws, false, { source: 'rollback', actor: null, keptFiles })],
+    ])('makes every container again in %s when a file was kept that is gone by now', async (_label, run) => {
+      const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+        rendered: JSON.stringify({ name: 'my-stack', services: { web: { image: 'nginx' } } }), stderr: '', code: 0, timedOut: false,
+      });
+      const ws = createMockWs();
+      const ups = () => commands().filter((line) => / up -d /.test(line));
+      try {
+        mockKeptFilesNow.mockResolvedValueOnce([]);
+        await run(ComposeService.getInstance(1), ws, [{ place: 'shared/app.env.before-rollback-t' }]);
+        expect(ups()).toEqual([expect.stringContaining(' --force-recreate')]);
+        expect(vi.mocked(ws.send).mock.calls.join('')).not.toContain('Sencho kept');
+        await run(ComposeService.getInstance(1), ws, []);
+        expect(ups()[1]).not.toContain('--force-recreate');
+      } finally {
+        render.mockRestore();
       }
     });
 

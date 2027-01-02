@@ -18,6 +18,7 @@ import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { Blueprint, Node } from '../services/DatabaseService';
 import type { ReconcileDecision } from '../services/BlueprintReconciler';
 import type { CompensationComposeUp } from '../services/StackUpdateRecoveryService';
+import type { KeptEntry } from '../services/keptFiles';
 
 type ReconcilerWithCompute = { computeDecision: (blueprint: Blueprint, allNodes: Node[]) => ReconcileDecision };
 
@@ -635,6 +636,16 @@ describe('BlueprintService per-stack lock', () => {
         } finally {
             errors.mockRestore();
         }
+    });
+
+    it('ends with the error of the apply when the stack folder is gone by the time the kept files are looked up', async () => {
+        const { apply, deploySpy, revertSpy } = await setupCaptureApply();
+        deploySpy.mockRejectedValue(new Error('refused before Compose started'));
+        revertSpy.mockImplementation(async (_id: string, onKept?: (entry: KeptEntry) => void) => {
+            onKept?.({ place: 'gone/rollback-kept/t/.env', inStack: 'rollback-kept/t/.env' });
+            return true;
+        });
+        await expect(apply()).rejects.toThrow(/^refused before Compose started/);
     });
 
     it('keeps the point it took as the current one when not every captured file can be put back', async () => {

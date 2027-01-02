@@ -22,6 +22,7 @@ import {
 } from './DatabaseService';
 import DockerController, { type ProjectMember } from './DockerController';
 import { FileSystemService } from './FileSystemService';
+import { logMissingKept, type KeptEntry } from './keptFiles';
 import { buildEffectiveServiceModel, readServiceNamesOfAllProfiles } from './effectiveServiceModel';
 import {
   classifyReferenceKind,
@@ -579,12 +580,12 @@ export type CompensationComposeUp = (
 ) => Promise<ComposeMutationResult | void>;
 
 /** Answers with the files the restore kept, for the up to make every container again. */
-export type RecoveryBeforeUp = (project: string) => Promise<{ keptFiles: string[] } | void>;
+export type RecoveryBeforeUp = (project: string) => Promise<{ keptFiles: readonly KeptEntry[] } | void>;
 
 export class StackUpdateRecoveryService {
   private static instance: StackUpdateRecoveryService;
   /** The files an alert has named for each leftover restore that could not be undone, by its id. */
-  private readonly toldUnfinishedUndos = new Map<string, ReadonlySet<string>>();
+  private readonly toldUnfinishedUndos = new Map<string, readonly KeptEntry[]>();
   private started = false;
   private intervalId: NodeJS.Timeout | null = null;
   private initialTimer: NodeJS.Timeout | null = null;
@@ -1009,15 +1010,16 @@ export class StackUpdateRecoveryService {
           ...await RollbackGenerationStore.toldKeptFiles(row.node_id, row.stack_name, row.content_path),
         ];
         // When the user has deleted one, a later try can give its name to another file.
-        const told = new Set(named.length > 0 ? await FileSystemService.getInstance(row.node_id).stillKeptFiles(row.stack_name, named) : []);
-        const kept: string[] = [];
+        const fsSvc = FileSystemService.getInstance(row.node_id);
+        const told = (await fsSvc.keptFilesNow(row.stack_name, named)).map(({ entry }) => entry);
+        const kept: KeptEntry[] = [];
         let isUndone = false;
         try {
           const reverted = await RollbackGenerationStore.reconcileInterruptedRestore(
             row.node_id,
             row.stack_name,
             row.content_path,
-            { onKept: (file) => { kept.push(file); } },
+            { onKept: (entry) => { kept.push(entry); } },
           );
           // A candidate is not the current point yet, and only a candidate can
           // become it, so it stays one for the leftovers to settle.
@@ -1042,13 +1044,16 @@ export class StackUpdateRecoveryService {
         }
         // An undo that cannot finish is tried again at every sweep. It is told when it
         // has kept a file that no alert has named, and once more when it is done.
-        const all = new Set([...told, ...kept]);
-        if (all.size > told.size || (isUndone && all.size > 0)) await this.reportKeptBySweep(row, [...all], isUndone);
+        const all = await fsSvc.keptFilesNow(row.stack_name, [...told, ...kept]);
+        const toldPlaces = new Set(told.map(({ place }) => place));
+        const hasNew = all.some(({ entry }) => !toldPlaces.has(entry.place));
+        if (hasNew || (isUndone && all.length > 0)) await this.reportKeptBySweep(row, all.map((file) => file.path), isUndone);
         if (isUndone) this.toldUnfinishedUndos.delete(row.id);
-        else if (all.size > told.size) {
+        else if (hasNew) {
           // In memory too, as a full disk can be what stops the undo.
-          this.toldUnfinishedUndos.set(row.id, all);
-          await RollbackGenerationStore.recordToldKeptFiles(row.node_id, row.stack_name, row.content_path, [...all]);
+          const entries = all.map(({ entry }) => entry);
+          this.toldUnfinishedUndos.set(row.id, entries);
+          await RollbackGenerationStore.recordToldKeptFiles(row.node_id, row.stack_name, row.content_path, entries);
         }
       }
     }
@@ -2276,9 +2281,9 @@ export class StackUpdateRecoveryService {
     const isUndoOnly = row.status === 'candidate';
     const wasRunOpen = db.isComposeRunOpen(row.node_id, row.stack_name);
     // An undo puts some of these back, so what is still there is looked up when it is told.
-    const kept: string[] = [];
-    const onKept = (file: string): void => { kept.push(file); };
-    const keptNow = () => FileSystemService.getInstance(row.node_id).stillKeptFiles(row.stack_name, kept);
+    const kept: KeptEntry[] = [];
+    const onKept = (entry: KeptEntry): void => { kept.push(entry); };
+    const keptNow = () => FileSystemService.getInstance(row.node_id).keptFilesNow(row.stack_name, kept);
     // Finish any leftover restore transaction for this generation before a new
     // restore can overwrite pre-restore/ with an already-restored tree.
     if (row.content_path) {
@@ -2424,7 +2429,7 @@ export class StackUpdateRecoveryService {
         await removeSetAside(row.node_id, row.stack_name, project);
         recordDeployedProject(row.node_id, row.stack_name, project);
         isUpNext = true;
-        return { keptFiles: await keptNow() };
+        return { keptFiles: kept };
       };
 
       // Only a callback that reports a Compose mutation licenses the deployed
@@ -2524,7 +2529,9 @@ export class StackUpdateRecoveryService {
       ) ?? null;
       this.armReservedRecoveryRun(reservation, row);
       notRestored = [notRestored, keptContainers, await replaced.leftRunningNote(cause === 'manual')].filter(Boolean).join(' ');
-      const keptFiles = await keptNow();
+      const found = await keptNow();
+      logMissingKept(row.stack_name, kept, found);
+      const keptFiles = found.map((file) => file.path);
       return { rolledBack: true, ...(notRestored ? { notRestored } : {}), ...(keptFiles.length > 0 ? { keptFiles } : {}) };
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -2541,10 +2548,10 @@ export class StackUpdateRecoveryService {
       const revertFailed = (error as { restoreRevertFailed?: unknown }).restoreRevertFailed === true;
       let failureClass: 'pre_mutation' | 'post_mutation' = filesRestored || revertFailed ? 'post_mutation' : 'pre_mutation';
       // Whether the live files are back as they were before this restore began.
-      // With nothing restored there is nothing to revert; with files restored,
-      // only a completed revert counts, and a restore without a generation
-      // content path has none.
-      let filesRevertedClean = !filesRestored;
+      // With nothing restored there is nothing to revert, unless the restore says
+      // that it stopped part way; with files restored, only a completed revert
+      // counts, and a restore without a generation content path has none.
+      let filesRevertedClean = !filesRestored && !revertFailed;
       if (filesRestored && generationContentPath) {
         try {
           await RollbackGenerationStore.reconcileInterruptedRestore(
@@ -2570,7 +2577,8 @@ export class StackUpdateRecoveryService {
         : await currentVersion?.putBack(code !== 'RECOVERY_PROBE_FAILED');
       const isUndoPending = generationContentPath !== null
         && await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, generationContentPath).catch(() => false);
-      const runtimeNote = [containersNote, keptFilesNote(await keptNow(), true, isUndoPending)].filter(Boolean).join(' ') || null;
+      const keptNote = keptFilesNote((await keptNow()).map((file) => file.path), true, isUndoPending);
+      const runtimeNote = [containersNote, keptNote].filter(Boolean).join(' ') || null;
       // The Docker endpoint guard, the secret volume guard, the project claim
       // guard, a data restore's fence on a compose file the recovery up names,
       // or a held tag that moved while the images were judged, refused that up
@@ -2603,7 +2611,11 @@ export class StackUpdateRecoveryService {
       }
       gitopsRecovery?.failed(failureClass);
       if (typeof error === 'object' && error !== null) {
-        Object.assign(error, { failureClass, ...(runtimeNote ? { runtimeNote } : {}) });
+        Object.assign(error, {
+          failureClass,
+          ...(runtimeNote ? { runtimeNote } : {}),
+          ...(filesRevertedClean ? {} : { areFilesNotBack: true }),
+        });
       }
       if (error instanceof Error) error.message = withRuntimeNote(error.message, runtimeNote);
       if (refusedBeforeAnyMovement) {
@@ -2645,7 +2657,7 @@ export class StackUpdateRecoveryService {
     row: StackUpdateRecoveryGenerationRow,
     earlier: EarlierVersionLeft,
     cause: RestoreCause,
-    onKept: (file: string) => void,
+    onKept: (entry: KeptEntry) => void,
   ): Promise<Error> {
     if (cause === 'manual') {
       return Object.assign(new Error(earlierVersionRefusal(earlier)), { code: 'ROLLBACK_PROHIBITED' });
@@ -2716,7 +2728,7 @@ export class StackUpdateRecoveryService {
    * the pre-apply capture before abandoning the recovery candidate. Its file
    * set is registered with the directory fences like a rollback's.
    */
-  public async revertToGenerationContent(generationId: string, onKept?: (file: string) => void): Promise<boolean> {
+  public async revertToGenerationContent(generationId: string, onKept?: (entry: KeptEntry) => void): Promise<boolean> {
     const row = this.get(generationId);
     if (!row || !expectsGenerationContent(row) || !row.content_path) return false;
     await this.assertNoBlockingRestoreIntent(row.node_id, row.stack_name);
@@ -2734,7 +2746,7 @@ export class StackUpdateRecoveryService {
   private async revertToGenerationContentUnderLease(
     generationId: string,
     row: StackUpdateRecoveryGenerationRow,
-    onKept?: (file: string) => void,
+    onKept?: (entry: KeptEntry) => void,
   ): Promise<boolean> {
     if (!row.content_path) return false;
 

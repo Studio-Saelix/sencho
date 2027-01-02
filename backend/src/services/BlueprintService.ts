@@ -12,6 +12,7 @@ import { ComposeProjectClaimError, ComposeService } from './ComposeService';
 import { StackOpLockService, stackOpSkipMessage, type StackOpAction } from './StackOpLockService';
 import { DeployedStackDeletionService } from './DeployedStackDeletionService';
 import { FileSystemService } from './FileSystemService';
+import type { KeptEntry } from './keptFiles';
 import { NodeRegistry } from './NodeRegistry';
 import { awaitHubPostUpdateVerification } from './hubPostUpdateVerification';
 import { safeAxiosTransport } from '../utils/outboundTarget';
@@ -1910,9 +1911,9 @@ export class BlueprintService {
                     }
                     if (recoveryId !== null && !handedOff) {
                         if (composeWritten) {
-                            const keptFiles: string[] = [];
-                            filesBack = await this.revertToCapturedFiles(recoveryId, stackName, (file) => keptFiles.push(file));
-                            notRestored = completedRollbackNote({ keptFiles: await fs.stillKeptFiles(stackName, keptFiles) });
+                            const kept: KeptEntry[] = [];
+                            filesBack = await this.revertToCapturedFiles(recoveryId, stackName, (entry) => kept.push(entry));
+                            notRestored = completedRollbackNote({ keptFiles: (await fs.keptFilesNow(stackName, kept)).map((file) => file.path) });
                         }
                     } else if (recoveryId !== null && !leftAsFound) {
                         try {
@@ -2019,7 +2020,7 @@ export class BlueprintService {
      * for an apply that stopped before Compose was handed the up. False when
      * they could not all be put back.
      */
-    private async revertToCapturedFiles(recoveryId: string, stackName: string, onKept: (file: string) => void): Promise<boolean> {
+    private async revertToCapturedFiles(recoveryId: string, stackName: string, onKept: (entry: KeptEntry) => void): Promise<boolean> {
         try {
             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
             if (await StackUpdateRecoveryService.getInstance().revertToGenerationContent(recoveryId, onKept)) return true;

@@ -150,18 +150,26 @@ const REASONS: Readonly<Record<string, string>> = {
   ENOTDIR: 'something else is in the place of the folder for the copies',
 };
 
-/** Refuses a rollback that cannot keep what it would replace. Thrown while every file is still as it was. */
+/**
+ * Refuses a rollback that cannot keep what it would replace. Thrown before the
+ * first restore write, and every file is as it was unless `restoreRevertFailed`.
+ */
 export class RollbackCopyError extends Error {
   readonly code = ROLLBACK_COPY_FAILED_CODE;
+  /** A file that was already kept is not proven to be back. */
+  readonly restoreRevertFailed: boolean;
 
   /** `relPath` is relative to the stack folder. */
-  constructor(relPath: string, cause: unknown) {
+  constructor(relPath: string, cause: unknown, areKeptFilesBack = true) {
     const code = (cause as NodeJS.ErrnoException | null)?.code ?? '';
     super(
       `Sencho could not keep a copy of ${JSON.stringify(relPath)}, which a service mounts and the rollback would replace: `
-      + `${REASONS[code] ?? `the copy failed${code ? ` with ${code}` : ''}`}. No files were changed.`,
+      + `${REASONS[code] ?? `the copy failed${code ? ` with ${code}` : ''}`}. ${areKeptFilesBack
+        ? 'No files were changed.'
+        : 'A file that it had already kept was gone when it put the files back, so check the files that the services mount.'}`,
       { cause },
     );
     this.name = 'RollbackCopyError';
+    this.restoreRevertFailed = !areKeptFilesBack;
   }
 }

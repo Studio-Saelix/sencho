@@ -598,18 +598,19 @@ describe('a held image that changes while the policy is being checked', () => {
 
   it('names the kept files when the up fails after that check', async () => {
     const FILE = 'rollback-kept/1/app.conf';
+    const entry = { place: `${STACK}/${FILE}`, inStack: FILE };
     local.set(HOLD_WEB, PASSING);
     insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
-    restoreFromContext.mockImplementationOnce(async (_meta: unknown, options: { onKept: (file: string) => void }) => { options.onKept(FILE); return null; });
+    restoreFromContext.mockImplementationOnce(async (_meta: unknown, options: { onKept: (kept: typeof entry) => void }) => { options.onKept(entry); return null; });
     const { FileSystemService } = await import('../services/FileSystemService');
-    vi.spyOn(FileSystemService.prototype, 'stillKeptFiles').mockImplementation(async (_stack, files) => [...files]);
+    vi.spyOn(FileSystemService.prototype, 'keptFilesNow').mockResolvedValue([{ entry, path: FILE }]);
     vi.spyOn(m.docker, 'listProjectMembers').mockResolvedValue([]);
     const answer = vi.fn();
     const outcome = await m.recovery.compensateWithCandidateOutcome(GEN, async (_path, _invocation, _overlay, confirm) => {
       answer(await confirm(STACK));
       throw new Error('up failed');
     });
-    expect(answer).toHaveBeenCalledWith({ keptFiles: [FILE] });
+    expect(answer).toHaveBeenCalledWith({ keptFiles: [entry] });
     expect(outcome).toMatchObject({ rolledBack: false, runtimeNote: expect.stringContaining(`"${FILE}"`) });
   });
 

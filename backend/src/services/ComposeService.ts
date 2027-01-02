@@ -10,6 +10,7 @@ import { withoutSetAside } from '../helpers/setAsideContainer';
 import { isPreStartHookContainer, PRE_START_HOOK_FILTER } from '../helpers/preStartHook';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
+import type { KeptEntry } from './keptFiles';
 import { MeshService } from './MeshService';
 import { LogFormatter } from './LogFormatter';
 import { NodeRegistry } from './NodeRegistry';
@@ -2318,6 +2319,17 @@ export class ComposeService {
     }
   }
 
+  /**
+   * Names the kept files in the output of a deploy. Whether every container is
+   * made again does not depend on it: a kept file that is gone by now was still
+   * the one that a container has open.
+   */
+  private async keptNoteFor(stackName: string, kept: readonly KeptEntry[]): Promise<string> {
+    if (kept.length === 0) return '';
+    const found = await FileSystemService.getInstance(this.nodeId).keptFilesNow(stackName, kept);
+    return keptFilesNote(found.map((file) => file.path));
+  }
+
   private async restoreAtomicBackup(
     stackName: string,
     stackDir: string,
@@ -3131,9 +3143,9 @@ export class ComposeService {
         let overlayDir: string | null = null;
         try {
           const upAction = ['up', '-d', '--remove-orphans'];
-          const keptNote = keptFilesNote(ctx?.keptFiles);
-          if (keptNote) {
-            sendOutput(`=== ${keptNote} ===\n`);
+          if (ctx?.keptFiles && ctx.keptFiles.length > 0) {
+            const keptNote = await this.keptNoteFor(stackName, ctx.keptFiles);
+            if (keptNote) sendOutput(`=== ${keptNote} ===\n`);
             upAction.push('--force-recreate');
           }
           // The verified candidates were just pulled by the boundary below;
@@ -3640,7 +3652,7 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
-    beforeUp?: (project: string) => void | { keptFiles: string[] } | Promise<void | { keptFiles: string[] }>,
+    beforeUp?: (project: string) => void | { keptFiles: readonly KeptEntry[] } | Promise<void | { keptFiles: readonly KeptEntry[] }>,
     madeByRun?: ReadonlySet<string>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
@@ -3715,11 +3727,12 @@ export class ComposeService {
         try {
           // Open before the first container stops: a restore cut short there leaves services down that nobody stopped.
           DatabaseService.getInstance().openComposeRun(this.nodeId, stackName);
-          const keptNote = keptFilesNote((await beforeUp?.(project))?.keptFiles);
+          const kept = (await beforeUp?.(project))?.keptFiles ?? [];
+          const keptNote = await this.keptNoteFor(stackName, kept);
           if (keptNote) sendOutput(`\n=== ${keptNote} ===\n`);
           // That step can still refuse, and a refused restore leaves a hook as it is.
           await DockerController.getInstance(this.nodeId).removeOwnHooks(stackName, { project });
-          const upArgs = keptNote ? [...args, '--force-recreate'] : args;
+          const upArgs = kept.length > 0 ? [...args, '--force-recreate'] : args;
           await this.execute('docker', upArgs, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
         } finally {
           lease.release();

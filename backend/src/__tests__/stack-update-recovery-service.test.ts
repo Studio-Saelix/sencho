@@ -41,7 +41,8 @@ vi.mock('../services/DockerController', () => ({
   },
 }));
 
-const mockStillKeptFiles = vi.fn(async (files: string[]) => files);
+/** Every kept file is there, unless a test says otherwise. Each place is answered once, as the real lookup does. */
+const mockKeptFilesNow = vi.fn(async (entries: readonly KeptEntry[]) => [...new Map(entries.map((entry) => [entry.place, { entry, path: entry.inStack ?? entry.place }])).values()]);
 vi.mock('../services/FileSystemService', () => ({
   FileSystemService: {
     getInstance: () => ({
@@ -52,7 +53,7 @@ vi.mock('../services/FileSystemService', () => ({
       readStackFile: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       refuseIfComposeFenced: (...args: unknown[]) => mockRefuseIfComposeFenced(...args),
       admitStackFileWork: (...args: unknown[]) => mockAdmitStackFileWork(...args),
-      stillKeptFiles: (_stack: string, files: string[]) => mockStillKeptFiles(files),
+      keptFilesNow: (_stack: string, entries: readonly KeptEntry[]) => mockKeptFilesNow(entries),
     }),
   },
 }));
@@ -172,6 +173,7 @@ vi.mock('fs/promises', () => ({
 }));
 
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from '../services/DatabaseService';
+import { keptEntryInStack, type KeptEntry } from '../services/keptFiles';
 import { ReplacedProject } from '../services/recoveryReplacedProject';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 
@@ -1689,7 +1691,7 @@ describe('StackUpdateRecoveryService', () => {
      * that try, whether it finishes, whether it is the first of a new Sencho process,
      * whether the Rollback button makes that try, and whether the database cannot be written.
      */
-    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; isRestart?: boolean; isRollback?: boolean; isDatabaseFull?: boolean }>, canSave = true): Promise<string[]> {
+    async function sweeps(id: string, undos: Array<{ keeps: string[]; finishes: boolean; isRestart?: boolean; isRollback?: boolean; isDatabaseFull?: boolean; during?: () => void }>, canSave = true): Promise<string[]> {
       const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
       const { NotificationService } = await import('../services/NotificationService');
       const alert = vi.spyOn(NotificationService.prototype, 'dispatchAlert').mockResolvedValue({ persisted: true });
@@ -1699,15 +1701,16 @@ describe('StackUpdateRecoveryService', () => {
         { id, node_id: 1, stack_name: 'my-stack', content_path: id, status: 'active' },
       ] as never);
       const update = vi.spyOn(DatabaseService.prototype, 'updateStackUpdateRecoveryGeneration');
-      let saved: string[] = [];
+      let saved: readonly KeptEntry[] = [];
       let isOpen = true;
-      vi.mocked(RollbackGenerationStore.toldKeptFiles).mockImplementation(async () => (isOpen ? saved : []));
+      vi.mocked(RollbackGenerationStore.toldKeptFiles).mockImplementation(async () => (isOpen ? [...saved] : []));
       vi.mocked(RollbackGenerationStore.recordToldKeptFiles).mockImplementation(async (_node, _stack, _path, told) => { if (canSave) saved = told; });
-      for (const { keeps, finishes, isRestart = false, isRollback = false, isDatabaseFull = false } of undos) {
+      for (const { keeps, finishes, isRestart = false, isRollback = false, isDatabaseFull = false, during } of undos) {
         if (isRestart) StackUpdateRecoveryService.resetForTests();
         vi.mocked(RollbackGenerationStore.reconcileInterruptedRestore).mockImplementationOnce(async (_node, _stack, _path, options) => {
           if (!isOpen) return false;
-          for (const file of keeps) options?.onKept?.(file);
+          during?.();
+          for (const file of keeps) options?.onKept?.(keptEntryInStack('my-stack', file));
           if (!finishes) throw new Error('disk full');
           saved = [];
           isOpen = false;
@@ -1793,8 +1796,38 @@ describe('StackUpdateRecoveryService', () => {
       expect(log).toHaveBeenCalledWith(expect.stringContaining('Files kept'), 'my-stack', JSON.stringify([KEPT, LATER]));
     });
 
+    it('names a new file also when one that was told goes away during the same try, so that there are as many as before', async () => {
+      const isDeleted = { value: false };
+      const lookUp = mockKeptFilesNow.getMockImplementation()!;
+      mockKeptFilesNow.mockImplementation(async (entries) => (
+        (await lookUp(entries)).filter(({ path }) => !(isDeleted.value && path === KEPT))
+      ));
+      try {
+        const store = (await import('../services/RollbackGenerationStore')).RollbackGenerationStore;
+        const messages = await sweeps('gen-equal', [
+          { keeps: [KEPT], finishes: false },
+          { keeps: [LATER], finishes: false, during: () => { isDeleted.value = true; } },
+        ]);
+        expect(messages).toHaveLength(2);
+        expect(messages[1]).toContain(`"${LATER}"`);
+        expect(messages[1]).not.toContain(KEPT);
+        expect(vi.mocked(store.recordToldKeptFiles).mock.calls.at(-1)?.[3]).toEqual([keptEntryInStack('my-stack', LATER)]);
+      } finally {
+        mockKeptFilesNow.mockImplementation(lookUp);
+      }
+    });
+
+    it('sends nothing when the undo is done and no file is left to name', async () => {
+      mockKeptFilesNow.mockImplementationOnce(async () => []).mockImplementationOnce(async () => []);
+      expect(await sweeps('gen-none', [{ keeps: [KEPT], finishes: true }])).toEqual([]);
+    });
+
     it('names a new file that got the name of one the user had deleted', async () => {
-      mockStillKeptFiles.mockResolvedValueOnce([]);
+      const entry = keptEntryInStack('my-stack', KEPT);
+      // Before and after the first try, and before the second, which finds that the file is gone.
+      mockKeptFilesNow.mockImplementationOnce(async () => [])
+        .mockImplementationOnce(async () => [{ entry, path: KEPT }])
+        .mockImplementationOnce(async () => []);
 
       expect(await sweeps('gen-reused', [{ keeps: [KEPT], finishes: false }, { keeps: [KEPT], finishes: false }])).toHaveLength(2);
     });
