@@ -502,18 +502,52 @@ describe('what shows that a kept file is back', () => {
 
   it.each(['with', 'without'])('is the return itself, %s hard links, so a second one shows nothing', async (links) => {
     if (links === 'without') vi.spyOn(fsp, 'link').mockRejectedValue(refusal('EPERM'));
-    const { both } = await keepBoth();
-    expect(await returnAfterFailedKeep(inStack(), both.values())).toBe(true);
+    const { both, kept } = await keepBoth();
+    expect(await returnAfterFailedKeep(inStack(), both.values(), kept)).toBe(true);
     expect(await returnFile(inStack(), file('x'))).toBe(false);
-    expect(await returnAfterFailedKeep(inStack(), both.values())).toBe(false);
+    expect(await returnAfterFailedKeep(inStack(), both.values(), kept)).toBe(false);
     expect(await contents()).toEqual({ x: 'x', y: 'y' });
   });
 
   it('is not there when one of them is gone, and the others still go back', async () => {
     const { both, kept } = await keepBoth();
     await fsp.rm(inStack(kept[0]));
-    expect(await returnAfterFailedKeep(inStack(), both.values())).toBe(false);
+    expect(await returnAfterFailedKeep(inStack(), both.values(), kept)).toBe(false);
     expect(await contents()).toEqual({ x: 'x', y: 'y' });
+  });
+
+  describe('when two names lead to one file', () => {
+    const other = 'rollback-kept/other';
+    const gone = ['gone', file('gone')] as const;
+    beforeEach(async () => {
+      await write('real', 'r');
+      await fsp.mkdir(inStack('rollback-kept'));
+    });
+
+    it('is the return for both when they share the kept path', async () => {
+      const inode = (await fsp.stat(inStack('real'))).ino;
+      const shared = keptFileAt(FOLDER, 'real', 'real');
+      await expect(keepFiles(inStack(), new Map([['a', shared], ['b', shared], gone])))
+        .rejects.toMatchObject({ code: 'rollback_copy_failed', restoreRevertFailed: false });
+      expect(await contents()).toEqual({ real: 'r' });
+      expect((await fsp.stat(inStack('real'))).ino).toBe(inode);
+    });
+
+    it('is not there when the kept path they share is gone', async () => {
+      const shared = keptFileAt(FOLDER, 'real', 'real');
+      const kept = await keepFiles(inStack(), new Map([['a', shared], ['b', shared]]));
+      await fsp.rm(inStack(kept[0]));
+      expect(await returnAfterFailedKeep(inStack(), [shared, shared], kept)).toBe(false);
+    });
+
+    it.each([[0, false], [1, false], [null, true]])('asks each of two kept paths for itself (gone: %s)', async (missing, expected) => {
+      const two = [keptFileAt(FOLDER, 'real', 'real'), keptFileAt(other, 'real', 'real')];
+      const kept = await keepFiles(inStack(), new Map(two.map((entry, i) => [String(i), entry])));
+      expect(kept).toEqual([`${FOLDER}/real`, `${other}/real`]);
+      if (missing !== null) await fsp.rm(inStack(kept[missing]));
+      expect(await returnAfterFailedKeep(inStack(), two, kept)).toBe(expected);
+      expect(await contents()).toEqual({ real: 'r' });
+    });
   });
 
   it('is not asked of a file that was never kept', async () => {
@@ -528,9 +562,9 @@ describe('what shows that a kept file is back', () => {
   });
 
   it('is left open by an error, which says so', async () => {
-    const { both } = await keepBoth();
+    const { both, kept } = await keepBoth();
     vi.spyOn(fsp, 'unlink').mockRejectedValue(refusal('EIO'));
-    await expect(returnAfterFailedKeep(inStack(), both.values())).rejects.toMatchObject({ code: 'EIO', restoreRevertFailed: true });
+    await expect(returnAfterFailedKeep(inStack(), both.values(), kept)).rejects.toMatchObject({ code: 'EIO', restoreRevertFailed: true });
   });
 });
 

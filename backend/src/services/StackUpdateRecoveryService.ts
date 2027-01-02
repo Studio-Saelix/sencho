@@ -110,7 +110,7 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
+import { isRestoreLinkRefusedError, type RestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
 import { isGitProject, leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { isGitGeneration } from './gitops/generationSource';
@@ -541,7 +541,11 @@ export type CompensationOutcome =
   /** `keptFiles` are the copies of what the restore replaced in files a service mounts, relative to the stack folder. */
   | { rolledBack: true; notRestored?: string; keptFiles?: string[] }
   /** `runtimeNote` is the part of `reason` about the containers and the kept files: what the undo did or could not do, and what still runs. */
-  | { rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string; runtimeNote?: string };
+  /** `stoppedBy` is the link or the copy that stopped the file restore when files had been kept by then, so it is no clean refusal. */
+  | {
+    rolledBack: false; failureClass: 'pre_mutation' | 'post_mutation'; reason?: string; runtimeNote?: string;
+    stoppedBy?: RestoreLinkRefusedError | RollbackCopyError;
+  };
 
 /**
  * What asks for a restore, which decides what it may leave undone.
@@ -2643,7 +2647,13 @@ export class StackUpdateRecoveryService {
         );
       }
       const reason = getErrorMessage(error, '');
-      return { rolledBack: false, failureClass, ...(reason ? { reason } : {}), ...(runtimeNote ? { runtimeNote } : {}) };
+      return {
+        rolledBack: false,
+        failureClass,
+        ...(reason ? { reason } : {}),
+        ...(runtimeNote ? { runtimeNote } : {}),
+        ...(isRestoreLinkRefusedError(error) || error instanceof RollbackCopyError ? { stoppedBy: error } : {}),
+      };
     }
   }
 
@@ -2687,7 +2697,9 @@ export class StackUpdateRecoveryService {
    * with the rest of the previous version running. One that left
    * the previous version running under its earlier project name throws
    * `PREVIOUS_VERSION_RUNS`. One whose start failed throws `RECOVERY_UP_FAILED` when
-   * there is something to say about the containers, as `runtimeNote`.
+   * there is something to say about the containers, as `runtimeNote`. One that a
+   * link or a failed copy stopped after files had been kept throws that error,
+   * with `failureClass` `post_mutation`, as only its message says what to fix.
    * `onKept` is told the files that a complete restore kept; every error names
    * them itself.
    */
@@ -2711,6 +2723,7 @@ export class StackUpdateRecoveryService {
         { code: 'NO_PREVIOUS_VERSION' },
       );
     }
+    if (!outcome.rolledBack && outcome.stoppedBy) throw outcome.stoppedBy;
     if (!outcome.rolledBack && outcome.runtimeNote) {
       const { runtimeNote, failureClass } = outcome;
       throw Object.assign(new Error('The previous version could not be started'), { code: 'RECOVERY_UP_FAILED', runtimeNote, failureClass });

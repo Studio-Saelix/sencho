@@ -1048,8 +1048,8 @@ export class RollbackGenerationStore {
     try {
       await keepFiles(realStackRoot, plan.keep, (file) => options.onKept?.(keptEntryInStack(stackName, file)));
     } catch (e) {
-      // Any other error means that a file could not be returned: the intent stays, for the undo to be tried again.
-      if (e instanceof RollbackCopyError) {
+      // Otherwise a kept file is not proven to be back: the intent and its snapshot stay, for the undo to be tried again.
+      if (e instanceof RollbackCopyError && !e.restoreRevertFailed) {
         await fsPromises.rm(intentPath, { force: true });
         await fsPromises.rm(path.join(genResolved, PRE_RESTORE_DIR), { recursive: true, force: true });
         if (!carried) {

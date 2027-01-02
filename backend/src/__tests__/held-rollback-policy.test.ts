@@ -20,7 +20,8 @@ import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { QUOTED_ROLLBACK_CODES, RAW_ROLLBACK_ERROR } from './helpers/rollbackCodes';
 import { DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
-import { RestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
+import { RollbackCopyError } from '../helpers/keptFilesNote';
+import { RestoreLinkRefusedError, linkRefusalAfterKeep } from '../helpers/restoreLinkRefusal';
 import { SecretVolumeProtectedError } from '../helpers/secretVolume';
 import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJson';
 
@@ -749,6 +750,22 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     expect(blocked.error?.message).toContain('The rollback did not run: Policy "no-criticals" blocked rollback');
     expect(blocked.error?.message).not.toContain('link');
     expect(restoreFromContext).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['a link', 'a failed copy'])('says what to fix when %s stops the restore after files had been kept', async (what) => {
+    const link = new RestoreLinkRefusedError('compose.yaml', 'other_stack');
+    link.message = linkRefusalAfterKeep(link);
+    const reason = what === 'a link'
+      ? Object.assign(link, { restoreRevertFailed: true })
+      : new RollbackCopyError('.env', Object.assign(new Error('full'), { code: 'ENOSPC' }), false);
+    restoreFromContext.mockRejectedValue(reason);
+    const { error, upPrevious } = await failingOperation(PASSING);
+    expect(error?.message).toContain(CRASH);
+    expect(error?.message).toContain(`The rollback did not bring the previous version back. ${what === 'a link' ? '"compose.yaml" is reached' : 'Sencho could not keep a copy of ".env"'}`);
+    expect(error?.message).toContain(what === 'a link' ? 'Replace the link with a regular file or folder' : 'check the files that the services mount');
+    expect(error?.message).not.toMatch(/did not run|no files were (?:written|changed)/i);
+    expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
+    expect(upPrevious).not.toHaveBeenCalled();
   });
 
   it('refuses the previous version when its held image moves before it starts', async () => {

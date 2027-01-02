@@ -3162,7 +3162,7 @@ export class FileSystemService {
         try {
           await this.standInFor(path.join(root, kept[i]), path.join(root, place), access.get(rel));
         } catch (e) {
-          throw new RollbackCopyError(rel, e, await returnAfterFailedKeep(root, files.values()));
+          throw new RollbackCopyError(rel, e, await returnAfterFailedKeep(root, files.values(), kept));
         }
       }
     } catch (e) {

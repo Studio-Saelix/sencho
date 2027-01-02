@@ -82,10 +82,23 @@ describe('the note about a failed automatic rollback', () => {
   });
 
   it.each(Object.entries(QUOTED_ROLLBACK_CODES))('words %s itself, whatever the message holds', (code, reason) => {
-    const error = Object.assign(new Error(RAW_ROLLBACK_ERROR), { code, failureClass: 'post_mutation' });
+    // A link that refuses after that has words of its own, see below.
+    const isRefusal = code === 'restore_link_refused';
+    const error = Object.assign(new Error(RAW_ROLLBACK_ERROR), { code, failureClass: isRefusal ? 'pre_mutation' : 'post_mutation' });
     // No version was started then, so nothing about it is in doubt.
-    const ending = ['NO_PREVIOUS_VERSION', 'PREVIOUS_VERSION_RUNS'].includes(code) ? 'It did not restore' : 'It may not have started';
+    const ending = isRefusal || ['NO_PREVIOUS_VERSION', 'PREVIOUS_VERSION_RUNS'].includes(code) ? 'It did not restore' : 'It may not have started';
     expect(rollbackErrorNote(error)).toBe(`${START}${reason ? `: ${reason}` : ''}. ${ending} the previous version.`);
+  });
+
+  it.each([
+    ['restore_link_refused', 'a link in the stack leads somewhere a rollback must not write',
+      ', and files that services mount had already been replaced with copies of themselves'],
+    ['rollback_copy_failed', 'Sencho could not keep a copy of a file that a service mounts and the rollback would replace',
+      ', and a file that it had already kept was gone, so check the files that the services mount'],
+  ])('says for %s whether files had been kept by then, and never that a version may have started', (code, reason, afterKeep) => {
+    const noteFor = (failureClass: string) => rollbackErrorNote(Object.assign(new Error(RAW_ROLLBACK_ERROR), { code, failureClass }));
+    expect(noteFor('pre_mutation')).toBe(`${START}: ${reason}. It did not restore the previous version.`);
+    expect(noteFor('post_mutation')).toBe(`${START}: ${reason}${afterKeep}. It did not restore the previous version.`);
   });
 
   it.each(['EACCES', undefined, 'ROLLBACK_PROHIBITED', 'constructor'])('says only that it failed for the code %s with an unknown message', (code) => {

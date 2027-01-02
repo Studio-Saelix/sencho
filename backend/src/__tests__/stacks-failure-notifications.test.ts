@@ -13,6 +13,7 @@ import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { ComposeRollbackError } from '../services/ComposeService';
 import * as policyGate from '../helpers/policyGate';
+import { keptFilesNote } from '../helpers/keptFilesNote';
 import type { StackUpdateRecoveryGenerationRow } from '../services/DatabaseService';
 
 // ── Hoisted mocks (must come before importing the app) ──────────────────────
@@ -689,6 +690,17 @@ describe('generation rollback error mapping', () => {
       failureClass: 'pre_mutation',
     });
     expect(res.body.code).toBeUndefined();
+  });
+
+  it('alerts with the reason of a restore that did not complete, and the note on kept files once at its end', async () => {
+    const runtimeNote = keptFilesNote(['rollback-kept/t/.env'], true);
+    const res = await withGenerationRollback(async () => ({
+      rolledBack: false, failureClass: 'post_mutation', reason: `no space left on device. ${runtimeNote}`, runtimeNote,
+    }));
+    const text = `Rollback restore did not complete: no space left on device. ${runtimeNote}`;
+    expect(res.status).toBe(500);
+    expect(res.body.error).toBe(text);
+    expect(dispatchAlertSpy.mock.calls.map((call: unknown[]) => call[2])).toEqual([text]);
   });
 
   it('restores the requested generation when the recovery point names it', async () => {

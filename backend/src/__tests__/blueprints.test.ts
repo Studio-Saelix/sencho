@@ -625,6 +625,25 @@ describe('BlueprintService per-stack lock', () => {
         }
     });
 
+    it.each([
+        ['a link stopped it', 'restore_link_refused',
+            'a link in the stack leads somewhere a rollback must not write, and files that services mount had already been replaced with copies of themselves'],
+        ['a copy failed', 'rollback_copy_failed',
+            'Sencho could not keep a copy of a file that a service mounts and the rollback would replace, and a file that it had already kept was gone, so check the files that the services mount'],
+    ])('says why the rollback of a failed apply stopped after files had been kept: %s', async (_how, code, reason) => {
+        const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
+        failUp(deploySpy, new Error('compose up failed'));
+        compensateSpy.mockRejectedValue(Object.assign(new Error('a value from the project'), { code, failureClass: 'post_mutation' }));
+        const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        try {
+            await expect(apply()).rejects.toMatchObject({
+                message: `compose up failed\nThe automatic rollback failed: ${reason}. It did not restore the previous version.`,
+            });
+        } finally {
+            errors.mockRestore();
+        }
+    });
+
     it('still logs a compensation that fails for another reason as failed', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
         failUp(deploySpy, new Error('compose up failed'));

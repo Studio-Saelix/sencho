@@ -180,7 +180,7 @@ export async function keepFiles(
     try {
       at = await keepFile(root, file);
     } catch (e) {
-      throw new RollbackCopyError(rel, e, await returnAfterFailedKeep(root, [...files.values()].slice(0, kept.length)));
+      throw new RollbackCopyError(rel, e, await returnAfterFailedKeep(root, files.values(), kept));
     }
     kept.push(at);
     onKept?.(at);
@@ -189,14 +189,21 @@ export async function keepFiles(
 }
 
 /**
- * Put back the files that a keep had kept when it failed. Each one is returned
- * once, and the answer is whether that is proven for all of them: a file that is
- * gone from its kept path was not put back. An error is marked, as it leaves that open.
+ * Put back the files that a keep had kept when it failed. `kept` holds the paths
+ * of the first ones of `files`, in the same order. The answer is whether it is
+ * proven that all of them are back: a file that is gone from its kept path was
+ * not put back, unless this run has just returned that path, as two names can
+ * lead to one file. An error is marked, as it leaves that open.
  */
-export async function returnAfterFailedKeep(root: string, kept: Iterable<KeptFile>): Promise<boolean> {
+export async function returnAfterFailedKeep(root: string, files: Iterable<KeptFile>, kept: readonly string[]): Promise<boolean> {
+  const all = [...files];
+  const returned = new Set<string>();
   let areAllBack = true;
   try {
-    for (const file of kept) if (!await returnFile(root, file)) areAllBack = false;
+    for (const [i, keptAt] of kept.entries()) {
+      if (await returnFile(root, all[i])) returned.add(keptAt);
+      else if (!returned.has(keptAt)) areAllBack = false;
+    }
   } catch (e) {
     throw Object.assign(e instanceof Error ? e : new Error(String(e)), { restoreRevertFailed: true });
   }

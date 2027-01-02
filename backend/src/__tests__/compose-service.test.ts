@@ -3161,6 +3161,55 @@ describe('ComposeService - deployStack', () => {
     expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
   });
 
+  describe.each([
+    ['deploy', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
+    ['update', (svc: ComposeService) => svc.updateStack('my-stack')],
+  ] as const)('a link or a failed copy that stops the rollback of a failed %s', (_name, run) => {
+    async function failWith(rollbackError: Error): Promise<Error> {
+      setupAutoCloseSpawn();
+      mockListContainers.mockResolvedValue([{
+        Id: 'crashed-c1',
+        State: 'exited',
+        Labels: { 'com.docker.compose.project': 'my-stack' },
+      }]);
+      mockContainerInspect.mockResolvedValue({ State: { ExitCode: 1 } });
+      mockCompensateWithCandidate.mockRejectedValueOnce(rollbackError);
+      const result = run(ComposeService.getInstance(1)).then(() => null, (e: Error) => e);
+      await vi.runAllTimersAsync();
+      const error = await result;
+      expect(error!.message).toContain('CONTAINER_CRASHED');
+      expect(getComposeRollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
+      return error!;
+    }
+    async function linkRefusal(): Promise<Error> {
+      const { RestoreLinkRefusedError } = await import('../helpers/restoreLinkRefusal');
+      return new RestoreLinkRefusedError('compose.yaml', 'other_stack');
+    }
+    async function copyFailure(areKeptFilesBack: boolean): Promise<Error> {
+      const { RollbackCopyError } = await import('../helpers/keptFilesNote');
+      return new RollbackCopyError('.env', Object.assign(new Error('full'), { code: 'ENOSPC' }), areKeptFilesBack);
+    }
+
+    it('is told without the claim that the rollback did not run, once files had been kept', async () => {
+      const { linkRefusalAfterKeep, RestoreLinkRefusedError } = await import('../helpers/restoreLinkRefusal');
+      const late = new RestoreLinkRefusedError('compose.yaml', 'other_stack');
+      late.message = linkRefusalAfterKeep(late);
+      for (const reason of [late, await copyFailure(false)]) {
+        const { message } = await failWith(Object.assign(reason, { failureClass: 'post_mutation' }));
+        expect(message).toContain(`The rollback did not bring the previous version back. ${reason.message}`);
+        expect(message).not.toContain('did not run');
+        expect(message).not.toMatch(/no files were (?:written|changed)/i);
+      }
+    });
+
+    it('is told as a rollback that did not run when nothing was changed', async () => {
+      const link = await failWith(Object.assign(await linkRefusal(), { failureClass: 'pre_mutation' }));
+      expect(link.message).toContain('The rollback did not run: "compose.yaml" is reached through a link into another stack, so no files were written.');
+      const copy = await failWith(Object.assign(await copyFailure(true), { failureClass: 'pre_mutation' }));
+      expect(copy.message).toContain('The rollback did not run, so the version that failed is still in place. Sencho could not keep a copy of ".env"');
+    });
+  });
+
   it('does not roll back when atomic=false', async () => {
     setupAutoCloseSpawn();
     mockListContainers.mockResolvedValue([{

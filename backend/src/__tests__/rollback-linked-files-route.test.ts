@@ -1383,6 +1383,10 @@ describe('a rollback that stops after files were kept', () => {
     expect(mockDeployStack).not.toHaveBeenCalled();
     expect(mockComposeUp).not.toHaveBeenCalled();
     expect(sent()).toHaveLength(1);
+    if (sources[source].status === 500) {
+      expect(res.body.error).toMatch(/^Rollback restore did not complete: "compose\.yaml" is reached through a link/);
+      expect(sent()).toEqual([res.body.error]);
+    }
   }
 
   it.each(sourceNames)('leaves the kept file and its copy alone when a link appears before %s is restored', async (source) => {
@@ -1557,6 +1561,180 @@ describe('a rollback that stops after files were kept', () => {
       expect(read('a/prod.env')).toBe('P=live\n');
       expect(read('a/.env')).toBe(ENV_LIVE);
       expect(sent()).toHaveLength(1);
+      if (source !== 'route') {
+        expect(res.body.error).toMatch(/^Rollback restore did not complete: Sencho could not keep a copy of "/);
+        expect(sent()).toEqual([res.body.error]);
+      }
+    });
+
+    describe.each([
+      ['on another filesystem', 'shared/app.env'], ['in a stack folder that is a link', 'a/prod.env'],
+    ] as const)('when two names lead to one file %s', (where, real) => {
+      let mounts: import('vitest').MockInstance[] = [];
+
+      beforeEach(async () => {
+        fs.rmSync(at('a/.env'));
+        fs.rmSync(at('a/prod.env'));
+        put(real, 'TAG=old\n');
+        if (where === 'on another filesystem') {
+          link('a/.env', '../shared/app.env');
+          link('a/prod.env', '../shared/app.env');
+        } else {
+          link('a/.env', 'prod.env');
+          fs.mkdirSync(at('store'));
+          fs.renameSync(at('a'), at('store/b'));
+          link('a', 'store/b');
+        }
+        await captureSlot();
+        put(real, ENV_LIVE);
+        if (where === 'on another filesystem') mounts = mountShared();
+      });
+      afterEach(() => mounts.splice(0).forEach((mount) => mount.mockRestore()));
+
+      it.each(['route', 'recovery point'] as const)('counts the one return for both, for the %s', async (source) => {
+        const inode = fs.statSync(at(real)).ino;
+        const before = listing();
+        const res = await send(source, undefined, steps[1]);
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+        expect(res.body.error).toContain('No files were changed.');
+        expect(listing()).toEqual(before);
+        expect(fs.statSync(at(real)).ino).toBe(inode);
+        expect(sent()).toEqual([]);
+      });
+
+      it.each(['route', 'recovery point'] as const)('does not when the file they share was gone, for the %s', async (source) => {
+        const res = await send(source, () => {
+          for (const file of Object.keys(listing(root))) if (file.includes('.before-rollback-')) fs.rmSync(file);
+        }, steps[1]);
+        expect(res.body.failureClass).toBe('post_mutation');
+        expect(res.body.error).toContain('A file that it had already kept was gone');
+        expect(sent()).toHaveLength(1);
+      });
+    });
+
+    describe('what a recovery generation leaves for the undo', () => {
+      let id: string;
+      const store = async () => (await import('../services/RollbackGenerationStore')).RollbackGenerationStore;
+      const recovery = async () => (await import('../services/StackUpdateRecoveryService')).StackUpdateRecoveryService;
+      const inGeneration = async () => {
+        const held = fs.readdirSync((await store()).getGenerationDir(NODE, 'a', id));
+        return { intent: held.includes('restore-intent.json'), snapshot: held.includes('pre-restore') };
+      };
+      const live = () => ['a/one.env', 'a/prod.env'].map((file) => read(file));
+
+      beforeEach(async () => {
+        put('a/compose.yaml', `${OLD}    env_file: [one.env, prod.env]\n`);
+        put('a/one.env', 'O=old\n');
+        put('a/prod.env', 'P=old\n');
+        id = await captureGeneration();
+        put('a/one.env', 'O=live\n');
+        put('a/prod.env', 'P=live\n');
+      });
+
+      const removeKept = () => keptInStack().forEach((kept) => fs.rmSync(at('a', kept)));
+      const failReturn = () => {
+        const unlink = fs.promises.unlink.bind(fs.promises);
+        return vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+          if (String(target).includes('rollback-kept')) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+          return unlink(target);
+        });
+      };
+      async function failRollback(way: 'a kept file is gone' | 'a return fails'): Promise<void> {
+        const blocked = way === 'a return fails' ? failReturn() : undefined;
+        const res = await send('recovery generation', way === 'a kept file is gone' ? removeKept : undefined);
+        blocked?.mockRestore();
+        expect(res.status, JSON.stringify(res.body)).toBe(500);
+        expect(res.body.failureClass).toBe('post_mutation');
+      }
+
+      describe.each(['a kept file is gone', 'a return fails'] as const)('when %s', (way) => {
+        it('is the intent and its snapshot, which the next start uses up', async () => {
+          await failRollback(way);
+          expect(await inGeneration()).toEqual({ intent: true, snapshot: true });
+          const service = await recovery();
+          await expect(service.getInstance().assertNoBlockingRestoreIntent(NODE, 'a')).rejects.toMatchObject({ code: 'RESTORE_INTENT_BLOCKING' });
+
+          service.resetForTests();
+          await service.getInstance().reconcileInterruptedRestoresAtStartup();
+          expect(await inGeneration()).toEqual({ intent: false, snapshot: false });
+          await service.getInstance().assertNoBlockingRestoreIntent(NODE, 'a');
+          expect(service.getInstance().get(id)?.status).toBe('recovery_required');
+          expect(live()).toEqual(['O=live\n', 'P=live\n']);
+          expect(fs.existsSync(at('a/rollback-kept'))).toBe(false);
+        });
+
+        it('does not stop the next attempt', async () => {
+          await failRollback(way);
+          const res = await rollback();
+          expect(res.status, JSON.stringify(res.body)).toBe(200);
+          expect(live()).toEqual(['O=old\n', 'P=old\n']);
+          expect(await inGeneration()).toEqual({ intent: false, snapshot: false });
+        });
+      });
+
+      it('is nothing when every kept file is back, and the next attempt goes through', async () => {
+        const res = await send('recovery generation');
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'pre_mutation' });
+        expect(await inGeneration()).toEqual({ intent: false, snapshot: false });
+        expect(fs.existsSync(at('a/rollback-kept'))).toBe(false);
+        expect(live()).toEqual(['O=live\n', 'P=live\n']);
+
+        const service = (await recovery()).getInstance();
+        await service.assertNoBlockingRestoreIntent(NODE, 'a');
+        await service.reconcileInterruptedRestoresAtStartup();
+        expect(service.get(id)?.status).toBe('active');
+        expect((await rollback()).status).toBe(200);
+        expect(live()).toEqual(['O=old\n', 'P=old\n']);
+      });
+    });
+
+    describe('after a deploy or update that failed', () => {
+      async function automatic(id: string): Promise<Error & { code?: string; failureClass?: string }> {
+        const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+        const ended = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(id, async () => undefined).catch((e: unknown) => e);
+        expect(ended).toBeInstanceOf(Error);
+        return ended as Error;
+      }
+      const removeKept = () => keptInStack().forEach((kept) => fs.rmSync(at('a', kept)));
+
+      it.each(['still there', 'gone'])('gives the link and the fix when one appears after the keep, with the kept file %s', async (state) => {
+        const id = await onlyFileBackup();
+        let kept: string[] = [];
+        await afterKeep(() => {
+          if (state === 'gone') removeKept();
+          kept = keptInStack();
+          link('a/compose.yaml', '../b/compose.yaml');
+        });
+        const error = await automatic(id);
+        expect(error).toMatchObject({ code: 'restore_link_refused', failureClass: 'post_mutation' });
+        expect(error.message).toMatch(/^"compose\.yaml" is reached through a link into another stack, so the rollback stopped before it restored any file\. /);
+        expect(error.message).toContain('Replace the link with a regular file or folder');
+        expect(error.message).not.toContain('no files were written');
+        expect(kept).toHaveLength(state === 'gone' ? 0 : 2);
+        for (const file of kept) expect(error.message).toContain(`"${file}"`);
+        if (state === 'gone') expect(keptFilesNoteIn(error.message)).toBe('');
+      });
+
+      it.each(['recovery point', 'recovery generation'] as const)('gives the file that could not be kept when another kept one is gone, for the %s', async (source) => {
+        if (source === 'recovery generation') {
+          put('a/compose.yaml', `${OLD}    env_file: [one.env, prod.env]\n`);
+          put('a/one.env', 'O=old\n');
+        }
+        const id = source === 'recovery point' ? await onlyFileBackup() : await captureGeneration();
+        if (source === 'recovery generation') {
+          put('a/one.env', 'O=newer\n');
+          put('a/prod.env', 'P=newer\n');
+        }
+        const failing = failSecondKeep(removeKept);
+        const error = await automatic(id);
+        failing.mockRestore();
+        expect(error).toMatchObject({ code: 'rollback_copy_failed', failureClass: 'post_mutation' });
+        expect(error.message).toMatch(/^Sencho could not keep a copy of "prod\.env", which a service mounts and the rollback would replace: /);
+        expect(error.message).toContain('A file that it had already kept was gone');
+        expect(error.message).not.toContain('No files were changed');
+      });
     });
 
     it.each(['route', 'recovery point'] as const)('names a file that it cannot return, and says that files changed, for the %s', async (source) => {
@@ -1595,7 +1773,7 @@ describe('a rollback that stops after files were kept', () => {
         return { failureClass: res.body.failureClass, text: res.body.error };
       }
       const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
-      // The public call for a failed run does not answer the reason.
+      // The public call for a failed run answers the reason only for a link or a copy that failed.
       const service = StackUpdateRecoveryService.getInstance() as unknown as {
         compensate(...args: unknown[]): ReturnType<typeof StackUpdateRecoveryService.prototype.compensateWithCandidateOutcome>;
       };
@@ -1629,6 +1807,24 @@ describe('a rollback that stops after files were kept', () => {
       expect(read('a/.env')).toBe(ENV_LIVE);
       if (isKept) expect(text).toContain(`"${keptInStack()[0]}"`);
       else expect(text).not.toContain('Sencho kept');
+    });
+
+    it.each(ways)('does not call it unchanged for %s when a removal fails after another one', async (way) => {
+      const mounted = await mountOnly();
+      const added = ['a/docker-compose.yml', 'a/docker-compose.yaml', 'a/compose.yml'];
+      for (const file of added) put(file, LIVE);
+      const unlink = fs.promises.unlink.bind(fs.promises);
+      let removals = 0;
+      const blocked = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+        if (added.some((file) => String(target) === at(file)) && (removals += 1) === 2) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return unlink(target);
+      });
+      const { failureClass, text } = await run(way);
+      blocked.mockRestore();
+      mounted.mockRestore();
+      expect(added.filter((file) => fs.existsSync(at(file)))).toHaveLength(2);
+      expect(failureClass).toBe('post_mutation');
+      expect(text).toMatch(/Rollback aborted: could not remove stale .* \(EACCES\)/);
     });
 
     it.each(ways)('keeps nothing when the backup is damaged, for %s', async (way) => {

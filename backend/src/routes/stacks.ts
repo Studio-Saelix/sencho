@@ -3911,15 +3911,17 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           expectedGitopsGenerationId === null ? 'manual' : 'rollout',
         );
         if (!compensation.rolledBack) {
+          // The reason ends with the note on the containers and the kept files.
+          const error = compensation.reason
+            ? `Rollback restore did not complete: ${compensation.reason}`
+            : 'Rollback restore did not complete.';
           res.status(500).json({
-            error: compensation.reason
-              ? `Rollback restore did not complete: ${compensation.reason}`
-              : 'Rollback restore did not complete.',
+            error,
             // The service classified how far the restore got; the hub
             // restoring through this node needs it and cannot guess it.
             failureClass: compensation.failureClass,
           });
-          notifyActionFailure('rollback', stackName, new Error(failedRollbackAlert('rollback restore did not complete', compensation.runtimeNote)), req.user?.username ?? 'system');
+          notifyActionFailure('rollback', stackName, new Error(error), req.user?.username ?? 'system');
           return;
         }
         notRestored = compensation.notRestored;

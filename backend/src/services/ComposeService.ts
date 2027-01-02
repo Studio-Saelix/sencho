@@ -282,6 +282,14 @@ async function compensateOrSwallow(
   try {
     return await compensate();
   } catch (compError) {
+    // Mounted files had been kept by then, so this one did run.
+    if (
+      (isRestoreLinkRefusedError(compError) || compError instanceof RollbackCopyError)
+      && (compError as { failureClass?: unknown }).failureClass === 'post_mutation'
+    ) {
+      onNotRestored?.(`The rollback did not bring the previous version back. ${compError.message}`);
+      return false;
+    }
     // The Docker endpoint guard, the project claim guard, or a data restore's
     // fence on a compose file the recovery up names, refused that up before
     // Compose ran, or the recovery service prohibited the rollback (policy,

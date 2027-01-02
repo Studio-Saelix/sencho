@@ -64,6 +64,14 @@ const FIXED_REASONS: ReadonlyMap<unknown, string> = new Map([
   ['PERMISSION_DENIED', 'the node did not allow it'],
 ]);
 
+/** The reasons of a restore that one of these stopped when files had been kept already. It had not restored any file. */
+const REASONS_AFTER_KEEP: ReadonlyMap<unknown, string> = new Map([
+  [RESTORE_LINK_REFUSED_CODE, 'a link in the stack leads somewhere a rollback must not write, '
+    + 'and files that services mount had already been replaced with copies of themselves'],
+  [ROLLBACK_COPY_FAILED_CODE, 'Sencho could not keep a copy of a file that a service mounts and the rollback would replace, '
+    + 'and a file that it had already kept was gone, so check the files that the services mount'],
+]);
+
 const UNCONFIRMED_CODES: ReadonlySet<unknown> = new Set(['NODE_UNREACHABLE', 'RECOVERY_POINT_UNCONFIRMED']);
 
 /** Refusals under `ROLLBACK_PROHIBITED` that are not the policy's. */
@@ -132,9 +140,10 @@ function reasonFor(code: unknown, message: string): string | null {
  */
 export function rollbackNote(failure: { code?: unknown; error?: string } | null, changedNothing: boolean): string {
   if (UNCONFIRMED_CODES.has(failure?.code)) return UNCONFIRMED_ROLLBACK_NOTE;
-  const reason = reasonFor(failure?.code, failure?.error ?? '');
-  // This one leaves the previous version where it is, whatever else it removed.
-  const notStarted = changedNothing || failure?.code === PREVIOUS_VERSION_RUNS;
+  const afterKeep = changedNothing ? undefined : REASONS_AFTER_KEEP.get(failure?.code);
+  const reason = afterKeep ?? reasonFor(failure?.code, failure?.error ?? '');
+  // The last one leaves the previous version where it is, whatever else it removed.
+  const notStarted = changedNothing || afterKeep !== undefined || failure?.code === PREVIOUS_VERSION_RUNS;
   const kept = keptFilesNoteIn(failure?.error);
   return `${NOTE_START}${reason ? `: ${reason}` : ''}. ${notStarted
     ? 'It did not restore the previous version.'

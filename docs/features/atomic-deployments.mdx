@@ -339,7 +339,7 @@ Check this panel in the dossier before rolling back a stack that has been runnin
     A `.env` or `env_file` that only Sencho reads for Compose can stay `600`. See [File permissions](#file-permissions).
   </Accordion>
   <Accordion title="Rollback stopped with 'is reached through a link'">
-    A file or folder the rollback would restore is a link, or sits behind one, that leads into another stack, out of the compose directory, out of the stack folder, or to something that is missing. The message names the path. No files were written, no container changed, and the recovery point is still there.
+    A file or folder the rollback would restore is a link, or sits behind one, that leads into another stack, out of the compose directory, out of the stack folder, or to something that is missing. The message names the path. No files were written, no container changed, and the recovery point is still there. The exception is a message that says the rollback stopped before it restored any file: files that services mount had already been replaced with copies of themselves.
 
     Replace the link with a regular file or folder inside the stack folder, then select **Rollback** again. To keep sharing a Compose file between stacks, use `include:` instead of a link.
 
