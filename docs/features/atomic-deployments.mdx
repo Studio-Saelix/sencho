@@ -106,7 +106,7 @@ If a rollback fails and Sencho undoes it, there are two versions of a mounted fi
 
 | Where | What it holds |
 |---|---|
-| The normal place, for example `data/app.db` | The file from before the rollback, with everything written to it up to then. |
+| The normal place, for example `data/app.db` | The file from before the rollback, with everything written to it up to then. The exception is a file behind a link into a folder that has become another stack while a file backup was rolled back: the normal place then still holds the restored file, and the earlier one stays in `rollback-kept/<time>/`. Do not use the steps below for it, see [Linked files](#linked-files). |
 | `rollback-kept/<time>-undone/data/app.db` | The file that the rollback had restored, with everything the service wrote after the rollback started it. This content is nowhere else. On another filesystem than the stack folder, it is `app.db.before-rollback-<time>-undone` beside the original. |
 
 The containers that the rollback started can still be running then, and they go on writing to the second file. That is the one in `rollback-kept/<time>-undone/`, or, on another filesystem, `<file>.before-rollback-<time>-undone` beside the original. A container uses the file it was started with until its next start. Sencho does not stop or restart them to change that. **Do not delete the kept file.** The error message and the alert name it.
@@ -127,7 +127,7 @@ To go on with the file from before the rollback instead, click **Restart**, and 
 The same steps apply in these cases:
 
 - A file backup was restored and Compose then fails to start the containers. The restored files stay in the normal place, and a container that was not replaced goes on writing to the kept file, `rollback-kept/<time>/<path>`. The message says that this can be so.
-- A rollback is refused after its files were restored, for example because of a deploy policy, and a container of the stack had restarted by itself in between. Sencho puts the files back and keeps the restored file, because that container can be using it. This holds for a recovery generation and for a file backup. After a file backup, a restored file that has already changed stays in its normal place instead, and the message says that it could not be put back.
+- A rollback is refused after its files were restored, for example because of a deploy policy, and a container of the stack had restarted by itself in between. Sencho puts the files back and keeps the restored file, because that container can be using it. This holds for a recovery generation and for a file backup. After a file backup, there are two exceptions, and the message says that the file could not be put back. A restored file that has already changed stays in its normal place. So does a restored file behind a link into a folder that has become another stack: the earlier content then stays in `rollback-kept/<time>/`, and there is no `-undone` copy. Do not copy the kept file over that link, because this overwrites the file of the other stack. Follow [Linked files](#linked-files) instead.
 - Sencho itself is stopped during a rollback. It undoes the rollback at its next start, and an alert names the kept files. If it kept a file but could not undo the whole rollback, the alert says that instead. Sencho then tries again, every few minutes while it runs and at each start. Such an attempt can put a kept file back in its normal place, and can move a file that you copied there out of it again. Your copy is not lost then: it is kept as `rollback-kept/<time>-undone-2/<path>`, or with a higher number after another attempt, and an alert names it. The highest number is the latest version. When the disk with the data directory is full, such an alert can be missing. The kept files are still there, in `rollback-kept` in the stack folder or, when a file is on another filesystem, beside the original under a name that starts with `<file>.before-rollback-<time>`. The log of Sencho names them if it could still be written. If the undo fails while Sencho starts, Sencho stops, and tries again each time its container restarts. Its log says what stands in the way.
 
 When the disk with the data directory is full, the answer to a rollback can be only `database or disk is full`. The files that the rollback kept are then still there, in `rollback-kept` in the stack folder or, when a file is on another filesystem, beside the original under a name that starts with `<file>.before-rollback-<time>`. The log of Sencho names them if it could still be written.
@@ -254,7 +254,23 @@ A rollback follows links when it writes. Sencho checks where every file it is ab
 
 A chain of links counts as the place where it ends. Another stack is any folder directly under your compose directory that holds a `compose.yaml`, `compose.yml`, `docker-compose.yaml`, or `docker-compose.yml`, which is also how the sidebar lists stacks. A shared folder becomes a stack as soon as it holds one of those files, so give a shared Compose file another name, such as `base.yaml`, or share it with `include:`. A stack folder that is itself a link, and a folder whose files are chosen only through `COMPOSE_FILE`, are not listed as stacks, so a rollback treats them like any other folder.
 
-When a file backup has been restored and the rollback then stops before Compose starts the containers, for example because of a deploy policy, a missing external network, an image that cannot be downloaded or a required variable that is not set, Sencho puts the previous files back. A link that the restore replaced comes back as a link. A file that someone saved, removed or replaced with a link while the rollback ran is kept as it is. When that happens, or when a file cannot be put back for another reason, the error message says so and an alert names the file.
+When a file backup has been restored and the rollback then stops before Compose starts the containers, for example because of a deploy policy, a missing external network, an image that cannot be downloaded or a required variable that is not set, Sencho puts the previous files back. A link that the restore replaced comes back as a link. A file that someone saved, removed or replaced with a link while the rollback ran is kept as it is. When a file is not back, for one of these reasons or another, the error message says so, and an alert names the file by its path in the stack folder, such as `.env`.
+
+A file in a shared folder also stays as the rollback left it when that folder has become a stack in the meantime. It belongs to the other stack then. Where the earlier content is depends on the file:
+
+- **A file that Sencho kept**, such as a linked `.env`: the earlier content stays where it was kept, usually in [`rollback-kept/<time>/`](#mounted-files). The error message names the kept file. The alert above names only the file in the stack folder. When the rollback failed, and was not refused, a second alert about the failure names the kept file too.
+- **A Compose file that no service mounts**: Sencho does not keep it, so its earlier content is lost. Copy it from your repository or from a backup.
+
+<Warning>
+  The file in the stack folder, such as `.env`, is still a link into the folder of the other stack. Copying something over it, for example with `cp`, overwrites the file of the other stack. Replace the link with a regular file first.
+</Warning>
+
+To use the earlier content again:
+
+1. If a service mounts the file, **Stop** the stack. Its container can still be writing to the kept file.
+2. Remove the link in the stack folder, for example with `sudo rm .env`. This leaves the file that it leads to alone.
+3. Copy the earlier content to that place, for example with `sudo cp -p rollback-kept/<time>/.env .env`.
+4. Deploy the stack. It now has its own copy, and no longer shares the file with the other stack.
 
 ## Rollback readiness
 
