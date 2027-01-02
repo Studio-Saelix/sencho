@@ -59,19 +59,17 @@ runs:
       working-directory: ./backend
       run: npm run build
 
+    # No `env:` here. The tests hand their environment to Compose, which reads
+    # any variable a project names, so an extra one can change a result.
     - name: Docker integration tests (dedicated Vitest config)
       id: tests
       shell: bash
       working-directory: ./backend
-      env:
-        NAME: ${{ inputs.name }}
-        SHARD: ${{ inputs.shard }}
-      run: |
-        set -euo pipefail
-        args=(--reporter=default --reporter=github-actions --reporter=json
-          "--outputFile.json=../docker-integration-$NAME.json")
-        if [ -n "$SHARD" ]; then args+=("--shard=$SHARD"); fi
-        npm run test:docker-integration -- "${args[@]}"
+      run: >-
+        npm run test:docker-integration --
+        --reporter=default --reporter=github-actions --reporter=json
+        --outputFile.json=../docker-integration-${{ inputs.name }}.json
+        ${{ inputs.shard && format('--shard={0}', inputs.shard) }}
 
     - name: Summarize the results
       if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
