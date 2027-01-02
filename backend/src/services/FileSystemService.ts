@@ -673,7 +673,8 @@ export class FileSystemService {
    * against a held fence: it may only be mid-swap, so the stack is not known
    * to be gone.
    *
-   * A compose file that really is at one of the `except` places does not count.
+   * A compose file at one of the `except` places (real paths) does not count. A
+   * link does, wherever it leads: a file made there is not a link.
    */
   async hasComposeFile(dir: string, except: ReadonlySet<string> = new Set()): Promise<boolean> {
     // Canonical inline js/path-injection barrier at the fs sink below: CodeQL
@@ -690,7 +691,10 @@ export class FileSystemService {
     for (const file of COMPOSE_ROOT_FILENAMES) {
       try {
         await fsPromises.access(path.join(resolvedDir, file));
-        if (except.size > 0 && except.has(await this.realPlace(path.join(resolvedDir, file)))) continue;
+        if (except.size > 0) {
+          const entry = path.join(await this.realPlace(resolvedDir), file);
+          if (except.has(entry) && await this.realPlace(entry) === entry) continue;
+        }
         return true;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
@@ -3286,6 +3290,8 @@ export class FileSystemService {
     }
     for (const [file, was] of before) {
       if (was.content === undefined && !was.contentUntouched) await attempt(file, () => this.removeAddedFile(stackName, file, was, added, setAside));
+      // Removed or not, what is there from now on is not the restore's.
+      added.delete(was.place);
     }
     for (const [file, was] of before) {
       const { content } = was;
@@ -3371,7 +3377,7 @@ export class FileSystemService {
 
   /**
    * Remove what the restore put where nothing was before. `added` holds the
-   * places of all such files.
+   * places of all such files that are still to be removed.
    */
   private async removeAddedFile(
     stackName: string,
