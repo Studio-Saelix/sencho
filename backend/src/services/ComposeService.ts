@@ -95,6 +95,10 @@ import { isRestoreLinkRefusedError } from '../helpers/restoreLinkRefusal';
 import { RollbackCopyError, keptFilesNote } from '../helpers/keptFilesNote';
 import { DIGEST_PIN_TEMP_PREFIX, PLATFORM_LAYER_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { HOOK_IMAGES_UNREADABLE, hasOwnHookImage, hookImagePinLayer, type RenderedProject } from '../helpers/hookImagePins';
+import {
+  CONTAINER_LOSS_UNREADABLE, DOCKER_ANONYMOUS_VOLUME_NAME, findSharedLoss, findShrinking, findUnnamedVolumeLoss,
+  sharedContainerRefusal, unnamedVolumeRefusal, withoutScaleLayer, type ReplicaProject,
+} from '../helpers/rollbackContainerLoss';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
@@ -472,6 +476,14 @@ interface DownProject {
   removesOneOffs: boolean;
 }
 
+/** The up of a rollback: its rendered project, and the arguments that select its files. */
+interface RecoveryUp {
+  render: SharedRender;
+  composeArgsPrefix: string[];
+  overridePath: string;
+  overlayDir?: string;
+}
+
 interface SecretMount {
   name: string;
   destination: string;
@@ -483,9 +495,6 @@ interface SecretMount {
  * a volume created by name is kept.
  */
 const DOCKER_ANONYMOUS_VOLUME_LABEL = 'com.docker.volume.anonymous';
-
-/** Docker names an anonymous volume with a random 64-hex id. */
-const DOCKER_ANONYMOUS_VOLUME_NAME = /^[0-9a-f]{64}$/;
 
 /** Compose's container labels the teardown and hook checks read. */
 const COMPOSE_SERVICE_LABEL = 'com.docker.compose.service';
@@ -3358,13 +3367,14 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay, beforeUp) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, beforeUp, madeByRun) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
               beforeUp,
+              madeByRun,
             ),
             undefined,
             // The live output has named these already.
@@ -3621,7 +3631,8 @@ export class ComposeService {
    * overlay) and can refuse the up by throwing. A project another folder claims refuses the up with
    * `ComposeProjectClaimError`. When it answers with files that the restore
    * kept, every container is made again: one that Compose sees no reason to
-   * replace would go on using the replaced file.
+   * replace would go on using the replaced file. `madeByRun` names the services
+   * whose containers were all made by the failed run that is rolled back.
    */
   async composeUpWithRecoveryOverride(
     stackName: string,
@@ -3630,13 +3641,14 @@ export class ComposeService {
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
     beforeUp?: (project: string) => void | { keptFiles: string[] } | Promise<void | { keptFiles: string[] }>,
+    madeByRun?: ReadonlySet<string>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
     if (overlay?.overlayDir && !decryptedComposeOutputWithheld()) {
       return runWithDecryptedComposeOutput(
         { stackName, nodeId: this.nodeId },
-        () => this.composeUpWithRecoveryOverride(stackName, overridePath, ws, invocation, overlay, beforeUp),
+        () => this.composeUpWithRecoveryOverride(stackName, overridePath, ws, invocation, overlay, beforeUp, madeByRun),
       );
     }
     // A recovery up pins every service to its rollback tag, so it recreates a
@@ -3693,7 +3705,9 @@ export class ComposeService {
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
       const project = await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir, true);
-      await this.withHookImagePins(stackName, { render, composeArgsPrefix, overridePath, overlayDir }, async (pins) => {
+      const up = { render, composeArgsPrefix, overridePath, overlayDir };
+      await this.withHookImagePins(stackName, up, async (pins) => {
+        await this.assertNoContainerLoss(stackName, project, up, madeByRun);
         const args = [...composeArgsPrefix, ...pins, ...upAction];
         // Every check above can refuse, and so can the admission; the caller's
         // step for a restore that is going ahead runs only once none did.
@@ -3715,6 +3729,64 @@ export class ComposeService {
     return { mutatedByCompose: true };
   }
 
+  /** The project of a recovery up as its files say, without the layer of the recovery point and with `layer`. */
+  private declaredRender(stackName: string, { composeArgsPrefix, overridePath, overlayDir }: RecoveryUp, layer?: string): SharedRender {
+    const at = composeArgsPrefix.lastIndexOf(overridePath);
+    const prefix = composeArgsPrefix.filter((_arg, index) => index !== at && index !== at - 1);
+    return this.sharedRender(stackName, overlayDir, layer ? [...prefix, '-f', layer] : prefix);
+  }
+
+  /** Run with a generated layer on disk. For a decrypted copy it is written there, and is removed with it. */
+  private async withGeneratedLayer<T>(overlayDir: string | undefined, name: string, text: string, run: (file: string) => Promise<T>): Promise<T> {
+    const dir = await fs.promises.mkdtemp(path.join(overlayDir ?? os.tmpdir(), DIGEST_PIN_TEMP_PREFIX));
+    try {
+      const file = path.join(dir, name);
+      await fs.promises.writeFile(file, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      return await run(file);
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Refuse a recovery up that would remove a container that a restored service
+   * runs on, or that holds data in a volume without a name. See
+   * `helpers/rollbackContainerLoss.ts`. What cannot be read refuses it too.
+   */
+  private async assertNoContainerLoss(stackName: string, project: string, up: RecoveryUp, madeByRun?: ReadonlySet<string>): Promise<void> {
+    const read = async (render: SharedRender): Promise<ReplicaProject> => {
+      const result = await render();
+      if (result.rendered === null) throw new Error(renderFailureReason(result));
+      try {
+        return JSON.parse(result.rendered) as ReplicaProject;
+      } catch {
+        // The parser quotes the output, which can hold decrypted values.
+        throw new Error('the render output is not JSON');
+      }
+    };
+    let refusal: string | null = null;
+    try {
+      const restored = await read(up.render);
+      const containers = await DockerController.getInstance(this.nodeId).getDocker().listContainers({
+        all: true, filters: { label: [`com.docker.compose.project=${project}`] },
+      });
+      const shared = findSharedLoss(restored, project, containers);
+      const shrinking = findShrinking(restored, containers, madeByRun);
+      const unnamed = !shared && shrinking.size > 0
+        ? findUnnamedVolumeLoss(restored, await this.withGeneratedLayer(
+          up.overlayDir, 'without-scale.yml', withoutScaleLayer(Object.keys(restored.services ?? {})),
+          (layer) => read(this.declaredRender(stackName, up, layer)),
+        ), shrinking)
+        : null;
+      if (!shared && unnamed === null) return;
+      const fromGit = await isGitProject(stackName, this.nodeId);
+      refusal = shared ? sharedContainerRefusal(shared.user, shared.target, fromGit) : unnamedVolumeRefusal(unnamed ?? '', fromGit);
+    } catch (error) {
+      console.error('[ComposeService] Could not check what a rollback of %s would remove:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+    }
+    throw Object.assign(new Error(refusal ?? CONTAINER_LOSS_UNREADABLE), { code: 'ROLLBACK_PROHIBITED' });
+  }
+
   /**
    * Run a recovery up with the extra compose arguments that keep its `pre_start`
    * hooks on the restored version (`hookImagePinLayer`). They are read from the
@@ -3722,12 +3794,11 @@ export class ComposeService {
    * captured. A project whose hooks cannot be read refuses the rollback: one of
    * them could start an image the policy was not asked about.
    *
-   * The layer repeats interpolated values of the hooks. For a decrypted copy it
-   * is written there, and is removed with it.
+   * The layer repeats interpolated values of the hooks.
    */
   private async withHookImagePins(
     stackName: string,
-    up: { render: SharedRender; composeArgsPrefix: string[]; overridePath: string; overlayDir?: string },
+    up: RecoveryUp,
     run: (pins: string[]) => Promise<void>,
   ): Promise<void> {
     const read = async (render: SharedRender): Promise<RenderedProject> => {
@@ -3738,18 +3809,9 @@ export class ComposeService {
     };
     const restored = await read(up.render);
     if (!hasOwnHookImage(restored)) return run([]);
-    const at = up.composeArgsPrefix.lastIndexOf(up.overridePath);
-    const declaredPrefix = up.composeArgsPrefix.filter((_arg, index) => index !== at && index !== at - 1);
-    const layer = hookImagePinLayer(await read(this.sharedRender(stackName, up.overlayDir, declaredPrefix)), restored);
+    const layer = hookImagePinLayer(await read(this.declaredRender(stackName, up)), restored);
     if (!layer) return run([]);
-    const dir = await fs.promises.mkdtemp(path.join(up.overlayDir ?? os.tmpdir(), DIGEST_PIN_TEMP_PREFIX));
-    try {
-      const file = path.join(dir, 'hook-images.yml');
-      await fs.promises.writeFile(file, layer, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      await run(['-f', file]);
-    } finally {
-      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await this.withGeneratedLayer(up.overlayDir, 'hook-images.yml', layer, (file) => run(['-f', file]));
   }
 
   /**
@@ -4698,13 +4760,14 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay, beforeUp) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, beforeUp, madeByRun) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
               beforeUp,
+              madeByRun,
             ),
             undefined,
             // The live output has named these already.

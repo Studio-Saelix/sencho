@@ -7,11 +7,12 @@
  *
  * Recovery fidelity contract (supported):
  * - Prior images are restored via opaque hold tags (`--pull never --no-build`).
- * - Observed running replica count is restored via compose `scale`.
- * - Services that were fully stopped at capture are kept at `scale: 0`.
+ * - Observed running replica count is restored via compose `scale`, with the
+ *   same `deploy.replicas`: Compose refuses a service where the two differ.
+ * - Services that were fully stopped at capture are kept at 0.
  * - Authored replica counts are not used when they diverge from observed state.
  */
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 import fs from 'fs/promises';
 import path from 'path';
@@ -198,6 +199,52 @@ function withRuntimeNote(message: string, note: string | null): string {
  */
 function replicaSlot(info: { Id: string; Labels?: Record<string, string> }): string {
   return info.Labels?.['com.docker.compose.container-number'] ?? info.Id;
+}
+
+/** The Compose layer that puts the services of a point back on their held images, in the number that ran. */
+function recoveryOverrideBody(services: StackRecoveryServiceCapture[]): string {
+  const lines: string[] = [];
+  for (const svc of services) {
+    const tag = svc.replicas.find((r) => r.rollbackTag)?.rollbackTag ?? null;
+    const stoppedOnly =
+      svc.replicas.length > 0
+      && svc.replicas.every((r) => r.state === 'stopped' || r.state === 'none');
+    if (!tag && svc.scale !== 0 && !stoppedOnly) continue;
+    const key = /^[a-zA-Z0-9._-]+$/.test(svc.serviceName) ? svc.serviceName : yamlQuote(svc.serviceName);
+    lines.push(`  ${key}:`);
+    if (tag) {
+      lines.push(`    image: ${yamlQuote(tag)}`);
+    }
+    // Observed running count; fully stopped services stay at 0. The files can
+    // set `scale`, `deploy.replicas` or both, so the layer sets both.
+    const count = stoppedOnly ? 0 : svc.scale;
+    lines.push(`    scale: ${count}`, '    deploy:', `      replicas: ${count}`);
+  }
+  return lines.length > 0 ? `services:\n${lines.join('\n')}\n` : 'services: {}\n';
+}
+
+/**
+ * The override of a point that an earlier release made sets only `scale`, which
+ * Compose refuses beside another `deploy.replicas`. Write it as this release
+ * does. A missing file is left for Compose to report.
+ */
+async function renewRecoveryOverride(overridePath: string, services: StackRecoveryServiceCapture[]): Promise<void> {
+  // A container can write to the stack folder: never open what is there, which
+  // can be a pipe, and never write through a link.
+  try {
+    await fs.lstat(overridePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const next = `${overridePath}.${randomUUID()}.new`;
+  try {
+    await fs.writeFile(next, recoveryOverrideBody(services), { encoding: 'utf8', flag: 'wx' });
+    await fs.rename(next, overridePath);
+  } catch (error) {
+    await fs.rm(next, { force: true });
+    throw error;
+  }
 }
 
 function isHeldRecoveryImageMissing(error: unknown): boolean {
@@ -523,6 +570,12 @@ export type CompensationComposeUp = (
   overlay: { overlayDir: string; overlayBinding: OverlayBinding } | undefined,
   /** Hand this to `composeUpWithRecoveryOverride`: it runs once every guard has passed, and can still refuse. */
   beforeUp: RecoveryBeforeUp,
+  /**
+   * The services that had no container at the capture, when a failed run is
+   * rolled back: that run made the ones they have now. Empty for a rollback
+   * that somebody asked for, whose containers can have run for days.
+   */
+  madeByRun?: ReadonlySet<string>,
 ) => Promise<ComposeMutationResult | void>;
 
 /** Answers with the files the restore kept, for the up to make every container again. */
@@ -1793,29 +1846,7 @@ export class StackUpdateRecoveryService {
       throw new Error('Recovery override path escapes stack directory');
     }
 
-    const lines: string[] = ['services:'];
-    let wroteAny = false;
-    for (const svc of services) {
-      const tag = svc.replicas.find((r) => r.rollbackTag)?.rollbackTag ?? null;
-      const stoppedOnly =
-        svc.replicas.length > 0
-        && svc.replicas.every((r) => r.state === 'stopped' || r.state === 'none');
-      if (!tag && svc.scale !== 0 && !stoppedOnly) continue;
-      const key = /^[a-zA-Z0-9._-]+$/.test(svc.serviceName) ? svc.serviceName : yamlQuote(svc.serviceName);
-      lines.push(`  ${key}:`);
-      if (tag) {
-        lines.push(`    image: ${yamlQuote(tag)}`);
-      }
-      // Observed running count; fully stopped services stay at scale 0.
-      if (svc.scale === 0 || stoppedOnly) {
-        lines.push('    scale: 0');
-      } else if (svc.scale > 0) {
-        lines.push(`    scale: ${svc.scale}`);
-      }
-      wroteAny = true;
-    }
-    const body = wroteAny ? `${lines.join('\n')}\n` : 'services: {}\n';
-    await fs.writeFile(abs, body, 'utf8');
+    await fs.writeFile(abs, recoveryOverrideBody(services), 'utf8');
     return abs;
   }
 
@@ -2360,6 +2391,8 @@ export class StackUpdateRecoveryService {
       );
       currentVersion = replaced;
 
+      if (row.override_path) await renewRecoveryOverride(row.override_path, servicesParsed.services);
+
       const context = await resolveRestoreContext(row);
       restoredSince = Date.now();
       const restoredManifest = await context.restoreFromContext(transactionMeta, { onKept });
@@ -2422,6 +2455,9 @@ export class StackUpdateRecoveryService {
           restoredInvocation,
           recoveryOverlay ? { overlayDir: recoveryOverlay.overlayDir, overlayBinding: recoveryOverlay.binding } : undefined,
           beforeUp,
+          new Set(cause === 'failed_run'
+            ? servicesParsed.services.filter(({ replicas }) => replicas.length === 0).map(({ serviceName }) => serviceName)
+            : []),
         );
       } finally {
         if (recoveryOverlay) await this.destroyOverlay(recoveryOverlay.binding);

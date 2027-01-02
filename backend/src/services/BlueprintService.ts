@@ -1922,10 +1922,12 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                async (overridePath, invocation, overlay, beforeUp) => {
+                                async (overridePath, invocation, overlay, beforeUp, madeByRun) => {
                                     await ComposeService.getInstance(nodeId)
                                         .composeUpWithRecoveryOverride(
                                             stackName, overridePath, undefined, invocation, overlay, beforeUp,
+                                            // The apply that took this point can have made them long ago.
+                                            tookUpUnfinished ? undefined : madeByRun,
                                         );
                                 },
                                 undefined,
