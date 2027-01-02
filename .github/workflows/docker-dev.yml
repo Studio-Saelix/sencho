@@ -51,6 +51,8 @@ jobs:
     name: Build and push dev image to GHCR
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Check out the repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -249,6 +251,7 @@ jobs:
           done <<< "$TAGS"
 
       - name: Build and push dev image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -264,3 +267,16 @@ jobs:
           build-args: |
             APK_CACHE_BUST=${{ steps.apk-bust.outputs.date }}
             SENCHO_RECOVERY_HELPER_IMAGE=ghcr.io/studio-saelix/sencho-recovery-helper-dev@${{ steps.helper.outputs.digest }}
+
+  # Report only, after the tags have moved: browser journeys against the exact
+  # digest pushed above. The result never changes this run's outcome or the
+  # `:dev` tag, and the job gets a read-only token instead of this workflow's
+  # package write. A newer push to main cancels it along with the run.
+  report_dev_journeys:
+    name: Report only
+    needs: push_dev_image
+    permissions:
+      contents: read
+    uses: ./.github/workflows/dev-image-journeys.yml
+    with:
+      digest: ${{ needs.push_dev_image.outputs.digest }}
