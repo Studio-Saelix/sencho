@@ -3160,7 +3160,7 @@ export class FileSystemService {
 
   /** The kept files that are still there, relative to the stack folder: an undo puts some of them back. */
   async stillKeptFiles(stackName: string, files: readonly string[]): Promise<string[]> {
-    return files.length === 0 ? [] : stillKept(await this.realStackRoot(stackName), files);
+    return files.length === 0 ? [] : stillKept(path.dirname(await this.realStackRoot(stackName)), stackName, files);
   }
 
   /** Where the files `keepReplacedMounts` kept are now, relative to the stack folder. */

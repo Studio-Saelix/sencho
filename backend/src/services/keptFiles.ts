@@ -332,8 +332,25 @@ export async function dropEmptyKeptFolder(root: string, folder: string): Promise
   await fsPromises.rmdir(inside(root, path.dirname(folder))).catch(() => undefined);
 }
 
-/** The paths of `files` that still exist: an undo returns some of them. */
-export async function stillKept(root: string, files: readonly string[]): Promise<string[]> {
-  const found = await Promise.all(files.map(async (rel) => (await statOf(inside(root, rel)).catch(() => null)) !== null));
+/** Whether the entry is there, in a folder that really is in `root`, which is a real path. */
+async function isThere(root: string, target: string): Promise<boolean> {
+  try {
+    const folder = await fsPromises.realpath(path.dirname(target));
+    if (folder !== root && !folder.startsWith(root + path.sep)) return false;
+    return await statOf(target) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The paths of `files` that still exist: an undo returns some of them. They are
+ * relative to the folder of `stack` in `root`, the real compose folder. A file
+ * kept beside its place can be elsewhere in `root`, when a link of the stack
+ * leads there. A path out of `root` is refused.
+ */
+export async function stillKept(root: string, stack: string, files: readonly string[]): Promise<string[]> {
+  const base = path.resolve(root);
+  const found = await Promise.all(files.map(async (rel) => isThere(base, inside(base, path.resolve(base, stack, rel)))));
   return [...new Set(files.filter((_rel, i) => found[i]))];
 }

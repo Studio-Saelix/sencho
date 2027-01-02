@@ -244,6 +244,20 @@ describe('rollback from the backup slot', () => {
     expectRefused(await send(), before, /^The stack folder is reached through a link that leaves the compose folder/);
   });
 
+  it('answers that the rollback went through when the stack folder is a link inside the compose folder', async () => {
+    await captureSlot();
+    fs.mkdirSync(at('store'));
+    fs.renameSync(at('a'), at('store/a'));
+    link('a', 'store/a');
+    put('a/.env', 'TAG=live\n');
+    const res = await rollback();
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.keptFiles).toEqual([expect.stringMatching(/^\.\.\/store\/a\/\.env\.before-rollback-/)]);
+    expect(res.body.message).toContain(`"${res.body.keptFiles[0]}"`);
+    expect(fs.readFileSync(path.join(root, 'a', res.body.keptFiles[0]), 'utf8')).toBe('TAG=live\n');
+    expect(read('a/.env')).toBe('TAG=old\n');
+  });
+
   it('follows a chain of links to its end', async () => {
     await captureSlot();
     fs.mkdirSync(at('shared'));
@@ -1015,6 +1029,144 @@ describe('putting the files back after a refused rollback', () => {
     await refuseWith('data restore');
     expect((await rollback()).body.failureClass).toBe('pre_mutation');
     expect(listing()).toEqual(before);
+  });
+
+  describe('when a linked file is on another filesystem than the stack folder', () => {
+    const beside = /^\.\.\/shared\/app\.env\.before-rollback-\d{8}T\d{6}Z$/;
+    let mounts: import('vitest').MockInstance[];
+
+    beforeEach(async () => {
+      put('shared/app.env', 'TAG=old\n');
+      link('a/.env', '../shared/app.env');
+      await captureSlot();
+      put('shared/app.env', 'TAG=live\n');
+      put('a/compose.yaml', LIVE);
+      // The shared folder is its own mount: neither a second name nor a move crosses its edge.
+      const isShared = (file: unknown) => String(file).startsWith(at('shared') + path.sep);
+      mounts = (['link', 'rename'] as const).map((name) => {
+        const real = fs.promises[name].bind(fs.promises);
+        return vi.spyOn(fs.promises, name).mockImplementation(async (from, to) => {
+          if (isShared(from) !== isShared(to)) throw Object.assign(new Error(`EXDEV: cross-device link not permitted, ${name}`), { code: 'EXDEV' });
+          return real(from, to);
+        });
+      });
+    });
+
+    afterEach(() => mounts.forEach((mount) => mount.mockRestore()));
+
+    /** The files in the shared folder that a rollback kept there, by their path from the stack folder. */
+    const keptThere = () => fs.readdirSync(at('shared')).filter((name) => name !== 'app.env').map((name) => `../shared/${name}`);
+
+    it('answers that the rollback went through, and names the file kept beside the original', async () => {
+      const res = await rollback();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.body.keptFiles).toEqual([kept]);
+      expect(res.body.message).toContain(`"${kept}"`);
+      expect(read('a', kept)).toBe('TAG=live\n');
+      expect(read('shared/app.env')).toBe('TAG=old\n');
+      expect(alerts.mock.calls.map((call) => call[1])).toEqual(['deploy_success']);
+      expect(alerts.mock.calls[0][2]).toContain(`"${kept}"`);
+    });
+
+    it('does the same for a recovery point that only has the file backup', async () => {
+      const id = await captureGeneration();
+      (await database()).getDb().prepare('UPDATE stack_update_recovery_generations SET content_path = NULL, backup_slot_id = NULL WHERE id = ?').run(id);
+      const res = await rollback();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.body.keptFiles).toEqual([kept]);
+      expect(read('a', kept)).toBe('TAG=live\n');
+      expect(mockComposeUp).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['policy', 'data restore'] as const)('puts the file back when a %s refuses the rollback', async (refusal) => {
+      const before = listing();
+      let during: string[] = [];
+      await refuseWith(refusal, () => { during = keptThere(); });
+      const res = await rollback();
+      expect(during).toEqual([expect.stringMatching(beside)]);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).not.toContain('before-rollback');
+      expect(res.body.failureClass ?? 'pre_mutation').toBe('pre_mutation');
+      expect(listing()).toEqual(before);
+      expect(alerts).not.toHaveBeenCalled();
+    });
+
+    it.each(['policy', 'data restore', 'failed image step'] as const)('names the kept file when it cannot be put back after a %s', async (failure) => {
+      const edit = () => put('shared/app.env', 'TAG=mine\n');
+      if (failure === 'failed image step') failImageStep(edit);
+      else await refuseWith(failure, edit);
+      const res = await rollback();
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.status, JSON.stringify(res.body)).toBe(failure === 'failed image step' ? 500 : 409);
+      expect(res.body.failureClass).toBe('post_mutation');
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(read('a', kept)).toBe('TAG=live\n');
+      expect(read('shared/app.env')).toBe('TAG=mine\n');
+      const messages = alerts.mock.calls.map((call) => String(call[2]));
+      expect(messages[0]).toContain('".env" was changed while the rollback ran');
+      expect(messages.some((message) => message.includes(`"${kept}"`))).toBe(failure === 'failed image step');
+    });
+
+    it('names the restored file it set aside when a container has restarted before the refusal', async () => {
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.prototype, 'hasStartedSince').mockResolvedValueOnce(true);
+      await refuseWith('data restore');
+      const res = await rollback();
+      const [kept] = keptThere();
+      expect(kept).toMatch(/^\.\.\/shared\/app\.env\.before-rollback-[^/]+-undone$/);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.failureClass).toBe('pre_mutation');
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(read('a', kept)).toBe('TAG=old\n');
+      expect(read('shared/app.env')).toBe('TAG=live\n');
+    });
+
+    it('names the kept file when Compose has started and then fails', async () => {
+      mockDeployStack.mockImplementationOnce(async (...args: unknown[]) => {
+        (args[3] as { beforeUp: () => void }).beforeUp();
+        throw new Error('container exited');
+      });
+      const res = await rollback();
+      const [kept] = keptThere();
+      expect(kept).toMatch(beside);
+      expect(res.status).toBe(500);
+      expect(res.body.error).toMatch(/^container exited\. /);
+      expect(res.body.error).toContain(`"${kept}"`);
+      expect(alerts.mock.calls[0][2]).toContain(`"${kept}"`);
+    });
+  });
+});
+
+describe('looking up the files a rollback kept', () => {
+  const still = async (...names: string[]) => (await files()).stillKeptFiles('a', names);
+
+  it('finds them in the stack folder and elsewhere in the compose folder, and leaves out those that are gone', async () => {
+    put('a/rollback-kept/t/.env', 'x');
+    put('shared/app.env.before-rollback-t', 'x');
+    put('common.env.before-rollback-t', 'x');
+    const there = ['rollback-kept/t/.env', '../shared/app.env.before-rollback-t', '../common.env.before-rollback-t'];
+    expect(await still(...there, '../shared/gone', '../gone/app.env')).toEqual(there);
+  });
+
+  it.each([
+    ['above the compose folder', () => '../../outside/secret'],
+    ['in a folder whose name starts like the compose folder', () => `../../${path.basename(root)}-other/secret`],
+    ['named by an absolute path', () => path.join(path.dirname(root), 'outside/secret')],
+  ])('refuses a path %s', async (_name, rel) => {
+    put('../outside/secret', 'x');
+    put(`../${path.basename(root)}-other/secret`, 'x');
+    await expect(still(rel())).rejects.toMatchObject({ code: 'INVALID_PATH' });
+  });
+
+  it('does not follow a folder that is a link out of the compose folder', async () => {
+    put('../outside/secret', 'x');
+    link('shared', '../outside');
+    expect(await still('../shared/secret')).toEqual([]);
   });
 });
 
