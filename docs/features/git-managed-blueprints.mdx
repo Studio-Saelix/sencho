@@ -29,6 +29,10 @@ The vocabulary used here, including the three authority steps and the policies t
 
 Each step is offered as an action on the Blueprint sheet's **GitOps** section and on the application's page in GitOps, for as long as that step is outstanding. Once every step is recorded they offer nothing.
 
+## What a rollout writes to a node
+
+A rollout writes one Compose file to each node, as `compose.yaml`. It does not copy the other files of the repository, such as `.env` or a configuration file that a service mounts. A service that needs one of them uses what the node already has in the stack folder. A required `env_file` that is missing stops the deploy, and without `.env` a variable takes its default.
+
 ## Convert a Git source
 
 **Convert to Git** moves an existing live Git source onto the Blueprint. Pick the source, review the preview, and confirm. The Blueprint becomes Git-managed. The previous YAML is kept as a frozen **detach snapshot** only, and a placement never runs from it. Credentials stay with the Git source.
