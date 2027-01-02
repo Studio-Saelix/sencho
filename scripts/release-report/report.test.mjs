@@ -89,7 +89,7 @@ describe('journeys', () => {
 describe('reports', () => {
   const leg = (name, status = 'pass') => buildReport({
     kind: 'k', leg: name, image: 'i', digest: DIGEST, platform: name,
-    checks: [{ name: 'health', status, detail: 'a | b\nc' }], exclusions: ['x'],
+    checks: [{ name: 'health', status, detail: 'a | b\nc \\d' }], exclusions: ['x'],
   }, ENV)
   const merge = (...reports) => mergeReports({ kind: 'k', digest: DIGEST, expected: ['amd', 'arm'], reports }, ENV)
 
@@ -114,8 +114,8 @@ describe('reports', () => {
 
   it('renders the evidence on one table row per check', () => {
     const text = renderReport(leg('amd'))
-    assert.match(text, /\| health \| pass \| a \\\| b c \|/)
-    assert.match(text, /https:\/\/github\.com\/o\/r\/actions\/runs\/7\/attempts\/1/)
+    assert.match(text, /\| health \| pass \| a \\\| b c \\\\d \|/)
+    assert.ok(text.includes('| Run | https://github.com/o/r/actions/runs/7/attempts/1 |'))
     assert.ok(text.includes(DIGEST))
   })
 })

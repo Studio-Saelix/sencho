@@ -46,7 +46,7 @@ export function createProxy(target) {
     })
     upstream.on('error', (error) => {
       // A browser that navigated away also lands here; only a live request is news.
-      if (!res.destroyed) console.error(`${req.method} ${req.url}: ${error.message}`)
+      if (!res.destroyed) console.error(`${new Date().toISOString()} upstream request failed: ${error.code}`)
       if (res.headersSent) { res.destroy(); return }
       res.writeHead(502, { 'content-type': 'text/plain' }).end(`upstream: ${error.message}`)
     })

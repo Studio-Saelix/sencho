@@ -41,7 +41,7 @@ export function requireVersion(value) {
  * publish workflow's sign-only path runs from.
  */
 export function signingIdentity(version) {
-  const escaped = requireVersion(version).replace(/[.]/g, '\\.')
+  const escaped = requireVersion(version).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')
   return `^https://github\\.com/Studio-Saelix/sencho/\\.github/workflows/docker-publish\\.yml@refs/tags/v${escaped}(-signonly)?$`
 }
 
@@ -128,7 +128,7 @@ export function mergeReports({ kind, digest, expected, reports }, env = process.
   }
 }
 
-const cell = (value) => String(value ?? '').replace(/\s+/g, ' ').replace(/\|/g, '\\|').slice(0, 300)
+const cell = (value) => String(value ?? '').replace(/\s+/g, ' ').replace(/[\\|]/g, '\\$&').slice(0, 300)
 const row = (...values) => `| ${values.map(cell).join(' | ')} |`
 const bullets = (title, items) => (items.length > 0 ? ['', `**${title}**`, '', ...items.map((item) => `- ${item}`)] : [])
 
