@@ -101,13 +101,14 @@ updates:
         patterns: ["*"]
 
   # github-actions: scan both top-level workflows (.github/workflows/) and the
-  # local composite action (.github/actions/start-app/action.yml). Dependabot
-  # only walks each directory it is given, so the composite must be listed
+  # local composite actions (.github/actions/*/action.yml). Dependabot only
+  # walks each directory it is given, so each composite must be listed
   # explicitly for its uses: pins to be tracked.
   - package-ecosystem: "github-actions"
     directories:
       - "/"
       - "/.github/actions/start-app"
+      - "/.github/actions/docker-integration"
     schedule:
       interval: "weekly"
     labels:
