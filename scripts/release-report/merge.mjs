@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Combine the per-platform reports in a folder into one, naming every expected
- * leg that left no report for the given digest and its own platform. Exits 1
- * unless every leg reported and passed.
+ * leg that left no report for the given digest and its own registry and
+ * platform. Exits 1 unless every leg reported and passed.
  *
  *   --kind <name> --dir <folder> --expect <leg,leg,...> --digest <sha256:...> --out <file>
  */

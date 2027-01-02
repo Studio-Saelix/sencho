@@ -4,7 +4,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import {
-  JOURNEYS, buildReport, countImageSignatures, journeyChecks, journeySpec, mergeReports,
+  JOURNEYS, REPOSITORIES, buildReport, countImageSignatures, journeyChecks, journeySpec, mergeReports,
   renderMerged, renderReport, requireDigest, requireVersion, signingIdentity,
 } from './report.mjs'
 
@@ -121,28 +121,37 @@ describe('reports', () => {
     assert.equal(merge(leg('amd'), leg('arm', 'fail')).verdict, 'fail')
   })
 
-  // The report names a leg, but only its digest and platform say what was tested.
-  for (const [reason, mismatch] of [
-    ['another digest', { digest: `sha256:${'b'.repeat(64)}` }],
-    ['another platform', { platform: 'linux/amd64' }],
+  // A report names its leg, but only its image, digest and platform say what was tested.
+  const other = `sha256:${'b'.repeat(64)}`
+  for (const [reason, name, mismatch] of [
+    ['another digest', 'ghcr linux/arm64', { digest: other }],
+    ['another platform', 'ghcr linux/arm64', { platform: 'linux/amd64' }],
+    ['the Docker Hub image under a GHCR leg', 'ghcr linux/arm64', { image: `saelix/sencho@${DIGEST}` }],
+    ['the GHCR image under a Docker Hub leg', 'dockerhub linux/arm64', { image: `ghcr.io/studio-saelix/sencho@${DIGEST}` }],
+    ['another repository on the same registry', 'ghcr linux/arm64', { image: `ghcr.io/studio-saelix/sencho-dev@${DIGEST}` }],
   ]) {
     it(`does not count a passing report for ${reason} as coverage of its leg`, () => {
-      const report = (name, platform, overrides = {}) => buildReport({
-        kind: 'k', leg: name, digest: DIGEST, platform, checks: [{ name: 'health', status: 'pass' }], exclusions: [], ...overrides,
-      }, ENV)
-      const expected = ['ghcr linux/amd64', 'ghcr linux/arm64']
-      const amd = report(expected[0], 'linux/amd64')
-      const combine = (...reports) => mergeReports({ kind: 'k', digest: DIGEST, expected, reports }, ENV)
-      assert.equal(combine(amd, report(expected[1], 'linux/arm64')).verdict, 'pass')
+      const expected = ['dockerhub linux/amd64', 'dockerhub linux/arm64', 'ghcr linux/amd64', 'ghcr linux/arm64']
+      const reports = expected.map((full) => {
+        const [registry, platform] = full.split(' ')
+        return buildReport({
+          kind: 'k', leg: full, image: `${REPOSITORIES[registry]}@${DIGEST}`, digest: DIGEST, platform,
+          checks: [{ name: 'health', status: 'pass' }], exclusions: [],
+        }, ENV)
+      })
+      const combine = (candidates) => mergeReports({ kind: 'k', digest: DIGEST, expected, reports: candidates }, ENV)
+      assert.equal(combine(reports).verdict, 'pass')
 
-      const merged = combine(amd, report(expected[1], 'linux/arm64', mismatch))
+      const wrong = { ...reports[expected.indexOf(name)], ...mismatch }
+      const others = reports.filter((report) => report.leg !== name)
+      const merged = combine([...others, wrong])
       assert.equal(merged.verdict, 'incomplete')
-      assert.deepEqual(merged.covered, [expected[0]])
-      assert.deepEqual(merged.missing, [expected[1]])
-      assert.deepEqual(merged.reports, [amd])
-      const { digest, platform } = { digest: DIGEST, platform: 'linux/arm64', ...mismatch }
-      assert.deepEqual(merged.rejected, [{ leg: expected[1], digest, platform }])
-      assert.ok(renderMerged(merged).includes(`| ${expected[1]} | NO NATIVE COVERAGE | report rejected: it is for ${platform}, ${digest} |`))
+      assert.deepEqual(merged.covered, expected.filter((full) => full !== name))
+      assert.deepEqual(merged.missing, [name])
+      assert.deepEqual(merged.reports, others)
+      const { image, digest, platform } = wrong
+      assert.deepEqual(merged.rejected, [{ leg: name, image, digest, platform }])
+      assert.ok(renderMerged(merged).includes(`| ${name} | NO NATIVE COVERAGE | report rejected: it is for ${platform}, ${image}, ${digest} |`))
     })
   }
 

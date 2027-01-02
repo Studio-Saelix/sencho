@@ -217,7 +217,11 @@ async function main() {
   removeContainer()
 
   const exclusions = digest
-    ? [...COMMON_EXCLUSIONS, 'SBOM and VEX attestations and the recovery helper image are not verified.']
+    ? [
+        ...COMMON_EXCLUSIONS,
+        'Only the full version tag is checked. The latest and X.Y tags are not: they move to newer releases, so an older version need not match them.',
+        'SBOM and VEX attestations and the recovery helper image are not verified.',
+      ]
     : [
         ...COMMON_EXCLUSIONS,
         'linux/arm64 is not covered before publication: that image is only built by the multi-platform push.',

@@ -9,6 +9,8 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
 export const SIGNING_ISSUER = 'https://token.actions.githubusercontent.com'
+/** Where a release is published, by the registry name its report legs start with. */
+export const REPOSITORIES = { dockerhub: 'saelix/sencho', ghcr: 'ghcr.io/studio-saelix/sencho' }
 const DIGEST = /^sha256:[0-9a-f]{64}$/
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
@@ -111,15 +113,21 @@ export function buildReport({ checks, exclusions, ...identity }, env = process.e
 }
 
 /**
- * A leg's name ends with its platform (`linux/arm64`, `ghcr linux/arm64`). A
- * report is evidence for that leg only if it tested that platform and digest.
+ * A leg is named by its platform (`linux/arm64`), after its registry when there
+ * is more than one (`ghcr linux/arm64`). A report is evidence for that leg only
+ * if it tested that platform and digest, pulled from that registry.
  */
-const isEvidence = (report, digest) => report.digest === digest && report.platform === report.leg.split(' ').at(-1)
+function isEvidence(report, digest) {
+  const [platform, registry] = report.leg.split(' ').reverse()
+  return report.digest === digest
+    && report.platform === platform
+    && (registry === undefined || report.image === `${REPOSITORIES[registry]}@${digest}`)
+}
 
 /**
  * Combine the per-platform reports. `expected` lists the legs that should have
- * reported; one that left no report, or only a report for another digest or
- * platform, is named as missing coverage, never assumed to have passed.
+ * reported; one that left no report, or only a report for another digest,
+ * platform or registry, is named as missing coverage, never assumed to have passed.
  */
 export function mergeReports({ kind, digest, expected, reports: candidates }, env = process.env) {
   const reports = candidates.filter((report) => isEvidence(report, digest))
@@ -137,7 +145,7 @@ export function mergeReports({ kind, digest, expected, reports: candidates }, en
     digest: digest || null,
     covered: expected.filter((leg) => byLeg.has(leg)),
     missing,
-    rejected: rejected.map(({ leg, digest: tested, platform }) => ({ leg, digest: tested, platform })),
+    rejected: rejected.map(({ leg, image, digest: tested, platform }) => ({ leg, image, digest: tested, platform })),
     exclusions: [...new Set(reports.flatMap((report) => report.exclusions))],
     reports,
   }
@@ -173,7 +181,7 @@ export function renderReport(report) {
 export function renderMerged(merged) {
   const whyMissing = (leg) => {
     const report = merged.rejected.find((candidate) => candidate.leg === leg)
-    return report ? `report rejected: it is for ${report.platform}, ${report.digest}` : 'no report was produced'
+    return report ? `report rejected: it is for ${report.platform}, ${report.image}, ${report.digest}` : 'no report was produced'
   }
   return [
     `## ${merged.kind} (${merged.verdict.toUpperCase()}, report only)`,
